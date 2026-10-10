@@ -352,8 +352,9 @@ class FastWAMPolicy(nn.Module):
             images = [list(images)]
         batch = len(images)
         if self.training or not self.core.eval:
-            # §2.2 of docs/推理正确性验证方法.md: assert eval mode so dropout /
-            # checkpointing branches cannot silently diverge from rollout.
+            # §2.2 of the inference-correctness verification guide: assert eval
+            # mode so dropout / checkpointing branches cannot silently diverge
+            # from rollout.
             self.eval()
 
         rgbs = []
