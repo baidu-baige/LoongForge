@@ -88,9 +88,7 @@ TRAINING_ARGS=(
 
   --no-load-optim
   --no-load-rng
-  --recompute-granularity full
-  --recompute-method block
-  --recompute-num-layers 43
+  --recompute-granularity selective
   --custom-pipeline-layers 11,11,11,10
   --fp8-format e4m3
   --fp8-recipe blockwise
@@ -134,7 +132,6 @@ MODEL_PARALLEL_ARGS=(
   --moe-permute-fusion
   --cross-entropy-loss-fusion
   --overlap-grad-reduce
-  --overlap-param-gather
 )
 
 MTP_ARGS=(
