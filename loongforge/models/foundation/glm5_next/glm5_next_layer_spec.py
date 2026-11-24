@@ -31,6 +31,7 @@ from megatron.core.transformer.transformer_block import (
     get_num_layers_to_build,
 )
 from megatron.core.transformer.transformer_layer import (
+    HyperConnectionTransformerLayer,
     TransformerLayer,
     TransformerLayerSubmodules,
     get_transformer_layer_offset,
@@ -70,11 +71,15 @@ def _dense_mlp_spec(backend: LocalSpecProvider) -> ModuleSpec:
 
 
 def _moe_spec(config, backend: LocalSpecProvider) -> ModuleSpec:
+    if config.moe_use_legacy_grouped_gemm:
+        raise NotImplementedError(
+            "MCore 0.20 removed moe_use_legacy_grouped_gemm; GLM5Next must use "
+            "the native grouped-MoE path"
+        )
     return get_moe_module_spec_for_backend(
         backend=backend,
         num_experts=config.num_moe_experts,
         moe_grouped_gemm=config.moe_grouped_gemm,
-        moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
         use_te_activation_func=False,
     )
 
@@ -121,8 +126,13 @@ def _layer_spec(config, layer_index: int, backend: LocalSpecProvider) -> ModuleS
         if config.mlp_layer_types[layer_index] == "sparse"
         else _dense_mlp_spec(backend)
     )
+    layer_module = (
+        HyperConnectionTransformerLayer
+        if getattr(config, "enable_mhc_connections", False)
+        else TransformerLayer
+    )
     return ModuleSpec(
-        module=TransformerLayer,
+        module=layer_module,
         submodules=TransformerLayerSubmodules(
             input_layernorm=NativeRMSNormFactory,
             self_attention_hyper_connection=HyperConnectionModule,
