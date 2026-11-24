@@ -225,6 +225,17 @@ def pretrain_with_mcore(
         raise NotImplementedError("This MCore runtime adapter does not yet support EMA or PEFT")
 
     callbacks = CallbackManager()
+    from loongforge.train.initialize import initialize_mimo_encoder_parallel_state
+
+    for encoder_name in ("image_encoder", "video_encoder", "audio_encoder"):
+        encoder_config = getattr(model_config, encoder_name, None)
+        if encoder_config is not None:
+            callbacks.register(
+                "on_setup_start",
+                lambda _context, name=encoder_name, cfg=encoder_config: (
+                    initialize_mimo_encoder_parallel_state(name, cfg)
+                ),
+            )
     if _requires_variable_seq_lengths(train_args, model_config):
         callbacks.register(
             "on_data_init_start",
