@@ -38,7 +38,13 @@ def get_embedding_ranks(pp_ranks: List[int]):
     embedding_ranks = sorted(embedding_ranks)
     return embedding_ranks
 
-@register_model_trainer(model_family=constants.VisionLanguageModelFamilies.names(),
+@register_model_trainer(model_family=[
+                            family for family in constants.VisionLanguageModelFamilies.names()
+                            if family not in (
+                                constants.VisionLanguageModelFamilies.INTERN_VL,
+                                constants.VisionLanguageModelFamilies.ERNIE4_5_VL,
+                            )
+                        ],
                         training_phase=constants.TrainingPhase.SFT)
 def default_pretrain_trainer(train_args):
     """build trainer"""
