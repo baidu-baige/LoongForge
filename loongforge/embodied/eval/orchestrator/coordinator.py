@@ -518,14 +518,22 @@ def _unit_timeout_sec(config: Dict[str, Any], shards: List[tuple]) -> float:
 
 
 def _await_slot(
-    pool: Dict[subprocess.Popen, tuple], started_at: Dict[int, float], timeout_sec: float
-) -> Tuple[subprocess.Popen, bool]:
+    pool: Dict[subprocess.Popen, tuple],
+    started_at: Dict[int, float],
+    timeout_sec: float,
+    max_wait_sec: Optional[float] = None,
+) -> Tuple[Optional[subprocess.Popen], bool]:
     """Block until a unit finishes or blows its wall-clock budget.
 
     Returns ``(proc, timed_out)``; a timed-out unit is killed here so its slot frees
-    and it goes through the usual retry/repair path.
+    and it goes through the usual retry/repair path. With ``max_wait_sec`` it gives up
+    after that long and returns ``(None, False)``, so a caller that is only waiting for
+    a launch window (``launch_stagger_sec``) can dispatch instead.
     """
+    give_up = time.time() + max_wait_sec if max_wait_sec is not None else None
     while True:
+        if give_up is not None and time.time() >= give_up:
+            return None, False
         for proc in list(pool):
             if proc.poll() is not None:
                 return proc, False
@@ -745,6 +753,8 @@ def _run_batch(
     pin_gpu: bool = False,
     on_launch: Optional[Callable[[subprocess.Popen], None]] = None,
     launch_attempts: Optional[Dict[Tuple[Any, str, int], int]] = None,
+    stagger_sec: float = 0.0,
+    retry_first: bool = False,
 ) -> Tuple[Dict[int, int], List[int]]:
     """Run ``indices`` (into ``shards``) through a bounded pool fed by a global queue.
 
@@ -764,11 +774,21 @@ def _run_batch(
     attempts: Dict[int, int] = {}
     started_at: Dict[int, float] = {}
     pool: Dict[subprocess.Popen, tuple] = {}
+    last_launch: Dict[Any, float] = {}
     while pending or pool:
         while pending and free_slots:
-            slot = free_slots.pop()
+            # ``launch_stagger_sec``: at most one launch per sim GPU in that window. Isaac Sim
+            # processes starting on the same card at the same moment crash (curobo CUDA-graph
+            # capture errors, then a hung crash dialog); other GPUs are unaffected.
+            ready = [s for s in reversed(free_slots)
+                     if time.time() - last_launch.get(slots[s][1], float("-inf")) >= stagger_sec]
+            if not ready:
+                break
+            slot = ready[0]
+            free_slots.remove(slot)
             index = pending.pop(0)
             url, gpu = slots[slot]
+            last_launch[gpu] = time.time()
             started_at[index] = time.time()
             if launch_attempts is not None:
                 key = _attempt_key(shards[index])
@@ -784,7 +804,16 @@ def _run_batch(
             if on_launch is not None:
                 on_launch(proc)
             pool[proc] = (slot, index)
-        finished, timed_out = _await_slot(pool, started_at, timeout_sec)
+        if pending and free_slots:  # only the stagger window is holding a launch back
+            wait = min(last_launch.get(slots[s][1], 0.0) + stagger_sec for s in free_slots) - time.time()
+            if not pool:
+                time.sleep(max(0.0, wait))
+                continue
+            finished, timed_out = _await_slot(pool, started_at, timeout_sec, max_wait_sec=max(0.0, wait))
+            if finished is None:
+                continue
+        else:
+            finished, timed_out = _await_slot(pool, started_at, timeout_sec)
         slot, index = pool.pop(finished)
         free_slots.append(slot)
         returncodes[index] = finished.returncode
@@ -799,7 +828,12 @@ def _run_batch(
                 # A re-queued unit reuses the same output dir; LIBERO/CALVIN's
                 # guard would refuse it unless we ask to resume the partial run.
                 shards[index].setdefault("overrides", {}).setdefault("run", {})["resume"] = True
-                pending.append(index)  # re-queue once; a fresh unit may just be a flaky sim
+                # re-queue once; a fresh unit may just be a flaky sim. ``retry_first`` puts it at
+                # the head of the queue: under LPT order a late retry of a long unit is the tail.
+                if retry_first:
+                    pending.insert(0, index)
+                else:
+                    pending.append(index)
             else:
                 failures.append(index)
         # A unit that wrote every expected episode is done even when the
@@ -886,6 +920,10 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         probe_interval_sec=float(coordinator_cfg.get("watchdog_probe_interval_sec") or WATCHDOG_PROBE_INTERVAL_SEC),
     )
     watchdog_started = False
+    # ``launch_stagger_sec``: seconds between two unit launches on the same sim GPU.
+    # ``retry_first``: a re-queued unit goes to the head of the queue instead of the tail.
+    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0)
+    retry_first = bool(coordinator_cfg.get("retry_first", False))
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
     previous_sigterm = _install_sigterm_cleanup()
@@ -905,6 +943,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             _, failed_units = _run_batch(
                 config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
                 pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
+                stagger_sec=stagger_sec, retry_first=retry_first,
             )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
@@ -926,7 +965,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
-                    launch_attempts=launch_attempts,
+                    launch_attempts=launch_attempts, stagger_sec=stagger_sec,
+                    retry_first=retry_first,
                 )
                 failed_units.extend(extra_failed)
                 repair_rounds += 1

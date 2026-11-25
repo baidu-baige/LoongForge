@@ -381,12 +381,106 @@ def plan_calvin(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     ]
 
 
+def robodojo_task_episodes(config: Dict[str, Any]) -> List[Tuple[str, int]]:
+    """``(task, episodes)`` for a RoboDojo run.
+
+    ``benchmark.task_episodes`` (a mapping, insertion order kept) gives a per-task count;
+    ``benchmark.tasks`` (a list) uses ``benchmark.eval_num`` for every task; a single
+    ``benchmark.task_name`` is the one-task case.
+    """
+    benchmark = _benchmark(config)
+    default = int(benchmark.get("eval_num") or benchmark.get("episodes_per_task") or 1)
+    mapping = benchmark.get("task_episodes")
+    if mapping:
+        return [(str(task), int(count)) for task, count in mapping.items()]
+    tasks = benchmark.get("tasks")
+    if isinstance(tasks, str):
+        tasks = [tasks]
+    if not tasks and benchmark.get("task_name"):
+        tasks = [benchmark["task_name"]]
+    if not tasks:
+        raise ValueError("robodojo planning needs benchmark.task_name, benchmark.tasks or benchmark.task_episodes")
+    return [(str(task), default) for task in tasks]
+
+
+def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """RoboDojo: task x layout range. A shard is one official client run over explicit layout ids.
+
+    Layout ids default to ``0 .. episodes-1`` per task (``benchmark.task_layout_ids`` overrides
+    them, e.g. with the ids an unsharded run actually evaluated). The runner restricts the
+    official client to the shard's ids; an unstable layout is skipped, not replaced, so a
+    shard can come up one episode short where the unsharded client would move on to the next
+    layout.
+
+    Ordering: ``plan_order`` ``task`` / ``interleave`` / ``lpt`` / ``lpt_long`` as for RoboTwin,
+    with a task's expected duration taken from ``benchmark.task_est_sec`` (seconds per
+    episode, from a previous run) instead of a step-limit file. ``lpt_long`` puts every shard
+    of the tasks with ``task_est_sec >= long_task_est_sec`` first and can give them a finer
+    ``long_task_episodes_per_chunk``.
+    """
+    benchmark = _benchmark(config)
+    tasks = robodojo_task_episodes(config)
+    explicit_ids = benchmark.get("task_layout_ids") or {}
+    est = {str(k): float(v) for k, v in (benchmark.get("task_est_sec") or {}).items()}
+    long_est = float(benchmark.get("long_task_est_sec") or 0)
+    long_chunk = int(benchmark.get("long_task_episodes_per_chunk") or 0)
+    total = sum(count for _, count in tasks)
+    chunk_default = int(benchmark.get("episodes_per_chunk") or 0) or chunk_size(total, total_workers)
+
+    def _is_long(task: str) -> bool:
+        return long_est > 0 and est.get(task, 0.0) >= long_est
+
+    per_task: List[List[Shard]] = []
+    for task, count in tasks:
+        ids = [int(i) for i in explicit_ids.get(task, range(count))]
+        if len(ids) != count:
+            raise ValueError(f"task_layout_ids[{task!r}] has {len(ids)} ids, task_episodes says {count}")
+        chunk = long_chunk if (long_chunk > 0 and _is_long(task)) else chunk_default
+        per_task.append(
+            [
+                {
+                    "id": f"{task}/eps={offset}-{offset + size - 1}",
+                    "overrides": {
+                        "benchmark": {
+                            "task_name": task,
+                            "layout_ids": ids[offset:offset + size],
+                            "episode_offset": offset,
+                            "eval_num": size,
+                        }
+                    },
+                    "expected": size,
+                }
+                for offset, size in _ranges(0, count, chunk)
+            ]
+        )
+    order = str(benchmark.get("plan_order") or "task").strip().lower()
+    if order == "task":
+        return [shard for items in per_task for shard in items]
+    if order == "interleave":
+        return _interleave(per_task)
+    if order in ("lpt", "lpt_long"):
+        def _task(items: List[Shard]) -> str:
+            return items[0]["overrides"]["benchmark"]["task_name"]
+
+        counts = dict(tasks)
+        per_task.sort(key=lambda items: -est.get(_task(items), 0.0) * counts[_task(items)])
+        if order == "lpt":
+            return _interleave(per_task)
+        head = _interleave([items for items in per_task if _is_long(_task(items))])
+        tail = _interleave([items for items in per_task if not _is_long(_task(items))])
+        return head + tail
+    raise ValueError(
+        f"benchmark.plan_order must be one of ['task', 'interleave', 'lpt', 'lpt_long'], got {order!r}"
+    )
+
+
 PLANNERS: Dict[str, Planner] = {
     "libero": plan_libero,
     "calvin": plan_calvin,
     "robotwin": plan_robotwin,
     "simplerenv": plan_episode_indexed,
     "maniskill": plan_episode_indexed,
+    "robodojo": plan_robodojo,
 }
 
 
