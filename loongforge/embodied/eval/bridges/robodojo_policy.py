@@ -203,6 +203,9 @@ class RoboDojoPolicyModel:
             timeout=float(cfg.get("lf_timeout_sec", 600)),
         )
         self.trace_dir = pathlib.Path(cfg["trace_dir"]) if cfg.get("trace_dir") else None
+        # Units of one coordinator run share a server, and it keys per-episode state on the
+        # episode id: ``episode_tag`` (the unit's run id) keeps two units' ids apart.
+        self.episode_tag = str(cfg.get("episode_tag") or "")
 
         # eval_batch: one chain per env, keyed by the env index the client reports.
         self._envs: Dict[int, _EnvState] = {}
@@ -321,7 +324,7 @@ class RoboDojoPolicyModel:
         env = _EnvState(
             idx=idx,
             batch=self._batch_index,
-            episode_id=f"robodojo/{self.task_name}/seed{self.seed}/b{self._batch_index:04d}e{idx:02d}",
+            episode_id=f"robodojo/{self.task_name}/seed{self.seed}/{self._tag()}b{self._batch_index:04d}e{idx:02d}",
             builder=build_payload_builder(model_type, yaml_model=builder_cfg),
             decoder=build_action_decoder(decoder_key),
         )
@@ -331,6 +334,10 @@ class RoboDojoPolicyModel:
         return env
 
     # ── internals ────────────────────────────────────────────────────
+    def _tag(self) -> str:
+        """``<episode_tag>/`` when set, else empty: part of every episode id."""
+        return f"{self.episode_tag}/" if self.episode_tag else ""
+
     def _env_chunk(self, idx: int) -> List[Dict[str, Any]]:
         """One request for env ``idx``: the server returns the chunk, decoded here action by action."""
         env = self._envs[idx]
@@ -412,7 +419,9 @@ class RoboDojoPolicyModel:
 
     def _start_episode(self) -> None:
         self.episode_index += 1
-        self.episode_id = f"robodojo/{self.task_name}/seed{self.seed}/ep{self.episode_index:04d}"
+        self.episode_id = (
+            f"robodojo/{self.task_name}/seed{self.seed}/{self._tag()}ep{self.episode_index:04d}"
+        )
         self.episode_step = 0
         self._new_episode_pending = False
         self._trace = []

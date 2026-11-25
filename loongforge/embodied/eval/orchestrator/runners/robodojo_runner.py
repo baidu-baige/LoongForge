@@ -32,6 +32,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -89,6 +90,12 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="several envs per Isaac Sim process (LoongForgeBatch plugin)")
     parser.add_argument("--num-envs", type=int, default=0,
                         help="envs per Isaac Sim process with --eval-batch (0: the sim config's own count)")
+    parser.add_argument("--layout-ids", type=json.loads, default=None,
+                        help="evaluate only these layout ids (a coordinator unit); an unstable one is skipped, not replaced")
+    parser.add_argument("--episode-offset", type=int, default=0,
+                        help="index of this unit's first episode within the task")
+    parser.add_argument("--batch-parallel", action="store_true",
+                        help="with --eval-batch: send the envs' chunk requests concurrently")
     return parser
 
 
@@ -114,6 +121,9 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "chunk_len", "chunk_len"),
         (benchmark, "eval_batch", "eval_batch"),
         (benchmark, "num_envs", "num_envs"),
+        (benchmark, "batch_parallel", "batch_parallel"),
+        (benchmark, "layout_ids", "layout_ids"),
+        (benchmark, "episode_offset", "episode_offset"),
         (server, "ckpt_path", "policy_ckpt_path"),
         (server, "host", "host"),
         (server, "port", "port"),
@@ -361,6 +371,9 @@ def write_policy_deploy_config(args: argparse.Namespace, path: pathlib.Path) -> 
         "lf_port": int(args.port),
         "lf_timeout_sec": float(args.lf_timeout_sec),
         "trace_dir": str(pathlib.Path(args.output_dir) / "trace") if args.trace else None,
+        "batch_parallel": bool(getattr(args, "batch_parallel", False)),
+        # Units of one coordinator run share a LoongForge server: keep their episode ids apart.
+        "episode_tag": args.run_id,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -478,6 +491,62 @@ def result_dir(args: argparse.Namespace) -> pathlib.Path:
     )
 
 
+def layout_dir(args: argparse.Namespace) -> pathlib.Path:
+    """``Assets/Eval_Layout/RoboDojo/<env>/<seed>`` (one ``<task>_<i>.json`` per layout)."""
+    return (
+        pathlib.Path(args.robodojo_root).resolve()
+        / "Assets" / "Eval_Layout" / BENCHMARK_DIR / args.env_cfg_type / str(args.seed)
+    )
+
+
+def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]:
+    """Restrict the official client to ``args.layout_ids`` without changing it.
+
+    The client resumes from ``_resume_<run_id>.json`` next to its result dir and leaves out
+    the layout ids listed there as completed or abandoned. A fresh manifest that abandons
+    every other layout of the task makes it evaluate exactly this unit's layouts (in id
+    order); ``EVAL_NUM`` is set to their count. An unstable layout is skipped, not replaced
+    by a later one -- in a sharded run the later ids belong to other units.
+    """
+    if not getattr(args, "layout_ids", None):
+        return None
+    wanted = sorted({int(i) for i in args.layout_ids})
+    pattern = re.compile(rf"{re.escape(args.task_name)}_(\d+)\.json")
+    available = sorted(
+        int(match.group(1))
+        for match in (pattern.fullmatch(path.name) for path in layout_dir(args).iterdir())
+        if match
+    )
+    missing = sorted(set(wanted) - set(available))
+    if missing:
+        raise ValueError(f"layout ids {missing} not in {layout_dir(args)}")
+    manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
+    args.eval_num = len(wanted)
+    if manifest.exists():
+        # A retried unit (same run_id) resumes from its own manifest, which still abandons
+        # the other layouts.
+        return manifest
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        json.dumps(
+            {
+                "run_id": args.run_id,
+                "success_nums": 0,
+                "fail_nums": 0,
+                "unstable_nums": 0,
+                "total_score": 0.0,
+                "completed_layout_ids": [],
+                "abandoned_layout_ids": [i for i in available if i not in set(wanted)],
+                "details": {},
+                "restart_count": 0,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return manifest
+
+
 def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: int, wall_sec: float) -> List[Dict[str, Any]]:
     """One record per evaluated episode from the official ``_result.json``.
 
@@ -503,13 +572,33 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
         "episode_time_sec": float(wall_sec) / n_eps if n_eps else float(wall_sec),
     }
     records = []
+    offset = int(getattr(args, "episode_offset", 0) or 0)
+    if getattr(args, "layout_ids", None) and int(returncode) == 0:
+        # The client finished but left some of the unit's layouts out: it drops an unstable
+        # layout (scene check failed) and, restricted to this unit, has no later layout to
+        # take instead. Record them as skipped so coverage repair does not re-run a layout
+        # that fails the check every time; they carry no success value.
+        done = {int(detail.get("layout_id")) for _, detail in items}
+        for position, layout in enumerate(int(i) for i in args.layout_ids):
+            if layout not in done:
+                records.append({
+                    **common,
+                    "episode_idx": offset + position,
+                    "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}_skipped",
+                    "layout_id": layout,
+                    "success": 0,
+                    "score": None,
+                    "skipped": True,
+                    "failure_reason": "unstable_layout",
+                })
     for index, detail in items:
         success = int(bool(detail.get("success")))
+        episode_idx = offset + int(index)
         records.append(
             {
                 **common,
-                "episode_idx": int(index),
-                "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/ep{int(index):04d}",
+                "episode_idx": episode_idx,
+                "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/ep{episode_idx:04d}",
                 "layout_id": detail.get("layout_id"),
                 "success": success,
                 "score": float(detail.get("score", float(success))),
@@ -553,6 +642,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type=joint"
 
     ensure_plugin(robodojo_root, batch=bool(getattr(args, "eval_batch", False)))
+    write_layout_restriction(args)  # a coordinator unit evaluates only its own layout ids
     deploy_cfg_path = output_dir / "xpolicylab_deploy.yml"
     write_policy_deploy_config(args, deploy_cfg_path)
 
@@ -641,15 +731,17 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     records = build_records(args, result, returncode, time.time() - start)
     for record in records:
         append_jsonl(output_dir / "results.jsonl", record)
-    if records:
-        write_summary_csv(output_dir / "summary.csv", records)
-        write_suite_summary_csv(output_dir / "suite_summary.csv", records)
+    evaluated = [record for record in records if not record.get("skipped")]
+    if evaluated:
+        write_summary_csv(output_dir / "summary.csv", evaluated)
+        write_suite_summary_csv(output_dir / "suite_summary.csv", evaluated)
     summary = {
         "benchmark": "robodojo",
         "task_name": args.task_name,
         "seed": int(args.seed),
         "returncode": int(returncode),
-        "n_episodes": len(records),
+        "n_episodes": len(evaluated),
+        "n_skipped_unstable": len(records) - len(evaluated),
         "success_rate": result.get("success_rate"),
         "score": result.get("score"),
         "output_dir": str(output_dir),
