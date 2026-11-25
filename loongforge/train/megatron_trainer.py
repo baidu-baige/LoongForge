@@ -321,7 +321,7 @@ def pretrain_with_mcore(
         getattr(runtime_args, "training_phase", None) == constants.TrainingPhase.SFT
         and _is_vlm_config(model_config)
     ):
-        # MCore's SFT validation resets this flag; legacy VLM SFT needs the
+        # MCore's SFT setup resets this flag; legacy VLM SFT needs the
         # per-microbatch variable-length batch contract.
         runtime_args.variable_seq_lengths = True
         _restore_variable_seq_lengths(model_config)
