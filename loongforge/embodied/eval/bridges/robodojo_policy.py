@@ -158,6 +158,7 @@ class _EnvState:
     episode_id: str
     builder: Any
     decoder: Any
+    client: Any = None  # batch_parallel: this env's own connection; else the shared one
     step: int = 0
     trace: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
 
@@ -197,11 +198,17 @@ class RoboDojoPolicyModel:
         )
         self.schedule = ChunkSchedule(int(cfg["first_chunk_len"]), int(cfg["chunk_len"]))
         self.episode_end_check = _EPISODE_END_CHECK.get(self.action_bridge, "action")
-        self.client = PolicyClient(
+        self._client_args = dict(
             host=str(cfg.get("lf_host", "127.0.0.1")),
             port=int(cfg["lf_port"]),
             timeout=float(cfg.get("lf_timeout_sec", 600)),
         )
+        self._client_cls = PolicyClient
+        self.client = PolicyClient(**self._client_args)
+        # ``batch_parallel``: send the envs' chunk requests concurrently, one connection per
+        # env, so the server-side batcher can group them into a single forward pass.
+        self.batch_parallel = bool(cfg.get("batch_parallel", False))
+        self._clients_by_env: Dict[int, Any] = {}
         self.trace_dir = pathlib.Path(cfg["trace_dir"]) if cfg.get("trace_dir") else None
         # Units of one coordinator run share a server, and it keys per-episode state on the
         # episode id: ``episode_tag`` (the unit's run id) keeps two units' ids apart.
@@ -310,6 +317,11 @@ class RoboDojoPolicyModel:
         for idx in env_idx_list:
             if idx not in self._envs or self._envs[idx].batch != self._batch_index:
                 self._envs[idx] = self._new_env(idx)
+        if self.batch_parallel and len(env_idx_list) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=len(env_idx_list)) as pool:
+                return list(pool.map(self._env_chunk, env_idx_list))
         return [self._env_chunk(idx) for idx in env_idx_list]
 
     def _start_batch(self) -> None:
@@ -327,16 +339,25 @@ class RoboDojoPolicyModel:
             episode_id=f"robodojo/{self.task_name}/seed{self.seed}/{self._tag()}b{self._batch_index:04d}e{idx:02d}",
             builder=build_payload_builder(model_type, yaml_model=builder_cfg),
             decoder=build_action_decoder(decoder_key),
+            client=None if self.batch_parallel else self.client,
         )
         env.builder.reset(env.episode_id)
         env.decoder.reset()
-        self.client.reset(env.episode_id)
+        self._env_client(env).reset(env.episode_id)
         return env
 
     # ── internals ────────────────────────────────────────────────────
     def _tag(self) -> str:
         """``<episode_tag>/`` when set, else empty: part of every episode id."""
         return f"{self.episode_tag}/" if self.episode_tag else ""
+
+    def _env_client(self, env: _EnvState):
+        """The shared connection, or (``batch_parallel``) one connection per env index."""
+        if env.client is None:
+            if env.idx not in self._clients_by_env:
+                self._clients_by_env[env.idx] = self._client_cls(**self._client_args)
+            env.client = self._clients_by_env[env.idx]
+        return env.client
 
     def _env_chunk(self, idx: int) -> List[Dict[str, Any]]:
         """One request for env ``idx``: the server returns the chunk, decoded here action by action."""
@@ -357,7 +378,7 @@ class RoboDojoPolicyModel:
         }
         model_kwargs = env.builder.build(canonical, ctx)
         start = time.perf_counter()
-        response = self.client.predict_action(
+        response = self._env_client(env).predict_action(
             episode_id=env.episode_id,
             episode_step=step,
             disable_action_cache=False,

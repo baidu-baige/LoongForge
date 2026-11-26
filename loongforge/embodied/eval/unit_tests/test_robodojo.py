@@ -1239,13 +1239,26 @@ class _FakeChunkClient(_FakePolicyClient):
         return {"ok": True, "data": {"actions": chunk.tolist(), "inference_latency_ms": 5.0}}
 
 
-def test_bridge_batch_one_request_per_env_per_chunk(monkeypatch, tmp_path):
+class _FakeChunkClientPerEnv(_FakeChunkClient):
+    """Counts how many connections the bridge opens (``batch_parallel``: one per env)."""
+
+    instances: list = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _FakeChunkClientPerEnv.instances.append(self)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_bridge_batch_one_request_per_env_per_chunk(monkeypatch, tmp_path, parallel):
     import loongforge.embodied.eval.transport as transport
 
-    monkeypatch.setattr(transport, "PolicyClient", _FakeChunkClient)
+    _FakeChunkClientPerEnv.instances = []
+    monkeypatch.setattr(transport, "PolicyClient", _FakeChunkClientPerEnv)
     model = RoboDojoPolicyModel(
         {"task_name": "stack_bowls", "action_bridge": "fastwam_joint14", "first_chunk_len": 24,
-         "chunk_len": 24, "lf_port": 1, "trace_dir": str(tmp_path / "trace")}
+         "chunk_len": 24, "lf_port": 1, "episode_tag": "u3", "batch_parallel": parallel,
+         "trace_dir": str(tmp_path / "trace")}
     )
     model.reset()
     model.update_obs_batch([{**_obs(0), "env_idx": 0}, {**_obs(1), "env_idx": 2}])
@@ -1254,18 +1267,22 @@ def test_bridge_batch_one_request_per_env_per_chunk(monkeypatch, tmp_path):
     model.update_obs_batch([{**_obs(2), "env_idx": 2}])
     out2 = model.get_action_batch([2])
     assert len(out2[0]) == 24
-    calls = model.client.calls
+    calls = [call for client in _FakeChunkClientPerEnv.instances for call in client.calls]
     assert len(calls) == 3 and sorted(call["episode_step"] for call in calls) == [0, 0, 24]
     assert {call["episode_id"] for call in calls} == {
-        "robodojo/stack_bowls/seed0/b0000e00",
-        "robodojo/stack_bowls/seed0/b0000e02",
+        "robodojo/stack_bowls/seed0/u3/b0000e00",
+        "robodojo/stack_bowls/seed0/u3/b0000e02",
     }
     assert all(call["return_action_chunk"] for call in calls)
+    # batch_parallel opens one connection per env on top of the shared one, so the
+    # server-side batcher sees the envs' requests at the same time.
+    assert len(_FakeChunkClientPerEnv.instances) == (3 if parallel else 1)
     model.reset()  # the next batch runs new episodes
     model.update_obs_batch([{**_obs(0), "env_idx": 0}])
     model.get_action_batch([0])
+    calls = [call for client in _FakeChunkClientPerEnv.instances for call in client.calls]
     assert any(
-        call["episode_id"].endswith("b0001e00") and call["episode_step"] == 0 for call in model.client.calls
+        call["episode_id"].endswith("b0001e00") and call["episode_step"] == 0 for call in calls
     )
     assert sorted(p.name for p in (tmp_path / "trace").iterdir()) == [
         "b0000e00.jsonl", "b0000e02.jsonl", "b0001e00.jsonl"
@@ -1293,6 +1310,9 @@ def test_runner_eval_batch_plugin_and_deploy_config(tmp_path):
     args.additional_info, args.run_id = "x", "rid"
     cfg = robodojo_runner.write_policy_deploy_config(args, tmp_path / "deploy.yml")
     assert cfg["policy_name"] == "LoongForgeBatch" and cfg["eval_batch"] is True
+    assert cfg["batch_parallel"] is False and cfg["episode_tag"] == "rid"
+    args.batch_parallel = True
+    assert robodojo_runner.write_policy_deploy_config(args, tmp_path / "deploy.yml")["batch_parallel"] is True
     assert robodojo_runner.result_dir(args).parts[-4] == "LoongForgeBatch"
     assert robodojo_runner.plugin_name(argparse.Namespace(eval_batch=False)) == "LoongForge"
 
