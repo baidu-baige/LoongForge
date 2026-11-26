@@ -47,6 +47,9 @@ from loongforge.embodied.eval.metrics.results import append_jsonl, write_suite_s
 
 PLUGIN_NAME = "LoongForge"
 BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaac Sim process)
+# Read by the generated plugin's deploy.py in the sim process (benchmark.chunk_start_obs_only):
+# it then takes an observation only at chunk start.
+CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
 BENCHMARK_DIR = "RoboDojo"
 
 
@@ -96,6 +99,8 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="index of this unit's first episode within the task")
     parser.add_argument("--batch-parallel", action="store_true",
                         help="with --eval-batch: send the envs' chunk requests concurrently")
+    parser.add_argument("--chunk-start-obs-only", action="store_true",
+                        help="with --eval-batch: observe only at chunk start (the policy reads no other)")
     return parser
 
 
@@ -122,6 +127,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "eval_batch", "eval_batch"),
         (benchmark, "num_envs", "num_envs"),
         (benchmark, "batch_parallel", "batch_parallel"),
+        (benchmark, "chunk_start_obs_only", "chunk_start_obs_only"),
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "episode_offset", "episode_offset"),
         (server, "ckpt_path", "policy_ckpt_path"),
@@ -160,6 +166,9 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         args.device_id = int(str(run["cuda_visible_devices"]).split(",")[0])
     if not args.policy_python:
         args.policy_python = getattr(args, "server_python", "") or sys.executable
+    if getattr(args, "chunk_start_obs_only", False) and not getattr(args, "eval_batch", False):
+        # Only the batched loop has in-chunk observations to drop.
+        raise ValueError("benchmark.chunk_start_obs_only needs benchmark.eval_batch")
     return args
 
 
@@ -398,6 +407,21 @@ def _base_env(args: argparse.Namespace, python: str) -> Dict[str, str]:
     else:
         env.pop("VIRTUAL_ENV", None)
     env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
+    """Environment of the official sim client (``eval_policy.sh``) for this run."""
+    env = _base_env(args, args.robodojo_python)
+    env["ROBODOJO_RUN_ID"] = args.run_id
+    if args.eval_num:
+        env["EVAL_NUM"] = str(int(args.eval_num))
+    if getattr(args, "chunk_start_obs_only", False):
+        # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
+        # has no access to the deploy config.
+        env[CHUNK_START_OBS_ONLY_ENV] = "1"
+    for key, value in (args.sim_env or {}).items():
+        env[str(key)] = str(value)
     return env
 
 
@@ -656,12 +680,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         policy_proc = start_policy_server(args, deploy_cfg_path, policy_log)
         _wait_port("127.0.0.1", int(args.policy_server_port), float(args.policy_server_start_timeout_sec), policy_proc)
 
-        env = _base_env(args, args.robodojo_python)
-        env["ROBODOJO_RUN_ID"] = args.run_id
-        if args.eval_num:
-            env["EVAL_NUM"] = str(int(args.eval_num))
-        for key, value in (args.sim_env or {}).items():
-            env[str(key)] = str(value)
+        env = sim_client_env(args)
         command = build_sim_command(args)
         with sim_log.open("w", encoding="utf-8") as log_file:
             log_file.write("COMMAND: " + " ".join(command) + "\n")

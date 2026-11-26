@@ -1230,6 +1230,41 @@ def test_batch_plugin_replays_official_fastwam_batch_call_order(lengths):
     assert env_ours.calls == env_official.calls
 
 
+@pytest.mark.parametrize("lengths", [[5, 30, 48], [24, 24], [60, 1, 25, 49]])
+def test_batch_plugin_chunk_start_obs_only(monkeypatch, lengths):
+    """With the switch on, observations come only at chunk starts; actions and ends are unchanged."""
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "1")
+    on = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_once")
+    env_on = _FakeBatchEnv(lengths)
+    on.eval_one_episode_batch(env_on, _BatchChunkClient(24))
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY")
+    off = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_every")
+    env_off = _FakeBatchEnv(lengths)
+    off.eval_one_episode_batch(env_off, _BatchChunkClient(24))
+    assert env_on.taken == env_off.taken == lengths
+    actions_on = [call for call in env_on.calls if call[0] == "act"]
+    assert actions_on == [call for call in env_off.calls if call[0] == "act"]
+    assert env_on.calls.count("end?") == env_off.calls.count("end?")
+    # One observation per chunk, and every one is followed directly by that chunk's first action.
+    observed = [i for i, call in enumerate(env_on.calls) if call[0] == "obs"]
+    assert len(observed) == -(-max(lengths) // 24)
+    for index in observed:
+        following = next(call for call in env_on.calls[index + 1:] if call != "end?")
+        assert following[0] == "act" and set(following[1]) == set(env_on.calls[index][1])
+
+
+def test_runner_chunk_start_obs_only_switch(tmp_path):
+    args = _runner_args(tmp_path)
+    args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, False
+    assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
+    args.chunk_start_obs_only = True
+    assert robodojo_runner.sim_client_env(args)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
+    config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls",
+                            "chunk_start_obs_only": True, "eval_batch": False}}
+    with pytest.raises(ValueError, match="chunk_start_obs_only"):
+        robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
+
+
 class _FakeChunkClient(_FakePolicyClient):
     """Returns a whole 24-action chunk, as the server does for ``return_action_chunk``."""
 

@@ -24,44 +24,145 @@ that matches the plugin's ``eval_batch``:
   running env's chunk, then that chunk executed step by step on all running envs with
   ``is_episode_end`` after every step and a batched observation between steps for the envs
   still running. The bridge returns, per env, the rest of its current chunk.
+
+Env vars the runner sets, all off by default:
+
+- ``LOONGFORGE_ROBODOJO_STAGE_TIMING=<file.jsonl>`` appends one line per episode (or batch) with
+  the wall time and call count per stage, and ``LOONGFORGE_NVTX=1`` wraps every stage call in an
+  NVTX range named ``robodojo/<stage>`` for Nsight Systems (no NVTX module is imported without
+  it). Neither changes the call order.
+- ``LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY=1`` (runner: ``benchmark.chunk_start_obs_only``)
+  drops the observation between the actions of one chunk in the batched loop. The policy reads
+  only the observation taken at chunk start, so the in-chunk ones fed just the episode videos
+  while costing a camera render, a deep copy, a video frame and an IPC round trip each. Episode
+  end is still checked after every action, and the videos keep one frame per chunk.
 """
+
+import json
+import os
+import time
+
+_TIMING_PATH = os.environ.get("LOONGFORGE_ROBODOJO_STAGE_TIMING", "")
+_CHUNK_START_OBS_ONLY = os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "") == "1"
+
+
+def _load_nvtx():
+    """``(push, pop)`` NVTX callables when ``LOONGFORGE_NVTX`` is set, else ``None``."""
+    if os.environ.get("LOONGFORGE_NVTX", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    try:
+        import nvtx
+
+        return nvtx.push_range, nvtx.pop_range
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        return torch.cuda.nvtx.range_push, torch.cuda.nvtx.range_pop
+    except ImportError:
+        return None
+
+
+_NVTX = _load_nvtx()
+
+
+class _StageTimer:
+    """Accumulate wall time and call counts per stage of one episode or batch."""
+
+    def __init__(self):
+        self.sec = {}
+        self.calls = {}
+
+    def timed(self, stage, fn, *args, **kwargs):
+        """Call ``fn``, charging its wall time to ``stage`` (and marking it for NVTX)."""
+        if _NVTX is not None:
+            _NVTX[0](f"robodojo/{stage}")
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.sec[stage] = self.sec.get(stage, 0.0) + time.perf_counter() - start
+            self.calls[stage] = self.calls.get(stage, 0) + 1
+            if _NVTX is not None:
+                _NVTX[1]()
+
+
+def _process_start_epoch():
+    """Start time of this process (epoch seconds) from ``/proc``; ``None`` when unavailable."""
+    try:
+        with open("/proc/self/stat") as handle:
+            start_ticks = int(handle.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as handle:
+            btime = next(int(line.split()[1]) for line in handle if line.startswith("btime"))
+        return btime + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _write_timing(timer, start_epoch, start, **extra):
+    """Append one ``stage_timing`` line; a no-op unless the timing env var is set."""
+    if not _TIMING_PATH:
+        return
+    record = {
+        "pid": os.getpid(),
+        "process_start_epoch": _process_start_epoch(),
+        "episode_start_epoch": start_epoch,
+        "episode_sec": time.perf_counter() - start,
+        "stage_sec": timer.sec,
+        "stage_calls": timer.calls,
+        **extra,
+    }
+    with open(_TIMING_PATH, "a") as handle:
+        handle.write(json.dumps(record) + "\n")
 
 
 def eval_one_episode(TASK_ENV, model_client):
     """Run one episode against the LoongForge bridge."""
-    model_client.call(func_name="reset")
+    timer = _StageTimer()
+    start_epoch, start = time.time(), time.perf_counter()
+    timer.timed("policy_reset", model_client.call, func_name="reset")
 
-    while not TASK_ENV.is_episode_end():
-        obs = TASK_ENV.get_obs()
+    while not timer.timed("is_episode_end", TASK_ENV.is_episode_end):
+        obs = timer.timed("get_obs", TASK_ENV.get_obs)
         while True:
-            out = model_client.call(func_name="get_action", obs=obs)
+            out = timer.timed("get_action", model_client.call, func_name="get_action", obs=obs)
             for action in out["actions"]:
-                TASK_ENV.take_action(action)
+                timer.timed("take_action", TASK_ENV.take_action, action)
             per_action = out.get("end_check", "action") == "action"
-            if (per_action and TASK_ENV.is_episode_end()) or out["chunk_end"]:
+            if (per_action and timer.timed("is_episode_end", TASK_ENV.is_episode_end)) or out["chunk_end"]:
                 break
-            obs = TASK_ENV.get_obs()
+            obs = timer.timed("get_obs", TASK_ENV.get_obs)
+
+    _write_timing(timer, start_epoch, start)
 
 
 def eval_one_episode_batch(TASK_ENV, model_client):
     """Run one batch of episodes (one per running env) against the LoongForge bridge."""
-    model_client.call(func_name="reset")
+    timer = _StageTimer()
+    start_epoch, start = time.time(), time.perf_counter()
+    timer.timed("policy_reset", model_client.call, func_name="reset")
+    n_envs = len(TASK_ENV.get_running_env_idx_list())
 
-    while not TASK_ENV.is_episode_end():
+    while not timer.timed("is_episode_end", TASK_ENV.is_episode_end):
         env_idx_list = TASK_ENV.get_running_env_idx_list()
-        obs_list = TASK_ENV.get_obs_batch(env_idx_list)
-        model_client.call(func_name="update_obs_batch", obs=obs_list)
-        actions = model_client.call(func_name="get_action_batch", obs=env_idx_list)
+        obs_list = timer.timed("get_obs", TASK_ENV.get_obs_batch, env_idx_list)
+        timer.timed("update_obs", model_client.call, func_name="update_obs_batch", obs=obs_list)
+        actions = timer.timed("get_action", model_client.call, func_name="get_action_batch", obs=env_idx_list)
 
         chunk_size = len(actions[0])
         for action_idx in range(chunk_size):
             current_action_list = [env_actions[action_idx] for env_actions in actions]
-            TASK_ENV.take_action_batch(current_action_list, env_idx_list)
-            if TASK_ENV.is_episode_end() or action_idx + 1 == chunk_size:
+            timer.timed("take_action", TASK_ENV.take_action_batch, current_action_list, env_idx_list)
+            if timer.timed("is_episode_end", TASK_ENV.is_episode_end) or action_idx + 1 == chunk_size:
                 break
             running = set(TASK_ENV.get_running_env_idx_list())
             active_batch_idx = [i for i, env_idx in enumerate(env_idx_list) if env_idx in running]
             actions = [actions[i] for i in active_batch_idx]
             env_idx_list = [env_idx_list[i] for i in active_batch_idx]
-            obs_list = TASK_ENV.get_obs_batch(env_idx_list)
-            model_client.call(func_name="update_obs_batch", obs=obs_list)
+            if _CHUNK_START_OBS_ONLY:
+                continue
+            obs_list = timer.timed("get_obs", TASK_ENV.get_obs_batch, env_idx_list)
+            timer.timed("update_obs", model_client.call, func_name="update_obs_batch", obs=obs_list)
+
+    _write_timing(timer, start_epoch, start, n_envs=n_envs, chunk_start_obs_only=_CHUNK_START_OBS_ONLY)
