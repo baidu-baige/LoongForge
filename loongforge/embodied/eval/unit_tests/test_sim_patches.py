@@ -104,6 +104,40 @@ def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
     assert (pathlib.Path(env["PYTHONPATH"].split(":")[0]) / "sitecustomize.py").is_file()
 
 
+def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
+    """A recorded hash is taken from source that cannot be imported here (it needs Isaac Sim).
+
+    The gate hashes the imported object, so both ways have to agree: same dedented source,
+    decorators excluded, docstring included.
+    """
+    _write_module(tmp_path, "fake_rd_fp", '''
+        class Thing:
+            def method(self, value):
+                """Doc."""
+                return value + 1
+    ''')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module("fake_rd_fp")
+    try:
+        from_import = sim_patches.fingerprint(module.Thing.method)
+    finally:
+        del sys.modules["fake_rd_fp"]
+
+    import ast
+    import hashlib
+
+    source = (tmp_path / "fake_rd_fp.py").read_text(encoding="utf-8")
+    node = next(
+        child
+        for cls in ast.parse(source).body
+        for child in getattr(cls, "body", [])
+        if getattr(child, "name", None) == "method"
+    )
+    lines = source.splitlines(keepends=True)[node.lineno - 1 : node.end_lineno]
+    from_text = hashlib.sha256(textwrap.dedent("".join(lines)).encode("utf-8")).hexdigest()[:16]
+    assert from_text == from_import
+
+
 class _Robot:
     """Stand-in for a RoboDojo arm: the joint indices its state slices come from."""
 
