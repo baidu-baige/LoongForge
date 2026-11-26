@@ -1,0 +1,225 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for the RoboDojo sim-patch framework and the joint-state patch.
+
+The patches run inside RoboDojo's Isaac Sim process, which is not available here, so the
+targets are stand-ins with the same shape: what is tested is the mechanism (deferred
+application, fingerprint gate, chaining) and that the replacements return what the official
+implementations return.
+"""
+
+from __future__ import annotations
+
+import importlib
+import pathlib
+import sys
+import textwrap
+
+import numpy as np
+import pytest
+
+from loongforge.embodied.eval import sim_patches
+from loongforge.embodied.eval.orchestrator.runners import robodojo_runner
+
+_PATCH_DIR = pathlib.Path(sim_patches.__file__).resolve().parent
+
+
+def _write_module(tmp_path: pathlib.Path, name: str, body: str) -> None:
+    (tmp_path / f"{name}.py").write_text(textwrap.dedent(body), encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _clean_registry():
+    """Keep each test's pending patches and meta_path entries to itself."""
+    pending = dict(sim_patches._PENDING)
+    applied = list(sim_patches._APPLIED)
+    meta = list(sys.meta_path)
+    yield
+    sim_patches._PENDING.clear()
+    sim_patches._PENDING.update(pending)
+    sim_patches._APPLIED[:] = applied
+    sys.meta_path[:] = meta
+
+
+def test_patch_applies_when_its_target_module_is_imported(tmp_path, monkeypatch):
+    _write_module(tmp_path, "fake_rd_env", '''
+        def value():
+            return "original"
+    ''')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    marks = []
+
+    def apply(module):
+        marks.append(module.__name__)
+        module.value = lambda: "patched"
+
+    sim_patches.register("fake", "fake_rd_env", apply, {})
+    sim_patches.install(["fake"])
+    assert marks == []  # nothing imported yet, so nothing patched yet
+    module = importlib.import_module("fake_rd_env")
+    try:
+        assert marks == ["fake_rd_env"] and module.value() == "patched"
+    finally:
+        del sys.modules["fake_rd_env"]
+
+
+def test_patch_refuses_a_target_whose_source_changed(tmp_path, monkeypatch):
+    _write_module(tmp_path, "fake_rd_moved", '''
+        class Thing:
+            def method(self):
+                return 1
+    ''')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sim_patches.register("stale", "fake_rd_moved", lambda module: None, {"Thing.method": "0" * 16})
+    sim_patches.install(["stale"])
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        importlib.import_module("fake_rd_moved")
+    sys.modules.pop("fake_rd_moved", None)
+
+
+def test_unknown_patch_name_is_an_error():
+    with pytest.raises(RuntimeError, match="unknown sim patches"):
+        sim_patches.install(["no_such_patch"])
+
+
+def test_bootstrap_is_a_noop_without_the_env_var(monkeypatch):
+    monkeypatch.delenv(sim_patches.ENV_VAR, raising=False)
+    monkeypatch.syspath_prepend(str(_PATCH_DIR / "bootstrap"))
+    sys.modules.pop("sitecustomize", None)
+    importlib.import_module("sitecustomize")  # must not raise and must arm nothing
+    sys.modules.pop("sitecustomize", None)
+    assert not sim_patches._PENDING
+
+
+def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
+    args = robodojo_runner.build_argparser().parse_args([])
+    args.robodojo_root, args.loongforge_root = str(tmp_path), str(tmp_path)
+    args.robodojo_python, args.run_id, args.eval_num = sys.executable, "rid", 1
+    assert robodojo_runner.SIM_PATCHES_ENV not in robodojo_runner.sim_client_env(args)
+    args.sim_patches = ["joint_state_nocopy"]
+    env = robodojo_runner.sim_client_env(args)
+    assert env[robodojo_runner.SIM_PATCHES_ENV] == "joint_state_nocopy"
+    assert env["PYTHONPATH"].split(":")[0] == str(_PATCH_DIR / "bootstrap")
+    assert (pathlib.Path(env["PYTHONPATH"].split(":")[0]) / "sitecustomize.py").is_file()
+
+
+class _Robot:
+    """Stand-in for a RoboDojo arm: the joint indices its state slices come from."""
+
+    def __init__(self, arm, gripper):
+        self.robot_type = "arm"
+        self.arm_joint_indices = arm
+        self.gripper_joint_indices = gripper
+
+
+class _FakeRobotManager:
+    """RoboDojo's ``RobotManager`` readers, verbatim, over a fake joint-state tensor."""
+
+    def __init__(self, joint_pos, robots):
+        import types
+
+        self.num_envs = joint_pos.shape[0]
+        self.robot_list = list(robots)
+        self.robot_key = [types.SimpleNamespace(data=types.SimpleNamespace(joint_pos=joint_pos))] * len(robots)
+        self.calls = []
+
+    def get_joint(self, robot, env_idx_list=None):
+        from copy import deepcopy
+
+        if env_idx_list is None:
+            env_idx_list = list(range(self.num_envs))
+        results = {}
+        key = self.robot_key[self.robot_list.index(robot)]
+        arm_indices = robot.arm_joint_indices
+        joint_state = key.data.joint_pos.clone()
+        for env_idx in range(self.num_envs):
+            if env_idx in env_idx_list:
+                joints = deepcopy(joint_state[env_idx][arm_indices])
+                results[env_idx] = np.array(joints.cpu())
+            else:
+                results[env_idx] = None
+        return results
+
+    def get_end_effector_real_val(self, robot, env_idx_list=None):
+        from copy import deepcopy
+
+        if env_idx_list is None:
+            env_idx_list = list(range(self.num_envs))
+        results = {}
+        key = self.robot_key[self.robot_list.index(robot)]
+        gripper_indices = robot.gripper_joint_indices
+        joint_state = key.data.joint_pos.clone()
+        for env_idx in range(self.num_envs):
+            if env_idx in env_idx_list:
+                joints = deepcopy(joint_state[env_idx][gripper_indices])
+                results[env_idx] = np.array(joints.cpu())
+            else:
+                results[env_idx] = None
+        return results
+
+    def control_robot(self, meta_control_list=None):
+        """The official shape: every robot asks every env's MetaControl again."""
+        out = []
+        for _robot in self.robot_list:
+            for env_idx, meta_control in enumerate(meta_control_list or []):
+                out.append(meta_control.get_action(self, env_idx=env_idx))
+        return out
+
+
+class _MetaControl:
+    """Counts how often its expansion runs; the value depends only on the joint state."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def get_action(self, robot_manager, env_idx):
+        self.calls += 1
+        return {"env": env_idx, "gripper": robot_manager.get_end_effector_real_val(
+            robot_manager.robot_list[0], env_idx_list=[env_idx])[env_idx]}
+
+
+def _fake_module(joint_pos, robots):
+    import types
+
+    module = types.ModuleType("env.robot_manager.robot_manager")
+    module.RobotManager = type("RobotManager", (_FakeRobotManager,), {})
+    return module
+
+
+def test_joint_state_nocopy_returns_the_same_values_and_expands_once(monkeypatch):
+    import torch
+
+    from loongforge.embodied.eval.sim_patches import joint_state_nocopy
+
+    torch.manual_seed(0)
+    joint_pos = torch.rand(3, 14)
+    robots = [_Robot([0, 1, 2, 3, 4, 5], [6]), _Robot([7, 8, 9, 10, 11, 12], [13])]
+    before = _FakeRobotManager(joint_pos, robots)
+    expected_arm = before.get_joint(robots[1], env_idx_list=[0, 2])
+    expected_grip = before.get_end_effector_real_val(robots[0])
+
+    module = _fake_module(joint_pos, robots)
+    joint_state_nocopy.apply(module)
+    after = module.RobotManager(joint_pos, robots)
+    got_arm = after.get_joint(robots[1], env_idx_list=[0, 2])
+    got_grip = after.get_end_effector_real_val(robots[0])
+    assert sorted(got_arm) == sorted(expected_arm) and sorted(got_grip) == sorted(expected_grip)
+    for env_idx, value in expected_arm.items():
+        assert (value is None and got_arm[env_idx] is None) or np.array_equal(value, got_arm[env_idx])
+    for env_idx, value in expected_grip.items():
+        assert np.array_equal(value, got_grip[env_idx])
+
+    # The expansion runs once per env for the whole call instead of once per robot per env,
+    # and the values the official loop sees are unchanged.
+    plain = _FakeRobotManager(joint_pos, robots)
+    plain_controls = [_MetaControl() for _ in range(3)]
+    plain_out = plain.control_robot(meta_control_list=plain_controls)
+    patched_controls = [_MetaControl() for _ in range(3)]
+    patched_out = after.control_robot(meta_control_list=patched_controls)
+    assert [call.calls for call in plain_controls] == [2, 2, 2]
+    assert [call.calls for call in patched_controls] == [1, 1, 1]
+    assert [item["env"] for item in patched_out] == [item["env"] for item in plain_out]
+    assert all(np.array_equal(a["gripper"], b["gripper"]) for a, b in zip(patched_out, plain_out))
+    # The wrapper leaves the objects as it found them.
+    assert all("get_action" not in control.__dict__ for control in patched_controls)
