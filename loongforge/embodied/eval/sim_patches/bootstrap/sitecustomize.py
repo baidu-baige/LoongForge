@@ -33,12 +33,31 @@ def _chain_to_other_sitecustomize():
 
 
 def _install():
-    """Arm the patches named in the environment; a failure must stop the run, not warn."""
+    """Arm the patches named in the environment, or kill the process.
+
+    ``site`` runs this module inside a ``try/except`` and only prints "Error in
+    sitecustomize" before carrying on, so raising here would leave the run going with the
+    switch on and the patch missing -- the measurement would then be noise presented as a
+    gain. The only way to make the failure loud is to leave: print the traceback and
+    ``os._exit``, which ``site`` cannot swallow.
+    """
     if not os.environ.get("LOONGFORGE_ROBODOJO_SIM_PATCHES", "").strip():
         return
-    from loongforge.embodied.eval.sim_patches import install_from_env
+    try:
+        from loongforge.embodied.eval.sim_patches import install_from_env
 
-    install_from_env()
+        install_from_env()
+    except BaseException:  # noqa: BLE001  (including SystemExit: nothing may be swallowed)
+        import traceback
+
+        traceback.print_exc()
+        sys.stderr.write(
+            "[loongforge sim patch] could not arm "
+            f"{os.environ['LOONGFORGE_ROBODOJO_SIM_PATCHES']!r}; stopping this sim process so "
+            "the round is not scored as if the patch had been applied\n"
+        )
+        sys.stderr.flush()
+        os._exit(3)
 
 
 _chain_to_other_sitecustomize()

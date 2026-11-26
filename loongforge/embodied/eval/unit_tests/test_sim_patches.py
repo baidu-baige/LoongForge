@@ -92,6 +92,23 @@ def test_bootstrap_is_a_noop_without_the_env_var(monkeypatch):
     assert not sim_patches._PENDING
 
 
+def test_bootstrap_exits_when_a_patch_cannot_be_armed(tmp_path):
+    """``site`` swallows exceptions from sitecustomize, so the bootstrap has to exit itself."""
+    import subprocess
+
+    script = tmp_path / "probe.py"
+    script.write_text("print('reached main')\n", encoding="utf-8")
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_PATCH_DIR.parents[3]}",
+        sim_patches.ENV_VAR: "no_such_patch",
+    }
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "reached main" not in done.stdout
+    assert "could not arm" in done.stderr
+
+
 def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
     args = robodojo_runner.build_argparser().parse_args([])
     args.robodojo_root, args.loongforge_root = str(tmp_path), str(tmp_path)
