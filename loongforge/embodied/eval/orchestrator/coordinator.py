@@ -54,7 +54,7 @@ from loongforge.embodied.eval.orchestrator.validation import (
 
 PORT_STRIDE = 20
 DEFAULT_PORT_BASE = 6000  # outside the kernel ephemeral range (10000-61000), see docs §4
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo"}
 PLACEMENT_MODES = {"co_locate", "separate"}
 UNITS_PER_SLOT = 4  # shards per worker slot: slack so fast slots can steal work
 DEFAULT_MAX_RETRIES = 2  # episode-level infra retries (episode_error / timeouts) per unit
@@ -125,6 +125,9 @@ def _shard_config(
     if worker_index is not None:
         base_setting = str(run_cfg.get("ckpt_setting") or "unit")
         run_cfg["ckpt_setting"] = f"{base_setting}_w{worker_index}"
+    if worker_index is not None and benchmark_family(shard_cfg) == "robodojo":
+        # ROBODOJO_RUN_ID names the official result and resume files: one per unit.
+        run_cfg["run_id"] = f"{run_cfg.get('run_id') or 'lf_robodojo'}_w{worker_index}"
     if pin_gpu and gpu is not None:
         run_cfg["cuda_visible_devices"] = str(gpu)
     # Retry infra-level episode failures (episode_error / timeouts / server_unreachable) by
@@ -164,7 +167,9 @@ def _aggregate(output_dir: Path, n_units: int) -> Dict[str, Any]:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "episode_id" in record:
+            if "episode_id" in record and not record.get("skipped"):
+                # ``skipped``: a layout the official client dropped as unstable (RoboDojo
+                # units); it counts for coverage, not for the success rate.
                 seen[str(record["episode_id"])] = bool(record.get("success"))
     total = len(seen)
     successes = sum(seen.values())
@@ -393,6 +398,8 @@ def _repair_shards(
     """
     count = int(shard.get("expected") or 0)
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
+    if "layout_ids" in patch:                       # RoboDojo: explicit layout ids
+        return _repair_robodojo_shards(shard, chunk, slots)
     if "offline_expert_check_offset" in patch:      # RoboTwin consume: cache index
         offset_key, count_key = "offline_expert_check_offset", "test_num"
     elif "episode_offset" in patch:                 # LIBERO episode shard
@@ -424,6 +431,40 @@ def _repair_shards(
         if count_key in b:
             b[count_key] = take
         sub["expected"] = take
+        out.append(sub)
+    return out
+
+
+def _repair_robodojo_shards(
+    shard: Dict[str, Any],
+    chunk: int,
+    slots: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
+    """Split a short RoboDojo unit by layout id, not by an offset + count.
+
+    A RoboDojo unit names its layouts (``layout_ids``) and the index of its first episode in
+    the task (``episode_offset``); shifting the offset the way the other benchmarks do would
+    re-run a different layout. ``slots`` are positions in ``layout_ids``, so each becomes a
+    one-layout unit that evaluates exactly the episode the records are missing.
+    """
+    ids = [int(i) for i in (((shard.get("overrides") or {}).get("benchmark") or {})["layout_ids"])]
+    offset = int((((shard.get("overrides") or {}).get("benchmark") or {})).get("episode_offset") or 0)
+    if slots:
+        positions = [[slot] for slot in slots if 0 <= int(slot) < len(ids)]
+    elif chunk > 0 and len(ids) > chunk:
+        positions = [list(range(start, min(start + chunk, len(ids)))) for start in range(0, len(ids), chunk)]
+    else:
+        return [shard]
+    out: List[Dict[str, Any]] = []
+    for group in positions:
+        sub = copy.deepcopy(shard)
+        benchmark = sub["overrides"]["benchmark"]
+        benchmark["layout_ids"] = [ids[position] for position in group]
+        benchmark["episode_offset"] = offset + group[0]
+        benchmark["eval_num"] = len(group)
+        if slots:
+            benchmark["repair_slot"] = int(group[0])
+        sub["expected"] = len(group)
         out.append(sub)
     return out
 
@@ -472,6 +513,18 @@ def _missing_slots(
         if "repair_slot" in patch:
             derived = True
             repairs.append((int(patch["repair_slot"]), ids))
+            continue
+        if "layout_ids" in patch:
+            # A RoboDojo unit numbers its episodes from episode_offset, so the slot is the
+            # position inside the unit. A layout recorded as skipped (unstable scene) covers
+            # its slot: re-running it would fail the same check again.
+            derived = True
+            unit_offset = int(patch.get("episode_offset") or 0)
+            for record in records:
+                idx = record.get("episode_idx")
+                episode_id = record.get("episode_id")
+                if idx is not None and episode_id is not None:
+                    main_slots.setdefault(int(idx) - unit_offset, set()).add(str(episode_id))
             continue
         if "offline_expert_check_offset" not in patch:
             return None

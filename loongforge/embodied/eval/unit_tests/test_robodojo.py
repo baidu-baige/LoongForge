@@ -1253,6 +1253,54 @@ def test_batch_plugin_chunk_start_obs_only(monkeypatch, lengths):
         assert following[0] == "act" and set(following[1]) == set(env_on.calls[index][1])
 
 
+def test_plan_robodojo_units_and_lpt_long():
+    from loongforge.embodied.eval.orchestrator.planning import plan_shards
+
+    config = {"benchmark": {
+        "name": "robodojo",
+        "task_episodes": {"short": 10, "long": 5, "mid": 10},
+        "task_layout_ids": {"mid": [0, 1, 2, 3, 4, 5, 6, 8, 9, 10]},
+        "episodes_per_chunk": 5,
+        "plan_order": "lpt_long",
+        "task_est_sec": {"short": 40, "long": 400, "mid": 100},
+        "long_task_est_sec": 300,
+        "long_task_episodes_per_chunk": 2,
+    }}
+    shards = plan_shards(config, 16)
+    ids = [shard["id"] for shard in shards]
+    assert ids[:3] == ["long/eps=0-1", "long/eps=2-3", "long/eps=4-4"]  # the long task goes first
+    assert ids[3:] == ["mid/eps=0-4", "short/eps=0-4", "mid/eps=5-9", "short/eps=5-9"]
+    assert shards[5]["overrides"]["benchmark"] == {
+        "task_name": "mid", "layout_ids": [5, 6, 8, 9, 10], "episode_offset": 5, "eval_num": 5
+    }
+    assert sum(shard["expected"] for shard in shards) == 25
+
+
+def test_coordinator_unit_config_and_repair_for_robodojo():
+    from loongforge.embodied.eval.orchestrator import coordinator
+
+    config = {"benchmark": {"name": "robodojo", "task_episodes": {"t": 2}}, "run": {"run_id": "lf_x"},
+              "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 2}}}
+    shard = {"id": "t/eps=0-2", "expected": 3, "overrides": {"benchmark": {
+        "task_name": "t", "layout_ids": [4, 5, 6], "episode_offset": 4, "eval_num": 3}}}
+    cfg = coordinator._shard_config(config, shard, "ws://127.0.0.1:6000", "/tmp/out", gpu=3,
+                                    pin_gpu=True, worker_index=4)
+    assert cfg["run"]["run_id"] == "lf_x_w4" and cfg["run"]["cuda_visible_devices"] == "3"
+    assert cfg["benchmark"]["layout_ids"] == [4, 5, 6]
+    assert coordinator._resolve_placement(config)[4] is True  # a GPU-sim family: sims pinned
+    # A repair round re-runs the missing layout, not a shifted offset.
+    repairs = coordinator._repair_shards(shard, chunk=1, slots=[2])
+    assert [r["overrides"]["benchmark"]["layout_ids"] for r in repairs] == [[6]]
+    assert repairs[0]["overrides"]["benchmark"]["episode_offset"] == 6
+    assert repairs[0]["overrides"]["benchmark"]["eval_num"] == 1 and repairs[0]["expected"] == 1
+    # Slots are derived from the records: the skipped layout counts as covered, 5 is missing.
+    records = [[
+        {"episode_idx": 4, "episode_id": "robodojo/t/seed0/ep0004"},
+        {"episode_idx": 6, "episode_id": "robodojo/t/seed0/layout0006_skipped", "skipped": True},
+    ]]
+    assert coordinator._missing_slots("t/eps=0-2", 3, [shard], records) == [1]
+
+
 def test_runner_chunk_start_obs_only_switch(tmp_path):
     args = _runner_args(tmp_path)
     args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, False
