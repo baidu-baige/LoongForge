@@ -132,7 +132,10 @@ def install_from_env() -> List[str]:
     names = [part.strip() for part in os.environ.get(ENV_VAR, "").split(",") if part.strip()]
     if not names:
         return []
-    from loongforge.embodied.eval.sim_patches import joint_state_nocopy  # noqa: F401  (registers)
+    from loongforge.embodied.eval.sim_patches import (  # noqa: F401  (import registers them)
+        joint_state_nocopy,
+        physx_threads,
+    )
 
     install(names)
     return names

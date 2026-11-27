@@ -155,6 +155,65 @@ def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
     assert from_text == from_import
 
 
+def test_physx_threads_sets_the_carb_key_while_isaaclab_applies_its_settings(monkeypatch):
+    """The patch appends the key Isaac Sim reads when the PhysX scene is created."""
+    import types
+
+    from loongforge.embodied.eval.sim_patches import physx_threads
+
+    class _Settings:
+        def __init__(self):
+            self.ints = {}
+
+        def set_int(self, name, value):
+            self.ints[name] = int(value)
+
+        def get(self, name):
+            return self.ints.get(name)
+
+    applied = []
+
+    class _SimulationContext:
+        def __init__(self):
+            self.carb_settings = _Settings()
+
+        def _apply_physics_settings(self):
+            applied.append("original")
+            self.carb_settings.set_int("/physics/other", 1)
+
+    module = types.ModuleType(physx_threads.MODULE)
+    module.SimulationContext = _SimulationContext
+    monkeypatch.setenv(physx_threads.ENV_VAR, "4")
+    physx_threads.apply(module)
+    context = module.SimulationContext()
+    context._apply_physics_settings()
+    assert applied == ["original"]  # the original settings still run
+    assert context.carb_settings.ints[physx_threads.SETTING] == 4
+    assert context.carb_settings.ints["/physics/other"] == 1
+
+    # A count the runner did not pass is a hard failure, not a silent default.
+    monkeypatch.delenv(physx_threads.ENV_VAR)
+    with pytest.raises(RuntimeError, match=physx_threads.ENV_VAR):
+        physx_threads.apply(types.ModuleType(physx_threads.MODULE))
+
+
+def test_runner_rejects_a_thread_count_without_its_patch(tmp_path):
+    args = robodojo_runner.build_argparser().parse_args([])
+    args.robodojo_root = args.loongforge_root = str(tmp_path)
+    args.robodojo_python, args.run_id, args.eval_num = sys.executable, "rid", 1
+    args.physx_threads, args.sim_patches = 4, []
+    with pytest.raises(ValueError, match="sim_patches"):
+        robodojo_runner.sim_client_env(args)
+    args.sim_patches = ["physx_threads"]
+    args.physx_threads = 0
+    with pytest.raises(ValueError, match="physx_threads"):
+        robodojo_runner.sim_client_env(args)
+    args.physx_threads = 8
+    env = robodojo_runner.sim_client_env(args)
+    assert env[robodojo_runner.PHYSX_THREADS_ENV] == "8"
+    assert env[robodojo_runner.SIM_PATCHES_ENV] == "physx_threads"
+
+
 class _Robot:
     """Stand-in for a RoboDojo arm: the joint indices its state slices come from."""
 

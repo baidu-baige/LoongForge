@@ -54,6 +54,8 @@ CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
 # The names go in an env var and the bootstrap directory on PYTHONPATH, so the RoboDojo
 # checkout and the official command line stay untouched.
 SIM_PATCHES_ENV = "LOONGFORGE_ROBODOJO_SIM_PATCHES"
+# benchmark.physx_threads: PhysX CPU worker threads, read by the physx_threads sim patch.
+PHYSX_THREADS_ENV = "LOONGFORGE_ROBODOJO_PHYSX_THREADS"
 _SIM_PATCH_BOOTSTRAP = pathlib.Path(__file__).resolve().parents[2] / "sim_patches" / "bootstrap"
 BENCHMARK_DIR = "RoboDojo"
 
@@ -106,6 +108,8 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="with --eval-batch: send the envs' chunk requests concurrently")
     parser.add_argument("--chunk-start-obs-only", action="store_true",
                         help="with --eval-batch: observe only at chunk start (the policy reads no other)")
+    parser.add_argument("--physx-threads", type=int, default=0,
+                        help="PhysX CPU worker threads (needs the physx_threads sim patch; 0: Isaac default)")
     parser.add_argument("--sim-patches", type=json.loads, default=None,
                         help="patch names applied inside the sim process (eval/sim_patches), e.g. [\"joint_state_nocopy\"]")
     return parser
@@ -136,6 +140,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "batch_parallel", "batch_parallel"),
         (benchmark, "chunk_start_obs_only", "chunk_start_obs_only"),
         (benchmark, "sim_patches", "sim_patches"),
+        (benchmark, "physx_threads", "physx_threads"),
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "episode_offset", "episode_offset"),
         (server, "ckpt_path", "policy_ckpt_path"),
@@ -429,10 +434,17 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
         # has no access to the deploy config.
         env[CHUNK_START_OBS_ONLY_ENV] = "1"
     patches = [str(name) for name in (getattr(args, "sim_patches", None) or [])]
+    threads = int(getattr(args, "physx_threads", 0) or 0)
+    if threads and "physx_threads" not in patches:
+        raise ValueError("benchmark.physx_threads needs 'physx_threads' in benchmark.sim_patches")
+    if "physx_threads" in patches and not threads:
+        raise ValueError("the physx_threads sim patch needs benchmark.physx_threads > 0")
     if patches:
         # sitecustomize in the bootstrap dir arms them at interpreter start, before main.py.
         env[SIM_PATCHES_ENV] = ",".join(patches)
         env["PYTHONPATH"] = f"{_SIM_PATCH_BOOTSTRAP}:{env['PYTHONPATH']}"
+    if threads:
+        env[PHYSX_THREADS_ENV] = str(threads)
     for key, value in (args.sim_env or {}).items():
         env[str(key)] = str(value)
     return env
