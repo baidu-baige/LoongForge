@@ -22,11 +22,16 @@ Writing a patch:
   changes that source, the patch **refuses to apply and the process exits**. A silently
   skipped patch would be worse than a crash: the switch would be on, the run would look
   valid, and the measured gain would be noise.
+- Targets inside a Kit extension (``isaaclab.*``) are imported by Kit's own loader, which
+  bypasses ``sys.meta_path``; :data:`SWEEP_TRIGGERS` covers them. Whatever the route, the log
+  carries one ``applied <name> to <module>`` line per patch per sim process, and an
+  ``ERROR: never applied`` line at exit if one did not run -- check it before trusting a round.
 - Keep patch modules free of ``loongforge`` imports: they run in RoboDojo's own environment.
 """
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib
 import importlib.abc
@@ -38,6 +43,14 @@ import textwrap
 from typing import Any, Callable, Dict, List, Tuple
 
 ENV_VAR = "LOONGFORGE_ROBODOJO_SIM_PATCHES"
+
+# RoboDojo modules that the sim process imports through the normal import system, after Kit
+# has started its extensions and before the simulation context exists. Kit loads an extension's
+# Python package with its own loader, which never consults ``sys.meta_path``, so a patch whose
+# target lives in an extension (``isaaclab.*``) is not seen by the finder below -- that is how
+# physx_threads silently stayed unapplied on 11-27. Importing one of these triggers a sweep that
+# applies every pending patch whose target is already in ``sys.modules``.
+SWEEP_TRIGGERS = ("env.environment.base_env", "env.robot_manager.robot_manager")
 
 # name -> (target module, apply callable, {"<dotted target>": "<sha256 prefix>"})
 _REGISTRY: Dict[str, Tuple[str, Callable[[Any], None], Dict[str, str]]] = {}
@@ -89,12 +102,18 @@ class _ApplyOnImport(importlib.abc.MetaPathFinder):
         finally:
             sys.meta_path.insert(0, self)
         if spec is None or spec.loader is None:
+            if _PENDING.get(fullname):
+                raise RuntimeError(
+                    f"sim patches {_PENDING[fullname]} wait for {fullname}, which has no loader "
+                    f"to wrap (spec={spec}). Refusing to let the import proceed unpatched."
+                )
             return None
         inner_exec = spec.loader.exec_module
 
         def exec_module(module, _inner=inner_exec, _name=fullname):
             _inner(module)
             _apply_pending(_name, module)
+            _sweep_imported()
 
         spec.loader.exec_module = exec_module  # type: ignore[method-assign]
         return spec
@@ -113,6 +132,23 @@ def _apply_pending(module_name: str, module: Any) -> None:
         print(f"[loongforge sim patch] applied {name} to {module_name}", flush=True)
 
 
+def _sweep_imported() -> None:
+    """Apply pending patches whose target module is already imported (see SWEEP_TRIGGERS)."""
+    for module_name in [name for name in _PENDING if name in sys.modules]:
+        _apply_pending(module_name, sys.modules[module_name])
+
+
+def _report_unapplied() -> None:
+    """At exit, say which armed patches never ran: the switch was on but the code was not."""
+    missing = {module: names for module, names in _PENDING.items() if names}
+    if missing:
+        print(
+            f"[loongforge sim patch] ERROR: never applied {missing}; the target modules were not "
+            "imported in this process, so the measured run does NOT include these patches",
+            flush=True,
+        )
+
+
 def install(names: List[str]) -> None:
     """Arm the named patches; each applies when its target module is first imported."""
     unknown = [name for name in names if name not in _REGISTRY]
@@ -121,10 +157,19 @@ def install(names: List[str]) -> None:
     for name in names:
         module_name = _REGISTRY[name][0]
         _PENDING.setdefault(module_name, []).append(name)
-        if module_name in sys.modules:  # already imported: patch it now
-            _apply_pending(module_name, sys.modules[module_name])
-    if _PENDING and _FINDER not in sys.meta_path:
-        sys.meta_path.insert(0, _FINDER)
+    print(
+        "[loongforge sim patch] armed "
+        + ", ".join(f"{name} -> {_REGISTRY[name][0]}" for name in names),
+        flush=True,
+    )
+    _sweep_imported()  # a target that is already imported is patched right away
+    if _PENDING:
+        for trigger in SWEEP_TRIGGERS:
+            _PENDING.setdefault(trigger, [])
+        if _FINDER not in sys.meta_path:
+            sys.meta_path.insert(0, _FINDER)
+        _sweep_imported()
+        atexit.register(_report_unapplied)
 
 
 def install_from_env() -> List[str]:

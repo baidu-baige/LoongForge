@@ -83,6 +83,48 @@ def test_unknown_patch_name_is_an_error():
         sim_patches.install(["no_such_patch"])
 
 
+def test_patch_applies_when_a_trigger_import_finds_its_target_already_loaded(tmp_path, monkeypatch):
+    """Kit imports extension modules with its own loader, so the finder never sees them.
+
+    Reproduces 11-27: ``physx_threads`` targeted ``isaaclab.sim.simulation_context``, Kit had
+    already loaded it, and the run silently had no patch. A trigger module (one RoboDojo
+    imports normally) sweeps the targets that are already in ``sys.modules``.
+    """
+    import types
+
+    _write_module(tmp_path, "fake_rd_trigger", "value = 1\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sim_patches, "SWEEP_TRIGGERS", ("fake_rd_trigger",))
+    marks = []
+    sim_patches.register("late", "fake_ext_mod", lambda module: marks.append(module.__name__), {})
+    sim_patches.install(["late"])
+    assert marks == []
+
+    sys.modules["fake_ext_mod"] = types.ModuleType("fake_ext_mod")  # as Kit's loader would
+    try:
+        importlib.import_module("fake_rd_trigger")
+        assert marks == ["fake_ext_mod"]
+    finally:
+        del sys.modules["fake_ext_mod"]
+        sys.modules.pop("fake_rd_trigger", None)
+
+
+def test_a_target_that_cannot_be_wrapped_stops_the_import(monkeypatch):
+    monkeypatch.setattr(sim_patches, "SWEEP_TRIGGERS", ())
+    sim_patches.register("nowhere", "fake_rd_absent", lambda module: None, {})
+    sim_patches.install(["nowhere"])
+    with pytest.raises(RuntimeError, match="no loader to wrap"):
+        importlib.import_module("fake_rd_absent")
+
+
+def test_unapplied_patches_are_reported_at_exit(capsys):
+    sim_patches.register("quiet", "fake_rd_never", lambda module: None, {})
+    sim_patches.install(["quiet"])
+    capsys.readouterr()
+    sim_patches._report_unapplied()
+    assert "never applied" in capsys.readouterr().out
+
+
 def test_bootstrap_is_a_noop_without_the_env_var(monkeypatch):
     monkeypatch.delenv(sim_patches.ENV_VAR, raising=False)
     monkeypatch.syspath_prepend(str(_PATCH_DIR / "bootstrap"))
