@@ -17,7 +17,8 @@ Isaac Sim reads ``/persistent/physics/numThreads`` when the PhysX scene is creat
 physics settings in ``_apply_physics_settings()`` -- before the scene exists -- so appending
 the key there lands in time without touching the checkout or the command line. The value comes
 from ``LOONGFORGE_ROBODOJO_PHYSX_THREADS`` (runner: ``benchmark.physx_threads``); the patch
-reads the setting back and prints it, so a round's log shows what PhysX actually got.
+reads the setting back and prints it next to the value it replaced, so a round's log shows both
+the carb default and what PhysX actually got.
 
 Threading can change the order floating-point contributions are summed, so trajectories may
 differ from the single-threaded ones. That is why this patch is its own switch: the loop
@@ -51,9 +52,10 @@ def apply(module: Any) -> None:
 
     def _apply_physics_settings(self):
         original(self)
+        before = self.carb_settings.get(SETTING)
         self.carb_settings.set_int(SETTING, threads)
         got = self.carb_settings.get(SETTING)
-        print(f"[loongforge sim patch] {SETTING}={got} (asked for {threads})", flush=True)
+        print(f"[loongforge sim patch] {SETTING}={got} (asked for {threads}, was {before})", flush=True)
         if int(got) != threads:
             raise RuntimeError(f"{SETTING} stayed at {got}; PhysX would keep its default thread count")
 
