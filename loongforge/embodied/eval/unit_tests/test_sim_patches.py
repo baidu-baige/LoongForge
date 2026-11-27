@@ -117,12 +117,25 @@ def test_a_target_that_cannot_be_wrapped_stops_the_import(monkeypatch):
         importlib.import_module("fake_rd_absent")
 
 
-def test_unapplied_patches_are_reported_at_exit(capsys):
+def test_unapplied_patches_are_reported_on_stderr_of_a_sim_process(capsys, monkeypatch):
+    """Stdout is off limits: the official eval_policy.sh captures a helper's stdout.
+
+    ``sim_cfg_name="$(python3 -c ...)"`` picked up an "armed" line on 11-27 and the client died
+    with "Sim config file not found". The exit report also stays quiet in those helpers, which
+    arm the patches through the inherited env var but start no Isaac at all.
+    """
+    import types
+
     sim_patches.register("quiet", "fake_rd_never", lambda module: None, {})
     sim_patches.install(["quiet"])
-    capsys.readouterr()
+    assert capsys.readouterr().out == ""  # the armed line went to stderr
+
     sim_patches._report_unapplied()
-    assert "never applied" in capsys.readouterr().out
+    assert capsys.readouterr().err == ""  # no Isaac here: nothing to report
+    monkeypatch.setitem(sys.modules, "isaacsim", types.ModuleType("isaacsim"))
+    sim_patches._report_unapplied()
+    captured = capsys.readouterr()
+    assert "never applied" in captured.err and captured.out == ""
 
 
 def test_bootstrap_is_a_noop_without_the_env_var(monkeypatch):
@@ -149,6 +162,23 @@ def test_bootstrap_exits_when_a_patch_cannot_be_armed(tmp_path):
     assert done.returncode == 3, done.stdout + done.stderr
     assert "reached main" not in done.stdout
     assert "could not arm" in done.stderr
+
+
+def test_bootstrap_leaves_stdout_clean_for_the_official_helpers(tmp_path):
+    """``eval_policy.sh`` builds a path from ``$(python3 -c ...)`` with the env var inherited."""
+    import subprocess
+
+    script = tmp_path / "helper.py"
+    script.write_text("print('sim_config')\n", encoding="utf-8")
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_PATCH_DIR.parents[3]}",
+        sim_patches.ENV_VAR: "joint_state_nocopy",
+    }
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout == "sim_config\n"
+    assert "armed joint_state_nocopy" in done.stderr
 
 
 def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
@@ -197,7 +227,7 @@ def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
     assert from_text == from_import
 
 
-def test_physx_threads_sets_the_carb_key_while_isaaclab_applies_its_settings(monkeypatch):
+def test_physx_threads_sets_the_carb_key_while_isaaclab_applies_its_settings(monkeypatch, capsys):
     """The patch appends the key Isaac Sim reads when the PhysX scene is created."""
     import types
 
@@ -232,6 +262,7 @@ def test_physx_threads_sets_the_carb_key_while_isaaclab_applies_its_settings(mon
     assert applied == ["original"]  # the original settings still run
     assert context.carb_settings.ints[physx_threads.SETTING] == 4
     assert context.carb_settings.ints["/physics/other"] == 1
+    assert capsys.readouterr().out == ""  # read-back goes to stderr, see _say()
 
     # A count the runner did not pass is a hard failure, not a silent default.
     monkeypatch.delenv(physx_threads.ENV_VAR)

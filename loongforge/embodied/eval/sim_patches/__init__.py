@@ -122,6 +122,18 @@ class _ApplyOnImport(importlib.abc.MetaPathFinder):
 _FINDER = _ApplyOnImport()
 
 
+def _say(message: str) -> None:
+    """Diagnostics go to stderr.
+
+    RoboDojo's ``scripts/eval_policy.sh`` resolves its sim config with
+    ``sim_cfg_name="$(python3 -c ...)"``, and the sim process inherits
+    ``LOONGFORGE_ROBODOJO_SIM_PATCHES``, so that helper arms the patches too. Anything printed
+    on stdout lands inside the captured variable and the client dies with "Sim config file not
+    found" (seen 11-27). Stderr still reaches the unit's log, which is where these lines are read.
+    """
+    print(message, file=sys.stderr, flush=True)
+
+
 def _apply_pending(module_name: str, module: Any) -> None:
     """Run every patch waiting for ``module_name`` (fingerprints first)."""
     for name in _PENDING.pop(module_name, []):
@@ -129,7 +141,7 @@ def _apply_pending(module_name: str, module: Any) -> None:
         check_fingerprints(module, expected)
         apply(module)
         _APPLIED.append(name)
-        print(f"[loongforge sim patch] applied {name} to {module_name}", flush=True)
+        _say(f"[loongforge sim patch] applied {name} to {module_name}")
 
 
 def _sweep_imported() -> None:
@@ -139,13 +151,18 @@ def _sweep_imported() -> None:
 
 
 def _report_unapplied() -> None:
-    """At exit, say which armed patches never ran: the switch was on but the code was not."""
+    """At exit, say which armed patches never ran: the switch was on but the code was not.
+
+    Only in a process that started Isaac: the short ``python3 -c`` helpers of the official
+    scripts arm the patches as well and have nothing to patch, so they would print this every
+    time and bury the one line that matters.
+    """
     missing = {module: names for module, names in _PENDING.items() if names}
-    if missing:
-        print(
+    isaac = any(name.split(".")[0] in ("omni", "isaacsim", "isaaclab") for name in sys.modules)
+    if missing and isaac:
+        _say(
             f"[loongforge sim patch] ERROR: never applied {missing}; the target modules were not "
-            "imported in this process, so the measured run does NOT include these patches",
-            flush=True,
+            "imported in this process, so the measured run does NOT include these patches"
         )
 
 
@@ -157,10 +174,9 @@ def install(names: List[str]) -> None:
     for name in names:
         module_name = _REGISTRY[name][0]
         _PENDING.setdefault(module_name, []).append(name)
-    print(
+    _say(
         "[loongforge sim patch] armed "
-        + ", ".join(f"{name} -> {_REGISTRY[name][0]}" for name in names),
-        flush=True,
+        + ", ".join(f"{name} -> {_REGISTRY[name][0]}" for name in names)
     )
     _sweep_imported()  # a target that is already imported is patched right away
     if _PENDING:
