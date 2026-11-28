@@ -406,3 +406,65 @@ def test_joint_state_nocopy_returns_the_same_values_and_expands_once(monkeypatch
     assert all(np.array_equal(a["gripper"], b["gripper"]) for a, b in zip(patched_out, plain_out))
     # The wrapper leaves the objects as it found them.
     assert all("get_action" not in control.__dict__ for control in patched_controls)
+
+
+def test_usd_ui_listeners_off_revokes_live_listeners_and_silences_new_ones(monkeypatch, capsys):
+    """Listeners registered before the patch hold the old bound method, so they are revoked;
+    ones registered afterwards bind the no-op. Fingerprints guard the two Kit callbacks."""
+    import types
+
+    from loongforge.embodied.eval.sim_patches import usd_ui_listeners
+
+    class _Listener:
+        def __init__(self, callback):
+            self.callback, self.revoked = callback, False
+
+        def Revoke(self):
+            self.revoked = True
+
+    calls = []
+
+    class PrimCaching:
+        def __init__(self):
+            self._notice_listener = _Listener(self._on_usd_changed)
+
+        def _on_usd_changed(self, notice, stage):
+            calls.append("prim_caching")
+
+        def _on_stage_opened(self, *args, **kwargs):
+            self._notice_listener = _Listener(self._on_usd_changed)
+
+    class StageModel:
+        def __init__(self):
+            self.__stage_listener = _Listener(self._on_objects_changed)
+
+        def _on_objects_changed(self, notice, stage):
+            calls.append("stage_model")
+
+    utils = types.ModuleType(usd_ui_listeners.PRIM_CACHING_MODULE)
+    utils.PrimCaching = PrimCaching
+    stage_model = types.ModuleType(usd_ui_listeners.STAGE_MODEL_MODULE)
+    stage_model.StageModel = StageModel
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    monkeypatch.setitem(sys.modules, stage_model.__name__, stage_model)
+    monkeypatch.setattr(sim_patches, "fingerprint", lambda obj: {
+        "_on_usd_changed": "159d6dcea82a9ab1",
+        "_on_stage_opened": "6b9e2031c49f3b08",
+        "_on_objects_changed": "d342bc2b0f8d3c19",
+    }[obj.__name__])
+    cache, model = PrimCaching(), StageModel()
+    old_cache_listener, old_model_listener = cache._notice_listener, model._StageModel__stage_listener
+
+    usd_ui_listeners.apply(types.ModuleType(usd_ui_listeners.MODULE))
+    assert old_cache_listener.revoked and cache._notice_listener is None
+    assert old_model_listener.revoked and model._StageModel__stage_listener is None
+    cache._on_stage_opened()  # a later stage open registers the silenced callback
+    cache._notice_listener.callback(None, None)
+    StageModel()._StageModel__stage_listener.callback(None, None)
+    assert calls == []
+    assert "revoked {'PrimCaching': 1, 'StageModel': 1}" in capsys.readouterr().err
+
+    # A Kit whose callback source changed is refused, not silently patched.
+    monkeypatch.setattr(sim_patches, "fingerprint", lambda obj: "0" * 16)
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        usd_ui_listeners.apply(types.ModuleType(usd_ui_listeners.MODULE))
