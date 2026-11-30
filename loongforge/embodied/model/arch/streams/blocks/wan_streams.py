@@ -306,6 +306,11 @@ class WanDiTStream(nn.Module):
             )
         context, context_key_valid = self._embed_context(conditions)
         extras: dict[str, Any] = {"cross_kv": context}
+        # Keep the complex128 source out of Module.to(dtype=...), and move
+        # only this forward's positions once for all layers and both Q/K.
+        extras["freqs"] = (
+            None if self._freqs is None else
+            self._freqs[:tokens.shape[1]].to(device=tokens.device))
         if context_key_valid:
             extras["cross_kv_mask"] = context_key_valid
         modulation: Tensor | None = None
@@ -346,7 +351,7 @@ class WanDiTStream(nn.Module):
         return block.attention_io(state.hidden,
                                   shift_msa=slots["shift_msa"],
                                   scale_msa=slots["scale_msa"],
-                                  freqs=self._freqs)
+                                  freqs=state.extras["freqs"])
 
     def post_attn(self, state: StreamState, attn_out: Tensor, *,
                   local_layer_id: int) -> StreamState:
@@ -603,10 +608,13 @@ class WanVideoStream(WanDiTStream):
         self.patch_embedding = nn.Conv3d(
             in_channels, spec.residual_width,
             kernel_size=geometry.patch_size, stride=geometry.patch_size)
-        self._freqs = _pad_freqs(
-            assemble_freqs_3d(rope_freqs_3d(spec.head_dim, rope_end),
-                              geometry.patch_grid),
-            geometry.padded_seq_len)
+        # Derived, non-buffer data must remain real even during meta builds:
+        # to_empty/load_state_dict only materialize parameters and buffers.
+        with torch.device("cpu"):
+            self._freqs = _pad_freqs(
+                assemble_freqs_3d(rope_freqs_3d(spec.head_dim, rope_end),
+                                  geometry.patch_grid),
+                geometry.padded_seq_len)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Concatenate channel conditions, patchify, flatten, and pad.
@@ -756,7 +764,8 @@ class ActionStream(WanDiTStream):
             )
         self.action_encoder = nn.Linear(geometry.action_dim,
                                         spec.residual_width)
-        self._freqs = rope_freqs_1d(spec.head_dim, rope_end).unsqueeze(1)
+        with torch.device("cpu"):
+            self._freqs = rope_freqs_1d(spec.head_dim, rope_end).unsqueeze(1)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Project packed actions to the residual width.

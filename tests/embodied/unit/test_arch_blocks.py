@@ -249,6 +249,94 @@ def test_state_dict_has_no_complex_rope_table(spec):
             assert "freqs" not in key, key
 
 
+@pytest.mark.parametrize("name", ["video", "action"])
+def test_rope_forward_table_is_shared_by_layers_and_qk(spec, name, monkeypatch):
+    from loongforge.embodied.model.arch.streams.blocks import wan_dit
+
+    module = build_streams(spec)[name]
+    state = module.prepare(
+        fake_inputs(spec)[name], timestep=torch.rand(BATCH),
+        conditions=fake_bus(spec))
+    table = state.extras["freqs"]
+    assert table.dtype == torch.complex128
+    assert table.device == state.hidden.device
+    assert table.shape[0] == state.num_tokens
+    torch.testing.assert_close(
+        table, module._freqs[:state.num_tokens], rtol=0, atol=0)
+    calls = []
+    original = wan_dit.rope_apply
+
+    def record(x, freqs):
+        calls.append(freqs)
+        return original(x, freqs)
+
+    monkeypatch.setattr(wan_dit, "rope_apply", record)
+    for layer in range(spec.stream(name).num_layers):
+        module.pre_attn(state, local_layer_id=layer)
+    assert len(calls) == 2 * spec.stream(name).num_layers
+    assert all(freqs is table for freqs in calls)
+
+
+@pytest.mark.parametrize("name", ["video", "action"])
+def test_rope_meta_materialization_dtype_and_device_migration(spec, name):
+    real = build_streams(spec)[name]
+    weights = real.state_dict()
+    with torch.device("meta"):
+        module = build_streams(spec)[name]
+    assert next(module.parameters()).is_meta
+    assert module._freqs.device.type == "cpu"
+    assert module._freqs.dtype == torch.complex128
+    torch.testing.assert_close(module._freqs, real._freqs, rtol=0, atol=0)
+    module.to_empty(device="cpu")
+    module.load_state_dict(weights, strict=True)
+    module.to(dtype=torch.bfloat16)
+    assert module._freqs.dtype == torch.complex128
+    module.to(dtype=torch.float32)
+    state = module.prepare(
+        fake_inputs(spec)[name], timestep=torch.rand(BATCH),
+        conditions=fake_bus(spec))
+    assert state.extras["freqs"].device.type == "cpu"
+    module.to(device="meta")
+    with torch.device("meta"):
+        meta_bus = fake_bus(spec)
+    meta_state = module.prepare(
+        fake_inputs(spec)[name].to("meta"),
+        timestep=torch.rand(BATCH, device="meta"),
+        conditions=meta_bus)
+    assert meta_state.extras["freqs"].device.type == "meta"
+    assert state.extras["freqs"].device.type == "cpu"
+    module.to_empty(device="cpu")
+    module.load_state_dict(weights, strict=True)
+    again = module.prepare(
+        fake_inputs(spec)[name], timestep=torch.rand(BATCH),
+        conditions=fake_bus(spec))
+    torch.testing.assert_close(
+        again.extras["freqs"], real._freqs[:again.num_tokens], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prepared_rope_matches_rotation_and_input_gradient(dtype):
+    from loongforge.embodied.model.arch.streams.blocks.wan_dit import (
+        rope_apply, rope_freqs_1d)
+
+    table = rope_freqs_1d(8, 16).unsqueeze(1)
+    x = torch.randn(2, 7, 2, 8, dtype=dtype, requires_grad=True)
+    ref = x.detach().clone().requires_grad_()
+    prepared = table[:x.shape[1]].to(device=x.device)
+    actual = rope_apply(x, prepared)
+    pairs = ref.double().reshape(2, 7, 2, 4, 2)
+    cos, sin = table[:7].real, table[:7].imag
+    expected = torch.stack((
+        pairs[..., 0] * cos - pairs[..., 1] * sin,
+        pairs[..., 0] * sin + pairs[..., 1] * cos,
+    ), dim=-1).flatten(3).to(dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    weight = torch.randn_like(actual)
+    (actual * weight).sum().backward()
+    (expected * weight).sum().backward()
+    torch.testing.assert_close(x.grad, ref.grad, rtol=0, atol=0)
+
+
 def test_submodule_names_match_the_existing_checkpoint(spec):
     """Submodule names match the existing model, so a weight migration is only a
     prefix move rather than a key-by-key rename."""
@@ -469,7 +557,11 @@ def test_per_frame_and_per_sample_timesteps_agree(spec):
     video = spec.stream("video")
     scope = video.token_timestep
     if scope is None:
-        pytest.skip(f"{spec.model_type} has per-sample video modulation")
+        module = build_streams(spec)["video"]
+        timestep = torch.rand(BATCH)
+        assert torch.equal(module._expand_timestep(timestep), timestep)
+        assert module._expand_timestep(timestep).shape == (BATCH,)
+        return
     module = build_streams(spec)["video"]
     noised = spec.geometry.patch_grid[0] - scope.clean_prefix
     timestep = torch.rand(BATCH)

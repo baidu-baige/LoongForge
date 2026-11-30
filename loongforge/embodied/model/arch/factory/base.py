@@ -450,6 +450,7 @@ class ArchModelBase(nn.Module, ABC):
     """
 
     engine_cls: Optional[type] = None
+    core_cls: type = WorldModel
     config_cls: type = ArchModelConfig
     transfer: Optional[Callable[..., Dict[str, Any]]] = None
 
@@ -576,8 +577,8 @@ class ArchModelBase(nn.Module, ABC):
                 f"{type(cfg).__name__}")
         spec = cfg.build_spec()
         cls.validate_spec(spec)
-        core = WorldModel(spec, engine=cls.build_engine(spec),
-                          layout=spec.build_layout())
+        core = cls.core_cls(spec, engine=cls.build_engine(spec),
+                            layout=spec.build_layout())
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
         return model.to(dtype=resolve_dtype(cfg.dtype))
 
