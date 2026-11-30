@@ -59,14 +59,35 @@ def build_report(
     }
 
 
+def _ms(value: Any, digits: int = 0) -> str:
+    """Render a millisecond figure, or ``n/a`` when it was not measured."""
+    return f"{float(value):.{digits}f}" if isinstance(value, (int, float)) else "n/a"
+
+
+def _peak_str(peak: Any) -> str:
+    """Render the GPU peak, which is per-card or grouped by what runs on it."""
+    if isinstance(peak, (int, float)):
+        return f"{peak:.0f}"
+    if isinstance(peak, dict):
+        groups = []
+        for name, value in peak.items():
+            if isinstance(value, dict):
+                # ``placement: separate`` nests one map per group of cards.
+                worst = max((float(v) for v in value.values()), default=0.0)
+                groups.append(f"{name} {worst:.0f}")
+            else:
+                groups.append(f"{name} {float(value):.0f}")
+        return "/".join(groups) if groups else "n/a"
+    return "n/a"
+
+
 def _row_line(row: Dict[str, Any]) -> str:
     busy = row.get("server_busy_frac")
     busy_str = f"{busy:.0%}" if isinstance(busy, (int, float)) else "n/a"
-    peak = row.get("gpu_peak_mb")
-    peak_str = f"{peak:.0f}" if isinstance(peak, (int, float)) else "n/a"
     return (
         f"| {row.get('N')} | {row.get('wall_sec')} | {row.get('throughput_ep_per_min')} | "
-        f"{peak_str} | {busy_str} |"
+        f"{_peak_str(row.get('gpu_peak_mb'))} | {busy_str} | {_ms(row.get('service_mean_ms'), 1)} | "
+        f"{_ms(row.get('client_rtt_p95_ms'), 1)} |"
     )
 
 
@@ -76,12 +97,13 @@ def render_markdown(report: Dict[str, Any]) -> str:
     lines = [
         "# Calibration report (M0 N-sweep)",
         "",
-        f"- service time: `mean={float(st.get('mean') or 0):.1f}ms p50={float(st.get('p50') or 0):.0f}ms "
-        f"p95={float(st.get('p95') or 0):.0f}ms p99={float(st.get('p99') or 0):.0f}ms "
-        f"max={float(st.get('max') or 0):.0f}ms`",
+        f"- server service time: `mean={_ms(st.get('mean'), 1)}ms max={_ms(st.get('max'))}ms`",
+        "- server p50/p95/p99: `n/a` -- a resident service accumulates one summary across "
+        "every sweep point, so only count and mean can be attributed to a point",
         "",
-        "| N | wall(s) | throughput(ep/min) | gpu peak (MB) | server busy frac |",
-        "|---|---|---|---|---|",
+        "| N | wall(s) | throughput(ep/min) | gpu peak (MB) | server busy frac | "
+        "service mean (ms) | client rtt p95 (ms) |",
+        "|---|---|---|---|---|---|---|",
     ]
     lines += [_row_line(r) for r in report.get("sweep", [])]
     lines += [
@@ -92,6 +114,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "- Do NOT use `nvidia-smi utilization.gpu` as saturation: it is the fraction of time "
         "a kernel was executing, not SM occupancy.",
         "- The binding resource is whichever approaches 100% first as N grows.",
+        "- Size `timeouts.policy_call_ms` from the **client rtt p95**: a serial server makes "
+        "the round trip roughly N x service time, so the service mean must not be "
+        "substituted there.",
     ]
     return "\n".join(lines) + "\n"
 

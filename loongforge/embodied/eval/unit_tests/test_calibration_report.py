@@ -31,3 +31,29 @@ def test_render_markdown_contains_rows_and_headers() -> None:
     assert "| 1 |" in markdown and "| 8 |" in markdown
     assert "server busy frac" in markdown
     assert "utilization.gpu" in markdown  # the "do not use" note
+
+
+def test_render_markdown_shows_a_per_card_or_per_group_gpu_peak() -> None:
+    """The peak is a map: per card, or per group when placement is separate."""
+    flat = render_markdown(
+        build_report(
+            [{"N": 1, "wall_sec": 40.0, "requests": 150, "gpu_peak_mb": {"0": 30146, "1": 30412}}],
+            {"mean": 49.2},
+        )
+    )
+    assert "0 30146/1 30412" in flat
+
+    grouped = render_markdown(
+        build_report(
+            [
+                {
+                    "N": 1,
+                    "wall_sec": 40.0,
+                    "requests": 150,
+                    "gpu_peak_mb": {"sim": {"0": 30146}, "server": {"2": 24700}},
+                }
+            ],
+            {"mean": 49.2},
+        )
+    )
+    assert "sim 30146/server 24700" in grouped
