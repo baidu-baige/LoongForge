@@ -117,6 +117,13 @@ def main() -> None:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, help="Path to eval YAML config file")
+    parser.add_argument(
+        "--exit-when-idle-sec",
+        type=float,
+        default=0.0,
+        help="Shut the server down after this many seconds with no client connected "
+        "(0 keeps it running until killed). Overrides server.exit_when_idle_sec.",
+    )
     cli = parser.parse_args()
 
     server_args, raw_model_dict = parse_eval_server_config(cli.config)
@@ -146,6 +153,7 @@ def main() -> None:
         port=server_args.port,
         metadata=policy.metadata,
         batching=batching,
+        exit_when_idle_sec=cli.exit_when_idle_sec or float(server_args.exit_when_idle_sec or 0.0),
     ).serve_forever()
 
 

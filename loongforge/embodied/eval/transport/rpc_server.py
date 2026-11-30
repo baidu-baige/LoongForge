@@ -32,6 +32,7 @@ class PolicyServer:
         port: int = 10093,
         metadata: Dict[str, Any] | None = None,
         batching: Dict[str, Any] | None = None,
+        exit_when_idle_sec: float = 0.0,
     ) -> None:
         """Run __init__."""
         self._policy = policy
@@ -44,6 +45,18 @@ class PolicyServer:
         self._latency = LatencyRecorder.from_env()
         self._batching = dict(batching or {})
         self._batcher: AsyncBatcher | None = None
+        # Opt-in self-shutdown for a resident service: 0 keeps the historical
+        # "serve until killed" behaviour. Idle is measured on *connections*, not
+        # requests -- a sim holds one open for its whole unit, so a slow rollout
+        # or a scene rebuild never looks idle.
+        self._exit_when_idle_sec = float(exit_when_idle_sec or 0.0)
+        self._connections = 0
+        self._idle_since: float | None = None
+
+    @property
+    def connections(self) -> int:
+        """Return the number of live client connections."""
+        return self._connections
 
     def serve_forever(self) -> None:
         """Run serve_forever."""
@@ -80,18 +93,52 @@ class PolicyServer:
                 await self._batcher.start()
                 logger.info("Server-side batching enabled: %s", self._batching)
             try:
-                await server.serve_forever()
+                idle_watch = asyncio.create_task(self._watch_idle(server))
+                try:
+                    await server.serve_forever()
+                finally:
+                    idle_watch.cancel()
             finally:
                 if self._batcher is not None:
                     logger.info("Batcher stats: %s", self._batcher.stats)
                     await self._batcher.stop()
                 self._latency.flush()
 
+    async def _watch_idle(self, server: Any) -> None:
+        """Close the listener once no client has been connected for the grace period."""
+        if self._exit_when_idle_sec <= 0:
+            return
+        while True:
+            await asyncio.sleep(min(5.0, self._exit_when_idle_sec))
+            if self._connections:
+                self._idle_since = None
+                continue
+            now = time.monotonic()
+            if self._idle_since is None:
+                self._idle_since = now
+                logger.info("No client connected; exiting in %.0fs unless one reconnects",
+                            self._exit_when_idle_sec)
+                continue
+            if now - self._idle_since >= self._exit_when_idle_sec:
+                logger.info("Idle for %.0fs -- shutting the policy server down", now - self._idle_since)
+                server.close()
+                return
+
     async def _handler(self, websocket: websockets.asyncio.server.ServerConnection) -> None:
         """Run _handler."""
         packer = msgpack_numpy.Packer()
-        await websocket.send(packer.pack(self._metadata))
+        self._connections += 1
+        self._idle_since = None
+        try:
+            await websocket.send(packer.pack(self._metadata))
+            await self._serve_connection(websocket, packer)
+        finally:
+            self._connections -= 1
 
+    async def _serve_connection(
+        self, websocket: websockets.asyncio.server.ServerConnection, packer: Any
+    ) -> None:
+        """Run one connection until the client goes away."""
         while True:
             try:
                 msg = msgpack_numpy.unpackb(await websocket.recv())
