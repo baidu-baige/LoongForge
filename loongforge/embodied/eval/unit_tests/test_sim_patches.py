@@ -448,9 +448,9 @@ def test_usd_ui_listeners_off_revokes_live_listeners_and_silences_new_ones(monke
     monkeypatch.setitem(sys.modules, utils.__name__, utils)
     monkeypatch.setitem(sys.modules, stage_model.__name__, stage_model)
     monkeypatch.setattr(sim_patches, "fingerprint", lambda obj: {
-        "_on_usd_changed": "159d6dcea82a9ab1",
+        "_on_usd_changed": "30b9af81a80be55f",
         "_on_stage_opened": "6b9e2031c49f3b08",
-        "_on_objects_changed": "d342bc2b0f8d3c19",
+        "_on_objects_changed": "cc19fe64488ef5a9",
     }[obj.__name__])
     cache, model = PrimCaching(), StageModel()
     old_cache_listener, old_model_listener = cache._notice_listener, model._StageModel__stage_listener

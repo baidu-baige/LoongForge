@@ -37,10 +37,10 @@ PRIM_CACHING_MODULE = "omni.usd._impl.utils"
 STAGE_MODEL_MODULE = "omni.kit.widget.stage.stage_model"
 
 PRIM_CACHING_FINGERPRINTS = {
-    "PrimCaching._on_usd_changed": "159d6dcea82a9ab1",
+    "PrimCaching._on_usd_changed": "30b9af81a80be55f",
     "PrimCaching._on_stage_opened": "6b9e2031c49f3b08",
 }
-STAGE_MODEL_FINGERPRINTS = {"StageModel._on_objects_changed": "d342bc2b0f8d3c19"}
+STAGE_MODEL_FINGERPRINTS = {"StageModel._on_objects_changed": "cc19fe64488ef5a9"}
 
 
 def _revoke(cls: type, attr: str) -> int:
