@@ -25,6 +25,7 @@ Both paths use the same runners and the same output schema, so an existing
 | Key | Default | Effect |
 |---|---|---|
 | `servers[].gpus` | — | GPUs that host one inference service each |
+| `server.external_urls` | unset | Resident services to reuse instead of starting one per GPU, e.g. `[ws://127.0.0.1:6000, ws://127.0.0.1:6020]`. The coordinator then binds no port, starts no watchdog and terminates nothing; the health port is the service port + 1 and an unreachable service fails the run fast. `server.external_url` (single) is the same switch for one service |
 | `pools.gpu_sim.n_sims_per_server` | 1 | Sim workers per GPU (`N`) — **GPU-sim families**: RoboTwin, SimplerEnv, ManiSkill |
 | `pools.cpu_sim.n_sims_per_server` | 1 | Sim workers per GPU (`N`) — **CPU-sim families**: LIBERO, CALVIN |
 | `pools.gpu_sim.placement` | `co_locate` | GPU-sim only. `co_locate`: sims share the GPU with their inference service. `separate`: sims use `sim_gpus`, the service cards stay dedicated |
@@ -155,6 +156,56 @@ are about to do.
 Benchmark-specific calibration data and the recommended settings for the reference
 environment are in the [LIBERO](benchmarks/libero.md#calibration-results) and
 [RoboTwin](benchmarks/robotwin.md#calibration-results) pages.
+
+### 5.1 Reusing a resident inference service
+
+By default every sweep point starts (and stops) its own inference services, so a model
+load is paid once per `N`. Point the sweep at services that are already running instead
+and that cost disappears:
+
+```bash
+# once, in the policy environment -- one service per serving GPU
+LOONGFORGE_EVAL_TIMING=1 LOONGFORGE_EVAL_TIMING_PATH=/tmp/resident_timing.json \
+LOONGFORGE_EVAL_TIMING_FLUSH_EVERY=1 \
+python -m loongforge.embodied.eval.servers.loongforge_server --config resident.yaml
+
+# then, in the benchmark environment
+python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+    --config calib.yaml --n 6,8,10 --out /tmp/calib
+```
+
+`calib.yaml` carries the pool and, when the services write timing, where to read it:
+
+```yaml
+server:
+  external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]  # one per serving GPU
+calibrate:
+  resident_timing_path: /tmp/resident_timing.json   # a list for a pool
+```
+
+Rules and caveats:
+
+- The sweep starts no service, binds no port, runs no watchdog and terminates nothing;
+  an unreachable service fails the run immediately (health port = service port + 1).
+- Sweep points still run one at a time per service, and CPU-sim points keep their
+  one-GPU-each layout, so a point only reads the timing file of the service it uses.
+- Server-side metrics come from differencing two cumulative snapshots, so
+  `requests`, `service_mean_ms` and `server_busy_frac` are exact but the server
+  percentiles are not recoverable and read `n/a`.
+- Client round trips are recorded per unit instead, so `client rtt p95` in the report is
+  exact. Size `timeouts.policy_call_ms` from it: a serial server makes the round trip
+  roughly `N × service`, so substituting the service mean would over-size the floor by `N`.
+- GPU-sim with `placement: separate` keeps the model on `servers[].gpus` and the sims on
+  `pools.gpu_sim.sim_gpus` (pass `--sim-gpus`); the VRAM check then validates each group
+  against its own budget (`resources.gpu_sim.server_vram_total_mb` for the serving cards).
+- A cached `N` is keyed by the service URLs as well, so a different pool cannot reuse it.
+- Bind resident services to `127.0.0.1` unless the network is trusted: the RPC and health
+  endpoints have no authentication.
+- A resident service can be told to retire itself: `--exit-when-idle-sec` (or
+  `server.exit_when_idle_sec`) closes the listener once no client has been **connected**
+  for that long. Idle is counted on connections, not requests, because a sim holds one
+  open for its whole unit — a slow rollout never looks idle. Default `0` keeps the
+  historical behaviour of serving until killed.
 
 ## 6. Outputs and validation
 

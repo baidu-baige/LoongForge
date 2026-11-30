@@ -65,3 +65,24 @@ Serialization notes:
 ## Running the policy server standalone
 
 The server entry is `loongforge_server.py`, launched by the orchestrator from the YAML config (`--config <yaml>`; the `server:` section holds host/port, `python`, `ckpt_path`, `use_bf16`, ...). For debugging, copy an existing YAML and set `model.backend: mock` to run a pipeline-only check without model weights.
+
+A server started this way is **resident**: it outlives the runs that connect to it. A
+coordinated run reuses one by setting `server.external_urls` (a list, one entry per
+serving GPU) or `server.external_url` (single); the coordinator then binds no port,
+starts no watchdog and terminates nothing. Calibration reuses the same pool, which is how
+a `N` sweep avoids paying a model load per point — see
+[parallel evaluation §5.1](parallel_eval.md#51-reusing-a-resident-inference-service).
+
+## Timing
+
+Two independent recorders, both opt-in via `LOONGFORGE_EVAL_TIMING` /
+`LOONGFORGE_EVAL_TIMING_PATH` / `LOONGFORGE_EVAL_TIMING_FLUSH_EVERY`:
+
+- **Server side** (`transport/timing.py`, written by `rpc_server.py`): *service* time per
+  `predict_action`, exported as a cumulative `count/mean/p50/p95/p99/max` summary. Because
+  it is cumulative, a shared resident server can only be differenced for `count` and
+  `mean`; percentiles need one process per measurement window.
+- **Client side** (`transport/client.py`): *round trip* per inference request, exported as
+  raw samples so any statistic stays exact after merging the units of a sweep point. The
+  round trip includes queue wait, so it sizes `timeouts.policy_call_ms` — it must not be
+  substituted for service time in the busy-fraction or the timeout floor.
