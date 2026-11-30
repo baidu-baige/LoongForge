@@ -633,6 +633,36 @@ def test_gpu_vram_budget_rejects_too_many_sims() -> None:
         coord._validate_gpu_resources(config, 12, True)  # 82GB: does not
 
 
+def test_separate_placement_budgets_the_model_on_its_own_card() -> None:
+    """The sim cards no longer carry the model, and the server card is checked alone."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    config = {
+        "resources": {
+            "gpu_sim": {
+                "vram_total_mb": 80_000,
+                "vram_per_sim_mb": 5_500,
+                "vram_model_mb": 16_000,
+                "server_vram_total_mb": 80_000,
+            }
+        },
+    }
+    # 12 x 5.5GB = 66GB fits on a sim card once the model is elsewhere.
+    coord._validate_gpu_resources(config, 12, True, "separate")
+    oversized = {
+        "resources": {
+            "gpu_sim": {
+                "vram_total_mb": 80_000,
+                "vram_per_sim_mb": 5_500,
+                "vram_model_mb": 90_000,
+                "server_vram_total_mb": 80_000,
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="server_vram_total_mb"):
+        coord._validate_gpu_resources(oversized, 1, True, "separate")
+
+
 def test_shard_config_pins_worker_gpu_only_when_requested() -> None:
     from loongforge.embodied.eval.orchestrator import coordinator as coord
 
@@ -892,4 +922,79 @@ def test_launch_unit_pins_the_cpu_sim_render_gpu(monkeypatch: Any, tmp_path: Any
 
     captured.clear()
     coord._launch_unit(config, shard, 0, None, tmp_path, tmp_path)
-    assert captured["env"] is None
+    # No sim GPU to pin, and no timing requested: the unit inherits the parent env.
+    assert "CUDA_VISIBLE_DEVICES" not in captured["env"]
+    assert "LOONGFORGE_EVAL_TIMING_PATH" not in captured["env"]
+
+
+def test_launch_unit_gives_each_worker_its_own_client_timing_file(monkeypatch: Any, tmp_path: Any) -> None:
+    """Resident calibration needs per-unit client samples, not the server's file."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    captured: dict = {}
+
+    def fake_popen(args: Any, **kwargs: Any) -> _FakeProc:
+        captured["env"] = kwargs.get("env")
+        return _FakeProc(0)
+
+    monkeypatch.setattr(coord.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("LOONGFORGE_EVAL_TIMING", "1")
+    monkeypatch.setenv("LOONGFORGE_EVAL_TIMING_PATH", "/tmp/server_timing.json")
+    config = {"benchmark": {"name": "libero", "suite": "libero_10"}, "run": {"output_dir": str(tmp_path)}}
+    shard = {"id": "x", "overrides": {"benchmark": {"suite": "libero_10", "episodes_per_task": 1}}, "expected": 1}
+
+    coord._launch_unit(config, shard, 2, None, tmp_path, tmp_path)
+
+    assert captured["env"]["LOONGFORGE_EVAL_TIMING_PATH"] == str(tmp_path / "worker_2" / "client_timing.json")
+
+
+def test_external_urls_accepts_a_single_url_or_a_pool() -> None:
+    """Both spellings normalise to a list; no key means we own the servers."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    assert coord._external_urls({"server": {"external_url": "ws://h:1"}}) == ["ws://h:1"]
+    assert coord._external_urls({"server": {"external_urls": ["ws://h:1", "ws://h:2"]}}) == [
+        "ws://h:1",
+        "ws://h:2",
+    ]
+    assert coord._external_urls({"server": {"port": 6000}}) == []
+
+
+def test_run_with_resident_servers_owns_nothing(monkeypatch: Any, tmp_path: Any) -> None:
+    """A resident service is never started, probed for restart, or terminated."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the coordinator must not touch a resident server")
+
+    probed: list = []
+    monkeypatch.setattr(coord, "start_server", boom)
+    monkeypatch.setattr(coord, "_assert_ports_free", boom)
+    monkeypatch.setattr(coord, "_terminate", boom)
+    monkeypatch.setattr(coord, "_launch_unit", lambda *args, **kwargs: _FakeProc(0))
+    monkeypatch.setattr(coord, "short_shards", lambda *args, **kwargs: [])
+    monkeypatch.setattr(coord, "wait_healthz", lambda url, *a, **k: probed.append(url))
+
+    config = _mini_config(str(tmp_path / "out"))
+    config["server"] = {"external_urls": ["ws://127.0.0.1:6000"]}
+    result = coord.run(config, "")
+
+    assert result["external_urls"] == ["ws://127.0.0.1:6000"]
+    # Health port follows the server port + 1, and the probe never restarts anything.
+    assert probed == ["http://127.0.0.1:6001/healthz"]
+    assert not (tmp_path / "out" / "server_0.json").exists()
+
+
+def test_run_starts_its_own_servers_without_external_urls(monkeypatch: Any, tmp_path: Any) -> None:
+    """The default path is unchanged: the coordinator owns one server per GPU."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    started: list = []
+    monkeypatch.setattr(coord, "start_server", lambda args, env=None: started.append(args) or _FakeProc(0))
+    monkeypatch.setattr(coord, "wait_healthz", lambda *args, **kwargs: None)
+    monkeypatch.setattr(coord, "_launch_unit", lambda *args, **kwargs: _FakeProc(0))
+    monkeypatch.setattr(coord, "short_shards", lambda *args, **kwargs: [])
+
+    result = coord.run(_mini_config(str(tmp_path / "out")), "")
+
+    assert len(started) == 1 and result["external_urls"] == []

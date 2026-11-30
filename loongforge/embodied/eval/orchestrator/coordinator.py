@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from loongforge.embodied.eval.orchestrator.config import apply_config
+from loongforge.embodied.eval.orchestrator.config import apply_config, parse_external_url
 from loongforge.embodied.eval.orchestrator.server_manager import (
     build_argparser as build_server_argparser,
     start_server,
@@ -91,6 +91,24 @@ def _server_env(index: int, gpu: int) -> Dict[str, str]:
     if timing_base:
         env["LOONGFORGE_EVAL_TIMING_PATH"] = f"{timing_base}.server{index}"
     return env
+
+
+def _external_urls(config: Dict[str, Any]) -> List[str]:
+    """Return the resident policy server URLs, or ``[]`` when we own the servers.
+
+    ``server.external_url`` (single, the unit-level spelling) and
+    ``server.external_urls`` (a pool, one entry per serving GPU) are normalised
+    here. In this mode the coordinator never starts, watches or terminates a
+    server: the service outlives every calibration point that connects to it.
+    """
+    server = config.get("server") or {}
+    urls = server.get("external_urls")
+    if urls is None:
+        single = server.get("external_url")
+        urls = [single] if single else []
+    if isinstance(urls, str):
+        urls = [urls]
+    return [str(url) for url in urls if url]
 
 
 def _shard_config(
@@ -278,11 +296,16 @@ def _build_slots(
     return slots
 
 
-def _validate_gpu_resources(config: Dict[str, Any], n_per_server: int, is_gpu_sim: bool) -> None:
+def _validate_gpu_resources(
+    config: Dict[str, Any], n_per_server: int, is_gpu_sim: bool, placement: str = "co_locate"
+) -> None:
     """Fail fast when the requested sim count cannot fit next to the model.
 
     Only runs when the config provides the hardware facts; the numbers come
-    from the calibration report (``resources.gpu_sim``).
+    from the calibration report (``resources.gpu_sim``). With ``separate``
+    placement the sims and the model live on different cards, so the model is
+    checked against ``server_vram_total_mb`` on its own instead of being added
+    to every sim card's budget.
     """
     if not is_gpu_sim:
         return
@@ -292,14 +315,24 @@ def _validate_gpu_resources(config: Dict[str, Any], n_per_server: int, is_gpu_si
     vram_model = resources.get("vram_model_mb")
     if vram_model is None and resources.get("vram_model_gb") is not None:
         vram_model = float(resources["vram_model_gb"]) * 1024
-    if not (vram_total and vram_per_sim and vram_model is not None):
+    if not (vram_total and vram_per_sim):
         return
-    need = n_per_server * float(vram_per_sim) + float(vram_model)
+    need = n_per_server * float(vram_per_sim)
+    separate = placement == "separate"
+    if not separate and vram_model is not None:
+        need += float(vram_model)
     if need > float(vram_total):
         raise ValueError(
-            f"GPU-sim placement needs {need:.0f} MiB per card "
-            f"(N={n_per_server} x {vram_per_sim} MiB + model {vram_model:.0f} MiB) "
+            f"GPU-sim placement needs {need:.0f} MiB per sim card "
+            f"(N={n_per_server} x {vram_per_sim} MiB"
+            f"{'' if separate else f' + model {vram_model:.0f} MiB'}) "
             f"but resources.gpu_sim.vram_total_mb is {vram_total}"
+        )
+    server_total = resources.get("server_vram_total_mb")
+    if separate and vram_model is not None and server_total and float(vram_model) > float(server_total):
+        raise ValueError(
+            f"the resident model needs {float(vram_model):.0f} MiB but "
+            f"resources.gpu_sim.server_vram_total_mb is {server_total}"
         )
 
 
@@ -352,13 +385,18 @@ def _launch_unit(
     # assign a new worker index, so create the directory before the unit starts.
     (output_dir / f"worker_{index}").mkdir(parents=True, exist_ok=True)
     log = open(output_dir / f"worker_{index}.log", "a", buffering=1)
-    env = None
+    env = dict(os.environ)
     if sim_gpu is not None:
         # CPU-sim families render with MuJoCo/EGL (LIBERO) on a GPU the policy
         # server does not own; without a pin every worker lands on device 0.
-        env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = str(sim_gpu)
         env["MUJOCO_EGL_DEVICE_ID"] = str(sim_gpu)
+    if env.get("LOONGFORGE_EVAL_TIMING", "").strip().lower() in {"1", "true", "yes", "on"}:
+        # One client-timing file per unit: the unit is short-lived, so its
+        # samples can be merged into exact per-point percentiles afterwards.
+        # The server-side path must not be reused -- it is cumulative and shared.
+        env["LOONGFORGE_EVAL_TIMING_PATH"] = str(output_dir / f"worker_{index}" / "client_timing.json")
+        env.setdefault("LOONGFORGE_EVAL_TIMING_FLUSH_EVERY", "1")
     return subprocess.Popen(
         [sys.executable, "-m", "loongforge.embodied.eval.orchestrator.run", "--config", str(cfg_path)],
         stdout=log,
@@ -811,7 +849,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run a coordinated (G server : G x N worker) evaluation with dynamic dispatch."""
     server_gpus, n_per_server, sim_gpus, placement, is_gpu_sim = _resolve_placement(config)
     concurrency = max(1, len(server_gpus) * n_per_server)
-    _validate_gpu_resources(config, n_per_server, is_gpu_sim)
+    _validate_gpu_resources(config, n_per_server, is_gpu_sim, placement)
     plan = plan_shards(config, concurrency)
     expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan}
     shards_by_id = {shard["id"]: shard for shard in plan}
@@ -837,13 +875,14 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         (config.get("benchmark") or {}).get("offline_expert_check_scan")
     ) and bool(config.get("pools"))
     port_base = int(os.environ.get("LOONGFORGE_COORD_PORT_BASE", str(DEFAULT_PORT_BASE)))
+    external_urls = [] if scan_mode else _external_urls(config)
     servers = []
-    if not scan_mode:
+    if not scan_mode and not external_urls:
         _assert_ports_free(
             [port_base + PORT_STRIDE * index + offset
              for index in range(len(server_gpus)) for offset in (0, 1)]
         )
-    for index, gpu in ([] if scan_mode else enumerate(server_gpus)):
+    for index, gpu in ([] if scan_mode or external_urls else enumerate(server_gpus)):
         port = port_base + PORT_STRIDE * index
         health_port = port + 1
         server_log = str(output_dir / f"policy_server_{index}.log")
@@ -864,7 +903,13 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         server_args.health_port = health_port
         server_args.server_log = server_log
         servers.append((start_server(server_args, _server_env(index, gpu)), server_args))
-    urls = [f"ws://{args.host}:{args.port}" for _, args in servers]
+    if external_urls:
+        # Resident servers: the addresses are given, so there is nothing to bind
+        # and nothing to own. ``server_gpus`` still describes where they live (and
+        # how many there are), which is what pairs slots with sim GPUs.
+        urls = list(external_urls)
+    else:
+        urls = [f"ws://{args.host}:{args.port}" for _, args in servers]
     if scan_mode:
         # One (no-server) slot per sim slot, pinned to the sim GPU.
         slots = [(None, gpu) for gpu in sim_gpus for _ in range(n_per_server)]
@@ -892,6 +937,17 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     try:
         for proc, args in servers:
             wait_healthz(f"http://{args.host}:{args.health_port}/healthz", args.server_start_timeout_sec, proc)
+        for url in external_urls:
+            # Fail fast when a resident service is not up. It is not ours, so a
+            # failed probe must never trigger a restart -- the operator owns its
+            # lifecycle (and the health port follows the server port + 1, the
+            # same convention ``start_server`` uses).
+            host, port = parse_external_url(url)
+            wait_healthz(
+                f"http://{host}:{port + 1}/healthz",
+                base_args.server_start_timeout_sec,
+                None,
+            )
         started = time.time()  # worker wall only (exclude model load)
         if servers:
             watchdog.start()
@@ -980,6 +1036,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "gpus": server_gpus,
         "sim_gpus": sim_gpus,
         "placement": placement,
+        "external_urls": external_urls,
         "n_sims_per_server": n_per_server,
         "concurrency": concurrency,
         "n_units": len(plan),
