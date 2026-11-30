@@ -5,14 +5,85 @@
 
 from __future__ import annotations
 
+import atexit
+import json
 import os
 import time
-from typing import Any, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import websockets.sync.client
 
 from loongforge.embodied.eval.protocol import PROTOCOL_VERSION
 from . import msgpack_numpy
+from .timing import summarize
+
+INFERENCE_TYPES = ("infer", "predict_action")
+
+
+class ClientLatency:
+    """Collect per-request round-trip times and export the raw samples.
+
+    The policy server records *service* time, which is only attributable to one
+    calibration point while the server is owned by that point. A resident server
+    is shared, so its cumulative summary cannot be split per point. The client
+    side has no such problem: every unit is a short-lived process, so it can
+    keep the raw samples and let the caller compute exact percentiles.
+
+    Samples are flushed with ``FLUSH_EVERY=1`` (and at exit) because a unit that
+    is killed for blowing its budget never runs the ``finally`` path.
+    """
+
+    def __init__(self, enabled: bool, path: str, flush_every: int = 1) -> None:
+        """Run __init__."""
+        self.enabled = enabled
+        self.path = path
+        self.flush_every = flush_every
+        self._samples: List[float] = []
+        if self.enabled and self.path:
+            atexit.register(self.flush)
+
+    @classmethod
+    def from_env(cls) -> "ClientLatency":
+        """Build a recorder from the ``LOONGFORGE_EVAL_TIMING*`` variables."""
+        enabled = os.environ.get("LOONGFORGE_EVAL_TIMING", "").strip().lower() in {"1", "true", "yes", "on"}
+        return cls(
+            enabled=enabled,
+            path=os.environ.get("LOONGFORGE_EVAL_TIMING_PATH", ""),
+            flush_every=int(os.environ.get("LOONGFORGE_EVAL_TIMING_FLUSH_EVERY", "1") or 1),
+        )
+
+    def record(self, ms: float) -> None:
+        """Append one round-trip sample; no-op when disabled."""
+        if not self.enabled:
+            return
+        self._samples.append(float(ms))
+        if self.flush_every and len(self._samples) % self.flush_every == 0:
+            self.flush()
+
+    def flush(self) -> None:
+        """Atomically write the raw samples (no-op if unset)."""
+        if not self.enabled or not self.path:
+            return
+        out = Path(self.path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"samples": self._samples}), encoding="utf-8")
+        os.replace(tmp, out)
+
+
+def merge_client_samples(paths: List[Path]) -> Dict[str, Any]:
+    """Merge per-unit sample files into one distribution (empty when none)."""
+    samples: List[float] = []
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        samples.extend(float(value) for value in (data.get("samples") or []))
+    return summarize(samples)
 
 
 class PolicyClient:
@@ -29,6 +100,7 @@ class PolicyClient:
         # late reply queued on the connection and the next call reads it as if
         # it were its own.
         self._request_seq = 0
+        self._latency = ClientLatency.from_env()
 
     @property
     def metadata(self) -> Dict[str, Any]:
@@ -95,6 +167,7 @@ class PolicyClient:
             "payload": payload or {},
         }
         self._ws.send(self._packer.pack(message))
+        started = time.perf_counter()
         try:
             response = self._ws.recv() if timeout is None else self._ws.recv(timeout=timeout)
         except TimeoutError:
@@ -108,6 +181,12 @@ class PolicyClient:
             except Exception:
                 pass
             raise
+        finally:
+            if message_type in INFERENCE_TYPES:
+                # Round trip = queue wait + service + transport. The server is
+                # serial, so this is roughly N x service time -- useful for
+                # sizing ``timeouts.policy_call_ms``, not for the busy fraction.
+                self._latency.record((time.perf_counter() - started) * 1000.0)
         if isinstance(response, str):
             raise RuntimeError(response)
         result = msgpack_numpy.unpackb(response)
