@@ -9,9 +9,8 @@ which fails silently rather than loudly when it breaks:
 
 1. ``MODEL_SCHEMA`` rows resolve to YAML files that exist and merge cleanly into
    the typed config classes.
-2. ``geometry.num_frames`` equals ``data.num_video_frames``. The VAE sees the
-   frames the dataset sampled, so these two numbers are one fact written twice;
-   a disagreement only surfaces as a latent-grid shape error deep in a forward.
+2. ``geometry.num_frames`` equals the sampled pixel frame count. VPP2's
+   ``data.num_frames`` counts raw frames: 65 at ratio 4 yields 17 pixels.
 3. The model registry maps both arch names onto the one shell, and does *not*
    steal ``fastwam`` from ``FastWAMPolicy``.
 4. The shell really converts a pixel batch into ``(loss, metrics)`` — with stub
@@ -32,6 +31,10 @@ import torch
 from omegaconf import OmegaConf
 
 from loongforge.embodied.model.arch.builder import WorldModel
+from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 \
+    import VPP2DataConfig
+from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
+    import VPP2Preprocessor
 from loongforge.embodied.model.arch.factory import (ArchModelConfig,
                                                     DualStreamWanBase,
                                                     DualStreamWanConfig,
@@ -48,7 +51,7 @@ from loongforge.embodied.model.registry import MODEL_REGISTRY
 from loongforge.embodied.train.config_map import get_config_path, get_model_schema
 from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 
-from test_arch_blocks import BATCH, CONTEXT_LEN, tiny_spec
+from test_arch_blocks import BATCH, CONTEXT_LEN, TINY_SCALARS, tiny_spec
 
 ARCH_MODELS = ("vpp2", "internw0_delta")
 
@@ -110,16 +113,24 @@ def test_model_identity_is_not_written_in_the_yaml(model_name):
 def test_geometry_frame_count_matches_the_dataloader(model_name):
     """``geometry.num_frames`` is the pixel frame count handed to the VAE.
 
-    The dataset samples ``num_video_frames`` frames out of
-    ``(T - 1) * action_video_freq_ratio + 1`` raw ones, so the tensor that
-    reaches ``vae.encode`` has exactly ``data.num_video_frames`` frames. If the
-    geometry says otherwise, the latent grid check in ``encode_video`` fires on
-    the first batch of a real run — long after the config was written.
+    Merge the schema's actual data class rather than assuming both families
+    use FastWAM's pixel-count field. VPP2 samples raw observation indices.
     """
     yaml_cfg = OmegaConf.load(get_config_path(model_name))
-    assert yaml_cfg.model.geometry.num_frames == yaml_cfg.data.num_video_frames
-    assert (yaml_cfg.model.geometry.action_video_freq_ratio
-            == yaml_cfg.data.action_video_freq_ratio)
+    schema = get_model_schema(model_name)
+    data_cfg = OmegaConf.to_object(OmegaConf.merge(
+        OmegaConf.structured(schema.data_config_cls), yaml_cfg.data))
+    geometry = load_config(model_name).build_spec().geometry
+    if model_name == "vpp2":
+        assert schema.data_config_cls is VPP2DataConfig
+        assert isinstance(data_cfg, VPP2DataConfig)
+        assert data_cfg.num_frames == 65
+        assert data_cfg.observation_delta_indices == list(range(0, 65, 4))
+        assert geometry.num_frames == len(data_cfg.observation_delta_indices) == 17
+        assert geometry.latent_grid[0] == 5
+    else:
+        assert geometry.num_frames == data_cfg.num_video_frames
+    assert geometry.action_video_freq_ratio == data_cfg.action_video_freq_ratio
 
 
 # ---- 3. the registries ----
@@ -164,13 +175,9 @@ def test_gate_does_not_take_over_fastwam():
     assert MODEL_REGISTRY["fastwam"] is FastWAMPolicy
 
 
-def test_arch_models_take_their_data_packages_preprocessor():
-    """Preprocessor lookup is by ``model_type``; this pins whose each model gets.
-
-    internw0_delta consumes FastWAM's pixel-space batch and reads the same four
-    config attributes, so a separate collator would be a copy of FastWAM's.
-    vpp2 runs master's data package since #371, collator included.
-    """
+@pytest.mark.parametrize("model_name", ARCH_MODELS)
+def test_arch_models_resolve_their_current_preprocessor(model_name):
+    """VPP2 uses the merged master collator; InternW0-Delta reuses FastWAM."""
     import loongforge.embodied.data.datasets.fastwam.transforms  # noqa: F401
     import loongforge.embodied.data.datasets.vpp2.transforms  # noqa: F401
     from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_collator \
@@ -180,8 +187,12 @@ def test_arch_models_take_their_data_packages_preprocessor():
     from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
         import VPP2Preprocessor
 
-    assert _PREPROCESSOR_REGISTRY["internw0_delta"] is FastWAMPreprocessor
-    assert _PREPROCESSOR_REGISTRY["vpp2"] is VPP2Preprocessor
+    expected = (VPP2Preprocessor if model_name == "vpp2"
+                else FastWAMPreprocessor)
+    assert _PREPROCESSOR_REGISTRY[model_name] is expected
+    if model_name == "vpp2":
+        assert type(expected.from_config(load_config(model_name),
+                                        VPP2DataConfig())) is VPP2Preprocessor
 
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
@@ -213,10 +224,21 @@ class StubVAE(torch.nn.Module):
         super().__init__()
         self.channels = spec.geometry.latent_channels
         self.grid = spec.geometry.latent_grid
+        self.temporal_stride = spec.geometry.vae_temporal_stride
+        self.temporal_offset = 0
+        self.calls = []
 
     def encode(self, video: torch.Tensor, tiled: bool = False) -> torch.Tensor:
-        """Return ``[B, C, F, H, W]`` derived from the pixel batch size only."""
-        return torch.randn(video.shape[0], self.channels, *self.grid)
+        """Derive latent time from decoded pixels, including first-frame input."""
+        assert video.ndim == 5
+        assert (video.shape[2] - 1) % self.temporal_stride == 0
+        self.calls.append((tuple(video.shape), video.dtype,
+                           torch.is_grad_enabled()))
+        frames = ((video.shape[2] - 1) // self.temporal_stride + 1
+                  + self.temporal_offset)
+        value = video.mean(dim=(1, 2, 3, 4), keepdim=True)
+        return value.expand(video.shape[0], self.channels,
+                            frames, *self.grid[1:]).clone()
 
 
 class StubImageEncoder(torch.nn.Module):
@@ -229,6 +251,8 @@ class StubImageEncoder(torch.nn.Module):
     def encode_image(self, frames: torch.Tensor) -> torch.Tensor:
         """Return ``[B, CONTEXT_LEN, width]`` for a ``[B, 1, 3, H, W]`` input."""
         assert frames.ndim == 5 and frames.shape[1] == 1
+        assert frames.dtype == torch.float16
+        assert not torch.is_grad_enabled()
         return torch.randn(frames.shape[0], CONTEXT_LEN, self.width)
 
 
@@ -236,8 +260,9 @@ def make_shell(spec: WorldModelSpec) -> Vpp2ArchModel:
     """A shell around ``spec``, wired to stub encoders."""
     from loongforge.embodied.model.arch.factory import Vpp2Config
 
-    core = WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
-                      layout=spec.build_layout())
+    core = Vpp2ArchModel.core_cls(
+        spec, engine=JointAttentionEngine(backend="dense"),
+        layout=spec.build_layout())
     return Vpp2ArchModel(
         Vpp2Config(dtype="float32"), core,
         vae=StubVAE(spec),
@@ -252,35 +277,86 @@ def shell() -> Vpp2ArchModel:
     and loss terms are the production ones) with the widths and geometry shrunk
     — the shell's job is tensor plumbing, which is width-independent.
     """
-    return make_shell(tiny_spec("vpp2"))
+    cfg = Vpp2Config(
+        dtype="float32",
+        geometry=dict(num_frames=17, frame_height=32, frame_width=32,
+                      num_views=1, action_horizon=4,
+                      action_video_freq_ratio=2, action_dim=6),
+        streams={
+            name: {key.removeprefix(f"{name}_"): value
+                   for key, value in TINY_SCALARS.items()
+                   if key.startswith(f"{name}_")}
+            for name in ("video", "action")
+        })
+    spec = cfg.build_spec()
+    core = Vpp2ArchModel.core_cls(
+        spec, engine=JointAttentionEngine(backend="dense"),
+        layout=spec.build_layout())
+    return Vpp2ArchModel(
+        cfg, core,
+        vae=StubVAE(spec),
+        image_encoder=StubImageEncoder(spec.condition("clip_image").width))
 
 
-def pixel_batch(shell: Vpp2ArchModel) -> dict:
-    """A FastWAM-style sample dict: pixels, actions, cached text, proprio.
-
-    This is exactly what ``FastWAMPreparedBatch.to_sample()`` produces, which is
-    the point — the shell's input contract is the collator's output contract.
-    """
+def pixel_batch(shell: Vpp2ArchModel, decoded_frames: int | None = None) -> dict:
+    """Build a sample through the current VPP2 collator's to_sample contract."""
     geo = shell.spec.geometry
     text = shell.spec.condition("text")
-    return {
-        "video": torch.rand(BATCH, 3, geo.num_frames, geo.frame_height,
+    frames = geo.num_frames if decoded_frames is None else decoded_frames
+    batch = {
+        "video": torch.rand(BATCH, 3, frames, geo.frame_height,
                             geo.frame_width * geo.num_views) * 2 - 1,
         "action": torch.randn(BATCH, geo.action_horizon, geo.action_dim),
         "context": torch.randn(BATCH, CONTEXT_LEN, text.width),
         "context_mask": torch.ones(BATCH, CONTEXT_LEN, dtype=torch.bool),
         "proprio": torch.randn(BATCH, geo.action_horizon,
                                shell.spec.condition("proprio").source_width),
+        "video_num_frames": torch.full((BATCH,), geo.num_frames),
+        "image_is_pad": torch.zeros(BATCH, frames, dtype=torch.bool),
+        "action_is_pad": torch.zeros(BATCH, geo.action_horizon,
+                                    dtype=torch.bool),
+        "proprio_is_pad": torch.zeros(BATCH, geo.action_horizon,
+                                     dtype=torch.bool),
     }
+    examples = [{key: value[index] for key, value in batch.items()}
+                for index in range(BATCH)]
+    prepared = VPP2Preprocessor()(examples)
+    sample = prepared.to_sample()
+    for key, value in batch.items():
+        assert torch.equal(sample[key], value), key
+    return sample
 
 
-def test_shell_turns_a_pixel_batch_into_a_scalar_loss(shell):
+@pytest.mark.parametrize("decoded_frames", [1, 17])
+def test_shell_turns_a_pixel_batch_into_a_scalar_loss(shell, decoded_frames):
     """The trainer-facing contract: a pixel batch in, ``(loss, metrics)`` out."""
-    loss, metrics = shell(pixel_batch(shell))
+    loss, metrics = shell(pixel_batch(shell, decoded_frames=decoded_frames))
     assert loss.ndim == 0
     assert torch.isfinite(loss)
     for term in shell.spec.losses:
         assert metrics[f"loss_{term.name}"].ndim == 0
+    assert shell.core.forward.__func__ is WorldModel.forward
+    assert {h.source_stream for h in shell.spec.heads} == {"action"}
+    assert {"loss", "loss_action", "loss_video"} <= set(metrics)
+    assert torch.equal(metrics["loss_action"], loss.detach())
+    assert metrics["loss_video"].item() == 0
+    assert tuple(term.head for term in shell.spec.losses) == (
+        "action_flow",)
+    for metric in metrics.values():
+        metric = torch.as_tensor(metric)
+        assert metric.ndim == 0
+        assert torch.isfinite(metric)
+    loss.backward()
+    for name, parameter in shell.core.named_parameters():
+        if name.startswith(("blocks.video.", "heads.video_flow.")):
+            assert not parameter.requires_grad, name
+            assert parameter.grad is None, name
+        else:
+            assert parameter.requires_grad, name
+            assert parameter.grad is not None, name
+            assert torch.isfinite(parameter.grad).all(), name
+    assert not shell.core.blocks["video"].training
+    assert not shell.core.heads["video_flow"].training
 
 
 def test_shell_fills_one_batch_key_per_stream_and_condition(shell):
@@ -303,11 +379,76 @@ def test_shell_passes_the_declared_masks_through(shell):
     bool, and stay absent when the sample has none."""
     horizon = shell.spec.geometry.action_horizon
     sample = pixel_batch(shell)
+    sample.pop("action_is_pad")
     assert "action_is_pad" not in shell.encode_batch(sample)
     sample["action_is_pad"] = torch.zeros(BATCH, horizon, dtype=torch.uint8)
     encoded = shell.encode_batch(sample)
     assert encoded["action_is_pad"].dtype is torch.bool
     assert "action_terminal_mask" not in encoded
+
+
+@pytest.mark.parametrize("separate_conditioning", [False, True])
+def test_history_pixels_keep_model_rounding_before_vae(
+        shell, separate_conditioning):
+    shell._dtype = torch.bfloat16
+    shell.separate_video_conditioning = separate_conditioning
+    sample = pixel_batch(shell)
+    history = sample["video"][:, :, :1].clone()
+    observed = history + 0.00123
+    sample["condition_video"] = history
+    sample["condition_observation_video"] = observed
+    seen = []
+    hook = shell.vae.encode
+
+    def record(video, **kwargs):
+        seen.append(video.clone())
+        return hook(video, **kwargs)
+
+    shell.vae.encode = record
+    shell.encode_batch(sample)
+    originals = ((history, observed) if separate_conditioning
+                 else (sample["video"],))
+    assert len(seen) == len(originals)
+    for actual, original in zip(seen, originals):
+        assert actual.dtype == torch.float32
+        assert torch.equal(actual, original.bfloat16().float())
+
+
+def test_full_video_encoder_rejects_valid_short_condition_clip(shell):
+    video = pixel_batch(shell)["video"][:, :, :1]
+    assert shell._encode_pixels(video).shape[2] == 1
+    with pytest.raises(ValueError, match="geometry says"):
+        shell.encode_video(video)
+
+
+def test_legacy_video_encoding_hook_is_preserved(shell):
+    shell.separate_video_conditioning = False
+    sample = pixel_batch(shell)
+    expected = torch.zeros(
+        BATCH, shell.spec.geometry.latent_channels,
+        *shell.spec.geometry.latent_grid)
+    calls = []
+
+    def encode(video):
+        calls.append(video)
+        return expected
+
+    shell.encode_video = encode
+    latents, condition, video = shell._video_latents(sample, sample["video"])
+    assert len(calls) == 1
+    assert latents is expected
+    assert condition is None
+    assert video is sample["video"]
+
+
+def test_condition_frame_count_is_checked_before_slicing(shell):
+    from types import SimpleNamespace
+
+    shell.config = SimpleNamespace(condition_frames=100)
+    geo = shell.spec.geometry
+    latents = torch.zeros(BATCH, geo.latent_channels, *geo.latent_grid)
+    with pytest.raises(ValueError, match="condition_frames=100"):
+        shell._i2v_channels(shell.spec.condition("cond_latent"), latents)
 
 
 def test_shell_checks_the_latent_grid_against_the_geometry(shell):
@@ -316,9 +457,16 @@ def test_shell_checks_the_latent_grid_against_the_geometry(shell):
     Without this check the mismatch reaches the patch embedding as an
     off-by-one-frame shape error, which reads like a bug in the stream.
     """
-    shell.vae.grid = (shell.vae.grid[0] + 1, *shell.vae.grid[1:])
-    with pytest.raises(ValueError, match="latent grid"):
+    shell.vae.temporal_offset = 1
+    with pytest.raises(ValueError) as error:
         shell(pixel_batch(shell))
+    height, width = shell.spec.geometry.latent_grid[1:]
+    assert str(error.value) == (
+        f"VAE produced a ({shell.vae.channels}, 2, {height}, {width}) latent "
+        f"block while the geometry says "
+        f"({shell.spec.geometry.latent_channels}, 1, {height}, {width}). "
+        "Check num_frames / frame_height / frame_width / num_views against "
+        "the dataset, not the VAE")
 
 
 def test_i2v_block_is_four_mask_channels_plus_clean_leading_frames(shell):
@@ -328,15 +476,23 @@ def test_i2v_block_is_four_mask_channels_plus_clean_leading_frames(shell):
     everywhere else, which is how "this frame is given" is told apart from "this
     frame happens to be dark".
     """
+    sample = pixel_batch(shell)
+    encoded = shell.encode_batch(sample)
     cond = shell.spec.condition("cond_latent")
-    latents = torch.randn(BATCH, shell.spec.geometry.latent_channels,
-                          *shell.spec.geometry.latent_grid)
-    block = shell._i2v_channels(cond, latents)
-    assert block.shape[1] == cond.width == 4 + latents.shape[1]
+    latents = encoded[shell.spec.stream("video").batch_key]
+    block = encoded[cond.source_key]
+    assert block.shape == (BATCH, cond.width, *shell.spec.geometry.latent_grid)
+    assert cond.width == 4 + latents.shape[1]
     assert torch.all(block[:, :4, :1] == 1.0)
     assert torch.all(block[:, :4, 1:] == 0.0)
-    assert torch.equal(block[:, 4:, :1], latents[:, :, :1])
+    expected = sample["video"][:, :, :1].mean(
+        dim=(1, 2, 3, 4), keepdim=True).expand_as(block[:, 4:, :1])
+    assert torch.equal(block[:, 4:, :1], expected)
     assert torch.all(block[:, 4:, 1:] == 0.0)
+    assert torch.count_nonzero(latents) == 0
+    assert shell.vae.calls == [
+        ((BATCH, 3, 1, shell.spec.geometry.frame_height,
+          shell.spec.geometry.frame_width), torch.float32, False)]
 
 
 def test_shell_rejects_a_config_of_the_wrong_type():
@@ -347,6 +503,39 @@ def test_shell_rejects_a_config_of_the_wrong_type():
     """
     with pytest.raises(TypeError, match="Vpp2Config"):
         Vpp2ArchModel.from_pretrained(object())
+
+
+def test_full_checkpoint_load_without_split_configuration(monkeypatch, tmp_path):
+    """The ordinary trainer warm start does not require a projection init checkpoint."""
+    from test_arch_transfer import legacy_payload
+
+    spec = tiny_spec("vpp2")
+    monkeypatch.setattr(Vpp2Config, "build_spec", lambda self: spec)
+    monkeypatch.setattr(
+        Vpp2ArchModel, "build_towers",
+        classmethod(lambda cls, cfg, spec: {
+            "vae": StubVAE(spec),
+            "image_encoder": StubImageEncoder(spec.condition("clip_image").width),
+        }),
+    )
+    model = Vpp2ArchModel.from_pretrained(Vpp2Config(dtype="float32"))
+    payload = legacy_payload(model.core)
+    payload["step"] = 17
+    path = tmp_path / "full.pt"
+    torch.save(payload, path)
+    expected = model.transfer(payload)
+    rng = torch.get_rng_state().clone()
+    assert model.load_pretrained(path) == 17
+    assert torch.equal(torch.get_rng_state(), rng)
+    for key, value in model.core.state_dict().items():
+        assert torch.equal(value, expected[key]), key
+
+
+def test_removed_projection_seed_is_rejected_by_config_schema():
+    from omegaconf.errors import ConfigKeyError
+
+    with pytest.raises(ConfigKeyError, match="projection_seed"):
+        OmegaConf.merge(OmegaConf.structured(Vpp2Config), {"projection_seed": 42})
 
 
 # ---- 5. the family extension points ----
@@ -429,7 +618,7 @@ def test_provider_kwargs_stops_at_the_family_fields(model_name):
 def replace_video_stream(spec: WorldModelSpec, **changes) -> WorldModelSpec:
     """Rewrite the ``video`` stream in place, inside its attention group.
 
-    ``WorldModelSpec.streams`` is a property derived from ``attention_groups``, so a
+    ``WorldModelSpec.streams`` is derived from ``attention_groups``, so a
     stream cannot be swapped by ``dataclasses.replace(spec, streams=...)``.
 
     Args:

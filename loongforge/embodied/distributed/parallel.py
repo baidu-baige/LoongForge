@@ -17,6 +17,10 @@ from .context import DistributedContext
 
 from .ddp_utils import resolve_comm_hook
 from .ddp_utils import fp8_a2a_comm
+from .ddp_utils.ordered_allreduce import (
+    OrderedAllreduceState,
+    ordered_allreduce_hook,
+)
 from .fsdp_utils import (
     FSDPWrapContext,
     build_fsdp_device_mesh,
@@ -208,6 +212,14 @@ def _wrap_dmuon_fsdp(
 
 def _wrap_ddp(model: nn.Module, training_args, ctx: DistributedContext, dtype: torch.dtype) -> nn.Module:
     """Wrap model with DistributedDataParallel."""
+    ordered = (
+        getattr(training_args, "deterministic_mode", False)
+        and hasattr(model, "ddp_bucket_order")
+    )
+    if ordered and training_args.ddp_comm_hook:
+        raise ValueError("ddp_bucket_order is incompatible with another ddp_comm_hook")
+    if ordered and training_args.ddp_skip_all_reduce_unused_params:
+        raise ValueError("ddp_bucket_order cannot skip unused parameter allreduces")
     if is_mixed_param_dtype(model, trainable_only=False):
         model = model.to(device=ctx.device)
     else:
@@ -227,8 +239,18 @@ def _wrap_ddp(model: nn.Module, training_args, ctx: DistributedContext, dtype: t
         "batched_grad_copy": training_args.ddp_batched_grad_copy,
     }
 
+    state = None
+    if ordered:
+        state = OrderedAllreduceState(
+            model.ddp_bucket_order(), model.parameters(), process_group=None,
+        )
     ddp_model = DDP(model, **filter_kwargs(DDP, ddp_kwargs))
-    if training_args.ddp_comm_hook:
+    if ordered:
+        state.process_group = ddp_model.process_group
+        ddp_model.register_comm_hook(state=state, hook=ordered_allreduce_hook)
+        logger.info("Deterministic ordered DDP allreduce enabled for %s",
+                    type(model).__name__)
+    elif training_args.ddp_comm_hook:
         if training_args.ddp_comm_hook == "fp8_a2a_allgather_hook":
             # Preflight here, not in the hook: an unsupported device, backend or
             # compute capability would otherwise only surface as a Triton
