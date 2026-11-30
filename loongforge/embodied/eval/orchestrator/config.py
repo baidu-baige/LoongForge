@@ -151,11 +151,13 @@ CONFIG_MAPPING = {
     "server.health_port": "health_port",
     "server.start_timeout_sec": "server_start_timeout_sec",
     "server.log": "server_log",
+    "server.exit_when_idle_sec": "exit_when_idle_sec",
     "server.pid_file": "server_pid_file",
     "server.kill_after_healthcheck": "kill_server_after_healthcheck",
     "server.stop_after_healthcheck": "stop_server_after_healthcheck",
     "server.python": "server_python",
     "server.external_url": "external_url",
+    "server.external_urls": "external_urls",
     "env.eval_root": "eval_root",
     "env.loongforge_root": "loongforge_root",
     "env.dataset_statistics_path": "dataset_statistics_path",
@@ -238,12 +240,35 @@ def apply_config(args: Any, config: Dict[str, Any]) -> Any:
         value = _get_nested(config, source)
         if value is not None:
             setattr(args, target, value)
+    _normalise_external_urls(args)
     # External-server mode: the client connects to a shared server, so host/port
     # are derived from external_url rather than from the (unused) local server.
     external_url = getattr(args, "external_url", "")
     if external_url:
         args.host, args.port = parse_external_url(external_url)
     return args
+
+
+def _normalise_external_urls(args: Any) -> None:
+    """Collapse the pool spelling onto ``external_url`` and validate every entry.
+
+    ``server.external_urls`` is the resident-pool form (one entry per serving
+    GPU); ``server.external_url`` is the single-service form the runners and
+    ``ManagedServer`` already read. Accepting both means a pool config also works
+    on the single-run path, which only looks at the first address. The local
+    ``server.python`` / ``server.port`` fields keep their defaults: in this mode
+    the coordinator simply never uses them.
+    """
+    urls = getattr(args, "external_urls", None)
+    if urls is None:
+        return
+    if isinstance(urls, str):
+        urls = [urls]
+    args.external_urls = [str(url) for url in urls if url]
+    for url in args.external_urls:
+        parse_external_url(url)  # fail fast on a malformed entry
+    if args.external_urls and not getattr(args, "external_url", ""):
+        args.external_url = args.external_urls[0]
 
 
 def expand_sweep(config: Dict[str, Any]) -> List[Dict[str, Any]]:

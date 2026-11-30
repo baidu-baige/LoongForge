@@ -50,6 +50,9 @@ class EvalServerArgs:
     # Server network
     port: int = 10093
     health_port: int = 10094
+    # Resident-service self-shutdown: exit after this many seconds with no client
+    # connected. 0 keeps the server alive until it is killed.
+    exit_when_idle_sec: float = 0.0
 
     # Working directory
     loongforge_root: str = ""
