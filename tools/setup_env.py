@@ -34,13 +34,16 @@ def main():
     parser.add_argument("--te-tag", required=True,
                         help="Tag for TransformerEngine (e.g., v2.9)")
     parser.add_argument("--workspace", default=None,
-                        help="Workspace root directory "
+                        help="Directory where TransformerEngine will be cloned "
                              "(default: parent of the LoongForge repository)")
 
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
     workspace = Path(args.workspace).resolve() if args.workspace else repo_root.parent
+    # Preserve the previous behavior when --workspace points at the repo itself.
+    if workspace == repo_root:
+        workspace = repo_root.parent
     te_path = workspace / "TransformerEngine"
     omni_path = repo_root
 
