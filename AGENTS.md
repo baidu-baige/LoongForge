@@ -27,10 +27,10 @@ uv pip install -e ".[gpu]"    # NVIDIA GPU
 uv pip install -e ".[xpu]"    # Kunlun XPU
 
 # 3. Setup TransformerEngine (clone, patch, build)
-python setup_env.py --te-tag v2.9
+python tools/setup_env.py --te-tag v2.9
 ```
 
-Note: `setup_env.py` only handles TransformerEngine. Megatron-LM (Loong-Megatron) is a git submodule at `third_party/Loong-Megatron`, initialized via `--recurse-submodules`.
+Note: `tools/setup_env.py` only handles TransformerEngine. Megatron-LM (Loong-Megatron) is a git submodule at `third_party/Loong-Megatron`, initialized via `--recurse-submodules`.
 
 ### Build Package
 ```bash
@@ -225,7 +225,7 @@ Defined in `loongforge/utils/constants.py`. These classes (inheriting `_BaseFami
 
 ### Dependency Management
 
-Megatron-LM is managed as a git submodule (`third_party/Loong-Megatron` → `baidu-baige/Loong-Megatron`). TransformerEngine is cloned and patched by `setup_env.py`. LoongForge itself is a Python package (`pyproject.toml`, hatchling build backend).
+Megatron-LM is managed as a git submodule (`third_party/Loong-Megatron` → `baidu-baige/Loong-Megatron`). TransformerEngine is cloned and patched by `tools/setup_env.py`. LoongForge itself is a Python package (`pyproject.toml`, hatchling build backend).
 
 ## Patches
 

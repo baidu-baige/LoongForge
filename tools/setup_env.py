@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import argparse
+from pathlib import Path
 
 
 def run_command(command, cwd=None, shell=True, check=True, env=None):
@@ -32,20 +33,16 @@ def main():
         description="Setup TransformerEngine for LoongForge.")
     parser.add_argument("--te-tag", required=True,
                         help="Tag for TransformerEngine (e.g., v2.9)")
-    parser.add_argument("--workspace", default=os.getcwd(),
-                        help="Workspace root directory")
+    parser.add_argument("--workspace", default=None,
+                        help="Workspace root directory "
+                             "(default: parent of the LoongForge repository)")
 
     args = parser.parse_args()
 
-    workspace = os.path.abspath(args.workspace)
-    te_path = os.path.join(workspace, "TransformerEngine")
-    omni_path = os.path.join(workspace, "LoongForge")
-
-    # Adjust omni_path if script is running inside LoongForge
-    if os.path.basename(workspace) == "LoongForge":
-        omni_path = workspace
-        workspace = os.path.dirname(workspace)
-        te_path = os.path.join(workspace, "TransformerEngine")
+    repo_root = Path(__file__).resolve().parents[1]
+    workspace = Path(args.workspace).resolve() if args.workspace else repo_root.parent
+    te_path = workspace / "TransformerEngine"
+    omni_path = repo_root
 
     print(f"Workspace              : {workspace}")
     print(f"TransformerEngine Path : {te_path}")
