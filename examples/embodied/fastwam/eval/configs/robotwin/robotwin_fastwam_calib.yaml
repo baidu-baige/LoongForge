@@ -1,0 +1,121 @@
+# FastWAM RoboTwin calibration template (N sweep behind one service per GPU).
+# Fill /path/to/... below, then run in the benchmark environment:
+#
+#   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+#       --config robotwin_fastwam_calib.yaml --n 4,6,8 --gpus 0,1,2,3,4,5,6,7 \
+#       --out /path/to/calib
+#
+# --n overrides calibrate.n; --gpus overrides the serving GPU set for GPU-sim.
+# Each point is one full coordinated run: GPU-sim points use every serving card and
+# therefore run one after another (see parallel_eval.md §5).
+#
+# To reuse services that are already running (one model load for the whole sweep
+# instead of one per point), start them yourself and set server.external_urls +
+# calibrate.resident_timing_path -- see parallel_eval.md §5.1.
+
+benchmark:
+  name: robotwin
+  tasks: all
+  task_config: demo_clean
+  start_seed: 100000
+  episodes_per_task: 100
+  episodes_per_chunk: 10
+  disable_expert_check: false
+  action_bridge: fastwam_joint14
+  use_official_step_limits: true
+  plan_order: lpt_long
+  long_task_steps: 1200
+  long_task_episodes_per_chunk: 4
+  sim_cpu_threads: 1
+  return_action_chunk: true
+  skip_intra_chunk_obs: true
+  chunk_execute_steps: 24
+  # offline_expert_check: /path/to/seeds   # skips the per-episode expert rollout
+
+model:
+  backend: loongforge
+  model_type: fastwam
+  name: fastwam-robotwin
+  backbone_variant: wan22_5b
+  dtype: bfloat16
+  variant: uncond
+  load_text_encoder: true
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+  redirect_common_files: false
+  action_dim: 14
+  action_horizon: 32
+  proprio_dim: 14
+  action_infer_mode: first_frame
+  num_inference_steps: 10
+  sigma_shift: 5.0
+  num_video_frames: 9
+  camera_layout: robotwin_t
+  norm_mode: z-score
+  model_id: Wan-AI/Wan2.2-TI2V-5B
+  tokenizer_model_id: /path/to/Wan2.2-TI2V-5B
+server:
+  host: 127.0.0.1
+  port: 12600
+  health_port: 12601
+  python: /path/to/loongforge_vla/bin/python
+  log: /path/to/fastwam_robotwin/policy_server.log
+  start_timeout_sec: 1800
+  ckpt_path: /path/to/robotwin_uncond_3cam_384.pt
+  dataset_statistics_path: /path/to/robotwin_uncond_3cam_384_dataset_stats.json
+  loongforge_root: /path/to/LoongForge-VLA
+  tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
+  use_bf16: true
+  chunk_execute_steps: 0    # 0 -> official robotwin 24
+  batching:
+    max_batch_size: 8
+    max_wait_ms: 5
+  # Resident-pool mode: drop port/health_port/log, list the running services, and
+  # (optionally) let the pool retire itself after every sweep point is done.
+  # external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]
+  # idle_exit: {group: calib-fastwam, runs: 3, after_sec: 5, dir: /tmp/loongforge_idle}
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+pools:
+  gpu_sim:
+    n_sims_per_server: 4    # the sweep overwrites this per point; the first entry is the default
+    placement: co_locate    # separate: sims on pools.gpu_sim.sim_gpus, model on servers[].gpus
+
+# Fail-fast budget: N x per-sim + model must fit in one card (measured peaks).
+# With placement: separate the model is checked against server_vram_total_mb instead.
+resources:
+  gpu_sim:
+    vram_total_mb: 81920
+    vram_per_sim_mb: 5800
+    vram_model_mb: 24600
+    # server_vram_total_mb: 81920
+
+env:
+  eval_root: /path/to/LoongForge-VLA/loongforge/embodied/eval
+  loongforge_root: /path/to/LoongForge-VLA
+  robotwin_root: /path/to/RoboTwin
+  robotwin_python: /path/to/robotwin/bin/python
+
+run:
+  output_dir: /path/to/calib/out
+  seed: 0
+  ckpt_setting: loongforge_fastwam_robotwin
+  worker_local_files: true
+  disable_eval_video_log: true
+  keep_config: true
+  timestamped_output: false
+  write_trace: false
+  unit_timeout_sec: 2400
+
+timeouts:
+  policy_call_ms: 600000
+  per_step_sec: 600
+  per_episode_sec: 7200
+
+# Sweep output root; each point lands in <out_dir>/N<n> with its own report inputs.
+calibrate:
+  out_dir: /path/to/calib
+  # Resident-pool mode: where each running service writes its timing summary.
+  # resident_timing_path: /tmp/resident_timing.json   # a list for a pool

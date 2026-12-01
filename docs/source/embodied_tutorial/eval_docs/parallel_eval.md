@@ -138,8 +138,12 @@ evaluation. Use the calibration entry point:
 
 ```bash
 python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
-    --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
+    --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7
 ```
+
+A fill-in template with every field annotated is
+[`examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml);
+`--n` overrides its `calibrate.n`, `--gpus` the serving GPU set.
 
 Read the curve with two metrics:
 
