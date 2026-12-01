@@ -87,6 +87,7 @@
 
 ## 🔥 最新动态
 
+- **[2026/12]** 🎉 **LoongForge 两篇论文双双获 AAAI 2027 接收！** **LoongForge-VLDA** 通过学习视觉变化的紧凑表征来指导机器人操作，**TAOT** 则针对大规模 MoE 训练优化专家负载均衡。
 - **[2026/11]** ✨ 新增 **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)** 训练支持。
 - **[2026/11]** 📄 发布 **[LoongForge-Embodied](https://arxiv.org/abs/2611.25460v1)** 技术报告 —— 面向异构具身模型的统一训练框架。
 - **[2026/11]** ✨ 新增 **[ERNIE-5.5-Flash-Base](./examples/ernie5.5/)** 的 BF16 预训练与监督微调（SFT）支持。
