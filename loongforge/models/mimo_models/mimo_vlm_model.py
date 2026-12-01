@@ -217,6 +217,12 @@ class LoongForgeMimoVLMModel(torch.nn.Module):
             image_inputs, fan_in_sizes = split_image_inputs_for_fan_in(
                 image_inputs, slot, image_bridge.scale, self.image_spatial_merge_size
             )
+            if fan_in_sizes and max(fan_in_sizes) > 1:
+                raise NotImplementedError(
+                    "MiMo vision-DP fan-in currently supports at most one image per "
+                    "source slot; multiple images require per-module DDP gradient "
+                    "finalization, which this runtime does not implement."
+                )
             modality_fan_in_sizes = {"images": fan_in_sizes}
 
         modality_inputs = None

@@ -50,11 +50,42 @@ def _ratio_symbol(ratio: int) -> str:
         ) from exc
 
 
+def _add_pipeline_separators(
+    pattern: str,
+    pipeline_model_parallel_size: int,
+    virtual_pipeline_model_parallel_size: Optional[int],
+) -> str:
+    """Split a two-symbol-per-layer pattern at logical layer boundaries."""
+    pp_size = max(int(pipeline_model_parallel_size or 1), 1)
+    vp_size = max(int(virtual_pipeline_model_parallel_size or 1), 1)
+    num_segments = pp_size * vp_size
+    if num_segments == 1 or "|" in pattern:
+        return pattern
+    if len(pattern) % 2:
+        raise ValueError("DeepSeek-V4 hybrid pattern must contain two symbols per layer.")
+    logical_layers = [pattern[i : i + 2] for i in range(0, len(pattern), 2)]
+    if len(logical_layers) < num_segments:
+        raise ValueError(
+            "DeepSeek-V4 hybrid pattern has fewer logical layers than PP x VPP stages: "
+            f"{len(logical_layers)} < {num_segments}."
+        )
+    base, remainder = divmod(len(logical_layers), num_segments)
+    parts = []
+    offset = 0
+    for index in range(num_segments):
+        size = base + (1 if index < remainder else 0)
+        parts.append("".join(logical_layers[offset : offset + size]))
+        offset += size
+    return "|".join(parts)
+
+
 def build_deepseek_v4_hybrid_layer_pattern(
     csa_compress_ratios: Iterable[int],
     num_layers: int,
     mtp_num_layers: int = 0,
     moe_layer_freq: Union[int, Sequence[int], None] = 1,
+    pipeline_model_parallel_size: int = 1,
+    virtual_pipeline_model_parallel_size: Optional[int] = None,
 ) -> str:
     """Build the unified HybridModel pattern for DeepSeek-V4."""
     ratios: List[int] = list(csa_compress_ratios)
@@ -73,6 +104,11 @@ def build_deepseek_v4_hybrid_layer_pattern(
         )
 
     pattern = "".join(decoder_parts)
+    pattern = _add_pipeline_separators(
+        pattern,
+        pipeline_model_parallel_size,
+        virtual_pipeline_model_parallel_size,
+    )
     if mtp_num_layers <= 0:
         return pattern
 
@@ -97,7 +133,7 @@ def expand_deepseek_v4_hybrid_compress_ratios(
     ratios = iter(csa_compress_ratios)
     expanded: List[int] = []
     for symbol in pattern:
-        if symbol == "/":
+        if symbol in ("/", "|"):
             continue
         if symbol in _COMPRESS_RATIO_SYMBOLS.values():
             try:
@@ -227,6 +263,7 @@ class DeepseekV4Config(BaseModelMLAConfig):
                 f"Unsupported dsa_kernel_backend for DeepSeek-V4: {legacy_dsa_backend!r}"
             )
 
+        self.is_hybrid_model = True
         super().__post_init__(**kwargs)
 
         assert self.num_moe_experts and self.num_moe_experts > 0, "DeepSeek-V4 requires MoE."
@@ -268,10 +305,13 @@ class DeepseekV4Config(BaseModelMLAConfig):
             num_layers=logical_num_layers,
             mtp_num_layers=mtp_layers,
             moe_layer_freq=self.moe_layer_freq,
+            pipeline_model_parallel_size=self.pipeline_model_parallel_size,
+            virtual_pipeline_model_parallel_size=self.virtual_pipeline_model_parallel_size,
         )
         if (
             self.hybrid_layer_pattern is not None
-            and self.hybrid_layer_pattern != hybrid_layer_pattern
+            and self.hybrid_layer_pattern.replace("|", "")
+            != hybrid_layer_pattern.replace("|", "")
         ):
             raise ValueError(
                 "hybrid_layer_pattern does not match csa_compress_ratios and "
@@ -284,7 +324,7 @@ class DeepseekV4Config(BaseModelMLAConfig):
             self.csa_compress_ratios,
         )
         self.num_attention_layers = logical_num_layers
-        self.num_layers = len(hybrid_layer_pattern.split("/")[0])
+        self.num_layers = len(hybrid_layer_pattern.split("/")[0].replace("|", ""))
 
     # ── CSA / HCA (Compressed Sparse Attention) ──────────────────────────────
     csa_window_size: int = 128
