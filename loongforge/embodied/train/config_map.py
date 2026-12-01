@@ -27,7 +27,9 @@ from loongforge.embodied.data.datasets.gr00t_n1_7.transforms.data_configuration_
     GrootN1d7DataConfig,
 )
 from loongforge.embodied.model.cosmos3.modeling_configuration_cosmos3 import Cosmos3ModelConfig
-from loongforge.embodied.data.datasets.cosmos3.data_configuration_cosmos3 import Cosmos3DroidConfig
+from loongforge.embodied.data.datasets.cosmos3.transforms.data_configuration_cosmos3 import (
+    Cosmos3DroidConfig,
+)
 from loongforge.embodied.model.dreamzero.model_configuration_dreamzero import DreamZeroConfig
 from loongforge.embodied.data.datasets.dreamzero.transforms.data_configuration_dreamzero import DreamZeroDataConfig
 from loongforge.embodied.model.lingbot_va.model_configuration_lingbot_va import LingBotVAModelConfig
