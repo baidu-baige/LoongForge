@@ -46,8 +46,6 @@ from loongforge.embodied.model.cosmos3.unified_mot import Qwen3VLMoTConfig, Qwen
 from loongforge.embodied.model.cosmos3.wan2pt2_vae_4x16x16 import Wan2pt2VAEInterface
 from loongforge.embodied.data.datasets.cosmos3.transforms.cosmos3_preprocessor import Cosmos3Batch
 from loongforge.embodied.train.utils.utils import resolve_dtype
-# Registers the Cosmos3 optimizer ``CapturableFusedAdamW`` (cosmos-framework FusedAdam).
-import loongforge.embodied.train.trainers.custom.cosmos3  # noqa: F401,E402
 
 logger = logging.getLogger(__name__)
 

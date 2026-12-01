@@ -147,6 +147,17 @@ Cosmos3-Nano's action head (`action2llm` / `llm2action` / `action_modality_embed
 
 `TorchFusedAdamW` can also be used when bit-for-bit agreement with the official run is not required; the two differ only in last-bit rounding.
 
+**The `CapturableFusedAdamW` optimizer:**
+
+`CapturableFusedAdamW` is a fused implementation of AdamW (decoupled weight decay). It calls NVIDIA Transformer Engine's `multi_tensor_adam_capturable` kernel and is ported from cosmos-framework's `FusedAdam` (implementation in `loongforge/embodied/optimizer/optimizer.py`); select it with `--optimizer CapturableFusedAdamW`.
+
+- **What it does**: it fuses the first/second-moment updates, bias correction, weight decay and the parameter update into one kernel, and submits all parameters of a group in a single multi-tensor apply, reducing the optimizer step's kernel launches from "one per tensor" to "one per group". `lr` and the per-group `step` are stored as device tensors, so the whole update is CUDA-graph capturable.
+- **Constraints**: it accepts fp32 parameters only (the FSDP fp32 master), so pair it with `--fsdp-original-param-dtype fp32`; any other dtype fails immediately when the param group is built. It requires Transformer Engine and a GPU, and is unavailable without them. Training runs in bf16 and needs no loss scaling, so it does not take a grad scaler.
+- **When to use it**: the recommended choice for Cosmos3 SFT, especially when you need bit-for-bit agreement with the official cosmos-framework (`optimizer_type="FusedAdam"`), or when you want the optimizer step to be CUDA-graph capturable to cut launch overhead.
+- **Resume semantics**: when restoring from a checkpoint it re-places `lr`/`step` on the parameters' device and broadcasts each group's `step` from rank 0, so a divergent step on a multi-GPU resume cannot skew the Adam bias correction.
+
+`TorchFusedAdamW` is torch's built-in fused AdamW: it neither requires fp32 parameters nor broadcasts the step, so it is only a lightweight alternative when bit-for-bit agreement with the official run is not required.
+
 To adjust for actual training scale, the common approach is to:
 
 - Override `--train-iters` and `--save-interval` to control training duration and checkpoint frequency

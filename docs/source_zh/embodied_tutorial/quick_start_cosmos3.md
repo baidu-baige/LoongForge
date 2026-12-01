@@ -147,6 +147,17 @@ Cosmos3-Nano 的动作头（`action2llm` / `llm2action` / `action_modality_embed
 
 不要求与官方逐位一致时也可用 `TorchFusedAdamW`，两者只有末位舍入差异。
 
+**`CapturableFusedAdamW` 优化器：**
+
+`CapturableFusedAdamW` 是 AdamW（解耦权重衰减）的融合实现，底层调用 NVIDIA Transformer Engine 的 `multi_tensor_adam_capturable` kernel（实现见 `loongforge/embodied/optimizer/optimizer.py`），通过 `--optimizer CapturableFusedAdamW` 选择。
+
+- **功能**：把一阶/二阶矩、bias correction、权重衰减和参数更新融进一个 kernel，并把该组所有参数一次性提交（multi-tensor apply），把优化器 step 的 kernel launch 从"每个 tensor 一次"降到"每组一次"；`lr` 与每组 `step` 以 device tensor 保存，因此整个更新可被 CUDA Graph 捕获。
+- **约束**：只接受 fp32 参数（即 FSDP 的 fp32 master），需配合 `--fsdp-original-param-dtype fp32`；传入其它 dtype 会在构造参数组时直接报错。它依赖 Transformer Engine 与 GPU，未安装时该优化器不可用。
+- **适用场景**：Cosmos3 SFT 的推荐项，尤其是需要与官方 cosmos-framework（`optimizer_type="FusedAdam"`）逐位对齐，或希望优化器 step 可进 CUDA Graph 以降低 launch 开销的场景。
+- **恢复语义**：从 checkpoint 恢复时会重新把 `lr`/`step` 放到参数所在的 device 上，并从 rank 0 广播每组 `step`，避免多卡恢复时步数不一致影响 Adam bias correction。
+
+`TorchFusedAdamW` 是 torch 自带的 fused AdamW，不强制 fp32 参数、也不做 step 广播，仅在"不要求与官方逐位一致"时作为轻量替代。
+
 如需按实际训练规模调整，常用做法是：
 
 - 覆盖 `--train-iters`、`--save-interval` 控制训练时长与 checkpoint 频率
