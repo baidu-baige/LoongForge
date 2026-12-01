@@ -1,24 +1,28 @@
-# FastWAM RoboTwin calibration template (N sweep behind one service per GPU).
-# Fill /path/to/... below, then run in the benchmark environment:
+# Resident-service calibration config for FastWAM on RoboTwin (reference run:
+# 8xA800, one resident service per card). Paths are placeholders -- fill them in.
 #
+# Start the services yourself (one per serving GPU), then sweep:
+#
+#   DIFFSYNTH_MODEL_BASE_PATH=<model_assets_root> \
+#   PYTHONPATH=<LoongForge>:<RoboTwin> \
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
-#       --config robotwin_fastwam_calib.yaml --n 4,6,8 --gpus 0,1,2,3,4,5,6,7 \
-#       --out /path/to/calib
+#       --config robotwin_fastwam_calib.yaml --n 4,6 --gpus 0,1,2,3,4,5,6,7
 #
-# --n overrides calibrate.n; --gpus overrides the serving GPU set for GPU-sim.
-# Each point is one full coordinated run: GPU-sim points use every serving card and
-# therefore run one after another (see parallel_eval.md §5).
+# --n overrides calibrate.n; --gpus overrides the serving GPU set. GPU-sim points
+# each need every serving card, so they run one after another (parallel_eval.md §5).
+# Without DIFFSYNTH_MODEL_BASE_PATH the loader falls back to ./checkpoints, decides
+# the base model is missing and tries to download it.
 #
-# To reuse services that are already running (one model load for the whole sweep
-# instead of one per point), start them yourself and set server.external_urls +
-# calibrate.resident_timing_path -- see parallel_eval.md §5.1.
+# Measured on the reference machine: N=4 wall 2093 s / sr 0.836, N=6 wall
+# 1539 s / sr 0.830, server busy 0.52 / 0.53, client rtt p95 3.6 s / 3.0 s.
+# N=10 is rejected up front: 10 x 5800 + 24600 = 82600 MiB > 81920.
 
 benchmark:
   name: robotwin
-  tasks: all
+  tasks: [open_microwave, put_bottles_dustbin, stack_bowls_three, click_alarmclock, click_bell]
   task_config: demo_clean
   start_seed: 100000
-  episodes_per_task: 100
+  episodes_per_task: 100      # the sweep raises this to len(gpus) * N if it is lower
   episodes_per_chunk: 10
   disable_expert_check: false
   action_bridge: fastwam_joint14
@@ -30,7 +34,7 @@ benchmark:
   return_action_chunk: true
   skip_intra_chunk_obs: true
   chunk_execute_steps: 24
-  # offline_expert_check: /path/to/seeds   # skips the per-episode expert rollout
+  offline_expert_check: <expert_seed_cache_dir>   # skips the per-episode expert rollout
 
 model:
   backend: loongforge
@@ -53,53 +57,53 @@ model:
   camera_layout: robotwin_t
   norm_mode: z-score
   model_id: Wan-AI/Wan2.2-TI2V-5B
-  tokenizer_model_id: /path/to/Wan2.2-TI2V-5B
+  tokenizer_model_id: <base_model_dir>
 server:
   host: 127.0.0.1
-  port: 12600
-  health_port: 12601
-  python: /path/to/loongforge_vla/bin/python
-  log: /path/to/fastwam_robotwin/policy_server.log
+  # Resident pool: one service per card, started by hand, so no port/health_port/log.
+  # Drop external_urls (and idle_exit) to let the sweep start its own services.
+  external_urls: ["ws://<serving_host_0>:6000", "ws://<serving_host_1>:6020",
+                  "ws://<serving_host_2>:6040", "ws://<serving_host_3>:6060",
+                  "ws://<serving_host_4>:6080", "ws://<serving_host_5>:6100",
+                  "ws://<serving_host_6>:6120", "ws://<serving_host_7>:6140"]
+  python: <policy_env_python>
   start_timeout_sec: 1800
-  ckpt_path: /path/to/robotwin_uncond_3cam_384.pt
-  dataset_statistics_path: /path/to/robotwin_uncond_3cam_384_dataset_stats.json
-  loongforge_root: /path/to/LoongForge-VLA
-  tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
+  ckpt_path: <checkpoint_path>
+  dataset_statistics_path: <dataset_stats_json>
+  loongforge_root: <LoongForge>
+  tokenizer_path: <tokenizer_dir>
   use_bf16: true
   chunk_execute_steps: 0    # 0 -> official robotwin 24
   batching:
-    max_batch_size: 8
+    max_batch_size: 8       # batch 1 measures ~2x slower on the reference machine
     max_wait_ms: 5
-  # Resident-pool mode: drop port/health_port/log, list the running services, and
-  # (optionally) let the pool retire itself after every sweep point is done.
-  # external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]
-  # idle_exit: {group: calib-fastwam, runs: 3, after_sec: 5, dir: /tmp/loongforge_idle}
+  # Retire the whole pool once every sweep point published its done marker.
+  idle_exit: {group: <group_name>, runs: 2, after_sec: 5, dir: <idle_dir>}
 
 servers:
   - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
 
 pools:
   gpu_sim:
-    n_sims_per_server: 4    # the sweep overwrites this per point; the first entry is the default
-    placement: co_locate    # separate: sims on pools.gpu_sim.sim_gpus, model on servers[].gpus
+    n_sims_per_server: 4    # the sweep overwrites this per point
+    placement: co_locate    # separate: sims on sim_gpus, model stays on servers[].gpus
 
-# Fail-fast budget: N x per-sim + model must fit in one card (measured peaks).
-# With placement: separate the model is checked against server_vram_total_mb instead.
+# Measured peaks: model 24.6 GB, ~5.8 GB per sim.
 resources:
   gpu_sim:
     vram_total_mb: 81920
     vram_per_sim_mb: 5800
     vram_model_mb: 24600
-    # server_vram_total_mb: 81920
+    # server_vram_total_mb: 81920   # placement: separate only
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/embodied/eval
-  loongforge_root: /path/to/LoongForge-VLA
-  robotwin_root: /path/to/RoboTwin
-  robotwin_python: /path/to/robotwin/bin/python
+  eval_root: <LoongForge>/loongforge/embodied/eval
+  loongforge_root: <LoongForge>
+  robotwin_root: <RoboTwin>
+  robotwin_python: <robotwin_env_python>
 
 run:
-  output_dir: /path/to/calib/out
+  output_dir: <run_output_dir>
   seed: 0
   ckpt_setting: loongforge_fastwam_robotwin
   worker_local_files: true
@@ -107,15 +111,14 @@ run:
   keep_config: true
   timestamped_output: false
   write_trace: false
-  unit_timeout_sec: 2400
+  unit_timeout_sec: 2400     # slowest measured unit is ~29 min
 
 timeouts:
   policy_call_ms: 600000
   per_step_sec: 600
   per_episode_sec: 7200
 
-# Sweep output root; each point lands in <out_dir>/N<n> with its own report inputs.
+# Each point lands in <calibrate.out_dir>/N<n> with its own timing inputs.
 calibrate:
-  out_dir: /path/to/calib
-  # Resident-pool mode: where each running service writes its timing summary.
-  # resident_timing_path: /tmp/resident_timing.json   # a list for a pool
+  out_dir: <calib_output_dir>
+  resident_timing_path: [<timing_json_0>, <timing_json_1>, ..., <timing_json_7>]  # one per service

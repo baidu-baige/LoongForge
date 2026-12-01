@@ -189,49 +189,14 @@ calibrate:
 
 Rules and caveats:
 
-The reference run behind §5's numbers (FastWAM 30k on 8xA800, 8-core host) is this
-`calib.yaml` -- the resident services are one per card, started by hand, and the pool
-retires itself after both sweep points:
+The reference run behind §5's numbers is checked in as
+[`examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml)
+-- 8 resident services, a 5-task `demo_clean` mix at 100 episodes each, and
+`idle_exit` retiring the pool after both sweep points. Paths there are placeholders.
 
-```yaml
-benchmark:
-  name: robotwin
-  tasks: [open_microwave, put_bottles_dustbin, stack_bowls_three, click_alarmclock, click_bell]
-  task_config: demo_clean
-  episodes_per_task: 100          # the sweep raises this to len(gpus) * N if lower
-  episodes_per_chunk: 10
-  plan_order: lpt_long
-  long_task_steps: 1200
-  long_task_episodes_per_chunk: 4
-  sim_cpu_threads: 1
-  offline_expert_check: /root/local/oec_pi05_r30_refenv
-model:
-  model_type: fastwam
-  name: fastwam-robotwin
-  num_inference_steps: 10
-server:
-  external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020, ws://127.0.0.1:6040,
-                  ws://127.0.0.1:6060, ws://127.0.0.1:6080, ws://127.0.0.1:6100,
-                  ws://127.0.0.1:6120, ws://127.0.0.1:6140]
-  batching: {max_batch_size: 8, max_wait_ms: 5}
-  chunk_execute_steps: 0          # 0 -> official robotwin 24
-  idle_exit: {group: g8, runs: 2, after_sec: 5, dir: /tmp/resident_g8/idle}
-servers:
-  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-pools:
-  gpu_sim: {n_sims_per_server: 4, placement: co_locate}
-resources:
-  gpu_sim: {vram_total_mb: 81920, vram_per_sim_mb: 5800, vram_model_mb: 24600}
-run: {output_dir: /tmp/resident_g8/out, seed: 0, unit_timeout_sec: 2400}
-timeouts: {policy_call_ms: 600000, per_step_sec: 600, per_episode_sec: 7200}
-calibrate:
-  out_dir: /tmp/resident_g8/calib
-  resident_timing_path: [/tmp/resident_g8/resident_timing_0.json, ...]  # one per service
-```
-
-What it produced: N=4 wall 2093 s, sr 0.836; N=6 wall 1539 s, sr 0.830; busy
-0.52 / 0.53; client rtt p95 3.6 s / 3.0 s. The full 50-task run scores 0.824 on the
-same 5-task subset, so the sweep reproduces the baseline within noise.
+What it produced: N=4 wall 2093 s / sr 0.836, N=6 wall 1539 s / sr 0.830,
+busy 0.52 / 0.53, client rtt p95 3.6 s / 3.0 s. The full 50-task run scores 0.824
+on the same 5-task subset, so the sweep reproduces the baseline within noise.
 
 Rules and caveats:
 
