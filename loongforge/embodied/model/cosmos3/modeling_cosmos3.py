@@ -685,7 +685,10 @@ class Cosmos3(nn.Module):
         cm_action = torch.zeros(x0_action.shape[0], 1, device=device)
         cm_action[plan.condition_frame_indexes_action] = 1.0
 
-        # NumPy RNG with a fresh stream per modality (cosmos ``misc.arch_invariant_rand``).
+        # Same as cosmos ``misc.arch_invariant_rand``: a fresh ``RandomState(seed)`` on
+        # every call. Vision and action deliberately share the same seed (official
+        # ``generate_samples_from_batch`` does the same), so the action noise is a
+        # prefix of the vision stream -- this is expected, not a bug.
         def _noise(shape) -> torch.Tensor:
             array = np.random.RandomState(seed).standard_normal(tuple(shape)).astype(np.float32)
             return torch.from_numpy(array).to(device)

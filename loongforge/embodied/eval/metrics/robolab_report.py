@@ -68,13 +68,15 @@ def load(out_dir):
     meta = {}
     path = _meta_path()
     if path and os.path.exists(path):
-        meta = {m["task_name"]: m for m in json.load(open(path))}
+        with open(path, encoding="utf-8") as f:
+            meta = {m["task_name"]: m for m in json.load(f)}
     recs = []
     for path in glob.glob(f"{out_dir}/worker_*/results.jsonl"):
-        for line in open(path):
-            line = line.strip()
-            if line.startswith("{"):
-                recs.append(json.loads(line))
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("{"):
+                    recs.append(json.loads(line))
     if not meta and any("difficulty_label" not in r for r in recs):
         raise SystemExit(
             "results predate per-episode task tags; set ROBOLAB_ROOT to the RoboLab checkout"
