@@ -86,3 +86,8 @@ Two independent recorders, both opt-in via `LOONGFORGE_EVAL_TIMING` /
   raw samples so any statistic stays exact after merging the units of a sweep point. The
   round trip includes queue wait, so it sizes `timeouts.policy_call_ms` — it must not be
   substituted for service time in the busy-fraction or the timeout floor.
+
+A resident server can also retire itself: `server.idle_exit` (`group`, `runs`,
+`after_sec`, `dir`) makes the whole pool exit after the coordinator published one marker
+per finished run, so a single idle service never takes the group down mid-sweep. See
+[parallel evaluation §5.1](parallel_eval.md#51-reusing-a-resident-inference-service).

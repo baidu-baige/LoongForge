@@ -201,11 +201,28 @@ Rules and caveats:
 - A cached `N` is keyed by the service URLs as well, so a different pool cannot reuse it.
 - Bind resident services to `127.0.0.1` unless the network is trusted: the RPC and health
   endpoints have no authentication.
-- A resident service can be told to retire itself: `--exit-when-idle-sec` (or
-  `server.exit_when_idle_sec`) closes the listener once no client has been **connected**
-  for that long. Idle is counted on connections, not requests, because a sim holds one
-  open for its whole unit — a slow rollout never looks idle. Default `0` keeps the
-  historical behaviour of serving until killed.
+- Resident services can retire themselves once the sweep is over. Add `idle_exit` to the
+  **same** `server:` section in both the resident and the calibration config:
+
+  ```yaml
+  server:
+    external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]
+    idle_exit:
+      group: calib-20261201   # one name shared by the whole pool
+      runs: 3                 # sweep points; one marker is published per finished run
+      after_sec: 5            # idle grace after the last marker
+      dir: /tmp/loongforge_idle
+  ```
+
+  Each coordinator publishes one marker in `dir/group/` where it already knows the global
+  queue drained and the coverage gaps closed, and a service retires only when the group has
+  `runs` markers **and** it has had no connection for `after_sec`. A crashed run publishes
+  nothing, so the group stays up. Default (no `idle_exit`) serves until killed.
+- Do **not** size a resident pool with the per-service `--exit-when-idle-sec` /
+  `server.exit_when_idle_sec`: one service running out of clients says nothing about the
+  sweep, and a gap between points longer than the timer takes that service down mid-run
+  (observed: 5 of 8 services retired during a 4-point sweep, and the remaining points
+  failed against the missing ones). Keep it for a single dedicated service, not a pool.
 
 ## 6. Outputs and validation
 
