@@ -20,7 +20,6 @@ from loongforge.models.encoder.qwen2_vl_vision_models.vision_model import (
 from loongforge.models.encoder.qwen2_vl_vision_models.adapter import Adapter
 from loongforge.models.mimo_models.mimo_vlm_model import LoongForgeMimoVLMModel
 from loongforge.models.mimo_models.qwen25_vl import Qwen25VisionModalitySubmodules
-from loongforge.models.foundation.mimo.mimo_config import MimoConfig
 from loongforge.utils import get_args, get_model_config
 
 
@@ -139,12 +138,12 @@ def mimo_vlm_model_provider(
     args = get_args()
     config = get_model_config()
     validate_mimo_vlm_feature_flags(args)
-    foundation = getattr(config, "foundation", None)
-    if not isinstance(foundation, MimoConfig):
+    if getattr(config, "model_backend", None) != "mimo":
         raise NotImplementedError(
             "The MiMo VLM provider requires a MiMo model config"
         )
 
+    foundation = config.foundation
     foundation.padded_vocab_size = args.padded_vocab_size
     foundation.fp16_lm_cross_entropy = args.fp16_lm_cross_entropy
     foundation.rotary_seq_len_interpolation_factor = (
