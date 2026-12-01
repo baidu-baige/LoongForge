@@ -6,7 +6,7 @@
 The ``robotwin_t`` layout is checked for **bit-identical** parity against the
 official FastWAM implementation: we exec the real
 ``concat_multi_camera == 'robotwin'`` source block from the FastWAM repo
-(``$FASTWAM_REPO`` or ``/workspace/FastWAM``) and compare, so the test tracks
+(``$FASTWAM_REPO``, e.g. ``/path/to/FastWAM``) and compare, so the test tracks
 the official code rather than a transcription of it.
 """
 
@@ -37,7 +37,7 @@ def _load_official_robotwin_pack():
     ``[num_cameras, T, C, H, W]`` tensor, as in the official ``_get``).
     Returns ``None`` if the official repo is not present.
     """
-    repo = Path(os.environ.get("FASTWAM_REPO", "/workspace/FastWAM"))
+    repo = Path(os.environ.get("FASTWAM_REPO", "/path/to/FastWAM"))
     src = repo / "src/fastwam/datasets/lerobot/robot_video_dataset.py"
     if not src.exists():
         return None
