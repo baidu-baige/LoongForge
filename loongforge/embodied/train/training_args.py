@@ -617,10 +617,13 @@ class _OptimizerArgs:
         default="AdamW",
         metadata={
             "help": "Optimizer name. Supported: AdamW, TorchFusedAdamW, "
-                    "TEFusedAdamW, ApexFusedAdamW, Adam, SGD, Dmuon, "
-                    "muon. TEFusedAdamW requires TransformerEngine; "
-                    "ApexFusedAdamW requires Apex. Dmuon is the third-party "
-                    "package's FSDP2 Muon (--distributed-strategy fsdp). muon "
+                    "TEFusedAdamW, ApexFusedAdamW, CapturableFusedAdamW, Adam, "
+                    "SGD, Dmuon, muon. TEFusedAdamW and CapturableFusedAdamW "
+                    "require TransformerEngine; CapturableFusedAdamW also "
+                    "requires fp32 parameters (e.g. fp32 FSDP masters) and "
+                    "rejects other dtypes. ApexFusedAdamW requires Apex. "
+                    "Dmuon is the third-party package's FSDP2 Muon "
+                    "(--distributed-strategy fsdp). muon "
                     "is LoongForge's Muon for --distributed-strategy ddp: "
                     "2-D weights except embeddings and the output head "
                     "use Muon, the rest (including 3-D tensors) AdamW; 3-D "
