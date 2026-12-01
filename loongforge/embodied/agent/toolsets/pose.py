@@ -70,6 +70,10 @@ class PoseToolset:
         notes = getattr(self.embodiment, "environment_notes", "")
         return SYSTEM_PROMPT.replace("{environment}", notes).replace("{instruction}", self.obs.instruction)
 
+    def state_summary(self, obs: Obs) -> Dict[str, object]:
+        """State block shown alongside each frame message."""
+        return pose_summary(obs)
+
     def tools(self):
         """The tools, bound to this episode."""
         return collect_tools(self)

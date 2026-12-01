@@ -5,11 +5,11 @@
 
 from __future__ import annotations
 
-from typing import Optional, Protocol, Sequence, Tuple
+from typing import Dict, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
-from loongforge.embodied.agent.core.types import EpisodeSpec, MoveResult, Obs
+from loongforge.embodied.agent.core.types import ArmTarget, EpisodeSpec, MoveResult, Obs
 
 
 class Embodiment(Protocol):
@@ -43,6 +43,36 @@ class Embodiment(Protocol):
 
     def base_pose(self) -> Tuple[np.ndarray, np.ndarray]:
         """The robot base's world position and 3x3 rotation."""
+        ...
+
+    def close(self) -> None:
+        """Release simulator resources."""
+        ...
+
+
+class BimanualEmbodiment(Protocol):
+    """A dual-arm robot in a scene, driven via synchronized per-arm targets."""
+
+    name: str
+    cameras: Sequence[str]
+    arms: Sequence[str]
+
+    def reset(self, spec: EpisodeSpec) -> Obs:
+        """Reset to ``spec``'s initial state, settle the scene and return the first observation."""
+        ...
+
+    def observe(self, *, depth: bool = False) -> Obs:
+        """Render the current observation; ``depth`` adds metric depth and calibration when enabled."""
+        ...
+
+    def move_arms(
+        self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None
+    ) -> MoveResult:
+        """Move one or both arms along time-aligned paths to their target poses/grippers."""
+        ...
+
+    def base_pose(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Reference base position and 3x3 rotation."""
         ...
 
     def close(self) -> None:

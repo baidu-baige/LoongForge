@@ -14,9 +14,42 @@ from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
-NO_TOOL_REMINDER = "Call a tool to continue, or call finish to end the episode."
+NO_TOOL_REMINDER = "Call a tool to continue."
+
+
+def _merge_parallel_move_eef(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Fold disjoint parallel ``move_eef`` calls into a single synchronized bimanual call."""
+    if len(tool_calls) < 2:
+        return tool_calls
+    merged: Dict[str, Any] = {}
+    notes: List[str] = []
+    for call in tool_calls:
+        if call.get("name") != "move_eef":
+            return tool_calls
+        try:
+            args = json.loads(call.get("arguments") or "")
+        except (TypeError, json.JSONDecodeError):
+            return tool_calls
+        targets = args.get("targets") if isinstance(args, dict) else None
+        if not isinstance(targets, dict) or not targets:
+            return tool_calls
+        for label, value in targets.items():
+            if str(label) in merged:
+                return tool_calls
+            merged[str(label)] = value
+        note = args.get("note")
+        if isinstance(note, str) and note.strip():
+            notes.append(note.strip())
+    return [
+        {
+            "id": str(tool_calls[0].get("id") or "bimanual-call"),
+            "name": "move_eef",
+            "arguments": json.dumps({"targets": merged, "note": " | ".join(notes) or "Synchronized bimanual motion."}),
+        }
+    ]
 
 
 class ToolCallPlanner:
@@ -38,12 +71,19 @@ class ToolCallPlanner:
         """One episode."""
         started = time.time()
         embodiment.reset(spec)
-        toolset = PoseToolset(embodiment, embodiment.observe(depth=True))
+        is_bimanual = len(getattr(embodiment, "arms", ())) > 1
+        use_depth = bool(getattr(embodiment, "depth_enabled", not is_bimanual))
+        initial_obs = embodiment.observe(depth=use_depth)
+        toolset: Any = (
+            BimanualPoseToolset(embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task))
+            if is_bimanual
+            else PoseToolset(embodiment, initial_obs)
+        )
         toolkit = Toolkit(toolset.tools(), recorder)
         advancing = {item.name for item in toolkit.list_tools() if item.advances}
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": toolset.system_prompt()},
-            self._frames_message(toolset.obs, recorder, "Initial observation."),
+            self._frames_message(toolset, toolset.obs, recorder, "Initial observation."),
         ]
         for message in messages:
             recorder.transcript(for_transcript(message))
@@ -56,28 +96,34 @@ class ToolCallPlanner:
                 end_reason, error = "llm_error", str(exc)
                 break
             turns += 1
+            raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
             assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
-            if reply["tool_calls"]:
+            if raw_calls:
                 assistant["tool_calls"] = [
                     {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
-                    for c in reply["tool_calls"]
+                    for c in raw_calls
                 ]
             messages.append(assistant)
             recorder.transcript({**assistant, "reasoning": reply["reasoning"]})
 
-            if not reply["tool_calls"]:
+            if not raw_calls:
                 messages.append({"role": "user", "content": NO_TOOL_REMINDER})
                 recorder.transcript(messages[-1])
                 continue
             moved = False
-            for call in reply["tool_calls"]:
+            for call in raw_calls:
                 try:
                     arguments = json.loads(call["arguments"] or "{}")
                 except json.JSONDecodeError as exc:
                     result_data = {"error": f"arguments are not JSON: {exc}"}
                 else:
                     result_data = toolkit.execute(call["name"], arguments if isinstance(arguments, dict) else {}).data
-                    moved = moved or (call["name"] in advancing and "error" not in result_data)
+                    if (
+                        call["name"] in advancing
+                        and "error" not in result_data
+                        and result_data.get("outcome") != "refused"
+                    ):
+                        moved = True
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result_data)})
                 recorder.transcript(messages[-1])
                 if toolset.finished is not None or toolset.obs.success or toolset.obs.remaining_steps <= 0:
@@ -92,10 +138,11 @@ class ToolCallPlanner:
                 end_reason = "budget"
                 break
             if moved:
-                messages.append(self._frames_message(toolset.obs, recorder, "Frames after the motion."))
+                messages.append(self._frames_message(toolset, toolset.obs, recorder, "Frames after the motion."))
                 recorder.transcript(for_transcript(messages[-1]))
 
         obs = toolset.obs
+        score = obs.score if is_bimanual or obs.score > 0.0 else None
         return EpisodeResult(
             spec=spec,
             success=obs.success,
@@ -106,6 +153,7 @@ class ToolCallPlanner:
             completion_tokens=self.llm.usage.completion_tokens,
             seconds=time.time() - started,
             error=error,
+            score=score,
             extra={
                 "mode": self.mode,
                 "model": self.llm.config.model,
@@ -115,8 +163,13 @@ class ToolCallPlanner:
         )
 
     @staticmethod
-    def _frames_message(obs: Obs, recorder: Recorder, header: str) -> Dict[str, Any]:
-        parts = [text_part(f"{header}\n{json.dumps(pose_summary(obs))}")]
+    def _frames_message(toolset: Any, obs: Obs, recorder: Recorder, header: str) -> Dict[str, Any]:
+        if hasattr(toolset, "format_state_text"):
+            body = toolset.format_state_text(obs)
+        else:
+            summary = toolset.state_summary(obs) if hasattr(toolset, "state_summary") else pose_summary(obs)
+            body = json.dumps(summary)
+        parts = [text_part(f"{header}\n{body}")]
         for camera, frame in obs.cameras.items():
             height, width = frame.rgb.shape[:2]
             parts.append(text_part(f"[{camera}] {width}x{height}"))

@@ -6,9 +6,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import numpy as np
+
+
+@dataclass
+class ArmState:
+    """End-effector pose, gripper state and optional joint angles for one arm."""
+
+    eef_pos: np.ndarray  # world frame, metres (tool / grasp point)
+    eef_quat: np.ndarray  # world frame, (x, y, z, w)
+    gripper_gap: float  # metres or normalized opening depending on embodiment
+    gripper_open: Optional[float] = None  # normalized [0 closed .. 1 open]
+    joint_pos: Optional[np.ndarray] = None  # arm joint angles (rad), read-only context
+
+
+@dataclass
+class ArmTarget:
+    """Target for one arm in a synchronized multi-arm motion."""
+
+    pos: Optional[np.ndarray] = None  # world frame, metres; None holds current
+    quat: Optional[np.ndarray] = None  # world frame, (x, y, z, w); None holds current
+    gripper: Optional[float] = None  # normalized [0 closed .. 1 open]; None holds current
 
 
 @dataclass
@@ -38,6 +58,9 @@ class Obs:
     success: bool  # the benchmark's own success check
     steps: int  # native actions used so far
     step_limit: int  # native actions the episode may use
+    score: float = 0.0  # benchmark process score in [0, 1] (1.0 when success)
+    detailed_instruction: Optional[str] = None  # official detailed task specification
+    arms: Dict[str, ArmState] = field(default_factory=dict)  # per-arm state for multi-arm robots
 
     @property
     def remaining_steps(self) -> int:
@@ -49,8 +72,9 @@ class Obs:
 class MoveResult:
     """How one closed-loop motion ended."""
 
-    outcome: str  # reached | stopped | success | budget | timeout
+    outcome: str  # reached | stopped | refused | success | budget | timeout
     executed: int  # native actions it took
+    message: Optional[str] = None  # optional diagnostic or planner refusal reason
 
 
 @dataclass
@@ -58,13 +82,14 @@ class EpisodeSpec:
     """Which scene an episode runs: a benchmark suite, a task and an initial state."""
 
     suite: str
-    task: int
+    task: Union[int, str]
     init_idx: int
 
     @property
     def tag(self) -> str:
         """Directory-safe name of the episode."""
-        return f"{self.suite}/task{self.task}/init{self.init_idx}"
+        task_label = f"task{self.task}" if isinstance(self.task, int) else str(self.task)
+        return f"{self.suite}/{task_label}/init{self.init_idx}"
 
 
 @dataclass
@@ -93,11 +118,12 @@ class EpisodeResult:
     completion_tokens: int = 0
     seconds: float = 0.0
     error: Optional[str] = None
+    score: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Flat JSON form."""
-        return {
+        record: Dict[str, Any] = {
             "suite": self.spec.suite,
             "task": self.spec.task,
             "init_idx": self.spec.init_idx,
@@ -109,5 +135,8 @@ class EpisodeResult:
             "completion_tokens": self.completion_tokens,
             "seconds": round(self.seconds, 2),
             "error": self.error,
-            **self.extra,
         }
+        if self.score is not None:
+            record["score"] = round(float(self.score), 6)
+        record.update(self.extra)
+        return record
