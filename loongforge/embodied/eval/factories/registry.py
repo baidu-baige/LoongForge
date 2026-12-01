@@ -70,6 +70,7 @@ def _auto_import_factory_modules() -> None:
         "loongforge.embodied.eval.factories.fastwam_factory",
         "loongforge.embodied.eval.factories.giga_brain07_factory",
         "loongforge.embodied.eval.factories.cosmos3_factory",
+        "loongforge.embodied.eval.factories.lingbot_vla_v2_factory",
     ]
     for mod in _FACTORY_MODULES:
         try:
