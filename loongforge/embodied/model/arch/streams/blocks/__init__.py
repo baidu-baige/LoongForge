@@ -7,11 +7,12 @@ Division of labour inside this directory: ``spec.py`` / ``state.py`` define
 shapes and protocols, ``engine.py`` defines the call order, and this package
 defines how a single layer is actually computed.
 
-Classes here are ``nn.Module`` subclasses and own all parameters
+Stream implementations here are ``nn.Module`` subclasses and own all parameters
 (INV-3: the engine holds no parameters). This is a subpackage rather than a
 single file because the WAN family and later non-WAN topologies share the
 ``StreamModule`` protocol but not the operators; keeping both operator sets
-in one file would make them reference each other.
+in one file would make them reference each other. ``frozen.py`` also provides
+non-owning execution adapters for these modules; it registers no parameters.
 """
 
 from __future__ import annotations

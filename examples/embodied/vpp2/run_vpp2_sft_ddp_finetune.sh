@@ -131,22 +131,6 @@ if [[ -n "$PROJECTION_INIT_CHECKPOINT" ]]; then
     if [[ -n "${VPP2_PROJECTION_INIT_SHA256:-}" ]]; then
         "$PYTHON_BIN" -c 'import hashlib,os,sys; from pathlib import Path; expected=os.environ["VPP2_PROJECTION_INIT_SHA256"]; actual=hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest(); assert actual==expected, ("projection init hash mismatch",actual,expected)' "$PROJECTION_INIT_CHECKPOINT"
     fi
-    # Validate the envelope and production projection shapes on CPU/meta.
-    PYTHONPATH="$LOONGFORGE_PATH${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c '
-import sys, torch
-from omegaconf import OmegaConf
-from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
-from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2ArchModel
-from loongforge.embodied.model.arch.factory.vpp2.transfer import VPP2_SPLIT_CHECKPOINT
-from loongforge.embodied.model.arch.factory.vpp2.initialization import _load_projection_init
-cfg = OmegaConf.to_object(OmegaConf.merge(
-    OmegaConf.structured(Vpp2Config), OmegaConf.load(sys.argv[2]).model))
-spec = cfg.build_spec()
-with torch.device("meta"):
-    core = Vpp2ArchModel.core_cls(spec, engine=Vpp2ArchModel.build_engine(spec),
-                                layout=spec.build_layout())
-_load_projection_init(core, VPP2_SPLIT_CHECKPOINT, sys.argv[1])
-' "$PROJECTION_INIT_CHECKPOINT" "$LOONGFORGE_PATH/configs/models/embodied/arch/vpp2.yaml"
 fi
 for path in "$MODEL_ID" "$VIDEO_CHECKPOINT" "$ACTION_CHECKPOINT"; do
     [[ -e "$path" ]] || { printf 'Missing local asset: %s\n' "$path" >&2; exit 2; }

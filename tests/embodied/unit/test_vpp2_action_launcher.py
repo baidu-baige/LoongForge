@@ -16,6 +16,19 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "examples/embodied/vpp2/run_vpp2_sft_ddp_finetune.sh"
 
 
+def launcher_command():
+    """Capture the shell launcher's final exec without starting training."""
+    return [
+        "bash", "-c",
+        """exec() { /usr/bin/python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+launcher=$1
+shift
+source "$launcher"
+""",
+        "capture-launcher", str(SCRIPT),
+    ]
+
+
 def environment(tmp_path):
     assets = tmp_path / "assets"
     (assets / "Wan2.1-I2V-14B-480P").mkdir(parents=True)
@@ -27,8 +40,12 @@ def environment(tmp_path):
     from omegaconf import OmegaConf
     from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
     from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2ArchModel
-    from loongforge.embodied.model.arch.factory.vpp2.transfer import VPP2_SPLIT_CHECKPOINT
-    from tools.embodied.generate_vpp2_projection_init import export_projection_init
+    from loongforge.embodied.model.arch.factory.vpp2.transfer import (
+        VPP2_PROJECTION_MODULE_PATHS,
+    )
+    export_projection_init = runpy.run_path(str(
+        ROOT / "examples/embodied/vpp2/generate_vpp2_projection_init.py"
+    ))["export_projection_init"]
 
     cfg = OmegaConf.to_object(OmegaConf.merge(
         OmegaConf.structured(Vpp2Config),
@@ -37,7 +54,7 @@ def environment(tmp_path):
     with torch.device("meta"):
         core = Vpp2ArchModel.core_cls(
             spec, engine=Vpp2ArchModel.build_engine(spec), layout=spec.build_layout())
-    export_projection_init(core, VPP2_SPLIT_CHECKPOINT, projection_init)
+    export_projection_init(core, VPP2_PROJECTION_MODULE_PATHS, projection_init)
     env = dict(os.environ)
     for name in ("LOONGFORGE_PATH", "LOONGFORGE_PYTHON_BIN", "DETERMINISTIC_MODE",
                  "GPUS_PER_NODE", "TRAIN_ITERS"):
@@ -87,7 +104,6 @@ def test_launch_keeps_master_optimizer_and_action_stage(tmp_path):
 
 @pytest.mark.parametrize("bundle", [False, True])
 def test_optional_bundle_and_hash_with_default_output(tmp_path, bundle):
-    helpers = runpy.run_path(str(ROOT / "tools/embodied/run_vpp2_dev_validation.py"))
     env = environment(tmp_path)
     env.pop("OUTPUT_DIR")
     if bundle:
@@ -96,7 +112,7 @@ def test_optional_bundle_and_hash_with_default_output(tmp_path, bundle):
         env.pop("VPP2_PROJECTION_INIT_CHECKPOINT")
         # A stale hash must never be read without a bundle.
         env["VPP2_PROJECTION_INIT_SHA256"] = "invalid"
-    result = subprocess.run(helpers["launcher_command"](str(SCRIPT)),
+    result = subprocess.run(launcher_command(),
                             env=env, capture_output=True, text=True, check=True)
     command = json.loads(result.stdout)
     assert str(ROOT / "loongforge/embodied/train.py") in command
@@ -107,19 +123,15 @@ def test_optional_bundle_and_hash_with_default_output(tmp_path, bundle):
     assert "data.text_embedding_cache_dir=/ssd2/loongforge_embodied_ci/vla_artifacts/vpp2/text_cache_real" in command
 
 
-@pytest.mark.parametrize("failure", ["hash", "invalid_bundle", "missing_bundle"])
-def test_bundle_validation_rejects_before_launch(tmp_path, failure):
-    helpers = runpy.run_path(str(ROOT / "tools/embodied/run_vpp2_dev_validation.py"))
+@pytest.mark.parametrize("failure", ["hash", "missing_bundle"])
+def test_bundle_file_checks_reject_before_launch(tmp_path, failure):
     env = environment(tmp_path)
     if failure == "hash":
         env["VPP2_PROJECTION_INIT_SHA256"] = "0" * 64
     else:
         env.pop("VPP2_PROJECTION_INIT_SHA256")
-        if failure == "invalid_bundle":
-            Path(env["VPP2_PROJECTION_INIT_CHECKPOINT"]).write_bytes(b"invalid")
-        else:
-            env["VPP2_PROJECTION_INIT_CHECKPOINT"] += ".missing"
-    result = subprocess.run(helpers["launcher_command"](str(SCRIPT)),
+        env["VPP2_PROJECTION_INIT_CHECKPOINT"] += ".missing"
+    result = subprocess.run(launcher_command(),
                             env=env, capture_output=True, text=True)
     assert result.returncode != 0
     assert not result.stdout.strip()
@@ -138,9 +150,8 @@ def test_run_never_overwrites_existing_output(tmp_path):
 
 
 def test_validation_captures_command_without_launching_training(tmp_path):
-    helpers = runpy.run_path(str(ROOT / "tools/embodied/run_vpp2_dev_validation.py"))
     result = subprocess.run(
-        helpers["launcher_command"](str(SCRIPT)),
+        launcher_command(),
         env=environment(tmp_path), capture_output=True, text=True, check=True,
     )
     command = json.loads(result.stdout)

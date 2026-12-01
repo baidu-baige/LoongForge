@@ -3,12 +3,10 @@
 
 """Trainer-facing action-only VPP2 on the dual-stream Wan family shell.
 
-Everything that is "an action stage on a frozen video stream" lives in the
-family shell (``families/dual_stream_wan.py``): the frozen adapter, the split
-attention override, the stage freeze, the pinned tower dtypes, the Wan CLIP
-contract and the conditioning path. What is left here is what is VPP2 and
-nothing else -- the Wan action timestep units, the terminal-padding rule its
-data pipeline carries, and the three validations that pin its spec.
+Stream execution adapters live in ``streams/blocks/frozen.py``; the Wan tower
+dtype and conditioning contracts live in the family shell. This module selects
+the action-stage execution policy and keeps VPP2's padding and spec validation.
+Parameter freezing uses the trainer's existing module paths or default hook.
 """
 
 from __future__ import annotations
@@ -20,11 +18,14 @@ import torch
 
 from loongforge.embodied.model.registry import register_model
 
-from ..families import DualStreamWanBase, StagedWorldModel
+from ..families import DualStreamWanBase
+from ...builder import WorldModel
 from ...diffusion.timesteps import UniformShift
+from ...streams.blocks.frozen import FrozenStreamExecution, pack_cross_kv
 from ...streams.conditions import ConditionBus, InjectionKind
 from .config import Vpp2Config
-from .transfer import VPP2_SPLIT_CHECKPOINT, vpp2_to_arch
+from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
+                       vpp2_to_arch)
 
 __all__ = ["Vpp2ArchModel"]
 logger = logging.getLogger(__name__)
@@ -50,11 +51,8 @@ def _action_loss_is_pad(batch):
     return loss_is_pad
 
 
-class Vpp2ActionWorldModel(StagedWorldModel):
+class Vpp2ActionWorldModel(WorldModel):
     """VPP2 action hooks; forward orchestration stays in shared WorldModel."""
-
-    frozen_streams = ("video",)
-    pack_frozen_context = True
 
     def __init__(self, spec, **kwargs):
         super().__init__(spec, **kwargs)
@@ -75,6 +73,30 @@ class Vpp2ActionWorldModel(StagedWorldModel):
         # Keep the video head's checkpoint namespace without dispatching it.
         self.spec = replace(spec, heads=action_heads, losses=losses)
         self.captures = self.spec.captures()
+        self.execution = FrozenStreamExecution(
+            streams=("video",), transforms={"video": pack_cross_kv})
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.execution.set_eval(self.blocks)
+        active = {h.name for h in self.spec.heads}
+        for name, head in self.heads.items():
+            if name not in active:
+                head.eval()
+        return self
+
+    def run_group(self, group, inputs, conditions, runtime):
+        """Select stream execution without changing the shared training loop."""
+        index = self.spec.attention_groups.index(group)
+        return self.engine.run(
+            group, {n: inputs[n] for n in group.stream_names},
+            self.execution.modules(self.blocks, group.stream_names),
+            self.plans[index], self.layout, conditions=conditions,
+            timesteps={n: runtime.model_timesteps.get(n)
+                       for n in group.stream_names},
+            captures={n: layers for n, layers in self.captures.items()
+                      if n in group.stream_names},
+            override=self.execution.attention_override())
 
     def build_conditions(self, batch):
         bus = ConditionBus()
@@ -133,14 +155,15 @@ class Vpp2ArchModel(DualStreamWanBase):
 
     def freeze_modules(self):
         """Use FinetuneTrainer's existing default freeze hook."""
-        self.core.freeze_modules()
+        for path in ("blocks.video", "heads.video_flow"):
+            self.core.get_submodule(path).requires_grad_(False).eval()
 
     def to_empty(self, *, device, recurse=True):
         """Initialize projections when explicitly allocating a meta shell."""
         was_meta = any(p.is_meta for p in self.core.parameters())
         result = super().to_empty(device=device, recurse=recurse)
         if was_meta and recurse and not any(p.is_meta for p in self.core.parameters()):
-            for prefix in VPP2_SPLIT_CHECKPOINT.linear_prefixes:
+            for prefix in VPP2_PROJECTION_MODULE_PATHS:
                 self.core.get_submodule(prefix).reset_parameters()
         return result
 
@@ -148,52 +171,8 @@ class Vpp2ArchModel(DualStreamWanBase):
         """The family has no deferred frozen-tower loading lifecycle."""
         raise NotImplementedError(
             "VPP2 --init-on-meta training is unsupported; use eager construction. "
-            "Meta split validation is preflight only. Explicit to_empty() resets "
-            "projections but requires reloading all backbone and frozen towers.")
-
-    def ddp_bucket_order(self):
-        """Declare action-stage wire order using the existing Parameter refs.
-
-        BF16 reduction depends on wire layout. Preserve the established initial
-        traversal and only prioritize the shared-conditioning rebuilt tail.
-        """
-        from loongforge.embodied.distributed.ddp_utils.ordered_allreduce import (
-            BucketOrder,
-        )
-
-        action = self.core.blocks["action"]
-        text = action.context_embedding["text"]
-        proprio = self.core.condition_encoders["proprio"]
-        initial = []
-
-        def append(module):
-            initial.extend(module.parameters())
-
-        append(action.action_encoder)
-        append(text)
-        append(action.time_embedding)
-        append(action.time_projection)
-        for block in action.blocks:
-            initial.append(block.modulation)
-            append(block.self_attn)
-            cross = block.cross_attn
-            append(cross.q)
-            append(cross.kv["text"].k)
-            append(cross.kv["text"].v)
-            append(cross.o)
-            append(cross.norm_q)
-            append(cross.kv["text"].norm_k)
-            append(block.ffn)
-        append(self.core.heads["action_flow"].head)
-        append(proprio)
-        rebuilt = tuple(
-            p for module in (text, action.action_encoder, action.time_projection,
-                             action.time_embedding, proprio)
-            for p in reversed(tuple(module.parameters()))
-        )
-        order = BucketOrder(tuple(initial), rebuilt)
-        order.validate(self.parameters())
-        return order
+            "Explicit to_empty() resets projections but requires reloading all "
+            "backbone and frozen towers.")
 
     @classmethod
     def from_pretrained(cls, cfg):
@@ -205,20 +184,32 @@ class Vpp2ArchModel(DualStreamWanBase):
         return model
 
     def _load_initializers(self, video_path, action_path):
-        from .initialization import load_split_initializers
-
         if not video_path or not action_path:
             raise ValueError("Split initialization requires both video and action paths")
-        report = load_split_initializers(
-            self.core, VPP2_SPLIT_CHECKPOINT, video_path, action_path,
-            projection_init_checkpoint=self.config.projection_init_checkpoint)
-        logger.info(
-            "[vpp2] strict split initialization: video=%d action=%d projection_init=%d "
-            "validation_only=%s",
-            report.video_tensors, report.action_tensors, report.random_tensors,
-            report.validation_only,
-        )
-        return report
+        video = torch.load(video_path, map_location="cpu", weights_only=True)
+        action = torch.load(action_path, map_location="cpu", weights_only=True)
+        state = vpp2_split_to_arch(video["dit"],
+                                   action["backbone_state_dict"])
+        if self.config.projection_init_checkpoint:
+            projection = torch.load(
+                self.config.projection_init_checkpoint,
+                map_location="cpu",
+                weights_only=True,
+            )
+            if isinstance(projection, dict) and "state_dict" in projection:
+                projection = projection["state_dict"]
+            state.update(projection)
+        else:
+            state.update({
+                key: value
+                for key, value in self.core.state_dict().items()
+                if any(key.startswith(f"{prefix}.")
+                       for prefix in VPP2_PROJECTION_MODULE_PATHS)
+            })
+        self.core.load_state_dict(state, strict=True)
+        logger.info("[vpp2] loaded split initialization: video=%d action=%d",
+                    len(video["dit"]), len(action["backbone_state_dict"]))
+        return None
 
     def load_pretrained(self, path, device=None):
         payload = torch.load(path, map_location="cpu", mmap=True, weights_only=True)

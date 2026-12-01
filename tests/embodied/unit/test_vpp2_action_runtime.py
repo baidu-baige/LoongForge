@@ -33,7 +33,7 @@ def action_core(spec=None):
         spec, engine=JointAttentionEngine(backend="dense"),
         layout=spec.build_layout(),
     )
-    core.freeze_modules()
+    Vpp2ArchModel.freeze_modules(SimpleNamespace(core=core))
     return core
 
 
@@ -130,6 +130,7 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
 
 def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
     core = action_core().train()
+    assert Vpp2ActionWorldModel.__bases__ == (WorldModel,)
     assert Vpp2ActionWorldModel.forward is WorldModel.forward
     assert Vpp2ActionWorldModel.draw is WorldModel.draw
     observed = {}
@@ -305,7 +306,7 @@ def split_attention_case(key_valid=None):
 
 
 def test_split_mask_reused_and_rebuilt_for_new_batch_and_active_streams(monkeypatch):
-    from loongforge.embodied.model.arch.factory.families.dual_stream_wan import (
+    from loongforge.embodied.model.arch.streams.blocks.frozen import (
         SplitStreamAttention)
     from loongforge.embodied.model.arch.visibility.mask import AttentionPlan
 
@@ -350,7 +351,7 @@ def test_split_mask_reused_and_rebuilt_for_new_batch_and_active_streams(monkeypa
 
 
 def test_split_unconstrained_single_stream_mask_uses_requested_device():
-    from loongforge.embodied.model.arch.factory.families.dual_stream_wan import (
+    from loongforge.embodied.model.arch.streams.blocks.frozen import (
         SplitStreamAttention)
 
     layout, plan, _ = split_attention_case()
@@ -364,7 +365,7 @@ def test_split_unconstrained_single_stream_mask_uses_requested_device():
 
 @pytest.mark.parametrize("invalid", ["bidirectional", "edge", "padded_edge"])
 def test_split_attention_rejects_illegal_frozen_visibility(invalid):
-    from loongforge.embodied.model.arch.factory.families.dual_stream_wan import (
+    from loongforge.embodied.model.arch.streams.blocks.frozen import (
         SplitStreamAttention)
 
     layout, plan, qkvs = split_attention_case()
@@ -382,7 +383,7 @@ def test_split_attention_rejects_illegal_frozen_visibility(invalid):
 
 @pytest.mark.parametrize("padding", [False, True])
 def test_split_attention_cached_mask_preserves_outputs_and_gradients(padding):
-    from loongforge.embodied.model.arch.factory.families.dual_stream_wan import (
+    from loongforge.embodied.model.arch.streams.blocks.frozen import (
         SplitStreamAttention)
     from loongforge.embodied.model.arch.streams.state import QKV
 

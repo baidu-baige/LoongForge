@@ -22,7 +22,7 @@ filled in by families that have none.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 import torch
@@ -33,12 +33,11 @@ from ...builder import WorldModel
 from ...spec.core import build
 from ...spec.world import WorldModelSpec
 from ...streams.conditions import InjectionKind
-from ...streams.engine import JointAttentionEngine, restrict_to_streams
+from ...streams.engine import JointAttentionEngine
 from ..base import ArchModelBase, ArchModelConfig
 
-__all__ = ["DualStreamWanBase", "DualStreamWanConfig", "FrozenStreamAdapter",
-           "SplitStreamAttention", "StagedWorldModel",
-           "bind_wan_clip_dtype_contract", "pack_cross_kv"]
+__all__ = ["DualStreamWanBase", "DualStreamWanConfig",
+           "bind_wan_clip_dtype_contract"]
 
 
 @dataclass(frozen=True)
@@ -506,234 +505,6 @@ class DualStreamWanBase(ArchModelBase):
         block[:, :4, :frames] = 1.0
         block[:, 4:, :frames] = condition
         return block
-
-# ---- stage-wise training: one stream frozen, the rest trained ----
-#
-# An action stage trains the action stream against a frozen video stream that
-# still has to run forward, because the action stream cross-attends its keys
-# and values. That is three separate requirements, and all three are the same
-# for any family member doing it: the frozen stream's modules must run under
-# ``no_grad`` while keeping their checkpoint namespace, its queries must not
-# reach the other streams' keys, and it must stay in ``eval`` through every
-# ``train()`` call the trainer makes.
-#
-# ``requires_grad_(False)`` alone covers none of them: it leaves the frozen
-# stream in training mode and still builds a graph through the shared
-# attention call.
-
-
-def pack_cross_kv(state):
-    """Keep separately projected cross-attention slots in one allocation.
-
-    The slots are concatenated in the state's own slot order (which is
-    ``StreamSpec.cross_kv_slots`` order, not insertion luck) and then sliced
-    back, so each slot keeps its own values and its own length while the
-    memory behind them is contiguous. Values are untouched: this changes the
-    allocation, not the numbers.
-
-    Args:
-        state: Stream state whose ``extras["cross_kv"]`` holds the projected
-            slots.
-
-    Returns:
-        A state whose slots are views into one packed tensor.
-    """
-    context = state.extras["cross_kv"]
-    names = tuple(context)
-    packed = torch.cat([context[name] for name in names], dim=1)
-    extras = dict(state.extras)
-    sliced, offset = {}, 0
-    for name in names:
-        length = context[name].shape[1]
-        sliced[name] = packed[:, offset:offset + length]
-        offset += length
-    extras["cross_kv"] = {**context, **sliced}
-    return replace(state, extras=extras)
-
-
-class FrozenStreamAdapter:
-    """Non-owning no-grad adapter retaining the frozen stream's namespace.
-
-    Wrapping rather than subclassing is deliberate: the module stays the same
-    object the core registered, so its parameter names, and therefore the
-    checkpoint keys, do not move.
-
-    Attributes:
-        module: The stream module being run frozen.
-        transform: Optional post-processing of ``prepare``'s state.
-    """
-
-    def __init__(self, module, transform=None):
-        self.module = module
-        self.transform = transform
-
-    @torch.no_grad()
-    def prepare(self, *args, **kwargs):
-        state = self.module.prepare(*args, **kwargs)
-        return state if self.transform is None else self.transform(state)
-
-    @torch.no_grad()
-    def pre_attn(self, *args, **kwargs):
-        return self.module.pre_attn(*args, **kwargs)
-
-    @torch.no_grad()
-    def post_attn(self, *args, **kwargs):
-        return self.module.post_attn(*args, **kwargs)
-
-    @torch.no_grad()
-    def finalize(self, *args, **kwargs):
-        return self.module.finalize(*args, **kwargs)
-
-
-class SplitStreamAttention:
-    """Run each stream's queries separately so the frozen one stays grad-free.
-
-    The engine's own joint call would put the frozen stream's queries in the
-    same autograd node as the trainable ones, which is what makes a frozen
-    video stream cost video-sized activations. Here each stream gets its own
-    SDPA call against the keys its visibility plan actually allows, and the
-    frozen stream's call runs with grad disabled.
-
-    The frozen stream must not be allowed to attend the others: that would be
-    a different model, and silently computing it under ``no_grad`` would hide
-    the difference. It raises instead.
-
-    One instance belongs to one engine run (see ``StagedWorldModel.run_group``).
-    Masks are reused across layers, keyed by active streams and device; a new
-    plan or layout clears them so padding cannot leak between batches.
-
-    Attributes:
-        frozen: Stream names to run without grad.
-    """
-
-    def __init__(self, frozen=("video",)):
-        self.frozen = tuple(frozen)
-        self._plan = None
-        self._layout = None
-        self._masks = {}
-
-    def handles_layer(self, layer_id):
-        return True
-
-    def _prepare_mask(self, active, plan, layout, device):
-        if plan is not self._plan or layout is not self._layout:
-            self._masks.clear()
-            self._plan, self._layout = plan, layout
-        key = (active, device)
-        if key not in self._masks:
-            sub_layout, sub_plan = restrict_to_streams(layout, plan, active)
-            structural = sub_plan.structural
-            # Check structural visibility on CPU, independently of batch
-            # padding. Padding must not hide an illegal frozen-stream edge.
-            cpu = None if structural is None else structural.to("cpu")
-            for name in active:
-                if name not in self.frozen:
-                    continue
-                segment = sub_layout.range_of(name)
-                if cpu is None:
-                    outside = segment.length != sub_layout.total
-                else:
-                    rows = cpu[segment.start:segment.stop]
-                    outside = (rows[:, :segment.start].any()
-                               or rows[:, segment.stop:].any())
-                if outside:
-                    raise ValueError(
-                        f"frozen stream {name!r} must not attend other streams")
-            device_plan = replace(
-                sub_plan,
-                structural=None if structural is None else structural.to(device),
-                key_valid=None if sub_plan.key_valid is None
-                else sub_plan.key_valid.to(device))
-            self._masks[key] = (sub_layout, device_plan.dense_bool().to(device))
-        return self._masks[key]
-
-    def run_attention(self, layer_id, qkvs, plan, layout):
-        active = tuple(n for n in layout.stream_names if n in qkvs)
-        first = qkvs[active[0]].q
-        if len({b.q.shape[2] for b in qkvs.values()}) != 1:
-            raise ValueError("split attention requires matching head counts")
-        sub_layout, mask = self._prepare_mask(
-            active, plan, layout, first.device)
-        outputs = {}
-        for name in active:
-            segment = sub_layout.range_of(name)
-            rows = mask[..., segment.start:segment.stop, :]
-            bundle = qkvs[name]
-            if name in self.frozen:
-                k, v = bundle.k, bundle.v
-                rows = rows[..., segment.start:segment.stop]
-            else:
-                k = torch.cat([qkvs[n].k for n in active], dim=1)
-                v = torch.cat([qkvs[n].v for n in active], dim=1)
-            with torch.set_grad_enabled(
-                    torch.is_grad_enabled() and name not in self.frozen):
-                out = F.scaled_dot_product_attention(
-                    bundle.q.transpose(1, 2), k.transpose(1, 2),
-                    v.transpose(1, 2), attn_mask=rows)
-                outputs[name] = out.transpose(1, 2).contiguous()
-        return outputs
-
-
-class StagedWorldModel(WorldModel):
-    """A core with some streams frozen, trained and dispatched as one stage.
-
-    Three behaviours come with the stage and are therefore here rather than in
-    each model: the freeze itself (also reachable through the trainer's
-    ``--freeze-modules`` default hook), keeping the frozen stream and the
-    inactive heads in ``eval`` across ``train()``, and running the group with
-    the frozen adapter plus the split attention override.
-
-    Inactive heads keep their parameters so a strict load of the full
-    checkpoint still succeeds; they are simply not dispatched, which is the
-    subclass's business through ``spec.heads``.
-
-    Attributes:
-        frozen_streams: Streams trained nowhere in this stage.
-        pack_frozen_context: Pack the frozen stream's cross-attention slots
-            into one allocation before the layers run.
-    """
-
-    frozen_streams: Tuple[str, ...] = ("video",)
-    pack_frozen_context: bool = False
-
-    def freeze_modules(self):
-        """Default stage freeze, also exposed through the trainer hook."""
-        for name in self.frozen_streams:
-            self.blocks[name].requires_grad_(False)
-        active = {h.name for h in self.spec.heads}
-        for name, head in self.heads.items():
-            if name not in active:
-                head.requires_grad_(False)
-        self.train(self.training)
-
-    def train(self, mode=True):
-        super().train(mode)
-        for name in self.frozen_streams:
-            self.blocks[name].eval()
-        active = {h.name for h in self.spec.heads}
-        for name, head in self.heads.items():
-            if name not in active:
-                head.eval()
-        return self
-
-    def _stage_module(self, name):
-        if name not in self.frozen_streams:
-            return self.blocks[name]
-        return FrozenStreamAdapter(
-            self.blocks[name],
-            transform=pack_cross_kv if self.pack_frozen_context else None)
-
-    def run_group(self, group, inputs, conditions, runtime):
-        index = self.spec.attention_groups.index(group)
-        modules = {n: self._stage_module(n) for n in group.stream_names}
-        return self.engine.run(
-            group, {n: inputs[n] for n in group.stream_names},
-            modules, self.plans[index], self.layout, conditions=conditions,
-            timesteps={n: runtime.model_timesteps.get(n)
-                       for n in group.stream_names},
-            captures={n: layers for n, layers in self.captures.items()
-                      if n in group.stream_names},
-            override=SplitStreamAttention(self.frozen_streams))
 
 
 def bind_wan_clip_dtype_contract(encoder):
