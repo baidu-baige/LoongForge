@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -218,10 +219,12 @@ class LoongForgeMimoVLMModel(torch.nn.Module):
                 image_inputs, slot, image_bridge.scale, self.image_spatial_merge_size
             )
             if fan_in_sizes and max(fan_in_sizes) > 1:
-                raise NotImplementedError(
-                    "MiMo vision-DP fan-in currently supports at most one image per "
-                    "source slot; multiple images require per-module DDP gradient "
-                    "finalization, which this runtime does not implement."
+                warnings.warn(
+                    "MiMo vision-DP fan-in received multiple images per source slot; "
+                    "vision replicas use replicated gradients until per-module DDP "
+                    "gradient finalization is implemented.",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
             modality_fan_in_sizes = {"images": fan_in_sizes}
 
