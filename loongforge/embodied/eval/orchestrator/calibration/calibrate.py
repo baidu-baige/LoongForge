@@ -432,7 +432,7 @@ def _run_gpu_sweep(
         sampler = _GpuPeakSampler(gpus, root / f"N{n}" / "gpu_peak.json")
         sampler.start()
         extra_samplers = [
-            _GpuPeakSampler(server_gpus, root / f"N{n}" / f"gpu_peak_server.json")
+            _GpuPeakSampler(server_gpus, root / f"N{n}" / "gpu_peak_server.json")
             for name, server_gpus in _peak_groups(config, gpus, True).items()
             if name != "sim"
         ]
@@ -450,7 +450,7 @@ def _run_gpu_sweep(
             # Fold the per-group files into one nested map so the report can
             # attribute each peak to the cards that produced it.
             merged = {
-                name: _read_json(root / f"N{n}" / (f"gpu_peak.json" if name == "sim" else f"gpu_peak_{name}.json"))
+                name: _read_json(root / f"N{n}" / ("gpu_peak.json" if name == "sim" else f"gpu_peak_{name}.json"))
                 for name in groups
             }
             (root / f"N{n}" / "gpu_peak.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
