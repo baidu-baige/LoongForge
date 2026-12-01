@@ -5,6 +5,7 @@
 
 from typing import Iterable, List, Optional, Sequence, Union
 from dataclasses import dataclass
+import warnings
 
 from omegaconf import ListConfig
 
@@ -249,19 +250,34 @@ class DeepseekV4Config(BaseModelMLAConfig):
         # MCore's native DSV4 hybrid path. Preserve the reference/safe choices
         # and let MCore choose its default for "auto".
         legacy_dsa_backend = self.dsa_kernel_backend
-        dsa_backend_map = {
-            "auto": None,
-            "sm100": "cudnn",
-            "sm80": "none",
-            "torch_ref": "none",
-            "tilelang": "none",
-        }
-        if legacy_dsa_backend in dsa_backend_map:
-            self.dsa_kernel_backend = dsa_backend_map[legacy_dsa_backend]
-        elif legacy_dsa_backend not in (None, "none", "cudnn"):
-            raise ValueError(
-                f"Unsupported dsa_kernel_backend for DeepSeek-V4: {legacy_dsa_backend!r}"
-            )
+        if legacy_dsa_backend == "auto":
+            import torch
+
+            if torch.cuda.is_available():
+                sm_major, _ = torch.cuda.get_device_capability()
+                self.dsa_kernel_backend = "cudnn" if sm_major >= 9 else "none"
+            else:
+                self.dsa_kernel_backend = "none"
+        else:
+            dsa_backend_map = {
+                "sm100": "cudnn",
+                "sm80": "none",
+                "torch_ref": "none",
+                "tilelang": "none",
+            }
+            if legacy_dsa_backend in ("sm80", "tilelang"):
+                warnings.warn(
+                    f"DeepSeek-V4 does not support dsa_kernel_backend={legacy_dsa_backend!r}; "
+                    "falling back to the native 'none' backend.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            if legacy_dsa_backend in dsa_backend_map:
+                self.dsa_kernel_backend = dsa_backend_map[legacy_dsa_backend]
+            elif legacy_dsa_backend not in (None, "none", "cudnn"):
+                raise ValueError(
+                    f"Unsupported dsa_kernel_backend for DeepSeek-V4: {legacy_dsa_backend!r}"
+                )
 
         self.is_hybrid_model = True
         super().__post_init__(**kwargs)
