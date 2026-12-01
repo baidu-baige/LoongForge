@@ -1,28 +1,19 @@
-# Resident-service calibration config for FastWAM on RoboTwin (reference run:
-# 8xA800, one resident service per card). Paths are placeholders -- fill them in.
+# FastWAM RoboTwin calibration config with a resident service per GPU.
+# Fill in the placeholders, start one service per serving GPU, then run in the
+# benchmark environment:
 #
-# Start the services yourself (one per serving GPU), then sweep:
-#
-#   DIFFSYNTH_MODEL_BASE_PATH=<model_assets_root> \
-#   PYTHONPATH=<LoongForge>:<RoboTwin> \
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 #       --config robotwin_fastwam_calib.yaml --n 4,6 --gpus 0,1,2,3,4,5,6,7
 #
-# --n overrides calibrate.n; --gpus overrides the serving GPU set. GPU-sim points
-# each need every serving card, so they run one after another (parallel_eval.md §5).
-# Without DIFFSYNTH_MODEL_BASE_PATH the loader falls back to ./checkpoints, decides
-# the base model is missing and tries to download it.
-#
-# Measured on the reference machine: N=4 wall 2093 s / sr 0.836, N=6 wall
-# 1539 s / sr 0.830, server busy 0.52 / 0.53, client rtt p95 3.6 s / 3.0 s.
-# N=10 is rejected up front: 10 x 5800 + 24600 = 82600 MiB > 81920.
+# --n overrides calibrate.n, --gpus the serving GPU set. See parallel_eval.md §5
+# for the sweep and §5.1 for the resident pool, metric caveats and measurements.
 
 benchmark:
   name: robotwin
   tasks: [open_microwave, put_bottles_dustbin, stack_bowls_three, click_alarmclock, click_bell]
   task_config: demo_clean
   start_seed: 100000
-  episodes_per_task: 100      # the sweep raises this to len(gpus) * N if it is lower
+  episodes_per_task: 100
   episodes_per_chunk: 10
   disable_expert_check: false
   action_bridge: fastwam_joint14
@@ -34,7 +25,7 @@ benchmark:
   return_action_chunk: true
   skip_intra_chunk_obs: true
   chunk_execute_steps: 24
-  offline_expert_check: <expert_seed_cache_dir>   # skips the per-episode expert rollout
+  offline_expert_check: <expert_seed_cache_dir>
 
 model:
   backend: loongforge
@@ -60,8 +51,7 @@ model:
   tokenizer_model_id: <base_model_dir>
 server:
   host: 127.0.0.1
-  # Resident pool: one service per card, started by hand, so no port/health_port/log.
-  # Drop external_urls (and idle_exit) to let the sweep start its own services.
+  # Resident pool: drop external_urls to let the sweep start its own services.
   external_urls: ["ws://<serving_host_0>:6000", "ws://<serving_host_1>:6020",
                   "ws://<serving_host_2>:6040", "ws://<serving_host_3>:6060",
                   "ws://<serving_host_4>:6080", "ws://<serving_host_5>:6100",
@@ -73,11 +63,11 @@ server:
   loongforge_root: <LoongForge>
   tokenizer_path: <tokenizer_dir>
   use_bf16: true
-  chunk_execute_steps: 0    # 0 -> official robotwin 24
+  chunk_execute_steps: 0
   batching:
-    max_batch_size: 8       # batch 1 measures ~2x slower on the reference machine
+    max_batch_size: 8
     max_wait_ms: 5
-  # Retire the whole pool once every sweep point published its done marker.
+  # Retire the pool once every sweep point is done.
   idle_exit: {group: <group_name>, runs: 2, after_sec: 5, dir: <idle_dir>}
 
 servers:
@@ -85,16 +75,15 @@ servers:
 
 pools:
   gpu_sim:
-    n_sims_per_server: 4    # the sweep overwrites this per point
-    placement: co_locate    # separate: sims on sim_gpus, model stays on servers[].gpus
+    n_sims_per_server: 4
+    placement: co_locate
 
-# Measured peaks: model 24.6 GB, ~5.8 GB per sim.
 resources:
   gpu_sim:
     vram_total_mb: 81920
     vram_per_sim_mb: 5800
     vram_model_mb: 24600
-    # server_vram_total_mb: 81920   # placement: separate only
+    # server_vram_total_mb: 81920
 
 env:
   eval_root: <LoongForge>/loongforge/embodied/eval
@@ -111,14 +100,13 @@ run:
   keep_config: true
   timestamped_output: false
   write_trace: false
-  unit_timeout_sec: 2400     # slowest measured unit is ~29 min
+  unit_timeout_sec: 2400
 
 timeouts:
   policy_call_ms: 600000
   per_step_sec: 600
   per_episode_sec: 7200
 
-# Each point lands in <calibrate.out_dir>/N<n> with its own timing inputs.
 calibrate:
   out_dir: <calib_output_dir>
-  resident_timing_path: [<timing_json_0>, <timing_json_1>, ..., <timing_json_7>]  # one per service
+  resident_timing_path: [<timing_json_0>, ..., <timing_json_7>]
