@@ -17,7 +17,7 @@ Usage::
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict
 
@@ -53,6 +53,10 @@ class EvalServerArgs:
     # Resident-service self-shutdown: exit after this many seconds with no client
     # connected. 0 keeps the server alive until it is killed.
     exit_when_idle_sec: float = 0.0
+    # Group variant of the above: retire once the coordinator has published
+    # ``runs`` finished-run markers and this service has been idle for
+    # ``after_sec``. Keys: group, runs, after_sec, dir.
+    idle_exit: Dict[str, Any] = field(default_factory=dict)
 
     # Working directory
     loongforge_root: str = ""

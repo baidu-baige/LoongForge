@@ -152,6 +152,7 @@ CONFIG_MAPPING = {
     "server.start_timeout_sec": "server_start_timeout_sec",
     "server.log": "server_log",
     "server.exit_when_idle_sec": "exit_when_idle_sec",
+    "server.idle_exit": "idle_exit",
     "server.pid_file": "server_pid_file",
     "server.kill_after_healthcheck": "kill_server_after_healthcheck",
     "server.stop_after_healthcheck": "stop_server_after_healthcheck",

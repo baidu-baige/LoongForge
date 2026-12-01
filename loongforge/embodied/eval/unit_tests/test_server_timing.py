@@ -203,3 +203,47 @@ def test_idle_exit_keeps_serving_while_a_client_is_connected() -> None:
         return listener
 
     assert asyncio.run(scenario()).closed is False
+
+
+def _group_spec(tmp_path, runs: int) -> dict:
+    return {"group": "g", "runs": runs, "after_sec": 0.1, "dir": str(tmp_path / "idle")}
+
+
+def _publish(tmp_path, group: str, name: str) -> None:
+    d = tmp_path / "idle" / group
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"run_{name}.done").write_text("{}", encoding="utf-8")
+
+
+def test_group_exit_waits_for_every_run_to_finish(tmp_path) -> None:
+    """One idle service must not retire the group while runs are still going."""
+    import asyncio
+
+    async def scenario() -> _FakeListener:
+        server = PolicyServer(
+            policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0,
+            idle_exit=_group_spec(tmp_path, 2),
+        )
+        _publish(tmp_path, "g", "a")  # only one of two runs done
+        listener = _FakeListener()
+        watch = asyncio.create_task(server._watch_idle(listener))
+        await asyncio.sleep(0.3)  # several poll intervals
+        watch.cancel()
+        return listener
+
+    assert asyncio.run(scenario()).closed is False
+
+
+def test_group_exit_retires_all_services_after_the_last_run(tmp_path) -> None:
+    """Once every run published its marker, an idle service exits."""
+    import asyncio
+
+    server = PolicyServer(
+        policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0,
+        idle_exit=_group_spec(tmp_path, 2),
+    )
+    _publish(tmp_path, "g", "a")
+    _publish(tmp_path, "g", "b")
+    listener = _FakeListener()
+    asyncio.run(server._watch_idle(listener))
+    assert listener.closed is True

@@ -24,6 +24,7 @@ that come up short are re-run (up to ``MAX_REPAIR_ROUNDS``) instead of aborting.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import signal
@@ -612,6 +613,26 @@ def _terminate(proc: subprocess.Popen, timeout: float = 30) -> None:
         _kill_tree(proc)
 
 
+def _publish_idle_exit(config: Dict[str, Any], output_dir: Path) -> None:
+    """Tell a resident group that this run finished every unit it planned.
+
+    Reached only after the dispatch loop drained the global queue, the repair
+    rounds closed the coverage gaps and no unit is still in flight -- the same
+    condition the non-resident path uses to tear its own servers down. The
+    services count these markers and retire together once ``idle_exit.runs`` of
+    them exist, so a single idle service never takes the group down mid-sweep.
+    """
+    spec = (config.get("server") or {}).get("idle_exit") or {}
+    runs = int(spec.get("runs") or 0)
+    if not runs:
+        return
+    directory = Path(str(spec.get("dir") or "/tmp/loongforge_idle")) / str(spec.get("group") or "")
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / f"run_{hashlib.sha1(str(output_dir).encode('utf-8')).hexdigest()[:12]}.done"
+    marker.write_text(json.dumps({"output_dir": str(output_dir)}), encoding="utf-8")
+    print(f"[coordinator] idle-exit: published {marker}", flush=True)
+
+
 def _install_sigterm_cleanup() -> Optional[Callable]:
     """Make SIGTERM raise SystemExit so ``run``'s ``finally`` teardown executes.
 
@@ -1007,6 +1028,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     launched_ids = [shard["id"] for shard in all_shards]
     validation = validate(expected_by_shard, launched_ids, read_records_by_unit(output_dir, len(all_shards)))
     print(f"[coordinator] {format_report(validation)}", flush=True)
+    _publish_idle_exit(config, output_dir)
     if validation["unexpected"]:
         print(
             f"[coordinator] note: {validation['unexpected']} episode(s) ran outside the planned seed range "

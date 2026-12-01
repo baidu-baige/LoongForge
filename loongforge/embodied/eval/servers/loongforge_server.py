@@ -154,6 +154,7 @@ def main() -> None:
         metadata=policy.metadata,
         batching=batching,
         exit_when_idle_sec=cli.exit_when_idle_sec or float(server_args.exit_when_idle_sec or 0.0),
+        idle_exit=dict(server_args.idle_exit or {}),
     ).serve_forever()
 
 

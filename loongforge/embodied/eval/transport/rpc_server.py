@@ -9,6 +9,7 @@ import asyncio
 import logging
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Dict
 
 import websockets.asyncio.server
@@ -33,6 +34,7 @@ class PolicyServer:
         metadata: Dict[str, Any] | None = None,
         batching: Dict[str, Any] | None = None,
         exit_when_idle_sec: float = 0.0,
+        idle_exit: Dict[str, Any] | None = None,
     ) -> None:
         """Run __init__."""
         self._policy = policy
@@ -52,6 +54,11 @@ class PolicyServer:
         self._exit_when_idle_sec = float(exit_when_idle_sec or 0.0)
         self._connections = 0
         self._idle_since: float | None = None
+        # Group variant: retire only after the *whole* set of runs is done, which
+        # the coordinator announces with one marker file per finished run. A
+        # single idle service means nothing -- the next sweep point may still be
+        # starting -- so the run count is the real signal.
+        self._idle_exit = dict(idle_exit or {})
 
     @property
     def connections(self) -> int:
@@ -105,24 +112,47 @@ class PolicyServer:
                 self._latency.flush()
 
     async def _watch_idle(self, server: Any) -> None:
-        """Close the listener once no client has been connected for the grace period."""
-        if self._exit_when_idle_sec <= 0:
+        """Close the listener once nobody needs this service any more.
+
+    Two modes: ``idle_exit`` retires the whole group after the coordinator has
+    reported ``runs`` finished runs (one marker file each); plain
+    ``exit_when_idle_sec`` retires a single service after that long with no
+    client connected.
+    """
+        group = self._idle_exit.get("runs") if self._idle_exit else 0
+        if not group and self._exit_when_idle_sec <= 0:
             return
+        after_sec = float(self._idle_exit.get("after_sec") or 0.0) if group else self._exit_when_idle_sec
+        poll = max(0.5, min(5.0, after_sec))
         while True:
-            await asyncio.sleep(min(5.0, self._exit_when_idle_sec))
+            await asyncio.sleep(poll)
             if self._connections:
                 self._idle_since = None
                 continue
             now = time.monotonic()
             if self._idle_since is None:
                 self._idle_since = now
-                logger.info("No client connected; exiting in %.0fs unless one reconnects",
-                            self._exit_when_idle_sec)
+                if group:
+                    logger.info("Idle; waiting for %d finished run(s) before retiring", int(group))
+                else:
+                    logger.info("No client connected; exiting in %.0fs unless one reconnects", after_sec)
                 continue
-            if now - self._idle_since >= self._exit_when_idle_sec:
-                logger.info("Idle for %.0fs -- shutting the policy server down", now - self._idle_since)
-                server.close()
-                return
+            if now - self._idle_since < after_sec:
+                continue
+            if group and self._runs_done() < int(group):
+                continue
+            logger.info("Idle for %.0fs -- shutting the policy server down", now - self._idle_since)
+            server.close()
+            return
+
+    def _runs_done(self) -> int:
+        """Count the finished-run markers this group has published so far."""
+        spec = self._idle_exit
+        directory = Path(str(spec.get("dir") or "/tmp/loongforge_idle")) / str(spec.get("group") or "")
+        try:
+            return len(list(directory.glob("run_*.done")))
+        except OSError:
+            return 0
 
     async def _handler(self, websocket: websockets.asyncio.server.ServerConnection) -> None:
         """Run _handler."""
