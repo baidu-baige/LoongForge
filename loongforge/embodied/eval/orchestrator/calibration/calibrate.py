@@ -35,6 +35,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Sequence
 
+from loongforge.embodied.eval.orchestrator.config import normalise_external_urls
 from loongforge.embodied.eval.orchestrator.calibration.config import (
     calibration_key,
     save_calibration,
@@ -99,14 +100,7 @@ def _read_timing(path: Path) -> Dict[str, Any]:
 
 def _resident_urls(config: Dict[str, Any]) -> List[str]:
     """The resident policy servers this sweep reuses (empty when we own them)."""
-    server = config.get("server") or {}
-    urls = server.get("external_urls")
-    if urls is None:
-        single = server.get("external_url")
-        urls = [single] if single else []
-    if isinstance(urls, str):
-        urls = [urls]
-    return [str(url) for url in urls if url]
+    return normalise_external_urls(config)
 
 
 def _resident_timing_paths(config: Dict[str, Any], n_urls: int) -> List[str]:
@@ -114,8 +108,9 @@ def _resident_timing_paths(config: Dict[str, Any], n_urls: int) -> List[str]:
 
     A resident service is started by the operator, so calibration cannot inject
     ``LOONGFORGE_EVAL_TIMING_PATH`` per sweep point the way it does for a server
-    it owns. ``calibrate.resident_timing_path`` names the file(s) instead: one
-    path for a single service, a list (or ``{index}``) for a pool.
+    it owns. ``calibrate.resident_timing_path`` names the file(s) instead: a list
+    with one entry per service, or a single path -- optionally containing
+    ``{index}`` -- for a pool that numbers its files the same way.
     """
     raw = (config.get("calibrate") or {}).get("resident_timing_path")
     if not raw:
@@ -124,8 +119,8 @@ def _resident_timing_paths(config: Dict[str, Any], n_urls: int) -> List[str]:
         raw = [raw]
     paths = []
     for index, item in enumerate(raw):
-        text = str(item)
-        if n_urls > 1 and "{index}" not in text and len(raw) == 1:
+        text = str(item).replace("{index}", str(index))
+        if n_urls > 1 and len(raw) == 1 and "{index}" not in str(item):
             text = f"{text}.server{index}" if index else text
         paths.append(text)
     return [path for path in paths if path]
@@ -140,9 +135,11 @@ def _snapshot_timing(path: Path) -> Dict[str, Any]:
 def _diff_timing(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
     """Turn two cumulative snapshots into this sweep point's own summary.
 
-    ``count`` and ``mean`` are additive, so the window between the snapshots is
-    recoverable exactly. The percentiles are cumulative and cannot be
-    differenced -- they stay out of the result and the report shows ``n/a``.
+    ``count`` and ``mean`` are additive, so the window is recoverable exactly.
+    The percentiles are cumulative and cannot be differenced -- they stay out of
+    the result and the report shows ``n/a``. ``max`` is left out for the same
+    reason: the cumulative maximum is only an upper bound for the window, so
+    reporting it as the point's max would overstate the tail.
     A non-positive delta means the service restarted (or was swapped) mid-point:
     the samples cannot be attributed, so report nothing rather than a negative.
     """
@@ -151,11 +148,7 @@ def _diff_timing(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any
     if delta <= 0:
         return {}
     m0, m1 = float(before.get("mean") or 0.0), float(after.get("mean") or 0.0)
-    return {
-        "count": int(delta),
-        "mean": (c1 * m1 - c0 * m0) / delta,
-        "max": after.get("max"),
-    }
+    return {"count": int(delta), "mean": (c1 * m1 - c0 * m0) / delta}
 
 
 def _point_timing_files(paths: Sequence[str], index: int, gpu_sim: bool) -> List[Path]:
@@ -193,19 +186,16 @@ def _timing_window(
             after = {path: _snapshot_timing(path) for path in files}
             count = 0
             weighted = 0.0
-            max_ms = 0.0
             for path in files:
                 delta = _diff_timing(before[path], after[path])
                 if not delta:
                     continue
                 count += delta["count"]
                 weighted += delta["count"] * delta["mean"]
-                max_ms = max(max_ms, float(delta.get("max") or 0.0))
             if count:
                 summary.update({
                     "count": count,
                     "mean": weighted / count,
-                    "max": max_ms or None,
                     "servers": len(files),
                 })
             target = out / "timing.json"

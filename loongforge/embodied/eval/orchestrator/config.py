@@ -235,6 +235,23 @@ def parse_external_url(url: str) -> tuple[str, int]:
     return parsed.hostname, int(parsed.port)
 
 
+def normalise_external_urls(config: Dict[str, Any]) -> List[str]:
+    """Return the resident policy URLs declared by a config, or ``[]``.
+
+    ``server.external_urls`` (a pool, one entry per serving GPU) and the
+    unit-level ``server.external_url`` are two spellings of the same switch, so
+    the coordinator and the calibration sweep must read them identically.
+    """
+    server = config.get("server") or {}
+    urls = server.get("external_urls")
+    if urls is None:
+        single = server.get("external_url")
+        urls = [single] if single else []
+    if isinstance(urls, str):
+        urls = [urls]
+    return [str(url) for url in urls if url]
+
+
 def apply_config(args: Any, config: Dict[str, Any]) -> Any:
     """Run apply_config."""
     for source, target in CONFIG_MAPPING.items():

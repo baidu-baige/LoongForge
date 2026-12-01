@@ -30,16 +30,19 @@ class ClientLatency:
     side has no such problem: every unit is a short-lived process, so it can
     keep the raw samples and let the caller compute exact percentiles.
 
-    Samples are flushed with ``FLUSH_EVERY=1`` (and at exit) because a unit that
-    is killed for blowing its budget never runs the ``finally`` path.
+    Samples are written every ``flush_every`` requests (and at exit) because a
+    unit killed for blowing its budget never runs the ``finally`` path. The file
+    holds every sample so far, so the writes are batched: flushing per request
+    would make a long unit O(n^2) I/O.
     """
 
     def __init__(self, enabled: bool, path: str, flush_every: int = 1) -> None:
         """Run __init__."""
         self.enabled = enabled
         self.path = path
-        self.flush_every = flush_every
+        self.flush_every = max(1, int(flush_every or 1))
         self._samples: List[float] = []
+        self._since_flush = 0
         if self.enabled and self.path:
             atexit.register(self.flush)
 
@@ -58,7 +61,8 @@ class ClientLatency:
         if not self.enabled:
             return
         self._samples.append(float(ms))
-        if self.flush_every and len(self._samples) % self.flush_every == 0:
+        self._since_flush += 1
+        if self._since_flush >= self.flush_every:
             self.flush()
 
     def flush(self) -> None:
@@ -70,6 +74,7 @@ class ClientLatency:
         tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps({"samples": self._samples}), encoding="utf-8")
         os.replace(tmp, out)
+        self._since_flush = 0
 
 
 def merge_client_samples(paths: List[Path]) -> Dict[str, Any]:

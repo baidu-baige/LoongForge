@@ -38,7 +38,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from loongforge.embodied.eval.orchestrator.config import apply_config, parse_external_url
+from loongforge.embodied.eval.orchestrator.config import (
+    apply_config,
+    normalise_external_urls,
+    parse_external_url,
+)
 from loongforge.embodied.eval.orchestrator.server_manager import (
     build_argparser as build_server_argparser,
     start_server,
@@ -97,19 +101,10 @@ def _server_env(index: int, gpu: int) -> Dict[str, str]:
 def _external_urls(config: Dict[str, Any]) -> List[str]:
     """Return the resident policy server URLs, or ``[]`` when we own the servers.
 
-    ``server.external_url`` (single, the unit-level spelling) and
-    ``server.external_urls`` (a pool, one entry per serving GPU) are normalised
-    here. In this mode the coordinator never starts, watches or terminates a
-    server: the service outlives every calibration point that connects to it.
+    In this mode the coordinator never starts, watches or terminates a server:
+    the service outlives every calibration point that connects to it.
     """
-    server = config.get("server") or {}
-    urls = server.get("external_urls")
-    if urls is None:
-        single = server.get("external_url")
-        urls = [single] if single else []
-    if isinstance(urls, str):
-        urls = [urls]
-    return [str(url) for url in urls if url]
+    return normalise_external_urls(config)
 
 
 def _shard_config(
@@ -621,10 +616,12 @@ def _publish_idle_exit(config: Dict[str, Any], output_dir: Path) -> None:
     condition the non-resident path uses to tear its own servers down. The
     services count these markers and retire together once ``idle_exit.runs`` of
     them exist, so a single idle service never takes the group down mid-sweep.
+    Only a resident pool has services to retire, so nothing is published when
+    the coordinator owns its servers.
     """
     spec = (config.get("server") or {}).get("idle_exit") or {}
     runs = int(spec.get("runs") or 0)
-    if not runs:
+    if not runs or not _external_urls(config):
         return
     directory = Path(str(spec.get("dir") or "/tmp/loongforge_idle")) / str(spec.get("group") or "")
     directory.mkdir(parents=True, exist_ok=True)
@@ -929,6 +926,16 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         # and nothing to own. ``server_gpus`` still describes where they live (and
         # how many there are), which is what pairs slots with sim GPUs.
         urls = list(external_urls)
+        remote = sorted({parse_external_url(url)[0] for url in urls} - {"127.0.0.1", "localhost", "::1"})
+        if remote:
+            # The RPC and health endpoints have no authentication, and a resident
+            # service stays up far longer than a sweep: say so once.
+            print(
+                f"[coordinator] WARNING: resident services on {remote} have no authentication "
+                "-- bind them to 127.0.0.1 unless the network is trusted",
+                file=sys.stderr,
+                flush=True,
+            )
     else:
         urls = [f"ws://{args.host}:{args.port}" for _, args in servers]
     if scan_mode:
