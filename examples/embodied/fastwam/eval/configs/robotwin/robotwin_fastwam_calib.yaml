@@ -1,22 +1,13 @@
-# FastWAM RoboTwin calibration template, filled in with the reference machine's
-# actual values (8xA800, 8-core host). Only the output dirs are placeholders.
+# FastWAM RoboTwin calibration template (N sweep behind one service per GPU).
+# Fill /path/to/... below, then run in the benchmark environment:
 #
-# Run in the benchmark environment (note DIFFSYNTH_MODEL_BASE_PATH -- without it
-# the loader looks under ./checkpoints, decides the Wan files are missing and
-# tries modelscope.cn, which times out here):
-#
-#   DIFFSYNTH_MODEL_BASE_PATH=/root/local/models \
-#   PYTHONPATH=/path/to/LoongForge:/raid0/workspace/perf_test/RoboTwin \
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
-#       --config robotwin_fastwam_calib.yaml --n 4,6,8 --gpus 0,1,2,3,4,5,6,7
+#       --config robotwin_fastwam_calib.yaml --n 4,6,8 --gpus 0,1,2,3,4,5,6,7 \
+#       --out /path/to/calib
 #
-# --n overrides calibrate.n; --gpus overrides the serving GPU set. GPU-sim points
-# each need every serving card, so they run one after another (§5).
-#
-# Measured with this file (30k checkpoint, 5-task mix, 100 episodes each, N=4/6):
-#   N=4 wall 2093 s, sr 0.836 | N=6 wall 1539 s, sr 0.830 | busy 0.52/0.53
-#   client rtt p95 3.6/3.0 s -- the full 50-task run scores 0.824 on the same
-#   5-task subset, so the sweep reproduces the baseline within noise.
+# --n overrides calibrate.n; --gpus overrides the serving GPU set for GPU-sim.
+# Each point is one full coordinated run: GPU-sim points use every serving card and
+# therefore run one after another (see parallel_eval.md §5).
 #
 # To reuse services that are already running (one model load for the whole sweep
 # instead of one per point), start them yourself and set server.external_urls +
@@ -39,7 +30,7 @@ benchmark:
   return_action_chunk: true
   skip_intra_chunk_obs: true
   chunk_execute_steps: 24
-  # offline_expert_check: /root/local/oec_pi05_r30_refenv   # skips the expert rollout
+  # offline_expert_check: /path/to/seeds   # skips the per-episode expert rollout
 
 model:
   backend: loongforge
@@ -62,23 +53,20 @@ model:
   camera_layout: robotwin_t
   norm_mode: z-score
   model_id: Wan-AI/Wan2.2-TI2V-5B
-  tokenizer_model_id: /root/local/models/Wan-AI/Wan2.2-TI2V-5B
+  tokenizer_model_id: /path/to/Wan2.2-TI2V-5B
 server:
   host: 127.0.0.1
-  # 12600 is what the reference runs use; the coordinator only needs it when it
-  # starts the services itself (resident mode drops port/health_port/log).
   port: 12600
   health_port: 12601
-  python: /workspace/venvs/lf-gpu/bin/python
-  log: /path/to/calib/policy_server.log
+  python: /path/to/loongforge_vla/bin/python
+  log: /path/to/fastwam_robotwin/policy_server.log
   start_timeout_sec: 1800
-  ckpt_path: /root/local/ckpt/fastwam_robotwin_gbs1024_actdit/steps_30000.pt
-  dataset_statistics_path: /root/local/ckpt/fastwam_robotwin_gbs1024/dataset_stats.json
-  loongforge_root: /path/to/LoongForge
-  tokenizer_path: /root/local/models/Wan-AI/Wan2.2-TI2V-5B/google/umt5-xxl
+  ckpt_path: /path/to/robotwin_uncond_3cam_384.pt
+  dataset_statistics_path: /path/to/robotwin_uncond_3cam_384_dataset_stats.json
+  loongforge_root: /path/to/LoongForge-VLA
+  tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
   use_bf16: true
   chunk_execute_steps: 0    # 0 -> official robotwin 24
-  # 8/5 is what the reference runs use; batch 1 measures ~2x slower here.
   batching:
     max_batch_size: 8
     max_wait_ms: 5
@@ -92,11 +80,10 @@ servers:
 
 pools:
   gpu_sim:
-    n_sims_per_server: 4    # the sweep overwrites this per point; 4 is the default
+    n_sims_per_server: 4    # the sweep overwrites this per point; the first entry is the default
     placement: co_locate    # separate: sims on pools.gpu_sim.sim_gpus, model on servers[].gpus
 
-# Fail-fast budget, measured peaks: model 24.6 GB, ~5.8 GB per sim.
-# N=10 does not fit (10 x 5800 + 24600 = 82600 > 81920) and is rejected up front.
+# Fail-fast budget: N x per-sim + model must fit in one card (measured peaks).
 # With placement: separate the model is checked against server_vram_total_mb instead.
 resources:
   gpu_sim:
@@ -106,10 +93,10 @@ resources:
     # server_vram_total_mb: 81920
 
 env:
-  eval_root: /path/to/LoongForge/loongforge/embodied/eval
-  loongforge_root: /path/to/LoongForge
-  robotwin_root: /raid0/workspace/perf_test/RoboTwin
-  robotwin_python: /raid0/workspace/perf_test/venvs/robotwin/bin/python
+  eval_root: /path/to/LoongForge-VLA/loongforge/embodied/eval
+  loongforge_root: /path/to/LoongForge-VLA
+  robotwin_root: /path/to/RoboTwin
+  robotwin_python: /path/to/robotwin/bin/python
 
 run:
   output_dir: /path/to/calib/out
@@ -120,14 +107,14 @@ run:
   keep_config: true
   timestamped_output: false
   write_trace: false
-  unit_timeout_sec: 2400     # slowest measured unit is ~29 min
+  unit_timeout_sec: 2400
 
 timeouts:
   policy_call_ms: 600000
   per_step_sec: 600
   per_episode_sec: 7200
 
-# Each point lands in <out_dir>/N<n> with its own coordinator_result/timing inputs.
+# Sweep output root; each point lands in <out_dir>/N<n> with its own report inputs.
 calibrate:
   out_dir: /path/to/calib
   # Resident-pool mode: where each running service writes its timing summary.
