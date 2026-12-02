@@ -87,6 +87,7 @@ Since optimal training strategies differ across model families and scales, Loong
 
 ## 🔥 Latest News
 
+- **[2026/12]** 🎉 **Two LoongForge papers accepted at AAAI 2027** — **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** on learning compact representations of visual changes for robotic manipulation, and **[TAOT](https://arxiv.org/abs/2608.03676)** on balancing expert workloads in large-scale MoE training.
 - **[2026/11]** ✨ Added training support for **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)**.
 - **[2026/11]** 📄 Released the **[LoongForge-Embodied](https://arxiv.org/abs/2611.25460v1)** technical report — a unified framework for training heterogeneous embodied models.
 - **[2026/11]** ✨ Added BF16 pretraining and supervised fine-tuning (SFT) support for **[ERNIE-5.5-Flash-Base](./examples/ernie5.5/)** and **[ERNIE-5.5-Flash-Preview](./examples/ernie5.5/)**.
