@@ -52,6 +52,9 @@ from loongforge.embodied.data.datasets.lingbot_vla_v2.transforms.data_configurat
 from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 import (
     VPP2DataConfig,
 )
+from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+    InternW0DataConfig,
+)
 
 from loongforge.embodied.model.arch.factory import (
     InternW0DeltaConfig,
@@ -115,14 +118,11 @@ MODEL_SCHEMA = {
     "giga_brain07": ModelSchema(
         "giga_brain07.yaml", GigaBrain07ModelConfig, GigaBrain07DataConfig
     ),
-    # Five-layer ``arch`` world models. InternW0Delta reuses FastWAMDataConfig
-    # because it consumes the same pixel-space batch. VPP2 now runs master's
-    # data package, so it takes master's VPP2DataConfig: raw-frame/ratio
-    # geometry, text-embedding cache and norm stats live there, not in the
-    # FastWAM config.
+    # Five-layer ``arch`` world models. Each model owns the data contract that
+    # produces its stream inputs and condition caches.
     "vpp2": ModelSchema("arch/vpp2.yaml", Vpp2Config, VPP2DataConfig),
     "internw0_delta": ModelSchema(
-        "arch/internw0_delta.yaml", InternW0DeltaConfig, FastWAMDataConfig
+        "arch/internw0_delta.yaml", InternW0DeltaConfig, InternW0DataConfig
     ),
 }
 

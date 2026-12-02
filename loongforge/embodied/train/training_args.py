@@ -527,6 +527,10 @@ class _LearningRateArgs:
                     "its peak."
         },
     )
+    lr_warmup_start_factor: Optional[float] = field(
+        default=None,
+        metadata={"help": "Initial peak-LR fraction for linear_warmup_cosine_annealing; defaults to 1 / warmup steps."},
+    )
     lr_decay_iters: Optional[int] = field(
         default=None,
         metadata={
@@ -777,12 +781,11 @@ class _DataArgs:
         metadata={"help": "Filesystem path or repo id of the dataset to train on."},
     )
     dataset_strategy: Optional[str] = field(
-        default="default",
+        default=None,
         metadata={
-            "help": "Under --dataset-format lerobot_datasets: the model-specific "
-                    "dataset build strategy ('default', 'fastwam', "
-                    "'cosmos3_droid', or 'dreamzero'); unknown values fall back "
-                    "to 'default'."
+            "help": "LeRobot dataset build strategy. If omitted, InternW0-Delta "
+                    "uses 'internw0_delta' and other models use 'default'. "
+                    "An explicit strategy takes precedence."
         },
     )
     split: str = field(

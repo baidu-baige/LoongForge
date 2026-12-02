@@ -130,6 +130,11 @@ def validate(training_args, model_cfg, data_cfg):
         logger.warning(
             f"--lr-warmup-iters ({training_args.lr_warmup_iters}) >= scheduler steps ({lr_schedule_steps})"
         )
+    if training_args.lr_warmup_start_factor is not None and (
+        training_args.lr_decay_style != "linear_warmup_cosine_annealing"
+        or not 0 < training_args.lr_warmup_start_factor <= 1
+    ):
+        raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing and a value in (0, 1]")
     if training_args.manual_gc_interval < 0:
         raise ValueError(
             f"--manual-gc-interval must be >= 0, got {training_args.manual_gc_interval}"
@@ -378,3 +383,31 @@ def validate(training_args, model_cfg, data_cfg):
     # ── Model config sanity ──
     if not model_cfg.model_type:
         raise ValueError("ModelConfig.model_type must be set (from YAML model.model_type).")
+
+    if model_cfg.model_type == "internw0_delta" and model_cfg.action_vlm_context_width is not None:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(data_cfg):
+            data_cfg = OmegaConf.to_object(data_cfg)
+        encoder = model_cfg.action_vlm_encoder
+        model_path = (encoder.model_path or "").strip() if encoder is not None else ""
+        if data_cfg.native_pretrain and (data_cfg.require_vlm_cache or not model_path):
+            raise ValueError("InternW0 native pretraining requires online VLM with model.action_vlm_encoder.model_path")
+        if (data_cfg.native_posttrain_recipe in {"robotwin", "robodojo", "ebench_joint_ee"}
+                and data_cfg.native_posttrain_augmentation):
+            if data_cfg.require_vlm_cache or not model_path:
+                raise ValueError("InternW0 native posttrain augmentation requires online VLM")
+            if data_cfg.require_vae_cache or data_cfg.vae_cache_dir or data_cfg.vlm_cache_dir:
+                raise ValueError("InternW0 native posttrain augmentation requires online visual features")
+        if data_cfg.libero_augmentation:
+            if data_cfg.require_vlm_cache:
+                raise ValueError("InternW0 LIBERO augmentation requires data.require_vlm_cache=false for online VLM")
+            if not model_path:
+                raise ValueError(
+                    "InternW0 LIBERO augmentation requires model.action_vlm_encoder.model_path "
+                    "to encode each augmented image online."
+                )
+        if model_path and not data_cfg.require_vlm_cache:
+            from loongforge.embodied.model.arch.factory.internw0_delta.runtime import resolve_community_qwen_source
+
+            resolve_community_qwen_source(encoder.source_root)

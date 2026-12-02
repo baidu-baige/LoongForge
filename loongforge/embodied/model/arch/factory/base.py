@@ -242,13 +242,9 @@ literally).
 def attach_proprio(out: Dict[str, Any], payload: Mapping[str, Any]) -> None:
     """Move the sibling ``proprio_encoder`` into ``condition_encoders.proprio``.
 
-    ``TokenEncoder`` subclasses ``nn.Linear``, so ``weight`` and ``bias`` match
-    literally. InternW0-Delta's encoder carries a third parameter,
-    ``type_embedding``, which its forward simply **adds to the output**
-    (``proprio_encoder.py:16-17``: ``super().forward(input) + type_embedding``)
-    with nothing non-linear in between, so it is a second bias and is folded
-    into the first. Folding is exact, and it is preferable to giving the new
-    architecture a parameter whose only job is to be added to another one.
+    FastWAM and VPP2 use a linear encoder. If a source carries a type
+    embedding, this helper folds it into the bias. InternW0-Delta's own
+    transfer maps its bias and type embedding to separate parameters.
 
     Args:
         out: Remapped state dict, modified in place.
@@ -527,6 +523,16 @@ class ArchModelBase(nn.Module, ABC):
                               block_size=spec.attention_block_size)
 
     @classmethod
+    def build_core(cls, spec: WorldModelSpec) -> WorldModel:
+        """Assemble the training core; models may supply their own L3/L4.
+
+        Args:
+            spec: The validated model specification.
+        """
+        return WorldModel(spec, engine=cls.build_engine(spec),
+                          layout=spec.build_layout())
+
+    @classmethod
     def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> Dict[str, Any]:
         """Build the frozen towers this family's ``__init__`` takes.
 
@@ -576,8 +582,7 @@ class ArchModelBase(nn.Module, ABC):
                 f"{type(cfg).__name__}")
         spec = cfg.build_spec()
         cls.validate_spec(spec)
-        core = WorldModel(spec, engine=cls.build_engine(spec),
-                          layout=spec.build_layout())
+        core = cls.build_core(spec)
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
         return model.to(dtype=resolve_dtype(cfg.dtype))
 
@@ -690,6 +695,11 @@ class ArchModelBase(nn.Module, ABC):
                 f"{sorted(k for k, v in sample.items() if v is not None)}")
         return value
 
+    def _remap_pretrained_state_dict(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Translate upstream checkpoint keys for the assembled core."""
+        assert self.transfer is not None
+        return self.transfer(payload)
+
     def load_pretrained(self, path: str, device: Any = None) -> Optional[int]:
         """Load upstream weights into the core (the trainer's warm-start hook).
 
@@ -721,7 +731,8 @@ class ArchModelBase(nn.Module, ABC):
                 f"factory/<model_name>/transfer.py and point the subclass's "
                 f"'transfer' attribute at it")
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        self.core.load_state_dict(self.transfer(payload), strict=True)
+        state_dict = self._remap_pretrained_state_dict(payload)
+        self.core.load_state_dict(state_dict, strict=True)
         logger.info("[arch] core weights loaded from %s", path)
         if device is not None:
             self.to(device)

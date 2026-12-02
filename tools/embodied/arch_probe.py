@@ -16,17 +16,14 @@ porting a legacy checkpoint onto the five-layer architecture:
 - ``timestep``: the per-token timestep tensor a stream expands a ``[B]`` draw
   into, next to the two legacy formulas it has to reproduce.
 
-The specs are the real providers with their widths and geometry shrunk, which
-is the same trick ``tests/embodied/unit/test_arch_blocks.py`` plays and for the
-same reason: vpp2 at its declared size is 40 layers by 5120 width, so
-allocating it to read key names off it is not worth the memory. Topology --
-the condition table, the visibility rules, the head table, the clean prefix --
-is whatever the provider declares and is **not** shrunk.
+The probes use provider specs with smaller stream widths and spatial grids.
+Pass ``--config-file`` to retain the training recipe's condition slots, heads
+and layer counts while building these smaller tensors.
 
 Usage::
 
-    PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \
-        --drop-head track_align
+    PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \\
+        --config-file configs/models/embodied/arch/internw0_delta.yaml
     PYTHONPATH=. python -m tools.embodied.arch_probe entry fastwam
     PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam
 """
@@ -37,6 +34,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import torch
 
@@ -58,17 +56,43 @@ ACTION_DIM = 6
 # Both streams must agree on ``num_heads`` and ``head_dim`` (joint attention
 # concatenates along the token axis), while ``residual_width`` is deliberately
 # unequal: "residual width != attention width" is the normal case for the
-# action stream. Sixteen layers rather than two because InternW0-Delta's
-# intermediate heads read layer 8 and layer 14.
-TINY_SCALARS = dict(
-    video_residual_width=32, video_num_heads=2, video_head_dim=8,
-    video_num_layers=16, video_ffn_width=32,
-    action_residual_width=16, action_num_heads=2, action_head_dim=8,
-    action_num_layers=16, action_ffn_width=16,
-)
+# action stream.
+TINY_STREAM_WIDTHS = {
+    "video": dict(residual_width=32, num_heads=2, head_dim=8, ffn_width=32),
+    "action": dict(residual_width=16, num_heads=2, head_dim=8, ffn_width=16),
+}
 
 
-def tiny_spec(model_type: str) -> WorldModelSpec:
+def _recipe_probe_spec(model_type: str, config_file: Path) -> WorldModelSpec:
+    """Shrink a training recipe while keeping its condition slots and depth."""
+    from omegaconf import OmegaConf
+
+    from loongforge.embodied.model.arch.factory import ArchModelConfig
+    from loongforge.embodied.train.config_map import get_model_schema
+
+    config_cls = get_model_schema(model_type).model_config_cls
+    if not issubclass(config_cls, ArchModelConfig):
+        raise ValueError(f"--config-file requires an architecture training recipe for {model_type!r}")
+    recipe = OmegaConf.load(config_file)
+    model_config = OmegaConf.merge(OmegaConf.structured(config_cls), recipe.get("model", {}))
+    config = OmegaConf.to_object(model_config)
+    if config.model_type != model_type:
+        raise ValueError(f"{config_file} selects model_type={config.model_type!r}, expected {model_type!r}")
+    spec = config.build_spec()
+    geo = spec.geometry
+    geometry = dict(
+        config.geometry,
+        frame_height=2 * geo.vae_spatial_stride * geo.patch_size[1],
+        frame_width=2 * geo.vae_spatial_stride * geo.patch_size[2],
+    )
+    streams = {
+        stream.name: dict(config.streams.get(stream.name, {}), **TINY_STREAM_WIDTHS[stream.name])
+        for stream in spec.streams
+    }
+    return replace(config, geometry=geometry, streams=streams).build_spec()
+
+
+def tiny_spec(model_type: str, config_file: Path | None = None) -> WorldModelSpec:
     """Return a provider's topology with its widths and geometry shrunk.
 
     The pixel sizes are derived from the VAE stride rather than hardcoded,
@@ -79,11 +103,21 @@ def tiny_spec(model_type: str) -> WorldModelSpec:
 
     Args:
         model_type: A registered provider name.
+        config_file: Optional architecture training YAML supplying model overrides.
 
     Returns:
         The shrunken spec.
     """
-    probe = get_provider(model_type)(action_width=ACTION_DIM, **TINY_SCALARS)
+    if config_file is not None:
+        return _recipe_probe_spec(model_type, config_file)
+    # InternW0-Delta's semantic teacher reads video layer 20 (zero-indexed).
+    depth = 21 if model_type == "internw0_delta" else 16
+    scalars = {
+        f"{stream}_{key}": value
+        for stream, widths in TINY_STREAM_WIDTHS.items()
+        for key, value in dict(widths, num_layers=depth).items()
+    }
+    probe = get_provider(model_type)(action_width=ACTION_DIM, **scalars)
     geo = probe.geometry
     # The shrink goes through the provider's ``geometry=`` override rather
     # than ``dataclasses.replace``: visibility and the flow heads are derived
@@ -100,7 +134,7 @@ def tiny_spec(model_type: str) -> WorldModelSpec:
             action_video_freq_ratio=2,
             action_dim=ACTION_DIM,
         ),
-        **TINY_SCALARS)
+        **scalars)
 
 
 def drop_heads(spec: WorldModelSpec, names: Sequence[str]) -> WorldModelSpec:
@@ -110,10 +144,9 @@ def drop_heads(spec: WorldModelSpec, names: Sequence[str]) -> WorldModelSpec:
     a head that exists, so dropping only the head yields a spec that fails
     validation rather than a smaller model.
 
-    Needed because not every declared head has an implementation yet;
-    InternW0-Delta's ``track_align`` raises ``NotImplementedError`` at build
-    time on purpose, so the ``keys`` and ``entry`` probes have to be told to
-    leave it out.
+    The option remains available for recipes that deliberately omit an
+    optional head, such as a future track-distillation recipe. The base
+    InternW0-Delta provider already declares only buildable heads.
 
     Args:
         spec: The spec to shrink.
@@ -283,6 +316,8 @@ def probe_timestep(spec: WorldModelSpec) -> None:
     block = build(stream.impl, spec=stream, geometry=geo, world=spec)
     draw = torch.rand(BATCH)
     got = block._expand_timestep(draw)
+    video_length = spec.build_layout().range_of("video").length
+    extra_tokens = video_length - geo.video_seq_len
 
     fastwam = torch.ones(BATCH, frames, per_frame_tokens) * draw.view(-1, 1, 1)
     fastwam[:, :clean, :] = 0
@@ -293,12 +328,19 @@ def probe_timestep(spec: WorldModelSpec) -> None:
     internw0 = torch.cat([torch.zeros(BATCH, 1), caller], dim=1)
     internw0 = internw0[:, :, None].expand(
         BATCH, frames, per_frame_tokens).reshape(BATCH, -1)
+    if extra_tokens:
+        tail_zeros = draw.new_zeros((BATCH, extra_tokens))
+        fastwam = torch.cat((fastwam, tail_zeros), dim=1)
+        internw0 = torch.cat((internw0, tail_zeros), dim=1)
 
     print(f"clean_prefix={clean} shape={tuple(got.shape)} "
           f"matches_fastwam={torch.equal(got, fastwam)} "
           f"matches_internw0_delta={torch.equal(got, internw0)}")
-    print(f"  first frame={got[0, :per_frame_tokens].tolist()}")
-    print(f"  last frame={got[0, -per_frame_tokens:].tolist()}")
+    print(f"  first video frame={got[0, :per_frame_tokens].tolist()}")
+    last_frame = got[0, geo.video_seq_len - per_frame_tokens:geo.video_seq_len]
+    print(f"  last video frame={last_frame.tolist()}")
+    if video_length > geo.padded_seq_len:
+        print(f"  delta queries={got[0, geo.padded_seq_len:video_length].tolist()}")
     per_frame_input = draw[:, None].expand(BATCH, frames - clean)
     print(f"  per-frame input agrees with per-sample input="
           f"{torch.equal(got, block._expand_timestep(per_frame_input))}")
@@ -320,13 +362,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("probe", choices=sorted(PROBES))
     parser.add_argument("model_type", choices=sorted(provider_names()))
+    parser.add_argument("--config-file", type=Path, help="read the model section of an architecture training YAML")
     parser.add_argument("--drop-head", action="append", default=[],
                         metavar="NAME",
-                        help="omit this head and its loss terms; repeatable. "
-                             "internw0_delta needs --drop-head track_align, "
-                             "whose implementation does not exist yet")
+                        help="omit this head and its loss terms; repeatable")
     args = parser.parse_args(argv)
-    spec = drop_heads(tiny_spec(args.model_type), args.drop_head)
+    spec = drop_heads(tiny_spec(args.model_type, args.config_file), args.drop_head)
     print(f"== {args.probe} {args.model_type} ==")
     PROBES[args.probe](spec)
     return 0

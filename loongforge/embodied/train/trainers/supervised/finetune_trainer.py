@@ -52,6 +52,24 @@ class FinetuneTrainer(BaseTrainer):
     # Compute — model / data / paradigm
     # ═══════════════════════════════════════════════
 
+    def train(self):
+        """Release rank services even when setup or training fails."""
+        try:
+            return super().train()
+        finally:
+            self._close_model_train_runtime()
+
+    def _close_model_train_runtime(self) -> None:
+        runtime = getattr(self, "_model_train_runtime", None)
+        self._model_train_runtime = None
+        self._model_train_runtime_initialized = False
+        if runtime is not None:
+            runtime.close()
+
+    def _finalize(self):
+        self._close_model_train_runtime()
+        return super()._finalize()
+
     def _build_model(self) -> nn.Module:
         return build_model(self.model_cfg)
 
@@ -201,6 +219,13 @@ class FinetuneTrainer(BaseTrainer):
 
     def _on_after_data_iterators_initialized(self):
         raw = unwrap_model(self.model)
+        if not getattr(self, "_model_train_runtime_initialized", False):
+            builder = getattr(raw, "build_train_runtime", None)
+            self._model_train_runtime = (
+                builder(args=self.training_args, data_cfg=self.data_cfg, ctx=self.ctx)
+                if callable(builder) else None
+            )
+            self._model_train_runtime_initialized = True
         hook = getattr(raw, "on_after_data_iterators_initialized", None)
         if callable(hook):
             hook(
@@ -211,6 +236,11 @@ class FinetuneTrainer(BaseTrainer):
             )
 
     def _on_after_train_batch_fetch(self, batch, micro_step: int) -> None:
+        runtime = getattr(self, "_model_train_runtime", None)
+        if runtime is not None:
+            runtime.on_after_train_batch_fetch(
+                batch=batch, completed_steps=self.completed_steps, micro_step=micro_step,
+            )
         raw = unwrap_model(self.model)
         hook = getattr(raw, "on_after_train_batch_fetch", None)
         if callable(hook):
@@ -252,6 +282,8 @@ class FinetuneTrainer(BaseTrainer):
         """Gradient clipping. Returns the pre-clip global gradient norm."""
         if hasattr(self.optimizer, "clip_grad_norm"):
             return self.optimizer.clip_grad_norm(max_norm)
+        if self._cfg_bool("grad_clip_in_fp32", False):
+            return clip_gradients(self.model, max_norm, norm_dtype=torch.float32)
         return clip_gradients(self.model, max_norm)
 
     def _clean_nan_gradients(self):

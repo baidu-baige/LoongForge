@@ -50,9 +50,7 @@ MODEL_TYPES = ("vpp2", "fastwam", "internw0_delta")
 # ``residual_width`` is deliberately unequal, and 32 != 2 * 8 is deliberate too:
 # "residual width != attention width" is the normal case for the action stream,
 # so the tests have to exercise that path.
-# The layer count is 16 rather than 2 because the two intermediate-layer heads of
-# InternW0-Δ read layer 8 and layer 14; a smaller stack would be rejected at
-# construction time instead of reaching the forward pass this file tests.
+# InternW0-Delta needs more layers in the fixture to capture its semantic teacher.
 TINY_SCALARS = dict(
     video_residual_width=32, video_num_heads=2, video_head_dim=8,
     video_num_layers=16, video_ffn_width=32,
@@ -84,7 +82,10 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
     Returns:
         The shrunken spec.
     """
-    probe = get_provider(model_type)(action_width=ACTION_DIM, **TINY_SCALARS)
+    scalars = TINY_SCALARS
+    if model_type == "internw0_delta":
+        scalars = dict(TINY_SCALARS, video_num_layers=21, action_num_layers=21)
+    probe = get_provider(model_type)(action_width=ACTION_DIM, **scalars)
     geo = probe.geometry
     # latent grid (4, 4, 4) / patch (1, 2, 2) => patch grid (4, 2, 2) = 16
     # tokens. The three models use different VAE strides (8 for vpp2, 16 for
@@ -107,7 +108,7 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
             action_video_freq_ratio=2,
             action_dim=ACTION_DIM,
         ),
-        **TINY_SCALARS, **overrides)
+        **scalars, **overrides)
 
 
 @pytest.fixture(params=MODEL_TYPES)
@@ -453,9 +454,17 @@ def test_token_timestep_reproduces_the_legacy_token_timesteps(spec):
     if video.token_timestep is None:
         assert torch.equal(got, timestep)
         return
-    assert torch.equal(got, _legacy_token_timesteps(
-        spec.geometry, timestep, video.token_timestep.clean_prefix))
-    assert got.shape == (BATCH, spec.geometry.padded_seq_len)
+    expected = _legacy_token_timesteps(
+        spec.geometry, timestep, video.token_timestep.clean_prefix)
+    query_tokens = getattr(module, "future_delta_num_tokens", 0)
+    if query_tokens:
+        expected = torch.cat(
+            (expected, expected.new_zeros((BATCH, query_tokens))), dim=1
+        )
+    assert torch.equal(got, expected)
+    assert got.shape == (
+        BATCH, spec.geometry.padded_seq_len + query_tokens
+    )
 
 
 def test_per_frame_and_per_sample_timesteps_agree(spec):
@@ -499,8 +508,12 @@ def test_token_timestep_gives_every_token_its_own_modulation(spec):
         assert state.modulation.shape == (BATCH, slot_count,
                                           video.residual_width)
     else:
-        assert state.extras["t_embed"].shape == (BATCH, tokens,
-                                                 video.residual_width)
+        # InternW0 keeps head embeddings for real video only; query modulation
+        # is projected independently, matching the community pre_dit contract.
+        embed_tokens = (spec.geometry.padded_seq_len
+                        if spec.model_type == "internw0_delta" else tokens)
+        assert state.extras["t_embed"].shape == (
+            BATCH, embed_tokens, video.residual_width)
         assert state.modulation.shape == (BATCH, tokens, slot_count,
                                           video.residual_width)
     slots = module._modulation(module.blocks[0], state)
@@ -510,7 +523,8 @@ def test_token_timestep_gives_every_token_its_own_modulation(spec):
     if scope is not None:
         per_frame = spec.geometry.tokens_per_frame
         clean = slots["shift_msa"][:, :per_frame]
-        noised = slots["shift_msa"][:, -per_frame:]
+        end = spec.geometry.video_seq_len
+        noised = slots["shift_msa"][:, end - per_frame:end]
         assert not torch.allclose(clean, noised)
 
 

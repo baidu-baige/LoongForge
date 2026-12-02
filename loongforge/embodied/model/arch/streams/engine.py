@@ -432,6 +432,10 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str) -> Tensor:
         from torch.nn.attention.flex_attention import flex_attention
         out = flex_attention(q, k, v, block_mask=mask)
     elif backend in ("dense", "sdpa"):
+        # The planner uses fp32 additive masks, but fused CUDA SDPA expects
+        # an additive bias with the query dtype.
+        if mask is not None and mask.is_floating_point():
+            mask = mask.to(dtype=q.dtype)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     else:
         raise ValueError(
@@ -596,8 +600,8 @@ class JointAttentionEngine:
                 outs = self._attend(active, qkvs, plan, layout, masks)
             before = dict(live)
             for name in active:
-                live[name] = modules[name].post_attn(
-                    live[name], outs[name],
+                live[name] = self._post_attn(
+                    modules[name], live[name], outs[name],
                     local_layer_id=index_maps[name][layer_id])
             assert_shape_signature(before, live)
             for name in active:
@@ -608,6 +612,18 @@ class JointAttentionEngine:
         final = {name: modules[name].finalize(live[name]) for name in names}
         assert_shape_signature(live, final)
         return EngineOutput(states=final, captured=captured)
+
+    def _materialize_attention_mask(self, plan: AttentionPlan) -> Any:
+        """Lower a scoped attention plan using the selected backend."""
+        return plan.materialize(self.backend, block_size=self.block_size)
+
+    def _joint_attention(self, packed: QKV, mask: Any) -> Tensor:
+        """Apply the selected kernel; model engines may specialize execution."""
+        return _joint_attention(packed, mask, backend=self.backend)
+
+    def _post_attn(self, module, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
+        """Run a stream's post-attention block; model engines may checkpoint it."""
+        return module.post_attn(state, attention, local_layer_id=local_layer_id)
 
     def _attend(self, active: tuple[str, ...],
                 qkvs: Mapping[str, QKV],
@@ -659,7 +675,7 @@ class JointAttentionEngine:
                     layout=sub_layout)
             masks[active] = (
                 sub_layout,
-                sub_plan.materialize(self.backend, block_size=self.block_size),
+                self._materialize_attention_mask(sub_plan),
             )
         sub_layout, mask = masks[active]
         if q.shape[1] != sub_layout.total:
@@ -669,7 +685,7 @@ class JointAttentionEngine:
                 f"streams {list(active)} are "
                 f"{[(s.stream, s.length) for s in sub_layout.segments]}"
             )
-        out = _joint_attention(QKV(q=q, k=k, v=v), mask, backend=self.backend)
+        out = self._joint_attention(QKV(q=q, k=k, v=v), mask)
         return sub_layout.split(out, dim=1)
 
 

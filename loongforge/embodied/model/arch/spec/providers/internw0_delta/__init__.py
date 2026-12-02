@@ -3,8 +3,7 @@
 
 """``internw0_delta`` provider package.
 
-InternW0-Delta: five loss terms, three of them
-distillation heads.
+InternW0-Delta: video/action flow, future delta and online semantic alignment.
 
 Importing this package registers the provider; the spec itself
 lives in ``spec.py``.

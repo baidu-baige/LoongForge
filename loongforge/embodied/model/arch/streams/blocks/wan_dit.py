@@ -495,11 +495,15 @@ class SlottedCrossAttention(nn.Module):
             ctx = context[slot]
             k = kv.norm_k(kv.k(ctx)).unflatten(-1, shape).transpose(1, 2)
             v = kv.v(ctx).unflatten(-1, shape).transpose(1, 2)
-            out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=self._slot_mask(slot, masks.get(slot), ctx))
+            mask = self._slot_mask(slot, masks.get(slot), ctx)
+            out = self._attend(q, k, v, mask)
             total = out if total is None else total + out
         assert total is not None            # slots non-empty per __init__
         return self.o(total.transpose(1, 2).flatten(2))
+
+    def _attend(self, q: Tensor, k: Tensor, v: Tensor,
+                mask: Tensor | None) -> Tensor:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
     @staticmethod
     def _slot_mask(slot: str, mask: Tensor | None,
@@ -545,6 +549,9 @@ class WanDiTBlock(nn.Module):
     correct.
     """
 
+    _norm_cls: type[nn.LayerNorm] = FP32LayerNorm
+    _cross_attention_cls: type[SlottedCrossAttention] = SlottedCrossAttention
+
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
                  ffn_width: int, num_modulation_slots: int,
                  cross_kv_slots: Sequence[str] = (),
@@ -554,14 +561,14 @@ class WanDiTBlock(nn.Module):
         self.self_attn = SelfAttentionIO(
             residual_width=residual_width, num_heads=num_heads,
             head_dim=head_dim, eps=eps, qk_norm=qk_norm)
-        self.norm1 = FP32LayerNorm(residual_width, eps=eps)
-        self.norm2 = FP32LayerNorm(residual_width, eps=eps)
+        self.norm1 = self._norm_cls(residual_width, eps=eps, elementwise_affine=False)
+        self.norm2 = self._norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
-            self.cross_attn = SlottedCrossAttention(
+            self.cross_attn = self._cross_attention_cls(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
                 qk_norm=qk_norm)
-            self.norm3 = FP32LayerNorm(
+            self.norm3 = self._norm_cls(
                 residual_width, eps=eps, elementwise_affine=cross_attn_norm)
         else:
             self.cross_attn = None

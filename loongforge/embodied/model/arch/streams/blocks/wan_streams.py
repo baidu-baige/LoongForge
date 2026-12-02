@@ -175,6 +175,8 @@ class WanDiTStream(nn.Module):
         world: The world model spec holding conditions.
     """
 
+    _block_cls: type[WanDiTBlock] = WanDiTBlock
+
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, context_proj: Mapping[str, str] | None = None,
                  eps: float = 1e-6, qk_norm: bool = True,
@@ -230,7 +232,7 @@ class WanDiTStream(nn.Module):
             self.time_embedding = None
             self.time_projection = None
         self.blocks = nn.ModuleList([
-            WanDiTBlock(
+            self._block_cls(
                 residual_width=width, num_heads=spec.num_heads,
                 head_dim=spec.head_dim, ffn_width=spec.mlp_width,
                 num_modulation_slots=spec.modulation_slots.width,
@@ -304,10 +306,8 @@ class WanDiTStream(nn.Module):
                 f"{tokens.shape[-1]} but "
                 f"residual_width={self.spec.residual_width}"
             )
-        context, context_key_valid = self._embed_context(conditions)
-        extras: dict[str, Any] = {"cross_kv": context}
-        if context_key_valid:
-            extras["cross_kv_mask"] = context_key_valid
+        context = self._embed_context(conditions)
+        t_embed: Tensor | None = None
         modulation: Tensor | None = None
         if self.time_embedding is None:
             if timestep is not None:
@@ -323,22 +323,41 @@ class WanDiTStream(nn.Module):
                     "prepare received no timestep (V5 should have caught "
                     "this at construction time)"
                 )
-            assert self.spec.timestep_embed_width is not None
-            assert self.time_projection is not None
-            values = self._expand_timestep(timestep)
-            # As master's pre_dit: the embedding follows t's dtype, then the
-            # weights' (t stays float32 under RngPolicy(sigma_dtype="float32")).
-            time_input = sinusoidal_embedding(
-                self.spec.timestep_embed_width, values.reshape(-1))
-            t_embed = self.time_embedding(
-                time_input.to(dtype=self.time_embedding[0].weight.dtype))
-            if self.spec.token_timestep is not None:
-                t_embed = t_embed.unflatten(0, tuple(values.shape))
+            t_embed, modulation = self._prepare_timestep(timestep)
+        return self._build_state(tokens, context, t_embed, modulation)
+
+    def _build_state(
+        self, tokens: Tensor, context: tuple[dict[str, Tensor], dict[str, Tensor]],
+        t_embed: Tensor | None, modulation: Tensor | None,
+    ) -> StreamState:
+        """Pack the outputs of the stream's entry projections."""
+        cross_kv, context_key_valid = context
+        extras: dict[str, Any] = {"cross_kv": cross_kv}
+        if context_key_valid:
+            extras["cross_kv_mask"] = context_key_valid
+        if t_embed is not None:
             extras["t_embed"] = t_embed
-            modulation = self.time_projection(t_embed).unflatten(
-                -1, (self.spec.modulation_slots.width, self.spec.residual_width))
         return StreamState(stream=self.spec.name, hidden=tokens,
                            modulation=modulation, extras=extras)
+
+    def _prepare_timestep(self, timestep: Tensor) -> tuple[Tensor, Tensor]:
+        """Expand and project per-sample or per-token timesteps."""
+        return self._project_timestep(self._expand_timestep(timestep))
+
+    def _project_timestep(self, values: Tensor) -> tuple[Tensor, Tensor]:
+        """Project timesteps already expanded to their stream positions."""
+        assert self.spec.timestep_embed_width is not None
+        assert self.time_embedding is not None
+        assert self.time_projection is not None
+        time_input = sinusoidal_embedding(
+            self.spec.timestep_embed_width, values.reshape(-1))
+        t_embed = self.time_embedding(
+            time_input.to(dtype=self.time_embedding[0].weight.dtype))
+        if self.spec.token_timestep is not None:
+            t_embed = t_embed.unflatten(0, tuple(values.shape))
+        modulation = self.time_projection(t_embed).unflatten(
+            -1, (self.spec.modulation_slots.width, self.spec.residual_width))
+        return t_embed, modulation
 
     def pre_attn(self, state: StreamState, *, local_layer_id: int) -> QKV:
         block = self.blocks[local_layer_id]

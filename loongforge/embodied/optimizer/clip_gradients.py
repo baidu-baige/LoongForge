@@ -43,7 +43,7 @@ def get_grad_norm(model: nn.Module) -> float:
         return float(total_norm)
 
 
-def clip_gradients(model: nn.Module, max_norm: float) -> float:
+def clip_gradients(model: nn.Module, max_norm: float, *, norm_dtype: torch.dtype | None = None) -> float:
     """Clip gradients in place and return their pre-clipping total L2 norm.
 
     FSDP1 uses ``FSDP.clip_grad_norm_`` so local parameter shards are aggregated
@@ -52,12 +52,33 @@ def clip_gradients(model: nn.Module, max_norm: float) -> float:
     ``torch.nn.utils.clip_grad_norm_``. FSDP2 derives the required collectives
     from each gradient's DTensor mesh and placements, while DDP gradients are
     already synchronized before clipping. Unwrapped models use the same path.
+
+    ``norm_dtype`` optionally selects a higher-precision accumulation dtype
+    for ordinary replicated gradients. Sharded tensors retain their framework
+    norm implementation.
     """
 
     if isinstance(model, FSDP1.FullyShardedDataParallel):
         total_norm = model.clip_grad_norm_(max_norm)
         return float(total_norm)
     else:
+        if norm_dtype is not None:
+            gradients = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+            if not gradients:
+                return 0.0
+            if all(not isinstance(gradient, DTensor) for gradient in gradients):
+                # Accumulate norms without rounding each intermediate scalar
+                # to the low-precision model dtype. Clip the original buffers
+                # once, before the optimizer copies them to FP32 masters.
+                with torch.no_grad():
+                    squared_norm = torch.zeros((), device=gradients[0].device, dtype=norm_dtype)
+                    for gradient in gradients:
+                        squared_norm.add_(gradient.detach().to(norm_dtype).norm(2).square())
+                    total_norm = squared_norm.sqrt()
+                    coefficient = (max_norm / (total_norm + 1e-6)).clamp(max=1.0)
+                    for gradient in gradients:
+                        gradient.mul_(coefficient)
+                return float(total_norm)
         total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
         return float(total_norm)
 

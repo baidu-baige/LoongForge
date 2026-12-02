@@ -17,9 +17,9 @@ Four things are checked:
    existing model, and the ``identity`` head has **no parameters at all**.
 3. ``needs_timestep_embedding`` and the timestep embedding passed in agree in both
    directions, and a wrong embedding width raises.
-4. A wrong ``form``, an ``identity`` head with unequal widths, and
-   ``track_align`` not being a flow head all surface at **construction time**
-   rather than drifting into a strict checkpoint load or into the loss.
+4. A wrong ``form`` and an ``identity`` head with unequal widths surface at
+   **construction time** rather than drifting into a strict checkpoint load or
+   into the loss.
 """
 
 from __future__ import annotations
@@ -30,10 +30,9 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.heads.flow import (
-    IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
+    IdentityHead, LinearHead, PatchFlowHead, build_flow_head)
 from loongforge.embodied.model.arch.spec.core import Spec, build
-from loongforge.embodied.model.arch.spec.providers.internw0_delta.spec import (
-    track_query_head)
+from loongforge.embodied.model.arch.spec.providers.internw0_delta.spec import FutureDeltaHead
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 
 from test_arch_blocks import (BATCH, MODEL_TYPES, build_streams, fake_bus,
@@ -45,12 +44,10 @@ HEAD_FORMS = {
     "vpp2": {"video_flow": PatchFlowHead, "action_flow": LinearHead},
     "fastwam": {"video_flow": PatchFlowHead, "action_flow": LinearHead},
     "internw0_delta": {"video_flow": PatchFlowHead, "action_flow": LinearHead,
-                       "future_delta": NormLinearHead,
+                       "future_delta": FutureDeltaHead,
                        "semantic_future": IdentityHead},
 }
-# track_align is not a flow head (it is a decoder with learnable queries), so it
-# raises at construction time
-UNBUILT_HEADS = {"internw0_delta": ("track_align",)}
+UNBUILT_HEADS = {}
 
 
 @pytest.fixture(params=MODEL_TYPES)
@@ -129,8 +126,10 @@ def test_intermediate_layer_heads_read_the_captured_hidden(spec):
     # The identity head returns the hidden state unchanged, so the width has
     # to still be the residual width.
     assert out["semantic_future"].shape == (BATCH, tokens, video_width)
-    # The norm_linear head projects to 192.
-    assert out["future_delta"].shape == (BATCH, tokens, 192)
+    geo = spec.geometry
+    future = geo.patch_grid[0] - spec.stream("video").token_timestep.clean_prefix
+    assert out["future_delta"].shape == (
+        BATCH, future * geo.tokens_per_frame, spec.head("future_delta").output_width)
 
 
 def test_every_head_parameter_gets_a_gradient(spec):
@@ -295,19 +294,28 @@ def test_patch_flow_only_accepts_the_two_slot_table(spec):
     from loongforge.embodied.model.arch.streams.spec import DEFAULT_WAN_SLOTS
     head = replace(spec.head("video_flow"), modulation_slots=DEFAULT_WAN_SLOTS)
     with pytest.raises(ValueError, match="accepts only two-slot modulation"):
-        build(replace(head.impl, params={"form": "patch_flow"}),
-              spec=head, geometry=spec.geometry, world=spec)
-
-
-def test_track_align_is_not_a_flow_head(spec):
-    """It is a decoder student network with learnable queries, which none of
-    the four flow forms can express."""
-    if spec.model_type != "internw0_delta":
-        pytest.skip("only InternW0-Delta has track_align")
-    head = spec.head("track_align")
-    assert head.impl.impl is track_query_head
-    with pytest.raises(NotImplementedError, match="track_bridge"):
         build(head.impl, spec=head, geometry=spec.geometry, world=spec)
+
+
+def test_base_recipe_does_not_construct_track_alignment(spec):
+    """Unused track parameters must be absent, not hidden by a zero loss weight."""
+    if spec.model_type != "internw0_delta":
+        pytest.skip("only InternW0-Delta has a separate track recipe")
+    assert "track_align" not in {head.name for head in spec.heads}
+    assert "track_align" not in {loss.name for loss in spec.losses}
+
+
+def test_delta_projection_preserves_future_frame_axis():
+    spec = tiny_spec("internw0_delta")
+    head = build_heads(spec)["future_delta"]
+    hidden = torch.randn(BATCH, spec.geometry.video_seq_len + spec.geometry.tokens_per_frame,
+                         spec.stream("video").residual_width, requires_grad=True)
+    result = head(hidden)
+    future = spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
+    assert result.shape == (BATCH, future * spec.geometry.tokens_per_frame, head.output_width)
+    result.square().mean().backward()
+    assert all(parameter.grad is not None for parameter in head.parameters())
+    assert torch.count_nonzero(hidden.grad[:, :spec.geometry.video_seq_len]) == 0
 
 
 def test_head_impl_params_carry_only_the_form(spec):

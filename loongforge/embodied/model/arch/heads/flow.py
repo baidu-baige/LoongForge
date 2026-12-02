@@ -246,6 +246,8 @@ class PatchFlowHead(_HeadBase):
        needs a token axis added, a per-token slot is already ``[B, L, W]``.
     """
 
+    _norm_cls: type[nn.LayerNorm] = FP32LayerNorm
+
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, eps: float = 1e-6) -> None:
         super().__init__(spec=spec, geometry=geometry, world=world)
@@ -257,8 +259,7 @@ class PatchFlowHead(_HeadBase):
                 f"{list(slots.names)}"
             )
         self.patch_size = tuple(geometry.patch_size)
-        self.norm = FP32LayerNorm(self.input_width, eps=eps,
-                                  elementwise_affine=False)
+        self.norm = self._norm_cls(self.input_width, eps=eps, elementwise_affine=False)
         self.head = nn.Linear(self.input_width,
                               spec.output_width * math.prod(self.patch_size))
         self.modulation = nn.Parameter(

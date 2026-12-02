@@ -1,0 +1,107 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Frozen VAE loading must be concrete and auditable for training recipes."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+from safetensors.torch import save_file
+
+from loongforge.embodied.model.arch import towers
+from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
+from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
+
+
+@pytest.fixture
+def fake_factory(monkeypatch):
+    from loongforge.embodied.model.dreamzero.modules import wan_video_vae
+
+    calls = []
+
+    class Vae(nn.Module):
+        def __init__(self, *, z_dim, vae_pretrained_path):
+            super().__init__()
+            calls.append((z_dim, vae_pretrained_path))
+            self.model = nn.Linear(2, 2)
+            self.mean = torch.tensor([-0.2289, 0.0132])
+            self.std = torch.tensor([0.4765, 1.0364])
+            self.scale = [self.mean, 1.0 / self.std]
+
+    monkeypatch.setattr(wan_video_vae, "WanVideoVAE", Vae)
+    monkeypatch.setattr(wan_video_vae, "WanVideoVAE38", Vae)
+    return calls
+
+
+def _spec(*, latent_channels=48, spatial_stride=16, temporal_stride=4):
+    return SimpleNamespace(
+        geometry=SimpleNamespace(
+            latent_channels=latent_channels,
+            vae_spatial_stride=spatial_stride,
+            vae_temporal_stride=temporal_stride,
+        ),
+    )
+
+
+def test_missing_required_vae_fails_before_initializing_a_tower(tmp_path, fake_factory):
+    with pytest.raises(FileNotFoundError, match="Required Wan VAE"):
+        towers.build_wan_vae(spec=_spec(), path=str(tmp_path), require_weights=True)
+    assert not fake_factory
+
+
+@pytest.mark.parametrize(("channels", "spatial_stride"), [(16, 8), (48, 16)])
+def test_vae_rejects_incompatible_temporal_stride_before_initializing(channels, spatial_stride, fake_factory):
+    spec = _spec(latent_channels=channels, spatial_stride=spatial_stride, temporal_stride=2)
+    with pytest.raises(ValueError, match=r"vae_temporal_stride=2.*requires temporal stride 4"):
+        towers.build_wan_vae(spec=spec)
+    assert not fake_factory
+
+
+@pytest.mark.parametrize("format", ["pth", "safetensors"])
+def test_strict_vae_loads_actual_weights_once_with_receipt(tmp_path, fake_factory, format):
+    state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
+    path = tmp_path / f"Wan2.2_VAE.{format}"
+    if format == "pth":
+        torch.save(state, path)
+    else:
+        save_file(state, str(path))
+    vae = towers.build_wan_vae(spec=_spec(), path=str(tmp_path), require_weights=True)
+    for name, value in vae.model.state_dict().items():
+        torch.testing.assert_close(value, state[name], rtol=0, atol=0)
+    assert fake_factory == [(48, None)]
+    assert not vae.training and not any(p.requires_grad for p in vae.parameters())
+    receipt = vae._arch_weight_receipt
+    assert receipt["loaded"] and receipt["strict"] and receipt["tensor_keys"] == 2
+    assert receipt["missing_keys"] == receipt["unexpected_keys"] == []
+
+
+def test_wrong_vae_keys_are_rejected_in_training_mode(tmp_path, fake_factory):
+    path = tmp_path / "Wan2.2_VAE.pth"
+    torch.save({"wrong.weight": torch.ones(2, 2)}, path)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        towers.build_wan_vae(spec=_spec(), path=str(path), require_weights=True)
+
+
+def test_explicit_test_mode_can_still_initialize_without_weights(fake_factory):
+    vae = towers.build_wan_vae(spec=_spec(), path="", require_weights=False)
+    assert not vae._arch_weight_receipt["loaded"]
+
+
+def test_shell_vae_options_are_not_structural_provider_arguments():
+    cfg = InternW0DeltaConfig(vae_weight_path="/weights/Wan2.2_VAE.pth", require_vae_weights=True)
+    assert "vae_weight_path" not in cfg.provider_kwargs()
+    assert "require_vae_weights" not in cfg.provider_kwargs()
+    assert cfg.build_spec().geometry.latent_channels == 48
+
+
+def test_internw0_vae_reciprocal_uses_the_training_dtype(fake_factory):
+    shared_vae = towers.build_wan_vae(spec=_spec())
+    assert shared_vae.mean.dtype == torch.float32 and shared_vae.std.dtype == torch.float32
+
+    cfg = InternW0DeltaConfig(dtype="bfloat16")
+    vae = InternW0DeltaArchModel.build_towers(cfg, cfg.build_spec())["vae"]
+    assert vae.mean.dtype == torch.bfloat16 and vae.std.dtype == torch.bfloat16
+    assert torch.equal(vae.scale[1], 1.0 / vae.std)
+    assert not torch.equal(vae.scale[1], (1.0 / torch.tensor([0.4765, 1.0364])).to(torch.bfloat16))

@@ -331,9 +331,10 @@ def build_scheduler(optimizer, training_args):
         )
         if warmup_steps <= 0:
             return main_scheduler
+        start_factor = getattr(training_args, "lr_warmup_start_factor", None)
         warmup_scheduler = LinearLR(
             optimizer,
-            start_factor=1.0 / warmup_steps,
+            start_factor=1.0 / warmup_steps if start_factor is None else start_factor,
             end_factor=1.0,
             total_iters=warmup_steps,
         )
