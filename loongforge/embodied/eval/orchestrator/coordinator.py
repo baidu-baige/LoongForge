@@ -666,12 +666,16 @@ class _ServerWatchdog(threading.Thread):
         gpus: List[int],
         interval_sec: float = WATCHDOG_INTERVAL_SEC,
         probe_interval_sec: float = WATCHDOG_PROBE_INTERVAL_SEC,
+        ping_timeout_sec: float = PROBE_PING_TIMEOUT_SEC,
     ) -> None:
         super().__init__(daemon=True, name="server-watchdog")
         self._servers = servers  # list of (proc, args); replaced in place on restart
         self._gpus = gpus
         self._interval = interval_sec
         self._probe_interval = probe_interval_sec
+        # A ping queues behind the inferences already in flight, so the budget has
+        # to grow with N; the default is the historical constant.
+        self._ping_timeout_sec = float(ping_timeout_sec or PROBE_PING_TIMEOUT_SEC)
         self._stop_event = threading.Event()  # NB: not ``_stop`` -- Thread reserves that name
         self._unhealthy: Dict[int, int] = {}
         self._last_probe: Dict[int, float] = {}
@@ -712,7 +716,7 @@ class _ServerWatchdog(threading.Thread):
         client = None
         try:
             client = PolicyClient(host=args.host, port=args.port, timeout=PROBE_CONNECT_TIMEOUT_SEC)
-            client.ping(timeout=PROBE_PING_TIMEOUT_SEC)
+            client.ping(timeout=self._ping_timeout_sec)
             return True
         except Exception:
             return False
@@ -957,7 +961,9 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         server_gpus,
         interval_sec=float(coordinator_cfg.get("watchdog_interval_sec") or WATCHDOG_INTERVAL_SEC),
         probe_interval_sec=float(coordinator_cfg.get("watchdog_probe_interval_sec") or WATCHDOG_PROBE_INTERVAL_SEC),
+        ping_timeout_sec=float(coordinator_cfg.get("probe_ping_timeout_sec") or PROBE_PING_TIMEOUT_SEC),
     )
+    max_repair_rounds = int(coordinator_cfg.get("max_repair_rounds") or MAX_REPAIR_ROUNDS)
     watchdog_started = False
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
@@ -993,8 +999,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
             # ``episode_id`` (and a runner with resume only redoes what is missing).
-            # Only a still-incomplete run after MAX_REPAIR_ROUNDS needs a human.
-            for _ in range(MAX_REPAIR_ROUNDS):
+            # Only a still-incomplete run after max_repair_rounds needs a human.
+            for _ in range(max_repair_rounds):
                 records = read_records_by_unit(output_dir, len(all_shards))
                 launched = [shard["id"] for shard in all_shards]
                 short = short_shards(expected_by_shard, launched, records)

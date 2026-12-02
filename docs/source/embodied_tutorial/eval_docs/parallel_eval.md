@@ -30,6 +30,8 @@ Both paths use the same runners and the same output schema, so an existing
 | `pools.cpu_sim.n_sims_per_server` | 1 | Sim workers per GPU (`N`) — **CPU-sim families**: LIBERO, CALVIN |
 | `pools.gpu_sim.placement` | `co_locate` | GPU-sim only. `co_locate`: sims share the GPU with their inference service. `separate`: sims use `sim_gpus`, the service cards stay dedicated |
 | `coordinator.n_workers` | 1 | Fallback `N` when the family's pool section is absent |
+| `coordinator.probe_ping_timeout_sec` | 15 | Watchdog liveness ping budget. A ping queues behind the inferences already in flight, so raise it for large `N` rather than letting a slow service look dead |
+| `coordinator.max_repair_rounds` | 3 | Coverage-repair rounds before the score is reported as partial |
 | `run.unit_timeout_sec` | `max_episodes × timeouts.per_episode_sec` | Wall-clock backstop for one unit. Set it explicitly whenever `per_episode_sec` is large (a sensor-model batch can need 7200 s), otherwise a unit that hangs in native code blocks its slot for tens of hours |
 | `run.repair_episodes_per_chunk` | 1 | Episodes per unit in the repair rounds. A repair runs while most slots are idle, so re-dispatching one big unit makes the tail as long as that unit; `1` turns the missing slots into one-episode units that run side by side. RoboTwin consume shards are narrowed to the slots that produced nothing (`repair_slot`), so episodes that already ran are not replayed wholesale |
 | `benchmark.episodes_per_chunk` | computed: ~4 units per slot (`ceil(E / (4·S))`) | Episodes per eval unit (one worker process) |
@@ -250,6 +252,11 @@ The coordinated path writes `coordinator_result.json` next to the per-unit outpu
 | `repair_rounds`, `failed_units` | Coverage repairs (up to 3 rounds) and units still failing |
 | `validation.ok` | `true` only when every planned episode has exactly one record |
 | `validation.infra_failed` | Episodes that failed at the infrastructure level (they did not run) |
+
+The calibration report adds two saturation columns: `inflight/server` (mean requests in
+flight per service, can exceed 1) and `slot wait frac` = that value divided by `N`, i.e.
+the share of a sim slot's time spent waiting for the server. Read the latter for the `N`
+decision; `server_busy_frac` remains in `report.json` as a deprecated alias of the former.
 
 `run.py` exits with code `2` when `validation.ok` is false or a service could not be
 restarted, so a pipeline never reads a partial score as a success.

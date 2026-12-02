@@ -927,6 +927,30 @@ def test_launch_unit_pins_the_cpu_sim_render_gpu(monkeypatch: Any, tmp_path: Any
     assert "LOONGFORGE_EVAL_TIMING_PATH" not in captured["env"]
 
 
+def test_probe_ping_timeout_is_configurable(monkeypatch: Any) -> None:
+    """A ping queues behind N inferences, so the budget must be settable."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    seen: dict = {}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            """Run __init__."""
+
+        def ping(self, timeout: float = 0.0) -> dict:
+            """Run ping."""
+            seen["timeout"] = timeout
+            return {"ok": True}
+
+    monkeypatch.setattr(coord, "PolicyClient", _Client)
+    watchdog = coord._ServerWatchdog([], [], ping_timeout_sec=42.0)
+    args = SimpleNamespace(host="127.0.0.1", port=6000)
+    assert watchdog._alive(args) is True
+    assert seen["timeout"] == 42.0
+    # Default stays the historical constant.
+    assert coord._ServerWatchdog([], [])._ping_timeout_sec == coord.PROBE_PING_TIMEOUT_SEC
+
+
 def test_launch_unit_gives_each_worker_its_own_client_timing_file(monkeypatch: Any, tmp_path: Any) -> None:
     """Resident calibration needs per-unit client samples, not the server's file."""
     from loongforge.embodied.eval.orchestrator import coordinator as coord

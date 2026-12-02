@@ -9,10 +9,14 @@ sweep plus the server service-time distribution into the report that drives the
 parallel-config decision (report.json / report.md / env.json).
 
 Design notes:
-- The **primary** saturation signal is the throughput curve plus the server busy
-  fraction (requests x mean service time / wall). ``nvidia-smi`` GPU utilization
-  is reported only as a side signal: it is the fraction of time during which a
-  kernel was executing, not how many SMs were busy.
+- The **primary** saturation signal is the throughput curve plus ``slot_wait_frac``
+  -- the share of a sim slot's time spent waiting for the server
+  (``requests x mean service time / wall / N``, in 0..1). ``inflight_per_server``
+  is the same quantity before dividing by N, i.e. the mean number of requests in
+  flight per server; it can exceed 1 and is not a fraction (``server_busy_frac``
+  remains as a deprecated alias). ``nvidia-smi`` GPU utilization is reported only
+  as a side signal: it is the fraction of time during which a kernel was
+  executing, not how many SMs were busy.
 - Input format is decoupled from any particular sweep harness: ``--sweep`` is a
   JSON list of per-N records, ``--timing`` is the policy server's timing JSON.
 """
@@ -45,9 +49,21 @@ def build_report(
         n_servers = 1.0
         if row.get("workers") and row.get("N"):
             n_servers = max(1.0, int(row["workers"]) / int(row["N"]))
-        row["server_busy_frac"] = (
+        row["inflight_per_server"] = (
             round(requests * mean_ms / 1000.0 / wall / n_servers, 3)
             if requests and wall
+            else None
+        )
+        # Deprecated alias: the value is a concurrency, not a fraction. Kept so
+        # existing readers keep working for one release.
+        row["server_busy_frac"] = row["inflight_per_server"]
+        # What the N decision actually needs: the share of a sim slot's time
+        # spent waiting for the server. A serial server gives RTT ~= N x service,
+        # so dividing the in-flight count by N lands in 0..1.
+        n_sims = row.get("N")
+        row["slot_wait_frac"] = (
+            round(row["inflight_per_server"] / float(n_sims), 3)
+            if row["inflight_per_server"] is not None and n_sims
             else None
         )
         rows.append(row)
@@ -82,11 +98,14 @@ def _peak_str(peak: Any) -> str:
 
 
 def _row_line(row: Dict[str, Any]) -> str:
-    busy = row.get("server_busy_frac")
-    busy_str = f"{busy:.0%}" if isinstance(busy, (int, float)) else "n/a"
+    inflight = row.get("inflight_per_server")
+    inflight_str = f"{inflight:.2f}" if isinstance(inflight, (int, float)) else "n/a"
+    slot_wait = row.get("slot_wait_frac")
+    slot_str = f"{slot_wait:.0%}" if isinstance(slot_wait, (int, float)) else "n/a"
+    peak_str = _peak_str(row.get("gpu_peak_mb"))
     return (
         f"| {row.get('N')} | {row.get('wall_sec')} | {row.get('throughput_ep_per_min')} | "
-        f"{_peak_str(row.get('gpu_peak_mb'))} | {busy_str} | {_ms(row.get('service_mean_ms'), 1)} | "
+        f"{peak_str} | {inflight_str} | {slot_str} | {_ms(row.get('service_mean_ms'), 1)} | "
         f"{_ms(row.get('client_rtt_p95_ms'), 1)} |"
     )
 
@@ -101,9 +120,9 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "- server p50/p95/p99: `n/a` -- a resident service accumulates one summary across "
         "every sweep point, so only count and mean can be attributed to a point",
         "",
-        "| N | wall(s) | throughput(ep/min) | gpu peak (MB) | server busy frac | "
+        "| N | wall(s) | throughput(ep/min) | gpu peak (MB) | inflight/server | slot wait frac | "
         "service mean (ms) | client rtt p95 (ms) |",
-        "|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|",
     ]
     lines += [_row_line(r) for r in report.get("sweep", [])]
     lines += [
