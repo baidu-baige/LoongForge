@@ -80,13 +80,18 @@ def _is_wan_tower(encoder):
 
 
 def bind_wan_clip_contract(encoder):
-    """Return ``encoder`` wrapped once in the Wan CLIP component."""
+    """Return ``encoder`` wrapped once in the Wan CLIP component.
+
+    The component is cached on the tower and returned on every later call: the
+    first step must not run a different encoder than the rest of training.
+    """
     if isinstance(encoder, WanClipEncoderComponent):
         return encoder
     if not _is_wan_tower(encoder):
         return encoder
-    if getattr(encoder, "wan_clip_component", False):
-        return encoder
+    cached = getattr(encoder, "wan_clip_component", None)
+    if isinstance(cached, WanClipEncoderComponent):
+        return cached
     component = WanClipEncoderComponent(encoder)
-    encoder.wan_clip_component = True
+    encoder.wan_clip_component = component
     return component
