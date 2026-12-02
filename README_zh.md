@@ -505,7 +505,8 @@ LoongForge 按需发布。正式版使用不可变的 `vX.Y.Z` 标签，候选�
 和[发布记录](https://github.com/baidu-baige/LoongForge/releases)。
 
 LoongForge 承诺持续维护至少 12 个月，并用 PyTorch 最新两个稳定版本系列各自的最新补丁版本
-验证 LoongForge Python 包在各 Python 版本下的 CPU 兼容性。完整加速器和训练验证
+验证 LoongForge Python 包在 Python 3.10、3.11、3.12 CI 矩阵中的 CPU 兼容性，
+仅测试相应 PyTorch 版本支持的 Python 组合。完整加速器和训练验证
 通过文档中的 Docker 与硬件 CI 路径执行。维护者通过 GitHub Issue 和 Pull Request
 跟进回归问题并协调修复。
 

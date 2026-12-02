@@ -49,7 +49,8 @@ compatibility documentation, and publish fixes through the release process.
 LoongForge commits to at least 12 months of active maintenance and to validating
 the CPU compatibility of its Python package against the latest patch release in
 each of the two newest stable PyTorch release series, for the Python versions
-supported by each PyTorch release. Full accelerator and training validation is
+in the project's Python 3.10, 3.11, and 3.12 CI matrix that each PyTorch release accepts.
+Full accelerator and training validation is
 provided separately by the documented Docker and hardware CI paths.
 
 ## Hardware validation status

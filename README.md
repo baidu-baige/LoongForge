@@ -511,7 +511,8 @@ versioned image and creates a GitHub Release. See the
 LoongForge commits to at least 12 months of active maintenance and to validating
 the CPU compatibility of its Python package against the latest patch release in
 each of the two newest stable PyTorch release series, for the Python versions
-supported by each release. Accelerator and training validation use the
+in the project's Python 3.10, 3.11, and 3.12 CI matrix that each release accepts.
+Accelerator and training validation use the
 documented Docker and hardware CI paths. Maintainers use GitHub issues and pull
 requests to triage regressions and coordinate fixes.
 
