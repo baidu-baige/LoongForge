@@ -22,7 +22,10 @@ jobs:
           python-version: '3.12'
           cache: pip
 
-      - run: python -m pip install --upgrade pip 'build==1.6.0' 'twine==7.0.0'
+      - run: python -m pip install --upgrade pip 'build==1.6.0' 'twine==7.0.0' 'pytest==9.1.1'
+
+      - name: Test core CLI and configuration discovery
+        run: python -m pytest -q tests/test_training_cli.py tests/test_config_paths.py
 
       - run: python -m build --sdist --wheel --outdir dist/
 
