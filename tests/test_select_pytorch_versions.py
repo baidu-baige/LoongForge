@@ -1,8 +1,12 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-import shlex
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
+import runpy
+import shlex
+import sys
 
 import pytest
 import yaml
@@ -79,3 +83,49 @@ def test_selection_job_installs_packaging_before_running_selector():
             installed.update(Requirement(value).name for value in command[4:])
 
     assert "packaging" in installed
+
+
+def test_fetch_requires_python_reads_official_release_metadata(monkeypatch):
+    requests = []
+
+    def urlopen(url, *, timeout):
+        requests.append(url)
+        assert timeout > 0
+        return BytesIO(json.dumps({"info": {"requires_python": ">=3.11"}}).encode())
+
+    monkeypatch.setattr(selector, "urlopen", urlopen)
+
+    assert selector.fetch_requires_python("2.15.0") == ">=3.11"
+    assert requests == ["https://pypi.org/pypi/torch/2.15.0/json"]
+
+
+def test_fetch_requires_python_rejects_missing_requirement(monkeypatch):
+    monkeypatch.setattr(selector, "urlopen", lambda url, *, timeout: BytesIO(b'{"info": {}}'))
+
+    with pytest.raises(ValueError):
+        selector.fetch_requires_python("2.15.0")
+
+
+def test_command_line_writes_matrix_from_input_and_environment(monkeypatch, tmp_path):
+    script = Path(__file__).resolve().parents[1] / ".github/scripts/select_pytorch_versions.py"
+    output = tmp_path / "github-output"
+    output.write_text("existing=value\n")
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps({"versions": ["2.15.0+cpu", "2.14.1+cpu"]})))
+    monkeypatch.setenv("TORCH_VERSIONS", "2.15.0")
+    monkeypatch.setenv("PYTHON_VERSIONS", " 3.10, 3.11 ")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    def urlopen(url, *, timeout):
+        assert url == "https://pypi.org/pypi/torch/2.15.0/json"
+        assert timeout > 0
+        return BytesIO(b'{"info": {"requires_python": ">=3.11"}}')
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    runpy.run_path(str(script), run_name="__main__")
+
+    lines = output.read_text().splitlines()
+    assert lines[0] == "existing=value"
+    assert json.loads(lines[1].removeprefix("matrix=")) == {
+        "include": [{"python-version": "3.11", "torch-version": "2.15.0"}]
+    }
