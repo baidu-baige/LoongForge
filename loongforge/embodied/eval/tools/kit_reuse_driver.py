@@ -546,6 +546,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # The official client reads ``Assets/...`` and writes ``eval_result/...`` relative to its
     # project root; ``eval_policy.sh`` does the same ``cd`` before starting it.
     os.chdir(root)
+    # The official client parses ``sys.argv`` *at import time* (``main.py`` line 64, before
+    # ``AppLauncher``), so the first unit's arguments and run id must be in place before the
+    # import: the module-level parser rejects a driver-style argv.
+    first = units[0]
+    sys.argv = [str(main_py)] + unit_argv(str(main_py), first)
+    _apply_unit_env(first)
     started = time.time()
     try:
         module = load_official_module(main_py)
