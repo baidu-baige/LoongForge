@@ -30,7 +30,7 @@ DEV 在 DataLoader iterator 创建后、首次训练前执行：
 set_seed(args.seed + ctx.rank)
 ```
 
-位置：`Vpp2TrainerModel.on_after_data_iterators_initialized()`。
+位置：`Vpp2ArchModel.on_after_data_iterators_initialized()`。
 
 master 只有在 `model.initialization_seed` 非空时，才会在对应阶段执行
 `initialization_seed + rank` 的 reset。master 默认 `initialization_seed=None`，

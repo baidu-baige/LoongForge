@@ -26,13 +26,13 @@ from ..families import DualStreamWanBase
 from ...builder import WorldModel
 from ...diffusion.timesteps import UniformShift
 from ...streams.blocks.frozen import FrozenStreamExecution, pack_cross_kv
+from ...streams.blocks.wan_clip import bind_wan_clip_contract
 from ...streams.conditions import ConditionBus, InjectionKind
 from .config import Vpp2Config
-from .wan_clip import bind_wan_clip_dtype_contract
 from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
                        vpp2_to_arch)
 
-__all__ = ["Vpp2TrainerModel"]
+__all__ = ["Vpp2ArchModel"]
 logger = logging.getLogger(__name__)
 
 
@@ -146,7 +146,7 @@ class Vpp2Core(WorldModel):
 
 
 @register_model("vpp2")
-class Vpp2TrainerModel(DualStreamWanBase):
+class Vpp2ArchModel(DualStreamWanBase):
     """Trainer-facing VPP2 entry: build, freeze, initialize.
 
     Construction, freezing and initialization stay here; action-stage execution
@@ -162,8 +162,8 @@ class Vpp2TrainerModel(DualStreamWanBase):
                         "action_terminal_mask", "context_mask")
 
     def bind_image_encoder(self, encoder):
-        """Apply VPP2's legacy Wan CLIP execution contract."""
-        return bind_wan_clip_dtype_contract(encoder)
+        """Apply VPP2's Wan CLIP encoding contract."""
+        return bind_wan_clip_contract(encoder)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

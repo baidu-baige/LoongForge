@@ -17,7 +17,7 @@ from vpp2_action_reference import (
 )
 from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
 from loongforge.embodied.model.arch.factory.vpp2.modeling import (
-    Vpp2TrainerModel,
+    Vpp2ArchModel,
     Vpp2Core,
     _action_loss_is_pad,
 )
@@ -33,7 +33,7 @@ def action_core(spec=None):
         spec, engine=JointAttentionEngine(backend="dense"),
         layout=spec.build_layout(),
     )
-    Vpp2TrainerModel.freeze_modules(SimpleNamespace(core=core))
+    Vpp2ArchModel.freeze_modules(SimpleNamespace(core=core))
     return core
 
 
@@ -108,7 +108,7 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
     )
     wrapper = torch.nn.Module()
     wrapper.core = core
-    wrapper.freeze_modules = lambda: Vpp2TrainerModel.freeze_modules(wrapper)
+    wrapper.freeze_modules = lambda: Vpp2ArchModel.freeze_modules(wrapper)
     missing = []
     trainer = SimpleNamespace(
         model=wrapper,

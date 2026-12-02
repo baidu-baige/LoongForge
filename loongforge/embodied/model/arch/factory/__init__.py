@@ -27,13 +27,13 @@ from .internw0_delta import (FUTURE_DELTA_QUERY_PREFIX,
                              InternW0DeltaArchModel, InternW0DeltaConfig,
                              internw0_delta_to_arch)
 from .vpp2 import (VPP2_RENAME_RULES, VPP2_VIDEO_TOKEN_PREFIXES,
-                   Vpp2TrainerModel, Vpp2Config, vpp2_to_arch)
+                   Vpp2ArchModel, Vpp2Config, vpp2_to_arch)
 
 __all__ = ["ArchModelBase", "ArchModelConfig", "DualStreamWanBase",
            "DualStreamWanConfig", "FUTURE_DELTA_QUERY_PREFIX",
            "INTERNW0_DELTA_REJECTED", "INTERNW0_DELTA_RENAME_RULES",
            "InternW0DeltaArchModel", "InternW0DeltaConfig",
            "PROPRIO_PAYLOAD_KEY", "RenameRules", "VPP2_RENAME_RULES",
-           "VPP2_VIDEO_TOKEN_PREFIXES", "Vpp2TrainerModel", "Vpp2Config",
+           "VPP2_VIDEO_TOKEN_PREFIXES", "Vpp2ArchModel", "Vpp2Config",
            "attach_proprio", "fastwam_to_arch", "internw0_delta_to_arch",
            "remap_state_dict", "resolve_dtype", "vpp2_to_arch"]
