@@ -25,6 +25,13 @@ import yaml
 Shard = Dict[str, Any]
 Planner = Callable[[Dict[str, Any], int], List[Shard]]
 
+#: ``benchmark.kit_group_units``: units one simulator process runs back to back
+#: (1 = today's one-unit-per-process behaviour). A group is itself a shard whose
+#: ``benchmark`` override carries ``kit_units`` -- the per-unit patches the runner expands.
+KIT_GROUP_UNITS_KEY = "kit_group_units"
+KIT_UNITS_KEY = "kit_units"
+
+
 
 def benchmark_family(config: Dict[str, Any]) -> str:
     """Normalise ``benchmark.name`` to the family that owns this config."""
@@ -483,14 +490,74 @@ PLANNERS: Dict[str, Planner] = {
     "robodojo": plan_robodojo,
 }
 
+#: ``benchmark.kit_group_units``: RoboDojo units one Isaac Sim process runs back to back.
+
+
+def kit_group_units(config: Dict[str, Any]) -> int:
+    """Units per sim process; ``1`` (the default) keeps one unit per process."""
+    raw = _benchmark(config).get(KIT_GROUP_UNITS_KEY)
+    if raw is None:
+        return 1
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"benchmark.{KIT_GROUP_UNITS_KEY} must be an integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"benchmark.{KIT_GROUP_UNITS_KEY} must be >= 1, got {value}")
+    return value
+
+
+def shard_kit_units(shard: Shard) -> List[Dict[str, Any]]:
+    """The unit patches of a grouped shard (empty for an ordinary one-unit shard)."""
+    return list(((shard.get("overrides") or {}).get("benchmark") or {}).get(KIT_UNITS_KEY) or [])
+
+
+def group_kit_units(shards: List[Shard], units_per_group: int) -> List[Shard]:
+    """Pack consecutive shards into groups one Isaac Sim process can run back to back.
+
+    RoboDojo pays ~2 minutes of Kit start per *process*, so a group saves one start per
+    member. Groups are contiguous slices of the dispatch order and as even as possible
+    (sizes differ by at most one, never above ``units_per_group``), which keeps the plan's
+    ordering intent (``plan_order``) and lets different tasks share a group -- the official
+    client rebuilds the env per unit anyway. A group of one is left exactly as it was, so the
+    default (``units_per_group == 1``) and the tail of a grouped plan behave as before.
+
+    The group carries its members' ``benchmark`` patches under ``kit_units``; the runner
+    turns each into its own unit (own ``run_id``/output dir/results), and the group's
+    ``expected`` is the sum so coverage checks are unchanged.
+    """
+    if units_per_group <= 1 or len(shards) <= 1:
+        return shards
+    n_groups = -(-len(shards) // units_per_group)  # ceil: never exceed the cap
+    base, extra = divmod(len(shards), n_groups)
+    groups: List[Shard] = []
+    position = 0
+    for index in range(n_groups):
+        size = base + (1 if index < extra else 0)
+        members = shards[position:position + size]
+        position += size
+        if len(members) == 1:
+            groups.append(members[0])
+            continue
+        groups.append(
+            {
+                "id": f"kit[{members[0]['id']}..{members[-1]['id']}]",
+                "overrides": {
+                    "benchmark": {
+                        KIT_UNITS_KEY: [
+                            {**((member.get("overrides") or {}).get("benchmark") or {}), "unit_id": member["id"]}
+                            for member in members
+                        ]
+                    }
+                },
+                "expected": sum(int(member.get("expected") or 0) for member in members),
+            }
+        )
+    return groups
+
+
 
 def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> None:
-    """Reject a plan that spreads one task over several processes in ``per_task`` mode.
-
-    The planner already keeps one task per shard here; this is the backstop for a
-    hand-built or future planner, where the split would silently change scenes.
-    A configured snapshot directory makes the split safe, so it is allowed.
-    """
     if _scene_snapshot_dir(config):
         return
     seen = set()
@@ -510,9 +577,16 @@ def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> N
 
 
 def plan_shards(config: Dict[str, Any], total_workers: int) -> List[Shard]:
-    """Shards for this config, via the planner for its benchmark family."""
+    """Shards for this config, via the planner for its benchmark family.
+
+    For RoboDojo, ``benchmark.kit_group_units`` packs consecutive units into groups that one
+    Isaac Sim process runs back to back (see :func:`group_kit_units`); the coordinator then
+    dispatches one sim process per group without knowing about the grouping.
+    """
     family = benchmark_family(config)
     shards = PLANNERS[family](config, total_workers)
     if family == "libero":
         _assert_per_task_not_split(config, shards)
+    if family == "robodojo":
+        shards = group_kit_units(shards, kit_group_units(config))
     return shards

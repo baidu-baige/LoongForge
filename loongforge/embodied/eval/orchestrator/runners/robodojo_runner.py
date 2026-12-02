@@ -23,11 +23,19 @@ plugin is then generated under the name ``LoongForgeBatch`` with ``eval_batch: t
 deploy.yml (RoboDojo reads it from there), and the runner also writes a copy of
 ``eval_policy.sh`` with the env count, since the official script takes it from the sim config
 and drops unknown flags (see ``eval_policy_script``).
+
+``benchmark.kit_group_units > 1`` groups consecutive plan shards so one Isaac Sim process
+runs several units back to back (see :mod:`loongforge.embodied.eval.tools.kit_reuse_driver`),
+saving the per-unit Kit start. ``run_evaluation`` then takes the group path, which mirrors the
+one-unit path for everything the coordinator observes: every unit keeps its own ``run_id``,
+output directory, resume manifest and ``results.jsonl`` rows, and the group's ``results.jsonl``
+gets the same rows appended so coverage checks are unchanged.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import json
 import os
@@ -44,6 +52,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from loongforge.embodied.eval.metrics.results import append_jsonl, write_suite_summary_csv, write_summary_csv
+from loongforge.embodied.eval.tools import kit_reuse_driver
 
 PLUGIN_NAME = "LoongForge"
 BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaac Sim process)
@@ -112,6 +121,9 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="PhysX CPU worker threads (needs the physx_threads sim patch; 0: Isaac default)")
     parser.add_argument("--sim-patches", type=json.loads, default=None,
                         help="patch names applied inside the sim process (eval/sim_patches), e.g. [\"joint_state_nocopy\"]")
+    parser.add_argument("--kit-units", type=json.loads, default=None,
+                        help="units one sim process runs back to back (benchmark.kit_units from the plan); "
+                             "None/one entry keeps the one-unit-per-process path")
     return parser
 
 
@@ -143,6 +155,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "physx_threads", "physx_threads"),
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "episode_offset", "episode_offset"),
+        (benchmark, "kit_units", "kit_units"),
         (server, "ckpt_path", "policy_ckpt_path"),
         (server, "host", "host"),
         (server, "port", "port"),
@@ -507,12 +520,12 @@ def eval_policy_script(args: argparse.Namespace) -> pathlib.Path:
     return copy
 
 
-def build_sim_command(args: argparse.Namespace) -> List[str]:
+def build_sim_command(args: argparse.Namespace, script: Optional[pathlib.Path] = None) -> List[str]:
     """Official sim client entry (the RoboDojo script; see ``eval_policy_script``)."""
     robodojo_root = pathlib.Path(args.robodojo_root).resolve()
     return [
         "bash",
-        str(eval_policy_script(args)),
+        str(script or eval_policy_script(args)),
         "--root_dir", str(robodojo_root),
         "--task_name", args.task_name,
         "--env_cfg_type", args.env_cfg_type,
@@ -670,8 +683,354 @@ def _collect_artifacts(args: argparse.Namespace, source: pathlib.Path) -> Dict[s
     return artifacts
 
 
+# Official ``eval_policy.sh`` client invocation; replaced verbatim by the driver call in the
+# per-group copy (see ``kit_eval_policy_script``). Matched exactly so a change to the official
+# script fails loudly instead of silently running something else.
+EVAL_POLICY_CLIENT_BLOCK = """  python -u src/eval_client/main.py \\
+    --task_name "$task_name" \\
+    --env_cfg_type "$env_cfg_type" \\
+    --num_envs "$num_envs" \\
+    --enable_cameras \\
+    --kit_args "$KIT_ARGS" \\
+    --device_id "$device_id" \\
+    --policy_name "$policy_name" \\
+    --port "$port" \\
+    --protocol "$protocol" \\
+    --policy_server_url "$policy_server_url" \\
+    --additional_info "$additional_info" \\
+    --seed "$seed" \\
+    --host "$host" \\
+    --headless \\
+    "${extra_args[@]}" \\
+    "$@"
+"""
+
+
+def _sim_config_num_envs(args: argparse.Namespace) -> int:
+    """``scene.num_envs`` of this env config's sim yaml -- what ``eval_policy.sh`` reads."""
+    root = pathlib.Path(args.robodojo_root).resolve()
+    env_cfg_path = root / "env_cfg" / f"{args.env_cfg_type}.yml"
+    env_cfg = yaml.safe_load(env_cfg_path.read_text(encoding="utf-8")) or {}
+    sim_name = (env_cfg.get("config") or {}).get("sim")
+    if not sim_name:
+        return 1
+    sim_path = root / "env_cfg" / "sim" / f"{sim_name}.yml"
+    sim = yaml.safe_load(sim_path.read_text(encoding="utf-8")) or {}
+    return max(1, int((sim.get("scene") or {}).get("num_envs", 1)))
+
+
+def kit_num_envs(args: argparse.Namespace) -> int:
+    """Envs one unit may run in the shared Kit process.
+
+    ``benchmark.num_envs`` (0 = the sim config's own count, which is what the official script
+    passes) capped by the unit's episode count, exactly like ``eval_policy_script``; the
+    official ``main()`` then forces 1 when the plugin is not ``eval_batch``.
+    """
+    num_envs = int(getattr(args, "num_envs", 0) or 0)
+    if num_envs <= 0:
+        num_envs = _sim_config_num_envs(args)
+    eval_num = int(getattr(args, "eval_num", 0) or 0)
+    if eval_num:
+        num_envs = min(num_envs, eval_num)
+    return max(1, num_envs)
+
+
+def kit_eval_policy_script(args: argparse.Namespace, queue_path: pathlib.Path) -> pathlib.Path:
+    """A per-group copy of ``eval_policy.sh`` whose client invocation is the Kit driver.
+
+    Reusing the official script (rather than building the sim command ourselves) keeps the
+    pieces that matter for a group: ``CUDA_VISIBLE_DEVICES`` from ``device_id``, the
+    ``root_dir``/config sanity checks, and above all the bash retry loop, which restarts the
+    client on rc 99/134/139 -- the driver exits with the same code after a PhysX fatal so
+    that loop restarts the *whole group* against a fresh Kit (finished units are skipped by
+    their markers, unfinished ones resume from their own manifest).
+
+    Two verbatim lines change, like ``eval_policy_script``: the project root (the copy lives
+    outside the checkout) and the client invocation. Both are matched exactly; if the official
+    script changes this fails instead of silently running something else.
+    """
+    official = pathlib.Path(args.robodojo_root).resolve() / "scripts" / "eval_policy.sh"
+    text = official.read_text(encoding="utf-8")
+    if _EVAL_POLICY_ROOT_LINE not in text:
+        raise RuntimeError(f"{official} changed; cannot point it at the checkout (expected project-root line)")
+    if text.count(EVAL_POLICY_CLIENT_BLOCK) != 1:
+        raise RuntimeError(f"{official} changed; cannot swap in the Kit driver (client invocation not found once)")
+    driver = pathlib.Path(kit_reuse_driver.__file__).resolve()
+    replacement = (
+        f'  python -u "{driver}" \\\n'
+        f'    --queue "{queue_path}" \\\n'
+        f'    --robodojo-root "{pathlib.Path(args.robodojo_root).resolve()}"\n'
+    )
+    text = text.replace(_EVAL_POLICY_ROOT_LINE, f'PROJECT_ROOT="{official.parent.parent}"', 1)
+    text = text.replace(EVAL_POLICY_CLIENT_BLOCK, replacement, 1)
+    copy = pathlib.Path(args.output_dir) / "eval_policy_kit.sh"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_text(text, encoding="utf-8")
+    return copy
+
+
+def _kit_unit_args(
+    args: argparse.Namespace,
+    spec: Dict[str, Any],
+    index: int,
+    output_dir: pathlib.Path,
+) -> argparse.Namespace:
+    """One unit's view of the group config: own task/layouts, run id, output dir and port."""
+    unit_args = copy.deepcopy(args)
+    unit_args.task_name = str(spec.get("task_name") or "")
+    if not unit_args.task_name:
+        raise ValueError(f"kit unit {index}: task_name is required")
+    layout_ids = [int(i) for i in (spec.get("layout_ids") or [])]
+    unit_args.layout_ids = layout_ids or None
+    unit_args.episode_offset = int(spec.get("episode_offset") or 0)
+    unit_args.eval_num = int(spec.get("eval_num") or 0) or None
+    # One unit per official run: its result dir, resume manifest and dedupe key.
+    unit_args.run_id = f"{args.run_id}_u{index}"
+    unit_args.output_dir = str(output_dir / "units" / f"u{index}")
+    unit_args.kit_units = None
+    unit_args.policy_server_port = _free_port()
+    pathlib.Path(unit_args.output_dir).mkdir(parents=True, exist_ok=True)
+    return unit_args
+
+
+def _kit_queue_entry(unit_args: argparse.Namespace, index: int) -> Dict[str, Any]:
+    """The queue record the driver reads for one unit (validated by ``normalize_unit``)."""
+    port = int(unit_args.policy_server_port)
+    return kit_reuse_driver.normalize_unit(
+        {
+            "task_name": unit_args.task_name,
+            "layout_ids": list(unit_args.layout_ids or []),
+            "eval_num": int(unit_args.eval_num or 0),
+            "run_id": unit_args.run_id,
+            "seed": int(unit_args.seed),
+            "additional_info": unit_args.additional_info,
+            "device_id": int(unit_args.device_id),
+            "port": port,
+            "host": "127.0.0.1",
+            "protocol": "ws",
+            "policy_server_url": f"ws://127.0.0.1:{port}",
+            "env_cfg_type": unit_args.env_cfg_type,
+            "num_envs": kit_num_envs(unit_args),
+            "policy_name": plugin_name(unit_args),
+            "output_dir": unit_args.output_dir,
+        },
+        index,
+    )
+
+
+def _wait_kit_sim(sim_proc: subprocess.Popen, sim_log: pathlib.Path, deadline: Optional[float]) -> int:
+    """Wait for the group's sim process, applying the runner's timeout/hang rules.
+
+    Same policy as the one-unit path: a wall-clock budget, a zenity crash dialog that stops
+    making progress, and Kit that never finishes shutting down all end the process. A group
+    runs several units in that one process, so a hang costs the whole group -- its markers
+    say which units finished.
+    """
+    hang: Dict[str, float] = {}
+    shutdown: Dict[str, float] = {}
+    while True:
+        try:
+            return int(sim_proc.wait(timeout=15))
+        except subprocess.TimeoutExpired:
+            pass
+        if deadline is not None and time.time() > deadline:
+            print("[loongforge runner] TIMEOUT: stopping the kit group", file=sys.stderr, flush=True)
+            _stop_process_group(sim_proc)
+            return 124
+        if _zenity_hung(sim_log, hang):
+            print("[loongforge runner] HUNG: no step progress after a zenity crash dialog", file=sys.stderr, flush=True)
+            _stop_process_group(sim_proc)
+            return 137
+        if _shutdown_hung(sim_log, shutdown):
+            print("[loongforge runner] SHUTDOWN HANG: stopping the kit group", file=sys.stderr, flush=True)
+            _stop_process_group(sim_proc)
+            return 137
+
+
+def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Run several units in ONE Isaac Sim process (``benchmark.kit_group_units > 1``).
+
+    Mirrors ``run_evaluation`` for everything the coordinator sees: each unit keeps its own
+    ``run_id`` (official result dir, resume manifest), output directory and ``results.jsonl``,
+    and the same rows are also appended to the group's ``results.jsonl`` so coverage and
+    aggregation are unchanged. Each unit gets its own XPolicyLab policy server because the
+    deploy config carries that unit's task/seed/layouts.
+    """
+    robodojo_root = pathlib.Path(args.robodojo_root).resolve()
+    check_robodojo_root(robodojo_root, args.env_cfg_type)
+    if not args.task_name:
+        raise ValueError("benchmark.task_name is required")
+    if args.device_id is None:
+        raise ValueError("run.device_id (or run.cuda_visible_devices) is required for the sim client")
+    if not args.loongforge_root:
+        args.loongforge_root = str(pathlib.Path(__file__).resolve().parents[5])
+    output_dir = pathlib.Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.policy_server_port:
+        args.policy_server_port = _free_port()
+    if not args.run_id:
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        args.run_id = f"lf_{args.task_name}_s{args.seed}_{stamp}_{os.getpid()}"
+    if not args.additional_info:
+        args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type=joint"
+
+    ensure_plugin(robodojo_root, batch=bool(getattr(args, "eval_batch", False)))
+
+    unit_args: List[argparse.Namespace] = []
+    for index, spec in enumerate(unit_specs):
+        unit = _kit_unit_args(args, spec, index, output_dir)
+        # The layout restriction must exist before the sim starts: the official client reads
+        # it when it builds the env, and one unit abandons every other layout of its task.
+        write_layout_restriction(unit)
+        block = pathlib.Path(unit.output_dir)
+        write_policy_deploy_config(unit, block / "xpolicylab_deploy.yml")
+        unit_args.append(unit)
+
+    units = [_kit_queue_entry(unit, index) for index, unit in enumerate(unit_args)]
+    kit_reuse_driver.check_homogeneous(units)
+    if getattr(args, "restart", False):
+        # ``run.restart: true`` starts the units over, so no unit may inherit a marker from an
+        # earlier launch. A plain re-run (coordinator retry / resume) keeps them, which is what
+        # makes the driver skip the units that already finished.
+        for unit in units:
+            kit_reuse_driver.marker_path(unit).unlink(missing_ok=True)
+    queue_path = output_dir / "kit_queue.json"
+    queue_path.write_text(json.dumps(units, indent=2), encoding="utf-8")
+    print(
+        f"[loongforge runner] kit group: {len(units)} unit(s) in one sim process "
+        f"({', '.join(unit['task_name'] for unit in units)}); queue {queue_path}",
+        flush=True,
+    )
+
+    sim_log = output_dir / "kit_group_official_eval.log"
+    policy_procs: List[subprocess.Popen] = []
+    sim_proc: Optional[subprocess.Popen] = None
+    start = time.time()
+    returncode = 1
+    try:
+        for unit, entry in zip(unit_args, units):
+            block = pathlib.Path(unit.output_dir)
+            policy_procs.append(
+                start_policy_server(unit, block / "xpolicylab_deploy.yml", block / "xpolicylab_policy_server.log")
+            )
+        for unit, proc in zip(unit_args, policy_procs):
+            _wait_port("127.0.0.1", int(unit.policy_server_port), float(args.policy_server_start_timeout_sec), proc)
+
+        env = sim_client_env(args)
+        # The driver also gets these on its command line; the environment keeps a manually
+        # launched driver (and the official ``ROBODOJO_RUN_ID`` default) consistent.
+        env[kit_reuse_driver.QUEUE_ENV] = str(queue_path)
+        env[kit_reuse_driver.POLICY_NAME_ENV] = plugin_name(args)
+        env["ROBODOJO_ROOT"] = str(robodojo_root)
+        command = build_sim_command(args, kit_eval_policy_script(args, queue_path))
+        with sim_log.open("w", encoding="utf-8") as log_file:
+            log_file.write("COMMAND: " + " ".join(command) + "\n")
+            log_file.write("KIT_QUEUE: " + str(queue_path) + "\n")
+            log_file.write("PYTHONPATH: " + env["PYTHONPATH"] + "\n")
+            log_file.flush()
+            sim_proc = subprocess.Popen(
+                command,
+                cwd=str(robodojo_root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = start + args.timeout_sec if args.timeout_sec and args.timeout_sec > 0 else None
+            returncode = _wait_kit_sim(sim_proc, sim_log, deadline)
+    finally:
+        _stop_process_group(sim_proc, grace_sec=5.0)
+        for proc in policy_procs:
+            _stop_process_group(proc)
+
+    # Per-unit records in the existing format. A unit without its marker did not finish
+    # (whatever the exit code says), so its rows carry a non-zero returncode and the
+    # coordinator's coverage repair re-runs exactly that unit.
+    unit_summaries: List[Dict[str, Any]] = []
+    n_episodes = n_skipped = successes = 0
+    for unit, unit_args_item in zip(units, unit_args):
+        marker = kit_reuse_driver.read_marker(unit)
+        unit_rc = 0 if marker is not None else (int(returncode) if int(returncode) != 0 else 1)
+        wall_sec = float(marker.get("wall_sec") or 0.0) if marker else time.time() - start
+        source = result_dir(unit_args_item)
+        artifacts = _collect_artifacts(unit_args_item, source)
+        result: Dict[str, Any] = {}
+        if artifacts.get("result_json"):
+            result = json.loads(pathlib.Path(artifacts["result_json"]).read_text(encoding="utf-8"))
+        records = build_records(unit_args_item, result, unit_rc, wall_sec)
+        block = pathlib.Path(unit_args_item.output_dir)
+        for record in records:
+            append_jsonl(block / "results.jsonl", record)
+            append_jsonl(output_dir / "results.jsonl", record)
+        evaluated = [record for record in records if not record.get("skipped")]
+        if evaluated:
+            write_summary_csv(block / "summary.csv", evaluated)
+            write_suite_summary_csv(block / "suite_summary.csv", evaluated)
+        unit_successes = sum(1 for record in evaluated if record.get("success"))
+        summary = {
+            "benchmark": "robodojo",
+            "task_name": unit_args_item.task_name,
+            "seed": int(unit_args_item.seed),
+            "run_id": unit_args_item.run_id,
+            "returncode": int(unit_rc),
+            "completed": marker is not None,
+            "wall_sec": round(float(wall_sec), 1),
+            "layout_ids": list(unit_args_item.layout_ids or []),
+            "n_episodes": len(evaluated),
+            "n_skipped_unstable": len(records) - len(evaluated),
+            "success_rate": result.get("success_rate"),
+            "score": result.get("score"),
+            "output_dir": str(block),
+            "artifacts": {k: v for k, v in artifacts.items() if k != "videos"},
+            "n_videos": len(artifacts.get("videos", [])),
+        }
+        (block / "robodojo_summary.json").write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        unit_summaries.append(summary)
+        n_episodes += len(evaluated)
+        n_skipped += len(records) - len(evaluated)
+        successes += unit_successes
+        if marker is None:
+            with sim_log.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"\n[loongforge runner] kit unit {unit['index']} ({unit_args_item.run_id}) left no marker; "
+                    f"counting it as failed (sim rc={returncode})\n"
+                )
+
+    scores = [float(summary["score"]) for summary in unit_summaries if summary.get("score") is not None]
+    summary = {
+        "benchmark": "robodojo",
+        "task_name": args.task_name,
+        "seed": int(args.seed),
+        "returncode": int(returncode),
+        "kit_group": True,
+        "n_units": len(units),
+        "n_units_completed": sum(1 for unit in units if kit_reuse_driver.read_marker(unit) is not None),
+        "n_episodes": n_episodes,
+        "n_skipped_unstable": n_skipped,
+        "successes": successes,
+        "success_rate": (successes / n_episodes) if n_episodes else None,
+        # RoboDojo scores each unit separately; the group reports their mean, the per-unit
+        # official scores stay in each unit's robodojo_summary.json.
+        "score": (sum(scores) / len(scores)) if scores else None,
+        "elapsed_sec": round(time.time() - start, 1),
+        "output_dir": str(output_dir),
+        "units": unit_summaries,
+    }
+    (output_dir / "robodojo_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return summary
+
+
 def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     """Evaluate one (task, layout seed) through the official RoboDojo sim client."""
+    kit_units = getattr(args, "kit_units", None)
+    if kit_units and len(kit_units) > 1:
+        # ``benchmark.kit_group_units > 1``: the plan packed several units into this shard.
+        return run_kit_group(args, kit_units)
     robodojo_root = pathlib.Path(args.robodojo_root).resolve()
     check_robodojo_root(robodojo_root, args.env_cfg_type)
     if not args.task_name:

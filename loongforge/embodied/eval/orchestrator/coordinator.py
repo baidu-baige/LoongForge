@@ -43,7 +43,12 @@ from loongforge.embodied.eval.orchestrator.server_manager import (
     start_server,
     wait_healthz,
 )
-from loongforge.embodied.eval.orchestrator.planning import Shard, benchmark_family, plan_shards
+from loongforge.embodied.eval.orchestrator.planning import (
+    Shard,
+    benchmark_family,
+    plan_shards,
+    shard_kit_units,
+)
 from loongforge.embodied.eval.transport.client import PolicyClient
 from loongforge.embodied.eval.orchestrator.validation import (
     format_report,
@@ -398,6 +403,11 @@ def _repair_shards(
     """
     count = int(shard.get("expected") or 0)
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
+    if "kit_units" in patch:                        # RoboDojo Kit group
+        # Several units in one sim process: re-run the group whole. Each unit keeps its own
+        # run_id and resume manifest, so the re-run resumes instead of repeating, and
+        # splitting the group here would need a new sim process per member anyway.
+        return [shard]
     if "layout_ids" in patch:                       # RoboDojo: explicit layout ids
         return _repair_robodojo_shards(shard, chunk, slots)
     if "offline_expert_check_offset" in patch:      # RoboTwin consume: cache index
@@ -900,6 +910,13 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     concurrency = max(1, len(server_gpus) * n_per_server)
     _validate_gpu_resources(config, n_per_server, is_gpu_sim)
     plan = plan_shards(config, concurrency)
+    kit_groups = [shard for shard in plan if shard_kit_units(shard)]
+    if kit_groups:
+        print(
+            f"[coordinator] kit groups: {len(kit_groups)} sim process(es) run "
+            f"{sum(len(shard_kit_units(shard)) for shard in kit_groups)} RoboDojo unit(s) back to back",
+            flush=True,
+        )
     expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan}
     shards_by_id = {shard["id"]: shard for shard in plan}
 
