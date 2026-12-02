@@ -858,8 +858,11 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
     """
     robodojo_root = pathlib.Path(args.robodojo_root).resolve()
     check_robodojo_root(robodojo_root, args.env_cfg_type)
-    if not args.task_name:
-        raise ValueError("benchmark.task_name is required")
+    # A group has no single task: each unit carries its own (``benchmark.kit_units``), so the
+    # group only needs a label for its own run id and summary.
+    group_task = args.task_name or "+".join(sorted({str(spec.get("task_name") or "") for spec in unit_specs}))
+    if not group_task:
+        raise ValueError("a kit group needs at least one task name")
     if args.device_id is None:
         raise ValueError("run.device_id (or run.cuda_visible_devices) is required for the sim client")
     if not args.loongforge_root:
@@ -870,7 +873,7 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
         args.policy_server_port = _free_port()
     if not args.run_id:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        args.run_id = f"lf_{args.task_name}_s{args.seed}_{stamp}_{os.getpid()}"
+        args.run_id = f"lf_{group_task}_s{args.seed}_{stamp}_{os.getpid()}"
     if not args.additional_info:
         args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type=joint"
 
@@ -1002,7 +1005,7 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
     scores = [float(summary["score"]) for summary in unit_summaries if summary.get("score") is not None]
     summary = {
         "benchmark": "robodojo",
-        "task_name": args.task_name,
+        "task_name": group_task,
         "seed": int(args.seed),
         "returncode": int(returncode),
         "kit_group": True,
