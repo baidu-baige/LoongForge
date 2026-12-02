@@ -65,7 +65,7 @@ gpu = [
     # NLP / dataset utils
     "jsonlines==4.0.0",
     "ftfy==6.1.3",
-    "nltk==3.10.3",
+    "nltk==3.10.4",
     "py-cpuinfo==9.0.0",
     # Monitoring / logging
     "wandb==0.24.2",
@@ -244,7 +244,7 @@ xpu = [
 Homepage = "https://github.com/baidu-baige/LoongForge"
 Repository = "https://github.com/baidu-baige/LoongForge"
 Documentation = "https://baidu-baige.github.io/LoongForge/"
-Changelog = "CHANGELOG.md"
+Changelog = "https://github.com/baidu-baige/LoongForge/releases"
 
 [project.scripts]
 LoongForge = "loongforge.cli:main"
