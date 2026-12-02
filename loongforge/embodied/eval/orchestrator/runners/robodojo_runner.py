@@ -863,6 +863,9 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
     group_task = args.task_name or "+".join(sorted({str(spec.get("task_name") or "") for spec in unit_specs}))
     if not group_task:
         raise ValueError("a kit group needs at least one task name")
+    # The official ``eval_policy.sh`` validates ``--task_name`` before it runs anything; the
+    # group passes this label through (the driver overrides it per unit from the queue).
+    args.task_name = group_task
     if args.device_id is None:
         raise ValueError("run.device_id (or run.cuda_visible_devices) is required for the sim client")
     if not args.loongforge_root:
