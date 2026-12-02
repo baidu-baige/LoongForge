@@ -17,8 +17,8 @@ from vpp2_action_reference import (
 )
 from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
 from loongforge.embodied.model.arch.factory.vpp2.modeling import (
-    Vpp2ArchModel,
-    Vpp2ActionWorldModel,
+    Vpp2TrainerModel,
+    Vpp2Core,
     _action_loss_is_pad,
 )
 from loongforge.embodied.model.arch.losses import WeightRamp
@@ -29,11 +29,11 @@ from test_arch_world_model import fake_batch
 
 def action_core(spec=None):
     spec = tiny_spec("vpp2") if spec is None else spec
-    core = Vpp2ActionWorldModel(
+    core = Vpp2Core(
         spec, engine=JointAttentionEngine(backend="dense"),
         layout=spec.build_layout(),
     )
-    Vpp2ArchModel.freeze_modules(SimpleNamespace(core=core))
+    Vpp2TrainerModel.freeze_modules(SimpleNamespace(core=core))
     return core
 
 
@@ -103,12 +103,12 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
     from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 
     spec = tiny_spec("vpp2")
-    core = Vpp2ActionWorldModel(
+    core = Vpp2Core(
         spec, engine=JointAttentionEngine(backend="dense"), layout=spec.build_layout(),
     )
     wrapper = torch.nn.Module()
     wrapper.core = core
-    wrapper.freeze_modules = lambda: Vpp2ArchModel.freeze_modules(wrapper)
+    wrapper.freeze_modules = lambda: Vpp2TrainerModel.freeze_modules(wrapper)
     missing = []
     trainer = SimpleNamespace(
         model=wrapper,
@@ -130,9 +130,9 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
 
 def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
     core = action_core().train()
-    assert Vpp2ActionWorldModel.__bases__ == (WorldModel,)
-    assert Vpp2ActionWorldModel.forward is WorldModel.forward
-    assert Vpp2ActionWorldModel.draw is WorldModel.draw
+    assert Vpp2Core.__bases__ == (WorldModel,)
+    assert Vpp2Core.forward is WorldModel.forward
+    assert Vpp2Core.draw is WorldModel.draw
     observed = {}
     core.register_step_hook(lambda model, event, value: observed.update({event: value}))
     run = core.engine.run

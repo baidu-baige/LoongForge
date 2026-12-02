@@ -27,7 +27,6 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
-from torch.nn import functional as F
 
 from ...builder import WorldModel
 from ...spec.core import build
@@ -36,8 +35,7 @@ from ...streams.conditions import InjectionKind
 from ...streams.engine import JointAttentionEngine
 from ..base import ArchModelBase, ArchModelConfig
 
-__all__ = ["DualStreamWanBase", "DualStreamWanConfig",
-           "bind_wan_clip_dtype_contract"]
+__all__ = ["DualStreamWanBase", "DualStreamWanConfig"]
 
 
 @dataclass(frozen=True)
@@ -428,10 +426,8 @@ class DualStreamWanBase(ArchModelBase):
         has to be handed ``[B, 1, 3, H, W]`` — one ``[1, 3, H, W]`` image per
         sample — and not a ``[B, 3, T, H, W]`` video.
 
-        A pinned CLIP dtype is also the dtype its input is fed in, and the
-        upstream Wan contract (FP32 LayerNorm, 31 blocks, bicubic resize) is
-        bound at the same time: a tower that computes in FP16 but normalises
-        in FP16 too is a different encoder.
+        A pinned CLIP dtype is also the dtype its input is fed in. Model-specific
+        encoder contracts are applied by subclasses through ``bind_image_encoder``.
 
         Args:
             video: ``[B, 3, T, H, W]`` in ``[-1, 1]``.
@@ -451,8 +447,12 @@ class DualStreamWanBase(ArchModelBase):
         first = video[:, :, :1].transpose(1, 2).to(dtype=self._dtype)
         if pinned is None:
             return self.image_encoder.encode_image(first).to(dtype=self._dtype)
-        encoder = bind_wan_clip_dtype_contract(self.image_encoder)
+        encoder = self.bind_image_encoder(self.image_encoder)
         return encoder.encode_image(first.to(dtype=pinned)).to(dtype=self._dtype)
+
+    def bind_image_encoder(self, encoder):
+        """Return the image encoder with any model-specific contract applied."""
+        return encoder
 
     def _i2v_channels(self, cond: Any, latents: Tensor,
                       condition: Optional[Tensor] = None) -> Tensor:
@@ -505,71 +505,3 @@ class DualStreamWanBase(ArchModelBase):
         block[:, :4, :frames] = 1.0
         block[:, 4:, :frames] = condition
         return block
-
-
-def bind_wan_clip_dtype_contract(encoder):
-    """Adapt a source_encoder-built Wan CLIP tower without replacing weights.
-
-    Upstream runs this tower in FP16 with three contracts the generic tower
-    does not keep: LayerNorm computes in FP32, the visual trunk stops one
-    block early and keeps the class token, and the pixels are resized with
-    bicubic interpolation before normalisation. Rebinding ``__class__`` keeps
-    every ``Parameter`` object identical, so the checkpoint namespace and any
-    already-captured references survive.
-
-    Heavy tower dependencies must not be imported at module scope, and an
-    unknown or stub encoder keeps its existing ``encode_image``.
-
-    Args:
-        encoder: The built image encoder, possibly a stub.
-
-    Returns:
-        The same object, with the contract bound once.
-    """
-    from ....dreamzero.modules import wan_video_image_encoder as wan_clip
-
-    if (not isinstance(encoder, wan_clip.WanImageEncoder)
-            or getattr(encoder, "wan_dtype_contract", False)):
-        return encoder
-
-    class WanClipLayerNorm(wan_clip.LayerNorm):
-        def forward(self, x):
-            weight = None if self.weight is None else self.weight.float()
-            bias = None if self.bias is None else self.bias.float()
-            return F.layer_norm(x.float(), self.normalized_shape, weight, bias,
-                                self.eps).type_as(x)
-
-    class WanClipVisionTransformer(wan_clip.VisionTransformer):
-        def forward(self, x, interpolation=False, use_31_block=False):
-            if self.pool_type not in ("token", "token_fc"):
-                raise ValueError("Wan CLIP features require a class token")
-            tokens = self.patch_embedding(x).flatten(2).permute(0, 2, 1)
-            tokens = torch.cat(
-                [self.cls_embedding.expand(x.size(0), -1, -1), tokens], dim=1)
-            position = (wan_clip.pos_interpolate(self.pos_embedding, tokens.size(1))
-                        if interpolation else self.pos_embedding)
-            tokens = self.dropout(tokens + position)
-            if self.pre_norm is not None:
-                tokens = self.pre_norm(tokens)
-            blocks = self.transformer[:-1] if use_31_block else self.transformer
-            return blocks(tokens)
-
-    class WanClipImageEncoder(wan_clip.WanImageEncoder):
-        def encode_image(self, videos):
-            size = (self.model.image_size,) * 2
-            pixels = torch.cat([F.interpolate(frame, size=size, mode="bicubic",
-                                              align_corners=False) for frame in videos])
-            normalize = self.transforms.transforms[-1]
-            return self.model.visual(normalize(pixels.mul(0.5).add(0.5)),
-                                     use_31_block=True).clone()
-
-    visual = encoder.model.visual
-    for module in visual.modules():
-        if type(module) is wan_clip.LayerNorm:
-            module.__class__ = WanClipLayerNorm
-    if type(visual) is wan_clip.VisionTransformer:
-        visual.__class__ = WanClipVisionTransformer
-    if type(encoder) is wan_clip.WanImageEncoder:
-        encoder.__class__ = WanClipImageEncoder
-    encoder.wan_dtype_contract = True
-    return encoder

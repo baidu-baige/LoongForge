@@ -63,7 +63,7 @@ def main():
     from omegaconf import OmegaConf
 
     from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
-    from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2ArchModel
+    from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2TrainerModel
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=(
         Path(__file__).resolve().parents[3] / "configs/models/embodied/arch/vpp2.yaml"))
@@ -76,8 +76,8 @@ def main():
         OmegaConf.structured(Vpp2Config), OmegaConf.load(args.config).get("model", {})))
     spec = cfg.build_spec()
     with torch.device("meta"):
-        core = Vpp2ArchModel.core_cls(
-            spec, engine=Vpp2ArchModel.build_engine(spec), layout=spec.build_layout())
+        core = Vpp2TrainerModel.core_cls(
+            spec, engine=Vpp2TrainerModel.build_engine(spec), layout=spec.build_layout())
     export_projection_init(core, VPP2_PROJECTION_MODULE_PATHS, args.output, args.seed)
     print(f"Projection init checkpoint saved to: {args.output.resolve()}")
 

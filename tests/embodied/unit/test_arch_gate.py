@@ -39,7 +39,7 @@ from loongforge.embodied.model.arch.factory import (ArchModelConfig,
                                                     DualStreamWanBase,
                                                     DualStreamWanConfig,
                                                     InternW0DeltaArchModel,
-                                                    Vpp2ArchModel, Vpp2Config)
+                                                    Vpp2TrainerModel, Vpp2Config)
 from loongforge.embodied.model.arch.losses import WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
@@ -136,7 +136,7 @@ def test_geometry_frame_count_matches_the_dataloader(model_name):
 # ---- 3. the registries ----
 
 
-ARCH_SUBCLASSES = {"vpp2": Vpp2ArchModel,
+ARCH_SUBCLASSES = {"vpp2": Vpp2TrainerModel,
                    "internw0_delta": InternW0DeltaArchModel}
 
 
@@ -256,21 +256,21 @@ class StubImageEncoder(torch.nn.Module):
         return torch.randn(frames.shape[0], CONTEXT_LEN, self.width)
 
 
-def make_shell(spec: WorldModelSpec) -> Vpp2ArchModel:
+def make_shell(spec: WorldModelSpec) -> Vpp2TrainerModel:
     """A shell around ``spec``, wired to stub encoders."""
     from loongforge.embodied.model.arch.factory import Vpp2Config
 
-    core = Vpp2ArchModel.core_cls(
+    core = Vpp2TrainerModel.core_cls(
         spec, engine=JointAttentionEngine(backend="dense"),
         layout=spec.build_layout())
-    return Vpp2ArchModel(
+    return Vpp2TrainerModel(
         Vpp2Config(dtype="float32"), core,
         vae=StubVAE(spec),
         image_encoder=StubImageEncoder(spec.condition("clip_image").width))
 
 
 @pytest.fixture
-def shell() -> Vpp2ArchModel:
+def shell() -> Vpp2TrainerModel:
     """A vpp2 shell at test width, wired to stub encoders.
 
     The spec comes from the real provider (so the condition table, visibility
@@ -289,16 +289,16 @@ def shell() -> Vpp2ArchModel:
             for name in ("video", "action")
         })
     spec = cfg.build_spec()
-    core = Vpp2ArchModel.core_cls(
+    core = Vpp2TrainerModel.core_cls(
         spec, engine=JointAttentionEngine(backend="dense"),
         layout=spec.build_layout())
-    return Vpp2ArchModel(
+    return Vpp2TrainerModel(
         cfg, core,
         vae=StubVAE(spec),
         image_encoder=StubImageEncoder(spec.condition("clip_image").width))
 
 
-def pixel_batch(shell: Vpp2ArchModel, decoded_frames: int | None = None) -> dict:
+def pixel_batch(shell: Vpp2TrainerModel, decoded_frames: int | None = None) -> dict:
     """Build a sample through the current VPP2 collator's to_sample contract."""
     geo = shell.spec.geometry
     text = shell.spec.condition("text")
@@ -502,7 +502,7 @@ def test_shell_rejects_a_config_of_the_wrong_type():
     shows up here; the alternative is an ``AttributeError`` on ``build_spec``.
     """
     with pytest.raises(TypeError, match="Vpp2Config"):
-        Vpp2ArchModel.from_pretrained(object())
+        Vpp2TrainerModel.from_pretrained(object())
 
 
 def test_full_checkpoint_load_without_split_configuration(monkeypatch, tmp_path):
@@ -512,13 +512,13 @@ def test_full_checkpoint_load_without_split_configuration(monkeypatch, tmp_path)
     spec = tiny_spec("vpp2")
     monkeypatch.setattr(Vpp2Config, "build_spec", lambda self: spec)
     monkeypatch.setattr(
-        Vpp2ArchModel, "build_towers",
+        Vpp2TrainerModel, "build_towers",
         classmethod(lambda cls, cfg, spec: {
             "vae": StubVAE(spec),
             "image_encoder": StubImageEncoder(spec.condition("clip_image").width),
         }),
     )
-    model = Vpp2ArchModel.from_pretrained(Vpp2Config(dtype="float32"))
+    model = Vpp2TrainerModel.from_pretrained(Vpp2Config(dtype="float32"))
     payload = legacy_payload(model.core)
     payload["step"] = 17
     path = tmp_path / "full.pt"
@@ -550,7 +550,7 @@ def test_validate_spec_rejects_a_backend_the_engine_does_not_implement():
     """
     spec = dataclasses.replace(tiny_spec("vpp2"), attention_backend="flash")
     with pytest.raises(ValueError, match="JointAttentionEngine"):
-        Vpp2ArchModel.validate_spec(spec)
+        Vpp2TrainerModel.validate_spec(spec)
 
 
 def test_validate_spec_needs_a_family_base_to_bind_an_engine():
@@ -674,7 +674,7 @@ def test_build_towers_injects_the_weight_path_the_family_config_carries():
     """
     seen: dict = {}
     spec = stub_towers(tiny_spec("vpp2"), seen)
-    towers = Vpp2ArchModel.build_towers(Vpp2Config(model_id="/weights"), spec)
+    towers = Vpp2TrainerModel.build_towers(Vpp2Config(model_id="/weights"), spec)
     assert seen == {"vae": "/weights", "clip": "/weights"}
     assert isinstance(towers["vae"], StubVAE)
     assert isinstance(towers["image_encoder"], StubImageEncoder)
@@ -688,7 +688,7 @@ def test_build_towers_refuses_a_video_stream_with_no_tower():
     """
     spec = replace_video_stream(tiny_spec("vpp2"), source_encoder=None)
     with pytest.raises(ValueError, match="source_encoder"):
-        Vpp2ArchModel.build_towers(Vpp2Config(), spec)
+        Vpp2TrainerModel.build_towers(Vpp2Config(), spec)
 
 
 def test_trainer_iteration_drives_the_loss_weight_ramp():

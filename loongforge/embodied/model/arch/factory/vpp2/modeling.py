@@ -1,8 +1,12 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Trainer-facing action-only VPP2 on the dual-stream Wan family shell.
+"""Trainer-facing VPP2 action-stage training on the dual-stream Wan shell.
 
+The current policy freezes the video stream and video head while training the
+complete action stream, action head, and action-conditioning projections.
+Future extensions can customize freezing or apply parameter-efficient methods
+such as LoRA.
 Stream execution adapters live in ``streams/blocks/frozen.py``; the Wan tower
 dtype and conditioning contracts live in the family shell. This module selects
 the action-stage execution policy and keeps VPP2's padding and spec validation.
@@ -24,10 +28,11 @@ from ...diffusion.timesteps import UniformShift
 from ...streams.blocks.frozen import FrozenStreamExecution, pack_cross_kv
 from ...streams.conditions import ConditionBus, InjectionKind
 from .config import Vpp2Config
+from .wan_clip import bind_wan_clip_dtype_contract
 from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
                        vpp2_to_arch)
 
-__all__ = ["Vpp2ArchModel"]
+__all__ = ["Vpp2TrainerModel"]
 logger = logging.getLogger(__name__)
 
 
@@ -51,8 +56,14 @@ def _action_loss_is_pad(batch):
     return loss_is_pad
 
 
-class Vpp2ActionWorldModel(WorldModel):
-    """VPP2 action hooks; forward orchestration stays in shared WorldModel."""
+class Vpp2Core(WorldModel):
+    """VPP2 core: frozen video stream, trainable action path.
+
+    The video stream stays frozen and supplies cross-attention K/V; only the
+    action path is trained and contributes loss. This remains a core class
+    because ``ArchModelBase.core_cls`` instantiates it and delegates the shared
+    training loop to the core.
+    """
 
     def __init__(self, spec, **kwargs):
         super().__init__(spec, **kwargs)
@@ -135,16 +146,24 @@ class Vpp2ActionWorldModel(WorldModel):
 
 
 @register_model("vpp2")
-class Vpp2ArchModel(DualStreamWanBase):
-    """The VPP2 world model."""
+class Vpp2TrainerModel(DualStreamWanBase):
+    """Trainer-facing VPP2 entry: build, freeze, initialize.
+
+    Construction, freezing and initialization stay here; action-stage execution
+    and loss hooks stay in ``core_cls`` so the shared trainer loop is unchanged.
+    """
 
     config_cls = Vpp2Config
     transfer = staticmethod(vpp2_to_arch)
-    core_cls = Vpp2ActionWorldModel
+    core_cls = Vpp2Core
     separate_video_conditioning = True
     tower_dtypes = {"vae": torch.float32, "image_encoder": torch.float16}
     passthrough_keys = ("action_is_pad", "action_loss_is_pad",
                         "action_terminal_mask", "context_mask")
+
+    def bind_image_encoder(self, encoder):
+        """Apply VPP2's legacy Wan CLIP execution contract."""
+        return bind_wan_clip_dtype_contract(encoder)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
