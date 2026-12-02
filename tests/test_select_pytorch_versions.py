@@ -1,9 +1,12 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
+import shlex
 from pathlib import Path
 
 import pytest
+import yaml
+from packaging.requirements import Requirement
 
 from tests.ci_test_utils import load_module
 
@@ -60,3 +63,19 @@ def test_matrix_fails_when_no_python_pair_is_supported():
             ["3.10"],
             {"2.15.0": ">=3.11"},
         )
+
+
+def test_selection_job_installs_packaging_before_running_selector():
+    workflow_path = (
+        Path(__file__).resolve().parents[1] / ".github/workflows/pytorch-compatibility.yml"
+    )
+    steps = yaml.safe_load(workflow_path.read_text())["jobs"]["versions"]["steps"]
+    installed = set()
+    for step in steps:
+        if step.get("id") == "select":
+            break
+        command = shlex.split(step.get("run", ""))
+        if command[:4] == ["python", "-m", "pip", "install"]:
+            installed.update(Requirement(value).name for value in command[4:])
+
+    assert "packaging" in installed
