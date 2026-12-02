@@ -25,11 +25,14 @@ Kunlun driver or claim that every GPU/XPU extra is a standalone training image.
 
 1. Land the version bump in its own release PR. Create `v<version>` for the
    validated commit on `master`, with the version matching `project.version`.
-2. Dispatch **Python Package Release** on the tag with `testpypi`. Confirm the
-   registry artifact links back to this repository and can be installed in a
-   clean environment. Use the selected release candidate for backend testing
-   and record those CI runs in the release notes.
-3. Dispatch on the stable tag with `pypi`, provide the TestPyPI build run ID,
+2. Dispatch **Python Package Release** on the stable version tag with `testpypi`.
+   Confirm the registry artifact links back to this repository and can be
+   installed in a clean environment. Use those distributions for backend
+   testing and record those CI runs in the release notes. Tags ending in
+   `-rc.N` may be tested on TestPyPI, but their distributions cannot be promoted
+   to a stable version. After a stable version bump, build and test that version
+   on TestPyPI before promoting it.
+3. Dispatch on the same stable tag with `pypi`, provide the TestPyPI build run ID,
    and approve the deployment after reviewing that run and its validation
    results. PyPI must receive the same uploaded artifact from that run rather
    than rebuilding it. Install the exact published version in a clean
