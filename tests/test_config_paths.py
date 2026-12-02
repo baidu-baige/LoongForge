@@ -54,3 +54,11 @@ def test_sft_default_configuration_resolves(sft_utils, tmp_path, monkeypatch, pa
         expected = str(config)
 
     assert sft_utils.get_default_sft_dataset_config() == expected
+
+
+def test_sft_default_configuration_without_config_root(sft_utils, tmp_path, monkeypatch):
+    package_root = tmp_path / "loongforge"
+    monkeypatch.setattr(config_paths, "__file__", str(package_root / "config_paths.py"))
+    monkeypatch.setattr(sft_utils, "__file__", str(package_root / "utils/utils.py"))
+
+    assert sft_utils.get_default_sft_dataset_config() is None
