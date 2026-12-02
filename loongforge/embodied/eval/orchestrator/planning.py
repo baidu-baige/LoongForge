@@ -512,30 +512,54 @@ def shard_kit_units(shard: Shard) -> List[Dict[str, Any]]:
     return list(((shard.get("overrides") or {}).get("benchmark") or {}).get(KIT_UNITS_KEY) or [])
 
 
-def group_kit_units(shards: List[Shard], units_per_group: int) -> List[Shard]:
-    """Pack consecutive shards into groups one Isaac Sim process can run back to back.
+def _shard_weight(config: Dict[str, Any], shard: Shard) -> float:
+    """Expected seconds of one shard, from ``benchmark.task_est_sec`` x its episode count."""
+    patch = (shard.get("overrides") or {}).get("benchmark") or {}
+    est = float((_benchmark(config).get("task_est_sec") or {}).get(str(patch.get("task_name")), 0.0) or 0.0)
+    return max(1.0, est * int(shard.get("expected") or 1))
 
-    RoboDojo pays ~2 minutes of Kit start per *process*, so a group saves one start per
-    member. Groups are contiguous slices of the dispatch order and as even as possible
-    (sizes differ by at most one, never above ``units_per_group``), which keeps the plan's
-    ordering intent (``plan_order``) and lets different tasks share a group -- the official
-    client rebuilds the env per unit anyway. A group of one is left exactly as it was, so the
-    default (``units_per_group == 1``) and the tail of a grouped plan behave as before.
 
-    The group carries its members' ``benchmark`` patches under ``kit_units``; the runner
-    turns each into its own unit (own ``run_id``/output dir/results), and the group's
-    ``expected`` is the sum so coverage checks are unchanged.
+def group_kit_units(
+    shards: List[Shard],
+    units_per_group: int,
+    total_workers: int = 0,
+    weight: Optional[Callable[[Shard], float]] = None,
+) -> List[Shard]:
+    """Pack shards into chains one Isaac Sim process can run back to back.
+
+    RoboDojo pays one Kit start per *process*, so a chain saves one start per extra member.
+    With ``total_workers`` the chains are balanced for that many slots: exactly
+    ``min(total_workers, len(shards))`` groups, longest-expected-first, so every slot gets
+    one process and the wall clock is the heaviest chain -- packing *consecutive* shards
+    instead is much worse (a plan of 74 units and 24 slots produced 25 groups, one slot ran
+    two of them and the best possible makespan grew by ~58%; measured 12-02).
+
+    Without ``total_workers`` the historical even contiguous split is kept (small groups in
+    dispatch order), which is what a single-slot probe wants. A group of one is left as it
+    was, so ``units_per_group == 1`` is byte-for-byte the previous plan.
     """
     if units_per_group <= 1 or len(shards) <= 1:
         return shards
-    n_groups = -(-len(shards) // units_per_group)  # ceil: never exceed the cap
-    base, extra = divmod(len(shards), n_groups)
+    if total_workers and total_workers > 1:
+        n_groups = min(int(total_workers), len(shards))
+        order = sorted(range(len(shards)), key=lambda i: -(weight(shards[i]) if weight else 1.0))
+        chains: List[List[Shard]] = [[] for _ in range(n_groups)]
+        load = [0.0] * n_groups
+        for index in order:
+            target = min(range(n_groups), key=lambda g: (load[g], len(chains[g])))
+            chains[target].append(shards[index])
+            load[target] += weight(shards[index]) if weight else 1.0
+        members_order = [chains[g] for g in range(n_groups)]
+    else:
+        n_groups = -(-len(shards) // units_per_group)  # ceil: never exceed the cap
+        base, extra = divmod(len(shards), n_groups)
+        members_order, position = [], 0
+        for index in range(n_groups):
+            size = base + (1 if index < extra else 0)
+            members_order.append(shards[position:position + size])
+            position += size
     groups: List[Shard] = []
-    position = 0
-    for index in range(n_groups):
-        size = base + (1 if index < extra else 0)
-        members = shards[position:position + size]
-        position += size
+    for members in members_order:
         if len(members) == 1:
             groups.append(members[0])
             continue
@@ -588,5 +612,10 @@ def plan_shards(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     if family == "libero":
         _assert_per_task_not_split(config, shards)
     if family == "robodojo":
-        shards = group_kit_units(shards, kit_group_units(config))
+        shards = group_kit_units(
+            shards,
+            kit_group_units(config),
+            total_workers=total_workers,
+            weight=lambda shard: _shard_weight(config, shard),
+        )
     return shards
