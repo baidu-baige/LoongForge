@@ -47,6 +47,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import signal
 import sys
 import time
 import traceback
@@ -278,7 +279,7 @@ def write_marker(unit: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -
         "returncode": 0,
     }
     payload.update(extra or {})
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_json(path, payload)
     return path
 
 
@@ -296,9 +297,23 @@ def read_marker(unit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if payload.get("run_id") != unit["run_id"]:
+    if not isinstance(payload, dict) or any(
+        payload.get(key) != value for key, value in {
+            "run_id": unit["run_id"], "task_name": unit["task_name"],
+            "layout_ids": unit["layout_ids"], "eval_num": unit_eval_num(unit),
+            "returncode": 0,
+        }.items()
+    ):
         return None
     return payload
+
+
+def atomic_json(path: pathlib.Path, payload: Any) -> None:
+    """Publish a complete JSON document, never a half-written transaction."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def _apply_unit_env(unit: Dict[str, Any]) -> None:
@@ -347,7 +362,10 @@ def _configure_monitor(module: Any, task_name: str) -> bool:
             get_monitor,
         )
 
-        get_monitor().start(enabled=True)
+        monitor = get_monitor()
+        if monitor is None:
+            raise RuntimeError("PhysX monitor initialization returned None")
+        monitor.start(enabled=True)
         module.get_monitor = get_monitor
         module.PhysXBrokenError = PhysXBrokenError
         module.PhysXFatalError = PhysXFatalError
@@ -424,6 +442,110 @@ class _EnvTracker:
         collected = gc.collect()
         _log_memory(unit, collected)
         return collected
+
+
+def run_resident(root: pathlib.Path, ipc: pathlib.Path) -> int:
+    """Serve correlated unit transactions, importing Kit once per slot generation.
+
+    Failure leaves the simulation state unknown: publish a failure then exit, never
+    use that Kit for another unit. All outputs are relative to the stable unit cwd.
+    """
+    module = guard = tracker = None
+    current = None
+
+    def persist():
+        if tracker is not None:
+            for env in tracker.envs:
+                save = getattr(env, "persist_resume_manifest", None)
+                if callable(save):
+                    save(restart_count=0)
+
+    def cancel(signum, frame):
+        try:
+            persist()
+        finally:
+            raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, cancel)
+    main_py = root / "src" / "eval_client" / "main.py"
+    try:
+        while True:
+            request_path = ipc / "request.json"
+            if not request_path.exists():
+                time.sleep(0.02)
+                continue
+            request = json.loads(request_path.read_text())
+            request_path.unlink()
+            request_id = request["request_id"]
+            current = normalize_unit(request["unit"], 0)
+            os.chdir(current["output_dir"])
+            _apply_unit_env(current)
+            sys.argv = [str(main_py)] + unit_argv(str(main_py), current)
+            rc, error = 0, ""
+            try:
+                if module is None:
+                    # Arm the real fd monitor BEFORE AppLauncher, even if the first
+                    # task doesn't use it. Later tasks cannot inherit a None stub.
+                    monitor_py = root / "src" / "eval_client" / "physx_warning_monitor.py"
+                    if monitor_py.is_file():
+                        from src.eval_client import physx_warning_monitor as monitor_module
+                        monitor = monitor_module.get_monitor()
+                        if monitor is None:
+                            raise RuntimeError("PhysX monitor initialization returned None")
+                        monitor.start(enabled=True)
+                    module = load_official_module(main_py)
+                    if monitor_py.is_file():
+                        module.get_monitor = monitor_module.get_monitor
+                        module.PhysXBrokenError = monitor_module.PhysXBrokenError
+                        module.PhysXFatalError = monitor_module.PhysXFatalError
+                    guard = SimulationAppGuard(module.simulation_app)
+                    module.simulation_app = guard
+                    tracker = _EnvTracker(module)
+                    # Never execv the official single-unit entry out of this resident.
+                    def fatal(env, app, message):
+                        env.persist_resume_manifest(restart_count=1)
+                        raise SystemExit(99)
+                    module._restart_or_exit = fatal
+                    def shell_fatal(env, message):
+                        fatal(env, guard, message)
+                    module._exit_for_shell_restart = shell_fatal
+                    original_delete = module._delete_resume_manifest
+                    def completed(env):
+                        # Keep the authoritative manifest, including details, until
+                        # result validation succeeds. Useful even if normal close crashes.
+                        env.persist_resume_manifest(restart_count=0)
+                        module._kit_completed = True
+                    module._delete_resume_manifest = completed
+                    module._kit_original_delete = original_delete
+                    if hasattr(module, "_eval_batch_from_deploy"):
+                        batch = current["policy_name"] == "LoongForgeBatch"
+                        module._eval_batch_from_deploy = lambda name: batch
+                else:
+                    check_homogeneous([module._kit_first_unit, current])
+                module._kit_first_unit = current
+                module._kit_completed = False
+                _apply_unit_args(module, current)
+                _configure_monitor(module, current["task_name"])
+                module.main()
+                if not module._kit_completed:
+                    raise RuntimeError("official main returned without completion")
+                write_marker(current, {"request_id": request_id})
+                tracker.release(current)
+            except BaseException as exc:
+                rc = int(exc.code or 1) if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
+                error = f"{type(exc).__name__}: {exc}"
+                traceback.print_exc()
+                try:
+                    persist()
+                except Exception:
+                    traceback.print_exc()
+            atomic_json(ipc / "reply.json", {"request_id": request_id, "returncode": rc, "error": error})
+            if rc:
+                return rc
+    finally:
+        if guard is not None:
+            guard.allow_close = True
+            guard.close()
 
 
 def run_queue(
@@ -514,6 +636,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--queue", default="", help=f"unit queue JSON (default: ${QUEUE_ENV})")
     parser.add_argument("--robodojo-root", default="", help="RoboDojo checkout (default: $ROBODOJO_ROOT)")
+    parser.add_argument("--resident", default="", help="resident IPC directory (no static queue)")
     return parser
 
 
@@ -522,6 +645,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_argparser().parse_args(argv)
     queue_path = args.queue or os.environ.get(QUEUE_ENV, "")
     raw_root = args.robodojo_root or os.environ.get("ROBODOJO_ROOT", "")
+    if args.resident and raw_root:
+        return run_resident(pathlib.Path(raw_root).resolve(), pathlib.Path(args.resident).resolve())
     if not queue_path:
         _log(f"ERROR: no queue given (pass --queue or set {QUEUE_ENV})")
         return 2

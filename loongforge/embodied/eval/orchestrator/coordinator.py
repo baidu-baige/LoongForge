@@ -24,6 +24,9 @@ that come up short are re-run (up to ``MAX_REPAIR_ROUNDS``) instead of aborting.
 from __future__ import annotations
 
 import copy
+import hashlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import json
 import os
 import signal
@@ -46,6 +49,7 @@ from loongforge.embodied.eval.orchestrator.server_manager import (
 from loongforge.embodied.eval.orchestrator.planning import (
     Shard,
     benchmark_family,
+    kit_group_units,
     plan_shards,
     shard_kit_units,
 )
@@ -130,7 +134,20 @@ def _shard_config(
     if worker_index is not None:
         base_setting = str(run_cfg.get("ckpt_setting") or "unit")
         run_cfg["ckpt_setting"] = f"{base_setting}_w{worker_index}"
-    if worker_index is not None and benchmark_family(shard_cfg) == "robodojo":
+    if str(benchmark.get("name") or "").lower() == "robodojo" and kit_group_units(shard_cfg) > 1:
+        identity = {
+            "original_shard_id": shard.get("original_id") or shard["id"],
+            "task": benchmark.get("task_name"),
+            "seed": int(benchmark.get("seed") or 0),
+            "env": benchmark.get("env_cfg_type") or "arx_x5",
+            "layouts": sorted(set(benchmark.get("layout_ids") or [])),
+            "eval_num": int(benchmark.get("eval_num") or shard.get("expected") or 0),
+        }
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+        run_cfg["kit_unit_run_id"] = f"{run_cfg.get('run_id') or 'lf_robodojo'}_{digest}"
+        run_cfg["kit_unit_output_dir"] = str(Path(output_dir).parent / "kit_units" / f"unit_{digest}")
+        benchmark["original_unit_id"] = identity["original_shard_id"]
+    elif worker_index is not None and benchmark_family(shard_cfg) == "robodojo":
         # ROBODOJO_RUN_ID names the official result and resume files: one per unit.
         run_cfg["run_id"] = f"{run_cfg.get('run_id') or 'lf_robodojo'}_w{worker_index}"
     if pin_gpu and gpu is not None:
@@ -904,12 +921,96 @@ def _run_batch(
     return returncodes, failures
 
 
+def _run_kit_batch(
+    config: Dict[str, Any], shards: List[Shard], indices: List[int],
+    slots: List[tuple[str, int]], output_dir: Path, tmp: Path,
+    timeout_sec: float = 0.0, stagger_sec: float = 0.0,
+) -> Tuple[Dict[int, int], List[int]]:
+    """Global original-unit queue; each slot owns one resident and one transaction.
+
+    The main loop consumes individual completions immediately. A failed unit goes
+    to the head before any untouched unit, while other slots keep running. Repair
+    is bounded here, not deferred until every other resident has drained.
+    """
+    from loongforge.embodied.eval.orchestrator.runners import robodojo_runner as runner
+
+    pending = deque(indices)
+    free = deque(range(len(slots)))
+    attempts = {}
+    returncodes = {}
+    cancel = threading.Event()
+    sessions = [runner.ResidentKitSession(output_dir / "kit_sessions" / f"slot_{i}", cancel)
+                for i in range(len(slots))]
+    pool = {}
+    last_launch = {}
+    max_attempts = MAX_ATTEMPTS + MAX_REPAIR_ROUNDS
+    event_path = output_dir / "kit_dispatch.jsonl"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def event(kind, index, slot, **extra):
+        with event_path.open("a") as handle:
+            handle.write(json.dumps({"event": kind, "unit_id": shards[index]["id"],
+                                     "index": index, "slot": slot, "time": time.time(),
+                                     **extra}) + "\n")
+
+    def execute(index, slot):
+        url, gpu = slots[slot]
+        cfg = _shard_config(config, shards[index], url, str(output_dir / f"worker_{index}"),
+                            gpu=gpu, pin_gpu=True, worker_index=index)
+        args = runner._apply_config(runner.build_argparser().parse_args([]), cfg)
+        args.timeout_sec = min(float(args.timeout_sec or timeout_sec), timeout_sec) if timeout_sec > 0 else args.timeout_sec
+        return runner.run_resident_unit(args, sessions[slot])
+
+    executor = ThreadPoolExecutor(max_workers=max(1, len(slots)), thread_name_prefix="kit-slot")
+    try:
+        while pending or pool:
+            while pending and free:
+                ready = next((s for s in free if time.monotonic() - last_launch.get(slots[s][1], -float("inf"))
+                              >= stagger_sec), None)
+                if ready is None:
+                    break
+                free.remove(ready)
+                index = pending.popleft()
+                attempt = attempts.get(index, 0)
+                attempts[index] = attempt + 1
+                last_launch[slots[ready][1]] = time.monotonic()
+                event("launch", index, ready, attempt=attempt)
+                pool[executor.submit(execute, index, ready)] = (index, ready)
+            if not pool:
+                cancel.wait(0.02)
+                continue
+            completed, _ = wait(pool, timeout=0.02, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index, slot = pool.pop(future)
+                free.appendleft(slot)
+                try:
+                    summary = future.result()
+                except Exception as exc:
+                    sessions[slot].close()
+                    summary = {"returncode": 1, "completed": False, "error": str(exc)}
+                rc = int(summary.get("returncode") or 0)
+                if not summary.get("completed"):
+                    rc = rc or 1
+                returncodes[index] = rc
+                event("finish", index, slot, returncode=rc)
+                if rc and attempts[index] < max_attempts:
+                    pending.appendleft(index)
+                    event("retry", index, slot, attempt=attempts[index])
+    finally:
+        cancel.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+        for session in sessions:
+            session.close()
+    return returncodes, sorted(index for index, rc in returncodes.items() if rc)
+
+
 def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run a coordinated (G server : G x N worker) evaluation with dynamic dispatch."""
     server_gpus, n_per_server, sim_gpus, placement, is_gpu_sim = _resolve_placement(config)
     concurrency = max(1, len(server_gpus) * n_per_server)
     _validate_gpu_resources(config, n_per_server, is_gpu_sim)
     plan = plan_shards(config, concurrency)
+    resident = benchmark_family(config) == "robodojo" and kit_group_units(config) > 1
     kit_groups = [shard for shard in plan if shard_kit_units(shard)]
     if kit_groups:
         print(
@@ -1010,16 +1111,21 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # One counter per unit slot: the worker turns it into a candidate-seed
             # salt, so a retry walks seeds the previous launch never tried.
             launch_attempts: Dict[Tuple[Any, str, int], int] = {}
-            _, failed_units = _run_batch(
-                config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
-                pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
-                stagger_sec=stagger_sec, retry_first=retry_first,
-            )
+            if resident:
+                _, failed_units = _run_kit_batch(
+                    config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp,
+                    unit_timeout, stagger_sec=stagger_sec)
+            else:
+                _, failed_units = _run_batch(
+                    config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
+                    pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
+                    stagger_sec=stagger_sec, retry_first=retry_first,
+                )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
             # ``episode_id`` (and a runner with resume only redoes what is missing).
             # Only a still-incomplete run after MAX_REPAIR_ROUNDS needs a human.
-            for _ in range(MAX_REPAIR_ROUNDS):
+            for _ in range(0 if resident else MAX_REPAIR_ROUNDS):
                 records = read_records_by_unit(output_dir, len(all_shards))
                 launched = [shard["id"] for shard in all_shards]
                 short = short_shards(expected_by_shard, launched, records)
@@ -1060,6 +1166,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
 
     launched_ids = [shard["id"] for shard in all_shards]
     validation = validate(expected_by_shard, launched_ids, read_records_by_unit(output_dir, len(all_shards)))
+    if resident and failed_units:
+        validation["ok"] = False  # complete rows cannot replace a missing completion transaction
     print(f"[coordinator] {format_report(validation)}", flush=True)
     if validation["unexpected"]:
         print(

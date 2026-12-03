@@ -47,6 +47,8 @@ import socket
 import subprocess
 import sys
 import time
+import threading
+import uuid
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -167,6 +169,8 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (env, "sim_env", "sim_env"),
         (run, "output_dir", "output_dir"),
         (run, "run_id", "run_id"),
+        (run, "kit_unit_run_id", "kit_unit_run_id"),
+        (run, "kit_unit_output_dir", "kit_unit_output_dir"),
         (run, "additional_info", "additional_info"),
         (run, "policy_server_port", "policy_server_port"),
         (run, "device_id", "device_id"),
@@ -282,16 +286,24 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_port(host: str, port: int, timeout: float, process: subprocess.Popen) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def _wait_port(host: str, port: int, timeout: float, process: subprocess.Popen,
+               cancel_event: Optional[threading.Event] = None) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("policy startup cancelled")
         if process.poll() is not None:
             raise RuntimeError(f"XPolicyLab policy server exited early with code {process.returncode}")
         try:
-            with socket.create_connection((host, port), timeout=1.0):
+            with socket.create_connection((host, port), timeout=min(
+                    1.0, max(0.001, deadline - time.monotonic()))):
                 return
         except OSError:
-            time.sleep(0.5)
+            delay = min(0.5, max(0.0, deadline - time.monotonic()))
+            if cancel_event is None:
+                time.sleep(delay)
+            elif cancel_event.wait(delay):
+                raise InterruptedError("policy startup cancelled")
     raise TimeoutError(f"XPolicyLab policy server did not listen on {host}:{port} within {timeout}s")
 
 
@@ -467,6 +479,8 @@ def start_policy_server(args: argparse.Namespace, deploy_cfg_path: pathlib.Path,
     """Start the XPolicyLab policy server hosting the LoongForge bridge (CPU only)."""
     robodojo_root = pathlib.Path(args.robodojo_root).resolve()
     env = _base_env(args, args.policy_python)
+    if getattr(args, "kit_unit_output_dir", ""):
+        env["PYTHONPATH"] = f"{args.kit_unit_output_dir}:{env['PYTHONPATH']}"
     env["CUDA_VISIBLE_DEVICES"] = ""
     command = [
         args.policy_python,
@@ -542,7 +556,7 @@ def build_sim_command(args: argparse.Namespace, script: Optional[pathlib.Path] =
 def result_dir(args: argparse.Namespace) -> pathlib.Path:
     """``eval_result/RoboDojo/<task>/<plugin>/<env>/<seed>_<info>/<run_id>`` under the RoboDojo root."""
     return (
-        pathlib.Path(args.robodojo_root).resolve()
+        pathlib.Path(getattr(args, "kit_unit_output_dir", "") or args.robodojo_root).resolve()
         / "eval_result"
         / BENCHMARK_DIR
         / args.task_name
@@ -607,6 +621,33 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
         encoding="utf-8",
     )
     return manifest
+
+
+def result_complete(args: argparse.Namespace, result: Dict[str, Any]) -> bool:
+    """Coverage requires distinct results or authoritative official unstable counts.
+
+    The official evaluator excludes unstable layouts from ``details``. A normal
+    completion hook plus a persisted matching unstable count is required: an arbitrary
+    short result file alone never turns its missing layouts into skipped episodes.
+    """
+    try:
+        details = result.get("details") or {}
+        layouts = [int(item["layout_id"]) for item in details.values()]
+        wanted = set(int(i) for i in (args.layout_ids or []))
+        count = int(args.eval_num or 0)
+        if len(layouts) != len(set(layouts)):
+            return False
+        if wanted:
+            if not set(layouts) <= wanted:
+                return False
+            missing = wanted - set(layouts)
+            if not missing:
+                return True
+            return result.get("_official_completed") is True and (
+                int(result.get("unstable_nums") or 0) == len(missing))
+        return bool(details) and len(layouts) >= max(1, count)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: int, wall_sec: float) -> List[Dict[str, Any]]:
@@ -964,6 +1005,11 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
         result: Dict[str, Any] = {}
         if artifacts.get("result_json"):
             result = json.loads(pathlib.Path(artifacts["result_json"]).read_text(encoding="utf-8"))
+        if not result or not result_complete(unit_args_item, result):
+            unit_rc = unit_rc or 1
+            marker = None
+        if unit_rc:
+            returncode = returncode or unit_rc
         records = build_records(unit_args_item, result, unit_rc, wall_sec)
         block = pathlib.Path(unit_args_item.output_dir)
         for record in records:
@@ -1013,7 +1059,7 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
         "returncode": int(returncode),
         "kit_group": True,
         "n_units": len(units),
-        "n_units_completed": sum(1 for unit in units if kit_reuse_driver.read_marker(unit) is not None),
+        "n_units_completed": sum(1 for item in unit_summaries if item["completed"]),
         "n_episodes": n_episodes,
         "n_skipped_unstable": n_skipped,
         "successes": successes,
@@ -1031,8 +1077,234 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
     return summary
 
 
+class ResidentKitSession:
+    """One owned Isaac subprocess per slot, invalidated on any failed transaction."""
+
+    def __init__(self, directory: pathlib.Path, cancel_event: Optional[threading.Event] = None):
+        self.directory = pathlib.Path(directory)
+        self.cancel_event = cancel_event or threading.Event()
+        self.process = None
+        self.ipc = None
+        self.log = None
+        self.first = None
+        self.active_args = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        """Persisted ready/progress files stay in the unit cwd; sweep owned groups."""
+        _stop_process_group(self.process, grace_sec=0.2)
+        self.process = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        self.first = None
+
+    def transact(self, args: argparse.Namespace, entry: Dict[str, Any], timeout_sec: float,
+                 policy_process: Optional[subprocess.Popen] = None) -> int:
+        deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else float("inf")
+        if self.first is not None and any(
+            entry[k] != self.first[k] for k in kit_reuse_driver.HOMOGENEOUS_FIELDS
+        ):
+            self.close()
+        if self.process is not None and self.process.poll() is not None:
+            self.close()
+        if self.cancel_event.is_set():
+            return 143
+        if self.process is None:
+            self.ipc = self.directory / uuid.uuid4().hex
+            self.ipc.mkdir(parents=True, exist_ok=True)
+            env = sim_client_env(args)
+            env["CUDA_VISIBLE_DEVICES"] = str(args.device_id)
+            env.update({str(k): str(v) for k, v in (args.sim_env or {}).items()})
+            env["PYTHONPATH"] = f"{args.kit_unit_output_dir}:{env['PYTHONPATH']}"
+            self.log = (self.ipc / "official.log").open("a")
+            command = [args.robodojo_python, "-u", str(pathlib.Path(kit_reuse_driver.__file__).resolve()),
+                       "--resident", str(self.ipc), "--robodojo-root", args.robodojo_root]
+            self.process = subprocess.Popen(
+                command, cwd=args.kit_unit_output_dir, env=env, stdin=subprocess.DEVNULL,
+                stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+            self.first = entry
+        request_id = uuid.uuid4().hex
+        self.active_args = args
+        kit_reuse_driver.atomic_json(self.ipc / "request.json",
+                                    {"request_id": request_id, "unit": entry})
+        try:
+            while True:
+                if policy_process is not None and policy_process.poll() is not None:
+                    self.close()
+                    return 1
+                if self.cancel_event.is_set() or time.monotonic() >= deadline:
+                    self.close()
+                    return 143 if self.cancel_event.is_set() else 124
+                reply_path = self.ipc / "reply.json"
+                if reply_path.is_file():
+                    reply = json.loads(reply_path.read_text())
+                    reply_path.unlink()
+                    if reply.get("request_id") != request_id:
+                        continue  # late/foreign replies can never complete this transaction
+                    rc = int(reply["returncode"])
+                    if rc:
+                        self.close()
+                    return rc
+                if self.process.poll() is not None:
+                    rc = self.process.returncode or 1
+                    self.close()
+                    return rc
+                time.sleep(0.02)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            self.active_args = None
+
+
+def _prepare_resident_unit(args: argparse.Namespace) -> None:
+    """Writable unit overlay: official checkout stays entirely read-only."""
+    root = pathlib.Path(args.robodojo_root).resolve()
+    block = pathlib.Path(args.kit_unit_output_dir).resolve()
+    block.mkdir(parents=True, exist_ok=True)
+    for name in ("Assets", "env_cfg", "task"):
+        link = block / name
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(root / name, target_is_directory=True)
+    xpolicy = block / "XPolicyLab"
+    policy = xpolicy / "policy"
+    package = policy / plugin_name(args)
+    package.mkdir(parents=True, exist_ok=True)
+    for directory in (xpolicy, policy):
+        (directory / "__init__.py").write_text(
+            "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
+    for name, content in _plugin_files(plugin_name(args), bool(args.eval_batch)).items():
+        (package / name).write_text(content)
+    # Startup sees the overlay for import lookup, while assets keep their original root.
+    args.run_id = args.kit_unit_run_id
+    args.policy_server_port = _free_port()
+    write_layout_restriction(args)
+
+
+def _resident_result(args: argparse.Namespace) -> Dict[str, Any]:
+    """Recover real details from result AND original manifest, deduped by layout."""
+    source = result_dir(args)
+    payload = {}
+    details = {}
+    for path in (source.parent / f"_resume_{args.run_id}.json", source / "_result.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        payload.update(data)
+        for detail in (data.get("details") or {}).values():
+            if isinstance(detail, dict) and "layout_id" in detail:
+                details[int(detail["layout_id"])] = detail
+    wanted = set(int(i) for i in (args.layout_ids or []))
+    payload["details"] = {str(n): detail for n, (layout, detail) in enumerate(sorted(details.items()))
+                          if not wanted or layout in wanted}
+    marker_args = copy.copy(args)
+    marker_args.output_dir = args.kit_unit_output_dir
+    payload["_official_completed"] = kit_reuse_driver.read_marker(
+        _kit_queue_entry(marker_args, 0)) is not None
+    return payload
+
+
+def _resident_artifacts_valid(args: argparse.Namespace) -> bool:
+    """Validate each original artifact before merging may hide duplicates/extra layouts."""
+    source = result_dir(args)
+    wanted = set(int(i) for i in (args.layout_ids or []))
+    for path in (source.parent / f"_resume_{args.run_id}.json", source / "_result.json"):
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text())
+            details = data.get("details") or {}
+            layouts = [int(detail["layout_id"]) for detail in details.values()]
+            if len(layouts) != len(set(layouts)) or (wanted and not set(layouts) <= wanted):
+                return False
+        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
+def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> Dict[str, Any]:
+    """Public runner transaction: fresh policy bridge, reused Kit, validated stable results."""
+    check_robodojo_root(pathlib.Path(args.robodojo_root), args.env_cfg_type)
+    _prepare_resident_unit(args)
+    block = pathlib.Path(args.kit_unit_output_dir)
+    worker = pathlib.Path(args.output_dir)
+    worker.mkdir(parents=True, exist_ok=True)
+    entry_args = copy.deepcopy(args)
+    entry_args.output_dir = str(block)
+    entry = _kit_queue_entry(entry_args, 0)
+    start = time.monotonic()
+    deadline = start + float(args.timeout_sec) if args.timeout_sec and args.timeout_sec > 0 else float("inf")
+    rc = 0
+    policy = None
+    try:
+        if not _resident_artifacts_valid(args):
+            raise ValueError("resident artifacts contain duplicate, extra or malformed layouts")
+        if kit_reuse_driver.read_marker(entry) is None or not result_complete(args, _resident_result(args)):
+            kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
+            deploy = block / "xpolicylab_deploy.yml"
+            write_policy_deploy_config(args, deploy)
+            policy = start_policy_server(args, deploy, block / "policy.log")
+            _wait_port("127.0.0.1", args.policy_server_port,
+                       min(float(args.policy_server_start_timeout_sec), deadline - time.monotonic()),
+                       policy, cancel_event=session.cancel_event)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("resident unit deadline reached during policy startup")
+            rc = session.transact(args, entry, remaining if deadline != float("inf") else 0,
+                                  policy_process=policy)
+    except InterruptedError:
+        session.close()
+        rc = 143
+    except TimeoutError:
+        session.close()
+        rc = 124
+    except Exception:
+        session.close()
+        rc = 1
+    finally:
+        _stop_process_group(policy, grace_sec=0.2)
+    result = _resident_result(args)
+    completed = kit_reuse_driver.read_marker(entry) is not None and (
+        (result_dir(args) / "_result.json").is_file() and _resident_artifacts_valid(args)
+        and result_complete(args, result))
+    if not completed:
+        rc = rc or 1
+        kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
+        session.close()
+    # Partial results are real episodes, never synthetic skipped rows. Their stable
+    # layout ids survive migration and get refreshed with the final unit's result.
+    records = build_records(args, result, rc, time.monotonic() - start)
+    for record in records:
+        layout = int(record["layout_id"])
+        record["episode_id"] = f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}"
+        if args.layout_ids:
+            record["episode_idx"] = args.episode_offset + list(args.layout_ids).index(layout)
+    text = "".join(json.dumps(row) + "\n" for row in records)
+    for target in (block, worker):
+        (target / "results.jsonl").write_text(text)
+    # Keep original manifest for audit/resume even when official main deleted it.
+    manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
+    if manifest.exists():
+        shutil.copy2(manifest, block / "official_manifest.json")
+    summary = {"returncode": rc, "completed": completed, "run_id": args.run_id,
+               "n_episodes": len(records), "output_dir": str(block)}
+    for target in (block, worker):
+        (target / "robodojo_summary.json").write_text(json.dumps(summary))
+    return summary
+
+
 def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     """Evaluate one (task, layout seed) through the official RoboDojo sim client."""
+    if getattr(args, "kit_unit_output_dir", ""):
+        with ResidentKitSession(pathlib.Path(args.output_dir) / "session") as session:
+            return run_resident_unit(args, session)
     kit_units = getattr(args, "kit_units", None)
     if kit_units and len(kit_units) > 1:
         # ``benchmark.kit_group_units > 1``: the plan packed several units into this shard.

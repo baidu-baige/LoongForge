@@ -612,10 +612,5 @@ def plan_shards(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     if family == "libero":
         _assert_per_task_not_split(config, shards)
     if family == "robodojo":
-        shards = group_kit_units(
-            shards,
-            kit_group_units(config),
-            total_workers=total_workers,
-            weight=lambda shard: _shard_weight(config, shard),
-        )
+        kit_group_units(config)  # validate the switch; resident dispatch needs original shards
     return shards

@@ -337,9 +337,8 @@ def test_plan_shards_groups_robodojo_units_and_keeps_coverage():
     flat = planning.plan_robodojo(_robodojo_config(), 4)
     grouped = planning.plan_shards(_robodojo_config(kit_group_units=2), 4)
     assert sum(group["expected"] for group in grouped) == sum(shard["expected"] for shard in flat)
-    # 7 units in groups of 2: three pairs plus the lone tail unit, which stays as it was.
-    assert [len(planning.shard_kit_units(group)) for group in grouped] == [2, 2, 2, 0]
-    assert all(group["expected"] == max(1, len(planning.shard_kit_units(group))) for group in grouped)
+    # Resident slots pull original units dynamically, never a static chain.
+    assert grouped == flat
 
 
 def test_plan_shards_does_not_group_other_benchmarks():
@@ -633,6 +632,7 @@ def test_run_kit_group_wires_units_records_and_markers(monkeypatch, tmp_path):
     retried = robodojo_runner.run_kit_group(args, specs)
     assert launches[-1] == {"lf_test_u0": True, "lf_test_u1": False}
     assert retried["n_units_completed"] == 1
+    assert retried["returncode"] != 0
     assert retried["units"][0]["completed"] is True
     assert retried["units"][1]["completed"] is False and retried["units"][1]["returncode"] == 1
 
@@ -640,5 +640,3 @@ def test_run_kit_group_wires_units_records_and_markers(monkeypatch, tmp_path):
     args.restart = True
     robodojo_runner.run_kit_group(args, specs)
     assert launches[-1] == {"lf_test_u0": False, "lf_test_u1": False}
-
-
