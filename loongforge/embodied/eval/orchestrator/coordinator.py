@@ -937,6 +937,8 @@ def _run_kit_batch(
     pending = deque(indices)
     free = deque(range(len(slots)))
     attempts = {}
+    attempts_by_gpu = {}
+    attempts_by_slot = {}
     returncodes = {}
     cancel = threading.Event()
     sessions = [runner.ResidentKitSession(output_dir / "kit_sessions" / f"slot_{i}", cancel)
@@ -965,14 +967,26 @@ def _run_kit_batch(
     try:
         while pending or pool:
             while pending and free:
-                ready = next((s for s in free if time.monotonic() - last_launch.get(slots[s][1], -float("inf"))
-                              >= stagger_sec), None)
-                if ready is None:
+                eligible = [s for s in free if time.monotonic() - last_launch.get(slots[s][1], -float("inf"))
+                            >= stagger_sec]
+                if not eligible:
                     break
+                index = pending[0]
+                gpu_attempts = attempts_by_gpu.get(index, {})
+                slot_attempts = attempts_by_slot.get(index, {})
+                # A free alternative GPU takes priority on retry; never wait for
+                # busy alternatives or alter the original unit's retry budget.
+                ready = min(eligible, key=lambda s: (
+                    gpu_attempts.get(slots[s][1], 0), slot_attempts.get(s, 0),
+                ))
                 free.remove(ready)
                 index = pending.popleft()
                 attempt = attempts.get(index, 0)
                 attempts[index] = attempt + 1
+                gpu_attempts = attempts_by_gpu.setdefault(index, {})
+                slot_attempts = attempts_by_slot.setdefault(index, {})
+                gpu_attempts[slots[ready][1]] = gpu_attempts.get(slots[ready][1], 0) + 1
+                slot_attempts[ready] = slot_attempts.get(ready, 0) + 1
                 last_launch[slots[ready][1]] = time.monotonic()
                 event("launch", index, ready, attempt=attempt)
                 pool[executor.submit(execute, index, ready)] = (index, ready)

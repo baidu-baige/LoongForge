@@ -647,3 +647,72 @@ def test_retry_releases_abandoned_planned_layout_without_replaying_completed(che
     assert result["completed"] and result["returncode"] == 0
     starts = [row for row in events(tmp_path) if row["event"] == "start"]
     assert [row["layouts"] for row in starts] == [[4, 5], [5]]
+
+
+@pytest.mark.parametrize("gpus,expected", [
+    ([0, 1], [0, 1]),
+    ([0, 0, 1], [0, 2]),
+    ([0, 0], [0, 1]),
+])
+def test_resident_retry_prefers_available_untried_gpu_or_slot(
+    monkeypatch, tmp_path, gpus, expected,
+):
+    from types import SimpleNamespace
+
+    class Session:
+        def __init__(self, directory, cancel):
+            self.slot = int(directory.name.removeprefix("slot_"))
+
+        def close(self):
+            pass
+
+    launched = []
+    monkeypatch.setattr(runner, "ResidentKitSession", Session)
+    monkeypatch.setattr(coordinator, "_shard_config", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        runner, "_apply_config", lambda *a: SimpleNamespace(timeout_sec=0),
+    )
+
+    def run(args, session):
+        launched.append(session.slot)
+        ok = session.slot != 0
+        return {"returncode": 0 if ok else 1, "completed": ok}
+
+    monkeypatch.setattr(runner, "run_resident_unit", run)
+    rc, failed = coordinator._run_kit_batch(
+        {}, [{"id": "partial/eps=4-5"}], [0],
+        [(f"server_{gpu}", gpu) for gpu in gpus],
+        tmp_path / "round", tmp_path,
+    )
+    assert launched == expected
+    assert rc == {0: 0} and failed == []
+
+
+def test_resident_single_slot_retry_remains_bounded(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    class Session:
+        def __init__(self, directory, cancel):
+            pass
+
+        def close(self):
+            pass
+
+    launched = []
+    monkeypatch.setattr(runner, "ResidentKitSession", Session)
+    monkeypatch.setattr(coordinator, "_shard_config", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        runner, "_apply_config", lambda *a: SimpleNamespace(timeout_sec=0),
+    )
+
+    def run(args, session):
+        launched.append(0)
+        return {"returncode": 1, "completed": False}
+
+    monkeypatch.setattr(runner, "run_resident_unit", run)
+    rc, failed = coordinator._run_kit_batch(
+        {}, [{"id": "partial/eps=4-5"}], [0], [("server0", 0)],
+        tmp_path / "round", tmp_path,
+    )
+    assert len(launched) == coordinator.MAX_ATTEMPTS + coordinator.MAX_REPAIR_ROUNDS
+    assert rc == {0: 1} and failed == [0]
