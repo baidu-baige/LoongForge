@@ -716,3 +716,62 @@ def test_resident_single_slot_retry_remains_bounded(monkeypatch, tmp_path):
     )
     assert len(launched) == coordinator.MAX_ATTEMPTS + coordinator.MAX_REPAIR_ROUNDS
     assert rc == {0: 1} and failed == [0]
+
+
+def test_resident_retry_respects_alternative_gpu_stagger(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    launched = []
+
+    class Session:
+        def __init__(self, directory, cancel):
+            self.slot = int(directory.name.removeprefix("slot_"))
+
+        def close(self):
+            pass
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def submit(self, function, *args):
+            result = function(*args)
+            return SimpleFuture(result)
+
+        def shutdown(self, **kwargs):
+            pass
+
+    class SimpleFuture:
+        def __init__(self, result):
+            self.result_value = result
+
+        def result(self):
+            return self.result_value
+
+    monkeypatch.setattr(
+        coordinator, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
+    )
+    monkeypatch.setattr(coordinator, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(coordinator, "wait", lambda pool, **kw: (list(pool), []))
+    monkeypatch.setattr(runner, "ResidentKitSession", Session)
+    monkeypatch.setattr(coordinator, "_shard_config", lambda config, shard, *a, **kw: shard)
+    monkeypatch.setattr(runner, "_apply_config", lambda args, cfg:
+                        SimpleNamespace(timeout_sec=0, unit=cfg["id"]))
+
+    def run(args, session):
+        launched.append((args.unit, session.slot, clock[0]))
+        if len(launched) == 1:
+            clock[0] = 10.0
+            return {"returncode": 1, "completed": False}
+        clock[0] = 12.0
+        return {"returncode": 0, "completed": True}
+
+    monkeypatch.setattr(runner, "run_resident_unit", run)
+    rc, failed = coordinator._run_kit_batch(
+        {}, [{"id": "partial"}, {"id": "fast"}], [0, 1],
+        [("server0", 0), ("server1", 1)], tmp_path / "round", tmp_path,
+        stagger_sec=10,
+    )
+    assert launched == [("partial", 0, 0.0), ("fast", 1, 10.0), ("partial", 0, 12.0)]
+    assert rc == {0: 0, 1: 0} and not failed

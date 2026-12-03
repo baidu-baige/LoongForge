@@ -11,6 +11,8 @@ import importlib.util
 import json
 import os
 import pathlib
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -1808,3 +1810,493 @@ def test_runner_client_completed_line(tmp_path):
     assert not robodojo_runner.client_completed(log)
     log.write_text("all done (eval completed)\n", encoding="utf-8")
     assert robodojo_runner.client_completed(log)
+
+
+# Agreed normal seams: builder, CPU evidence, public official subprocess,
+# runner -> missing-slot repair, and same-run retry -> coordinator coverage.
+def _normal_args(tmp_path):
+    args = _runner_args(tmp_path)
+    args.robodojo_root = str(tmp_path / "official")
+    args.robodojo_python = args.policy_python = sys.executable
+    args.loongforge_root = str(_REPO_ROOT)
+    args.run_id, args.additional_info = "normal_literal", "ckpt_name=x"
+    args.layout_ids, args.eval_num, args.episode_offset = [4, 5], 2, 10
+    args.policy_server_port = 0
+    args.sim_env = {"CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    return args
+
+
+def _normal_completion(args):
+    manifest = robodojo_runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
+    relative = manifest.relative_to(pathlib.Path(args.robodojo_root))
+    return f"[main] removed resume manifest {relative} (eval completed)\n"
+
+
+@pytest.mark.parametrize("details", [{}, {"0": {"layout_id": 5, "success": False, "score": 0.4}}])
+def test_build_records_rc0_unstable0_does_not_synthesize_skips(tmp_path, details):
+    args = _normal_args(tmp_path)
+    payload = {"details": details, "_official_completed": True,
+               "success_nums": 0, "fail_nums": len(details), "unstable_nums": 0}
+    rows = robodojo_runner.build_records(args, payload, 0, 1)
+    assert all(not row.get("skipped") for row in rows)
+    assert len(rows) == len(details)
+
+
+@pytest.mark.parametrize("scenario", [
+    "matching", "wrong_run", "wrong_task", "wrong_env", "wrong_seed", "wrong_plugin",
+    "old_restart_counts", "missing_counts", "json_forgery", "last_not_max",
+])
+def test_normal_completion_counts_are_correlated_to_run_and_final_invocation(tmp_path, scenario):
+    args = _normal_args(tmp_path)
+    result_path = robodojo_runner.result_dir(args) / "_result.json"
+    raw = {"details": {"0": {"layout_id": 5, "success": False, "score": 0.4}}}
+    completion = _normal_completion(args)
+    log = "Success nums: 0, Fail nums: 1, Unstable nums: 1\n"
+    if scenario.startswith("wrong_"):
+        old, new = {
+            "wrong_run": ("normal_literal", "old"),
+            "wrong_task": ("stack_bowls", "other"),
+            "wrong_env": ("arx_x5", "other"),
+            "wrong_seed": ("/0_", "/7_"),
+            "wrong_plugin": ("LoongForge", "OtherPolicy"),
+        }[scenario]
+        completion = completion.replace(old, new)
+    elif scenario == "old_restart_counts":
+        log += "[eval_policy] python exited rc=139, restarting (1/10, run_id=normal_literal)...\n"
+    elif scenario in ("missing_counts", "json_forgery"):
+        log = ""
+        if scenario == "json_forgery":
+            raw.update(_official_completed=True, success_nums=0, fail_nums=1, unstable_nums=1)
+    elif scenario == "last_not_max":
+        log += "Success nums: 0, Fail nums: 1, Unstable nums: 0\n"
+    evidence = robodojo_runner._normal_evidence(args, log + completion, {result_path: json.dumps(raw)})
+    assert evidence["completed"] is (scenario == "matching")
+    assert evidence["approved_skipped_layout_ids"] == ([4] if scenario == "matching" else [])
+    assert len(evidence["result"]["details"]) == 1
+    if scenario != "matching":
+        assert evidence["error"]
+
+
+@pytest.mark.parametrize("artifact_key", ["logical", "canonical"])
+@pytest.mark.parametrize("wrong_run", [False, True])
+def test_normal_evidence_canonical_paths_preserve_identity(tmp_path, artifact_key, wrong_run):
+    args = _normal_args(tmp_path)
+    physical_root = tmp_path / "physical_checkout"
+    physical_root.mkdir()
+    pathlib.Path(args.robodojo_root).symlink_to(physical_root, target_is_directory=True)
+    storage = tmp_path / "result_storage"
+    storage.mkdir()
+    (physical_root / "eval_result").symlink_to(storage, target_is_directory=True)
+    source = robodojo_runner.result_dir(args)
+    result_path = source / "_result.json"
+    manifest = source.parent / f"_resume_{args.run_id}.json"
+    relative_manifest = manifest.relative_to(physical_root)
+    raw = {"save_dir": str(source.resolve()),
+           "details": {"0": {"layout_id": 5, "success": False, "score": 0.4}}}
+    logged = str(relative_manifest)
+    if wrong_run:
+        logged = logged.replace(args.run_id, "other_run")
+    log = (f"[main] resuming from manifest {logged} "
+           "(success=0 fail=1 completed=1 abandoned=1 restart_count=0)\n"
+           "Success nums: 0, Fail nums: 1, Unstable nums: 1\n"
+           f"[main] removed resume manifest {logged} (eval completed)\n")
+    key = result_path if artifact_key == "logical" else result_path.resolve()
+    evidence = robodojo_runner._normal_evidence(args, log, {key: json.dumps(raw)})
+    assert len(evidence["result"]["details"]) == 1
+    assert evidence["completed"] is (not wrong_run)
+    assert evidence["approved_skipped_layout_ids"] == ([] if wrong_run else [4])
+    assert evidence["official_final_counts"] == (
+        None if wrong_run else {"success_nums": 0, "fail_nums": 1, "unstable_nums": 1})
+
+
+@pytest.fixture
+def normal_checkout(tmp_path):
+    """The public normal subprocess protocol, with no simulator or model imports."""
+    root = tmp_path / "official"
+    (root / "env_cfg").mkdir(parents=True)
+    (root / "env_cfg" / "arx_x5.yml").write_text("{}")
+    layouts = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
+    layouts.mkdir(parents=True)
+    for layout in (3, 4, 5, 6):
+        (layouts / f"stack_bowls_{layout}.json").write_text("{}")
+    main = root / "src" / "eval_client" / "main.py"
+    main.parent.mkdir(parents=True)
+    main.write_text('''
+import argparse, json, os, pathlib, time
+p = argparse.ArgumentParser()
+for key in ("root_dir", "task_name", "env_cfg_type", "device_id", "policy_name",
+            "port", "host", "protocol", "seed", "additional_info"):
+    p.add_argument("--" + key)
+a = p.parse_args()
+assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+base = pathlib.Path("eval_result/RoboDojo") / a.task_name / a.policy_name / a.env_cfg_type / f"{a.seed}_{a.additional_info}"
+manifest = base / f"_resume_{os.environ['ROBODOJO_RUN_ID']}.json"
+state = json.loads(manifest.read_text())
+mode = os.environ.get("NORMAL_MODE", "mixed")
+if mode == "recover":
+    mode = "partial" if os.environ["ROBODOJO_RUN_ID"].endswith("_w0") else "full"
+if mode == "recover_completion":
+    mode = "full" if pathlib.Path(os.environ["NORMAL_EVENTS"]).exists() else "no_completion"
+details = state["details"]
+done = {v["layout_id"] for v in details.values()}
+wanted = [i for i in (4, 5) if i not in done and i not in state["abandoned_layout_ids"]]
+with pathlib.Path(os.environ["NORMAL_EVENTS"]).open("a") as f:
+    f.write(json.dumps({"wanted": wanted, "state": state}) + "\\n")
+unstable = 0
+for layout in wanted:
+    if mode == "allunstable" or (mode == "mixed" and layout == 4):
+        unstable += 1
+        continue
+    if mode == "emptyabandoned" or (mode in ("partial", "abandoned", "manifestpartial") and layout == 4):
+        state["abandoned_layout_ids"].append(layout)
+        continue
+    details[str(len(details))] = {"layout_id": layout, "success": False, "score": 0.4}
+state.update(completed_layout_ids=sorted(v["layout_id"] for v in details.values()),
+             success_nums=0, fail_nums=len(details), unstable_nums=unstable)
+if os.environ.get("NORMAL_DROP_PLAN"):
+    # Official persist_resume_manifest serializes only its declared fields.
+    state.pop("layout_ids", None)
+manifest.write_text(json.dumps(state))
+if details and mode != "manifestpartial":
+    result = base / os.environ["ROBODOJO_RUN_ID"] / "_result.json"
+    result.parent.mkdir(parents=True, exist_ok=True)
+    result.write_text(json.dumps({"details": details, "eval_time": len(details), "score": 40.0,
+                                 "success_rate": 0.0}))
+if mode in ("partial", "manifestpartial"):
+    raise SystemExit(1)
+if mode == "no_completion":
+    raise SystemExit(0)
+print(f"Success nums: 0, Fail nums: {len(details)}, Unstable nums: {unstable + (mode == 'contradict_counts')}", flush=True)
+def _delete_resume_manifest():
+    manifest.unlink()
+    print(f"[main] removed resume manifest {manifest} (eval completed)", flush=True)
+_delete_resume_manifest()
+if os.environ.get("NORMAL_HANG"):
+    print("Simulation App Shutting Down", flush=True)
+    time.sleep(60)
+''')
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "eval_policy.sh").write_text(f'#!/bin/bash\nexec "{sys.executable}" -u src/eval_client/main.py "$@"\n')
+    policy = root / "XPolicyLab" / "setup_policy_server.py"
+    policy.parent.mkdir()
+    policy.write_text('''
+import argparse, socket, time, yaml
+p = argparse.ArgumentParser()
+p.add_argument("--config_path")
+a = p.parse_args()
+s = socket.socket()
+s.bind(("127.0.0.1", yaml.safe_load(open(a.config_path))["port"]))
+s.listen()
+while True: time.sleep(0.05)
+''')
+    return root
+
+
+def _normal_rows(args):
+    path = pathlib.Path(args.output_dir) / "results.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _normal_public_args(tmp_path, mode):
+    args = _normal_args(tmp_path)
+    args.sim_env.update(NORMAL_MODE=mode, NORMAL_EVENTS=str(tmp_path / "events.jsonl"))
+    return args
+
+
+@pytest.mark.parametrize("mode", ["mixed", "allunstable"])
+def test_normal_authoritative_mixed_and_allunstable_cover_without_repair(normal_checkout, tmp_path, mode):
+    from loongforge.embodied.eval.orchestrator import coordinator
+    args = _normal_public_args(tmp_path, mode)
+    summary = robodojo_runner.run_evaluation(args)
+    assert summary["returncode"] == 0 and summary["completed"]
+    rows = _normal_rows(args)
+    assert {r["layout_id"] for r in rows} == {4, 5}
+    assert sum(bool(r.get("skipped")) for r in rows) == (2 if mode == "allunstable" else 1)
+    shard = {"id": "stack_bowls/eps=10-11", "expected": 2,
+             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 10}}}
+    assert coordinator._missing_slots(shard["id"], 2, [shard], [rows]) is None
+    if mode == "allunstable":
+        assert not (robodojo_runner.result_dir(args) / "_result.json").exists()
+
+
+def test_normal_partial_preserves_details_and_repairs_exact_missing_layout(normal_checkout, tmp_path):
+    from loongforge.embodied.eval.orchestrator import coordinator
+    args = _normal_public_args(tmp_path, "partial")
+    partial = robodojo_runner.run_evaluation(args)
+    rows = _normal_rows(args)
+    assert partial["returncode"] != 0
+    assert [(r["layout_id"], r["episode_idx"], r["score"]) for r in rows] == [(5, 11, 0.4)]
+    assert rows[0]["episode_id"] == "robodojo/stack_bowls/seed0/layout0005"
+    shard = {"id": "stack_bowls/eps=10-11", "expected": 2,
+             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 10, "eval_num": 2}}}
+    missing = coordinator._missing_slots(shard["id"], 2, [shard], [rows])
+    assert missing == [0]
+    repair = coordinator._repair_shards(shard, 1, slots=missing)[0]
+    args.layout_ids, args.episode_offset = [4], 10
+    args.run_id = "repair_literal"
+    args.output_dir = str(tmp_path / "repair")
+    args.sim_env["NORMAL_MODE"] = "full"
+    assert robodojo_runner.run_evaluation(args)["returncode"] == 0
+    repaired = _normal_rows(args)
+    assert coordinator._missing_slots(shard["id"], 2, [shard, repair], [rows, repaired]) is None
+    assert len({r["episode_id"] for r in rows + repaired}) == 2
+    # Both are real official model failures; no missing-layout placeholder was added.
+    assert sum(r["success"] == 0 for r in rows + repaired) == 2
+
+
+def test_normal_retry_releases_abandonment_and_reports_incomplete_without_fake_coverage(normal_checkout, tmp_path):
+    from loongforge.embodied.eval.orchestrator import coordinator
+    args = _normal_public_args(tmp_path, "partial")
+    assert robodojo_runner.run_evaluation(args)["returncode"] != 0
+    manifest = robodojo_runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
+    state = json.loads(manifest.read_text())
+    assert state["completed_layout_ids"] == [5] and set(state["abandoned_layout_ids"]) == {3, 4, 6}
+    args.sim_env["NORMAL_MODE"] = "abandoned"
+    args.output_dir = str(tmp_path / "retry")
+    incomplete = robodojo_runner.run_evaluation(args)
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert observed[-1]["wanted"] == [4]
+    assert observed[-1]["state"]["completed_layout_ids"] == [5]
+    assert set(observed[-1]["state"]["abandoned_layout_ids"]) == {3, 6}
+    assert incomplete["returncode"] != 0 and not incomplete["completed"] and incomplete["error"]
+    rows = _normal_rows(args)
+    assert [r["layout_id"] for r in rows] == [5] and not rows[0].get("skipped")
+    shard = {"id": "stack_bowls/eps=10-11", "expected": 2,
+             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 10}}}
+    assert coordinator._missing_slots(shard["id"], 2, [shard], [rows]) == [0]
+
+
+@pytest.mark.parametrize("mode", ["emptyabandoned", "abandoned", "manifestpartial"])
+def test_normal_incomplete_retains_only_real_details(normal_checkout, tmp_path, mode):
+    args = _normal_public_args(tmp_path, mode)
+    result = robodojo_runner.run_evaluation(args)
+    assert result["returncode"] != 0 and not result["completed"] and result["error"]
+    rows = _normal_rows(args)
+    assert [r["layout_id"] for r in rows] == ([] if mode == "emptyabandoned" else [5])
+    assert not any(r.get("skipped") for r in rows)
+    if mode == "manifestpartial":
+        assert not (robodojo_runner.result_dir(args) / "_result.json").exists()
+
+
+def test_normal_retry_after_completion_deleted_manifest_keeps_real_progress(normal_checkout, tmp_path):
+    args = _normal_public_args(tmp_path, "abandoned")
+    assert robodojo_runner.run_evaluation(args)["returncode"] != 0
+    args.sim_env["NORMAL_MODE"] = "full"
+    args.output_dir = str(tmp_path / "second")
+    assert robodojo_runner.run_evaluation(args)["returncode"] == 0
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert observed[-1]["wanted"] == [4]
+    assert observed[-1]["state"]["completed_layout_ids"] == [5]
+    assert {r["layout_id"] for r in _normal_rows(args)} == {4, 5}
+
+
+@pytest.mark.parametrize("mode", ["partial", "abandoned"])
+def test_normal_retry_same_run_cannot_change_the_planned_set(normal_checkout, tmp_path, mode):
+    args = _normal_public_args(tmp_path, mode)
+    args.sim_env["NORMAL_DROP_PLAN"] = "1"
+    assert robodojo_runner.run_evaluation(args)["returncode"] != 0
+    args.layout_ids = [4, 5, 6]
+    args.output_dir = str(tmp_path / "changed_set")
+    args.sim_env["NORMAL_MODE"] = "full"
+    result = robodojo_runner.run_evaluation(args)
+    assert result["returncode"] != 0 and not result["completed"]
+    assert "planned layouts" in result["error"]
+    assert len((tmp_path / "events.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("artifact", ["manifest", "result"])
+def test_normal_legacy_retry_without_planned_identity_is_rejected_but_preserves_partial(
+        normal_checkout, tmp_path, artifact):
+    args = _normal_public_args(tmp_path, "partial")
+    assert robodojo_runner.run_evaluation(args)["returncode"] != 0
+    manifest = robodojo_runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
+    if artifact == "manifest":
+        state = json.loads(manifest.read_text())
+        state.pop("layout_ids")
+        manifest.write_text(json.dumps(state))
+    else:
+        manifest.unlink()
+    args.sim_env["NORMAL_MODE"] = "full"
+    args.output_dir = str(tmp_path / "legacy")
+    result = robodojo_runner.run_evaluation(args)
+    assert result["returncode"] != 0 and not result["completed"]
+    assert "planned layouts unknown" in result["error"]
+    assert [row["layout_id"] for row in _normal_rows(args)] == [5]
+    assert len((tmp_path / "events.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("scenario", [
+    "full_unknown_counts", "nonexplicit_sparse_index", "wrong_resume_path",
+    "malformed_last_counts", "sf_mismatch", "generic_all_done",
+    "counts_after_completion", "self_restart_without_counts", "fresh_counts_after_restart",
+])
+def test_normal_evidence_boundary_and_unknown_counts(tmp_path, scenario):
+    args = _normal_args(tmp_path)
+    raw = {"details": {"0": {"layout_id": 5, "success": False, "score": 0.4}}}
+    completion = _normal_completion(args)
+    log = "Success nums: 0, Fail nums: 1, Unstable nums: 1\n"
+    expected = scenario in ("full_unknown_counts", "nonexplicit_sparse_index", "fresh_counts_after_restart")
+    if scenario == "full_unknown_counts":
+        raw["details"]["1"] = {"layout_id": 4, "success": True, "score": 1.0}
+        log = ""
+    elif scenario == "nonexplicit_sparse_index":
+        args.layout_ids, args.eval_num = [], 1
+        raw["details"] = {"7": raw["details"]["0"]}
+        log = ""
+    elif scenario == "wrong_resume_path":
+        log = ("[main] resuming from manifest eval_result/RoboDojo/wrong/LoongForge/arx_x5/"
+               "0_ckpt_name=x/_resume_normal_literal.json (success=0 fail=1 completed=1 abandoned=1 restart_count=0)\n") + log
+    elif scenario == "malformed_last_counts":
+        log += "Success nums: 0, Fail nums: 1, Unstable nums: nan\n"
+    elif scenario == "sf_mismatch":
+        log = "Success nums: 1, Fail nums: 0, Unstable nums: 1\n"
+    elif scenario == "generic_all_done":
+        completion = "all done (eval completed)\n"
+    elif scenario == "counts_after_completion":
+        log, completion = "", completion + log
+    elif scenario in ("self_restart_without_counts", "fresh_counts_after_restart"):
+        log += "[FATAL] os.execv self-restart with run_id=normal_literal\n"
+        if scenario == "fresh_counts_after_restart":
+            log += "Success nums: 0, Fail nums: 1, Unstable nums: 1\n"
+    evidence = robodojo_runner._normal_evidence(
+        args, log + completion, {robodojo_runner.result_dir(args) / "_result.json": json.dumps(raw)})
+    assert evidence["completed"] is expected
+    if scenario in ("full_unknown_counts", "nonexplicit_sparse_index"):
+        assert evidence["official_final_counts"] is None
+        assert evidence["approved_skipped_layout_ids"] == []
+    if scenario == "nonexplicit_sparse_index":
+        rows = robodojo_runner.build_records(args, evidence["result"], 0, 1)
+        assert rows[0]["episode_idx"] == 17
+        assert rows[0]["episode_id"] == "robodojo/stack_bowls/seed0/ep0017"
+
+
+@pytest.mark.parametrize("corruption", [
+    "duplicate", "extra", "fractional_layout", "bool_layout", "success_string",
+    "nan_score", "negative_score", "large_score", "details_list", "scalar_detail",
+    "top_level_list", "fractional_count", "infinite_count", "wrong_run",
+    "wrong_save_dir", "changed_planned_set", "duplicate_json_key",
+])
+def test_normal_corruption_cannot_authorize_missing_layout(tmp_path, corruption):
+    args = _normal_args(tmp_path)
+    detail = {"layout_id": 5, "success": False, "score": 0.4}
+    raw = {"details": {"0": detail}}
+    if corruption in ("duplicate", "extra"):
+        raw["details"]["1"] = {**detail, "layout_id": 5 if corruption == "duplicate" else 99}
+    elif corruption in ("fractional_layout", "bool_layout"):
+        detail["layout_id"] = 5.5 if corruption == "fractional_layout" else True
+    elif corruption == "success_string":
+        detail["success"] = "false"
+    elif corruption in ("nan_score", "negative_score", "large_score"):
+        detail["score"] = {"nan_score": float("nan"), "negative_score": -0.1, "large_score": 1.1}[corruption]
+    elif corruption == "details_list":
+        raw["details"] = [detail]
+    elif corruption == "scalar_detail":
+        raw["details"] = {"0": 7}
+    elif corruption == "top_level_list":
+        raw = [raw]
+    elif corruption in ("fractional_count", "infinite_count"):
+        raw["unstable_nums"] = 1.5 if corruption == "fractional_count" else float("inf")
+    elif corruption == "wrong_run":
+        raw["run_id"] = "other"
+    elif corruption == "wrong_save_dir":
+        raw["save_dir"] = "/different/result"
+    elif corruption == "changed_planned_set":
+        raw["layout_ids"] = [4, 6]
+    text = json.dumps(raw)
+    if corruption == "duplicate_json_key":
+        text = '{"details":{"0":{"layout_id":5,"success":false,"score":0.4},"0":{"layout_id":5,"success":false,"score":0.4}}}'
+    evidence = robodojo_runner._normal_evidence(args,
+        "Success nums: 0, Fail nums: 1, Unstable nums: 1\n" + _normal_completion(args),
+        {robodojo_runner.result_dir(args) / "_result.json": text})
+    assert not evidence["completed"] and evidence["error"]
+    assert evidence["approved_skipped_layout_ids"] == []
+
+
+@pytest.mark.parametrize("mode,expected", [("mixed", True), ("allunstable", True), ("abandoned", False)])
+def test_normal_shutdown_hang_uses_the_same_completion_evidence(
+        normal_checkout, tmp_path, monkeypatch, mode, expected):
+    args = _normal_public_args(tmp_path, mode)
+    args.sim_env["NORMAL_HANG"] = "1"
+    monkeypatch.setattr(robodojo_runner, "SHUTDOWN_HANG_SEC", 0)
+    # Shorten only the CPU subprocess polling interval, keeping the real wait,
+    # official log, shutdown detector, process ownership and public transaction.
+    wait = subprocess.Popen.wait
+    def fast_wait(self, timeout=None):
+        return wait(self, timeout=0.2 if timeout == 15 else timeout)
+    monkeypatch.setattr(subprocess.Popen, "wait", fast_wait)
+    result = robodojo_runner.run_evaluation(args)
+    assert result["completed"] is expected
+    assert (result["returncode"] == 0) is expected
+    assert sum(bool(r.get("skipped")) for r in _normal_rows(args)) == (
+        2 if mode == "allunstable" else 1 if mode == "mixed" else 0)
+
+
+@pytest.mark.parametrize("mode", [
+    "mixed", "allunstable", "emptyabandoned", "recover",
+    "no_completion", "contradict_counts", "recover_completion",
+])
+def test_public_normal_coordinator_coverage_and_bounded_repair(
+        normal_checkout, tmp_path, monkeypatch, mode):
+    from loongforge.embodied.eval.orchestrator import coordinator
+    processes = []
+    def cpu_external_server(*args, **kwargs):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                   start_new_session=True)
+        processes.append(process)
+        return process
+    # Only the external model service is replaced. Coordinator dispatch, normal
+    # runner, policy bridge, official subprocess and all coverage gates are real.
+    monkeypatch.setattr(coordinator, "start_server", cpu_external_server)
+    monkeypatch.setattr(coordinator, "wait_healthz", lambda *a, **kw: None)
+    config = {
+        "benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 2},
+                      "task_layout_ids": {"stack_bowls": [4, 5]}, "episodes_per_chunk": 2,
+                      "kit_group_units": 1, "env_cfg_type": "arx_x5", "seed": 0,
+                      "first_chunk_len": 12, "chunk_len": 24},
+        "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 1}},
+        "server": {"random_init": True},
+        "coordinator": {"watchdog_interval_sec": 60},
+        "run": {"output_dir": str(tmp_path / "round"), "run_id": "normal_round",
+                "additional_info": "ckpt_name=x", "unit_timeout_sec": 30},
+        "env": {"robodojo_root": str(normal_checkout), "robodojo_python": sys.executable,
+                "policy_python": sys.executable, "loongforge_root": str(_REPO_ROOT),
+                "sim_env": {"CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1",
+                            "NORMAL_MODE": mode, "NORMAL_EVENTS": str(tmp_path / "events.jsonl")}},
+    }
+    try:
+        result = coordinator.run(config)
+    finally:
+        for process in processes:
+            robodojo_runner._stop_process_group(process, grace_sec=0.1)
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    if mode == "emptyabandoned":
+        assert not result["validation"]["ok"] and result["failed_units"]
+        assert result["summary"]["n_episodes"] == 0
+        assert result["repair_rounds"] == coordinator.MAX_REPAIR_ROUNDS
+        assert len(observed) == coordinator.MAX_ATTEMPTS * (1 + 2 * coordinator.MAX_REPAIR_ROUNDS)
+        assert all(not path.read_text().strip() for path in (tmp_path / "round").glob("worker_*/results.jsonl"))
+    elif mode == "recover":
+        assert result["validation"]["ok"]
+        assert result["summary"]["n_episodes"] == 2 and result["summary"]["successes"] == 0
+        assert [row["wanted"] for row in observed] == [[4, 5], [4], [4]]
+        assert result["repair_rounds"] == 1
+        # Historical exhausted unit failure is not an extra official model fail.
+        assert result["failed_units"] == [0]
+    elif mode in ("no_completion", "contradict_counts"):
+        assert not result["validation"]["ok"] and result["failed_units"] == [0]
+        assert result["validation"]["completion_failed_shards"]
+        assert len(observed) == coordinator.MAX_ATTEMPTS and result["repair_rounds"] == 0
+        assert result["summary"]["n_episodes"] == 2 and result["summary"]["successes"] == 0
+        worker_args = _normal_public_args(tmp_path, mode)
+        worker_args.output_dir = str(tmp_path / "round" / "worker_0")
+        assert not any(r.get("skipped") for r in _normal_rows(worker_args))
+    elif mode == "recover_completion":
+        assert result["validation"]["ok"] and result["failed_units"] == []
+        assert result["validation"]["completion_failed_shards"] == []
+        assert len(observed) == 2 and observed[-1]["wanted"] == []
+        assert result["summary"]["n_episodes"] == 2 and result["repair_rounds"] == 0
+    else:
+        assert result["validation"]["ok"] and result["failed_units"] == []
+        assert result["repair_rounds"] == 0 and len(observed) == 1
+        assert result["summary"]["n_episodes"] == (0 if mode == "allunstable" else 1)

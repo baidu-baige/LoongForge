@@ -600,21 +600,41 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
     manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
     args.eval_num = len(wanted)
     if manifest.exists():
-        # A retried unit (same run_id) resumes from its own manifest, which still abandons
-        # the other layouts.
+        if not getattr(args, "kit_unit_output_dir", ""):
+            state = _normal_artifact(args, manifest, manifest.read_text())
+            if "layout_ids" not in state:
+                raise ValueError("planned layouts unknown for existing run_id; use a fresh run_id")
+            completed = {int(d["layout_id"]) for d in state.get("details", {}).values()}
+            pending = set(wanted) - completed
+            # PhysX abandonment is attempt-local, not evidence of unstable scenes.
+            # Never replay completed layouts or release restrictions outside this unit.
+            state["abandoned_layout_ids"] = [
+                i for i in state.get("abandoned_layout_ids", []) if i not in pending]
+            state["layout_ids"] = wanted
+            kit_reuse_driver.atomic_json(manifest, state)
         return manifest
+    progress = {}
+    if not getattr(args, "kit_unit_output_dir", ""):
+        result_path = result_dir(args) / "_result.json"
+        if result_path.exists():
+            progress = _normal_artifact(args, result_path, result_path.read_text())
+            if "layout_ids" not in progress:
+                raise ValueError("planned layouts unknown for result-only run_id; use a fresh run_id")
+    details = progress.get("details", {})
+    successes = sum(bool(d["success"]) for d in details.values())
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
         json.dumps(
             {
                 "run_id": args.run_id,
-                "success_nums": 0,
-                "fail_nums": 0,
+                "layout_ids": wanted,
+                "success_nums": successes,
+                "fail_nums": len(details) - successes,
                 "unstable_nums": 0,
-                "total_score": 0.0,
-                "completed_layout_ids": [],
+                "total_score": sum(d["score"] for d in details.values()),
+                "completed_layout_ids": sorted(d["layout_id"] for d in details.values()),
                 "abandoned_layout_ids": [i for i in available if i not in set(wanted)],
-                "details": {},
+                "details": details,
                 "restart_count": 0,
             },
             indent=2,
@@ -651,7 +671,8 @@ def result_complete(args: argparse.Namespace, result: Dict[str, Any]) -> bool:
         return False
 
 
-def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: int, wall_sec: float) -> List[Dict[str, Any]]:
+def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: int, wall_sec: float,
+                  *, approved_skipped_layout_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """One record per evaluated episode from the official ``_result.json``.
 
     ``score`` is RoboDojo's per-episode progress in [0, 1] (1.0 on success); the
@@ -677,18 +698,18 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
     }
     records = []
     offset = int(getattr(args, "episode_offset", 0) or 0)
-    if getattr(args, "layout_ids", None) and int(returncode) == 0:
-        # The client finished but left some of the unit's layouts out: it drops an unstable
-        # layout (scene check failed) and, restricted to this unit, has no later layout to
-        # take instead. Record them as skipped so coverage repair does not re-run a layout
-        # that fails the check every time; they carry no success value.
+    wanted = [int(i) for i in (getattr(args, "layout_ids", None) or [])]
+    if wanted and int(returncode) == 0:
+        # Authorization is supplied by the normal evidence seam or validated resident
+        # transaction, never by arbitrary fields in an input result JSON.
+        approved = set(approved_skipped_layout_ids or [])
         done = {int(detail.get("layout_id")) for _, detail in items}
-        for position, layout in enumerate(int(i) for i in args.layout_ids):
-            if layout not in done:
+        for position, layout in enumerate(wanted):
+            if layout not in done and layout in approved:
                 records.append({
                     **common,
                     "episode_idx": offset + position,
-                    "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}_skipped",
+                    "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}",
                     "layout_id": layout,
                     "success": 0,
                     "score": None,
@@ -697,12 +718,16 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
                 })
     for index, detail in items:
         success = int(bool(detail.get("success")))
-        episode_idx = offset + int(index)
+        layout = int(detail["layout_id"]) if wanted else detail.get("layout_id")
+        episode_idx = offset + (wanted.index(layout) if wanted else int(index))
+        episode_id = (
+            f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}" if wanted
+            else f"robodojo/{args.task_name}/seed{args.seed}/ep{episode_idx:04d}")
         records.append(
             {
                 **common,
                 "episode_idx": episode_idx,
-                "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/ep{episode_idx:04d}",
+                "episode_id": episode_id,
                 "layout_id": detail.get("layout_id"),
                 "success": success,
                 "score": float(detail.get("score", float(success))),
@@ -710,6 +735,201 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
             }
         )
     return records
+
+
+def _normal_integer(value: Any) -> int:
+    """Official JSON ids/counts are nonnegative integers, not bools or floats."""
+    if type(value) is not int or value < 0:
+        raise ValueError(f"expected nonnegative integer, got {value!r}")
+    return value
+
+
+def _normal_json_object(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        data[key] = value
+    return data
+
+
+def _normal_artifact(args: argparse.Namespace, path: pathlib.Path, text: str) -> Dict[str, Any]:
+    """Validate original identity and structure before recovery can hide corruption."""
+    data = json.loads(text, object_pairs_hook=_normal_json_object)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: artifact must be a mapping")
+    root = pathlib.Path(args.robodojo_root).resolve()
+    identity = {
+        "run_id": args.run_id, "task_name": args.task_name,
+        "policy_name": plugin_name(args), "config_name": args.env_cfg_type,
+        "env_cfg_type": args.env_cfg_type, "eval_seed": args.seed,
+        "seed": args.seed, "additional_info": args.additional_info,
+    }
+    for key, expected in identity.items():
+        if key in data and (type(data[key]) is not type(expected) or data[key] != expected):
+            raise ValueError(f"{path}: mismatched {key}")
+    if "save_dir" in data:
+        saved = pathlib.Path(data["save_dir"])
+        if (root / saved).resolve() != result_dir(args).resolve():
+            raise ValueError(f"{path}: mismatched save_dir")
+    wanted = set(int(i) for i in (args.layout_ids or []))
+    if "layout_ids" in data:
+        ids = [_normal_integer(i) for i in data["layout_ids"]]
+        if len(ids) != len(set(ids)) or set(ids) != wanted:
+            raise ValueError(f"{path}: mismatched planned layouts")
+    for key in ("success_nums", "fail_nums", "unstable_nums", "restart_count"):
+        if key in data:
+            _normal_integer(data[key])  # Well-formed metadata is still not completion proof.
+    for key, limit in (("success_rate", 1.0), ("score", 100.0), ("total_score", float("inf"))):
+        if key in data:
+            value = data[key]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or not 0 <= value <= limit):
+                raise ValueError(f"{path}: invalid {key}")
+    details = data.get("details", {})
+    if not isinstance(details, dict):
+        raise ValueError(f"{path}: details must be a mapping")
+    layouts = []
+    for index, detail in details.items():
+        if not isinstance(index, str) or not index.isdecimal():
+            raise ValueError(f"{path}: invalid detail index")
+        if not isinstance(detail, dict):
+            raise ValueError(f"{path}: detail must be a mapping")
+        layout = _normal_integer(detail["layout_id"])
+        if layout in layouts or (wanted and layout not in wanted):
+            raise ValueError(f"{path}: duplicate or unplanned layout {layout}")
+        layouts.append(layout)
+        if type(detail.get("success")) not in (bool, int) or detail["success"] not in (0, 1):
+            raise ValueError(f"{path}: invalid success")
+        score = detail["score"]
+        if type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1:
+            raise ValueError(f"{path}: invalid detail score")
+    for key in ("completed_layout_ids", "abandoned_layout_ids"):
+        if key in data:
+            if not isinstance(data[key], list):
+                raise ValueError(f"{path}: {key} must be a list")
+            ids = [_normal_integer(i) for i in data[key]]
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"{path}: duplicate {key}")
+            if key == "completed_layout_ids" and set(ids) != set(layouts):
+                raise ValueError(f"{path}: completed ids disagree with details")
+    return data
+
+
+def _normal_evidence(args: argparse.Namespace, log_text: str,
+                     artifacts: Dict[pathlib.Path, str]) -> Dict[str, Any]:
+    """Pure CPU evidence seam: exact official completion path and last invocation S/F/U.
+
+    Raw JSON metadata never authorizes skips. Invocation boundaries are the official
+    resume, bash restart and self-exec messages; counts before them cannot leak forward.
+    Full real detail coverage may complete with unknown counts, but missing work cannot.
+    """
+    source = result_dir(args)
+    manifest = (source.parent / f"_resume_{args.run_id}.json").resolve()
+    root = pathlib.Path(args.robodojo_root).resolve()
+    errors = []
+    payload, details, indices = {}, {}, {}
+    for path, text in artifacts.items():
+        try:
+            if path.resolve() not in (manifest, (source / "_result.json").resolve()):
+                raise ValueError(f"{path}: unexpected artifact path")
+            data = _normal_artifact(args, path, text)
+            for detail in data.get("details", {}).values():
+                layout = detail["layout_id"]
+                if layout in details and details[layout] != detail:
+                    raise ValueError(f"{path}: conflicting detail for layout {layout}")
+            details.update({d["layout_id"]: d for d in data.get("details", {}).values()})
+            indices.update({d["layout_id"]: index for index, d in data.get("details", {}).items()})
+            # Do not propagate internal flags or JSON counts into completion decisions.
+            payload.update({k: data[k] for k in ("success_rate", "score", "eval_time") if k in data})
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            errors.append(f"{path}: {exc}")
+    payload["details"] = {
+        str(i) if args.layout_ids else indices[layout]: d
+        for i, (layout, d) in enumerate(sorted(details.items()))}
+    counts = final_counts = None
+    completed_line = count_line = final_count_line = None
+    invocation_matches = True
+    malformed_counts = final_malformed_counts = False
+    count_pattern = re.compile(r"Success nums: (\d+), Fail nums: (\d+), Unstable nums: (\d+)")
+    completion_prefix = "[main] removed resume manifest "
+    completion_suffix = " (eval completed)"
+    for number, line in enumerate(log_text.splitlines(), 1):
+        if (line.startswith("[main] resuming from manifest ")
+                or line.startswith("[eval_policy] ROBODOJO_RUN_ID=")
+                or line.startswith("[eval_policy] python exited rc=")
+                or line.startswith("[FATAL] os.execv self-restart with run_id=")
+                or line.startswith("[FATAL] PhysX requested shell-level restart:")
+                or line.startswith("[FATAL] in-process restart cap reached")):
+            counts = final_counts = None
+            completed_line = count_line = final_count_line = None
+            malformed_counts = final_malformed_counts = False
+            invocation_matches = True
+            if line.startswith("[main] resuming from manifest "):
+                path_text = line[len("[main] resuming from manifest "):].partition(" (success=")[0]
+                invocation_matches = (root / path_text).resolve() == manifest
+        match = count_pattern.fullmatch(line)
+        if match:
+            counts = dict(zip(("success_nums", "fail_nums", "unstable_nums"),
+                              (int(value) for value in match.groups())))
+            count_line = number
+            malformed_counts = False
+        elif line.startswith("Success nums: "):
+            counts = None
+            count_line = number
+            malformed_counts = True
+        if line.startswith(completion_prefix) and line.endswith(completion_suffix):
+            logged = pathlib.Path(line[len(completion_prefix):-len(completion_suffix)])
+            completed_line = number if invocation_matches and (root / logged).resolve() == manifest else None
+            final_counts = counts if completed_line else None
+            final_count_line = count_line if completed_line else None
+            final_malformed_counts = malformed_counts if completed_line else False
+            counts = count_line = None
+    wanted = set(int(i) for i in (args.layout_ids or []))
+    missing = wanted - set(details)
+    if completed_line is None:
+        errors.append(f"matching official completion missing: {manifest}")
+    if final_malformed_counts:
+        errors.append("malformed official final counts")
+    if final_counts is not None:
+        successes = sum(bool(d["success"]) for d in details.values())
+        if (final_counts["success_nums"] != successes
+                or final_counts["fail_nums"] != len(details) - successes
+                or (wanted and final_counts["unstable_nums"] != len(missing))):
+            errors.append("official final S/F/U disagree with real details/planned coverage")
+    elif missing:
+        errors.append(f"official final counts unknown; missing layouts {sorted(missing)}")
+    if not wanted and not result_complete(args, payload):
+        errors.append("official real detail coverage incomplete")
+    completed = not errors
+    return {
+        "result": payload, "official_final_counts": final_counts,
+        "approved_skipped_layout_ids": sorted(missing) if completed else [],
+        "completed": completed, "error": "; ".join(errors),
+        "manifest_path": str(manifest), "completion_line": completed_line,
+        "count_line": final_count_line,
+    }
+
+
+def _normal_result(args: argparse.Namespace, sim_log: pathlib.Path) -> Dict[str, Any]:
+    """Read only the original current-run artifacts; preserve validated partial details."""
+    source = result_dir(args)
+    artifacts, errors = {}, []
+    for path in (source.parent / f"_resume_{args.run_id}.json", source / "_result.json"):
+        if path.exists():
+            try:
+                artifacts[path] = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+    try:
+        text = sim_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    evidence = _normal_evidence(args, text, artifacts)
+    if errors:
+        evidence.update(completed=False, approved_skipped_layout_ids=[],
+                        error="; ".join(errors + [evidence["error"]]))
+    return evidence
 
 
 def _collect_artifacts(args: argparse.Namespace, source: pathlib.Path) -> Dict[str, Any]:
@@ -1337,7 +1557,10 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
         session.close()
     # Partial results are real episodes, never synthetic skipped rows. Their stable
     # layout ids survive migration and get refreshed with the final unit's result.
-    records = build_records(args, result, rc, time.monotonic() - start)
+    approved = sorted(set(args.layout_ids or []) - {
+        int(d["layout_id"]) for d in result.get("details", {}).values()}) if completed else []
+    records = build_records(args, result, rc, time.monotonic() - start,
+                            approved_skipped_layout_ids=approved)
     for record in records:
         layout = int(record["layout_id"])
         record["episode_id"] = f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}"
@@ -1385,9 +1608,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type=joint"
 
     ensure_plugin(robodojo_root, batch=bool(getattr(args, "eval_batch", False)))
-    write_layout_restriction(args)  # a coordinator unit evaluates only its own layout ids
     deploy_cfg_path = output_dir / "xpolicylab_deploy.yml"
-    write_policy_deploy_config(args, deploy_cfg_path)
 
     policy_log = output_dir / "xpolicylab_policy_server.log"
     sim_log = output_dir / f"{args.task_name}_seed{args.seed}_official_eval.log"
@@ -1395,7 +1616,16 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     sim_proc: Optional[subprocess.Popen] = None
     start = time.time()
     returncode = 1
+    error = ""
+    restriction = None
+    restriction_state = None
     try:
+        # A reused worker log must not supply completion evidence for a new attempt.
+        sim_log.write_text("", encoding="utf-8")
+        restriction = write_layout_restriction(args)
+        if restriction is not None:
+            restriction_state = json.loads(restriction.read_text())
+        write_policy_deploy_config(args, deploy_cfg_path)
         policy_proc = start_policy_server(args, deploy_cfg_path, policy_log)
         _wait_port("127.0.0.1", int(args.policy_server_port), float(args.policy_server_start_timeout_sec), policy_proc)
 
@@ -1443,32 +1673,61 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     log_file.flush()
                     _stop_process_group(sim_proc)
-                    # Results are written before shutdown: complete -> success, else a failure.
-                    try:
-                        done = json.loads((result_dir(args) / "_result.json").read_text()).get("eval_time", 0)
-                    except (OSError, ValueError):
-                        done = 0
-                    returncode = 0 if args.eval_num and int(done) >= int(args.eval_num) else 137
+                    # Unstable resets need not write a result. Use exactly the same
+                    # identity/count/coverage evidence as the normal return path.
+                    returncode = 0 if _normal_result(args, sim_log)["completed"] else 137
                     break
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        returncode = 1
     finally:
         _stop_process_group(sim_proc, grace_sec=5.0)
         _stop_process_group(policy_proc)
 
-    if int(returncode) == 0 and not client_completed(sim_log):
-        # The official client also exits 0 when it fails while building the env, so rc alone
-        # does not mean "done": without its completion line the run counts as failed.
-        with sim_log.open("a", encoding="utf-8") as handle:
-            handle.write("\n[loongforge runner] client exited 0 without '(eval completed)'; counting as failed\n")
-        returncode = 1
-
     source = result_dir(args)
     artifacts = _collect_artifacts(args, source)
-    result: Dict[str, Any] = {}
-    if artifacts.get("result_json"):
-        result = json.loads(pathlib.Path(artifacts["result_json"]).read_text(encoding="utf-8"))
-    records = build_records(args, result, returncode, time.time() - start)
-    for record in records:
-        append_jsonl(output_dir / "results.jsonl", record)
+    evidence = _normal_result(args, sim_log)
+    if restriction_state is not None and restriction.exists():
+        try:
+            # Official persistence drops bootstrap-only fields, even on a crash.
+            # Restore the unit contract without touching its original progress/counts.
+            state = _normal_artifact(args, restriction, restriction.read_text())
+            state["layout_ids"] = restriction_state["layout_ids"]
+            kit_reuse_driver.atomic_json(restriction, state)
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            # The evidence seam already reports this invalid original artifact.
+            # Never repair corrupt data by overwriting it with a bootstrap state.
+            pass
+    if restriction_state is not None and not restriction.exists():
+        # Official completion deletes the resume file even for PhysX-abandoned
+        # work. Retain the original unit contract and validated real progress,
+        # as resident mode does, so same-run retries cannot replay or change units.
+        state = restriction_state
+        details = evidence["result"]["details"]
+        state.update(details=details,
+                     completed_layout_ids=sorted(d["layout_id"] for d in details.values()),
+                     success_nums=sum(bool(d["success"]) for d in details.values()),
+                     fail_nums=sum(not d["success"] for d in details.values()),
+                     total_score=sum(d["score"] for d in details.values()))
+        counts = evidence["official_final_counts"]
+        if counts is None:
+            state.pop("unstable_nums", None)  # Unknown final counts stay unknown.
+        else:
+            state["unstable_nums"] = counts["unstable_nums"]
+        kit_reuse_driver.atomic_json(restriction, state)
+    completed = int(returncode) == 0 and evidence["completed"]
+    if not completed:
+        returncode = returncode or 1
+        error = error or evidence["error"] or f"official client exited {returncode}"
+        with sim_log.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n[loongforge runner] incomplete: {error}\n")
+    result = evidence["result"]
+    records = build_records(args, result, returncode, time.time() - start,
+                            approved_skipped_layout_ids=evidence["approved_skipped_layout_ids"] if completed else [])
+    # Each attempt replaces worker output; the coordinator unions stable identities
+    # across workers/repair units. Never append stale coverage from a previous attempt.
+    (output_dir / "results.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     evaluated = [record for record in records if not record.get("skipped")]
     if evaluated:
         write_summary_csv(output_dir / "summary.csv", evaluated)
@@ -1478,6 +1737,11 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "task_name": args.task_name,
         "seed": int(args.seed),
         "returncode": int(returncode),
+        "completed": completed,
+        "error": error,
+        "official_final_counts": evidence["official_final_counts"],
+        "completion_evidence": {k: evidence[k] for k in ("manifest_path", "completion_line", "count_line")},
+        "planned_layout_ids": list(args.layout_ids or []),
         "n_episodes": len(evaluated),
         "n_skipped_unstable": len(records) - len(evaluated),
         "success_rate": result.get("success_rate"),

@@ -800,6 +800,18 @@ class _ServerWatchdog(threading.Thread):
         print(f"[watchdog] server {index} back up (pid={proc.pid})", flush=True)
 
 
+def _robodojo_completion(output_dir: Path, index: int) -> Optional[bool]:
+    """Only an existing mapping with a boolean completed field changes the contract."""
+    path = output_dir / f"worker_{index}" / "robodojo_summary.json"
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(summary, dict) and type(summary.get("completed")) is bool:
+        return summary["completed"]
+    return None
+
+
 def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     """True when a unit already wrote the episodes the plan asked for.
 
@@ -807,6 +819,8 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     prints ``Fail!``) even though every episode ran and was recorded. Re-running
     such a unit wastes a full episode budget and produces duplicate records.
     """
+    if _robodojo_completion(output_dir, index) is False:
+        return False
     path = output_dir / f"worker_{index}" / "results.jsonl"
     if not path.exists():
         return False
@@ -819,6 +833,42 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
         if "episode_id" in record:
             seen.add(str(record["episode_id"]))
     return len(seen) >= max(1, int(expected or 1))
+
+
+def _normal_completion_failed_shards(
+    output_dir: Path, shards: List[Shard], records: List[List[Dict[str, Any]]],
+) -> List[str]:
+    """Keep transaction rejection distinct from real episode/model results.
+
+    A later successful original-unit transaction can replace a full rejected result.
+    Successful one-layout repairs can settle only the missing work of a real partial
+    result; they cannot use that partial's old failure as a permanent round veto.
+    """
+    completed_layouts: Dict[str, set] = {}
+    completed_units = set()
+    rejected = []
+    for index, (shard, rows) in enumerate(zip(shards, records)):
+        status = _robodojo_completion(output_dir, index)
+        if status is None:
+            continue
+        patch = (shard.get("overrides") or {}).get("benchmark") or {}
+        wanted = set(patch.get("layout_ids") or [])
+        layouts = {row["layout_id"] for row in rows if row.get("layout_id") is not None}
+        if status is True and _unit_completed(output_dir, index, shard.get("expected") or 1):
+            completed_layouts.setdefault(shard["id"], set()).update(layouts)
+            if not wanted:
+                completed_units.add(shard["id"])
+        elif status is False:
+            # A partial has real, reusable episodes; only its owed layouts need repair.
+            # Full coverage with a rejected completion needs a successful transaction
+            # over that same planned work, not a count-only coverage exemption.
+            owed = wanted - layouts
+            rejected.append((shard["id"], owed or wanted))
+    return sorted({
+        sid for sid, owed in rejected
+        if sid not in completed_units
+        and (not owed or not owed <= completed_layouts.get(sid, set()))
+    })
 
 
 
@@ -899,7 +949,10 @@ def _run_batch(
         returncodes[index] = finished.returncode
         expected = int((shards[index] or {}).get("expected") or 1)
         completed = _unit_completed(output_dir, index, expected)
-        if (finished.returncode != 0 or timed_out) and not completed:
+        rejected = _robodojo_completion(output_dir, index) is False
+        if rejected:
+            returncodes[index] = finished.returncode or 1
+        if (finished.returncode != 0 or timed_out or rejected) and not completed:
             if finished.returncode == GAVE_UP_RETURNCODE:
                 failures.append(index)
                 continue
@@ -1179,7 +1232,13 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
     launched_ids = [shard["id"] for shard in all_shards]
-    validation = validate(expected_by_shard, launched_ids, read_records_by_unit(output_dir, len(all_shards)))
+    records = read_records_by_unit(output_dir, len(all_shards))
+    validation = validate(expected_by_shard, launched_ids, records)
+    if benchmark_family(config) == "robodojo" and not resident:
+        completion_failed = _normal_completion_failed_shards(output_dir, all_shards, records)
+        validation["completion_failed_shards"] = completion_failed
+        if completion_failed:
+            validation["ok"] = False
     if resident and failed_units:
         validation["ok"] = False  # complete rows cannot replace a missing completion transaction
     print(f"[coordinator] {format_report(validation)}", flush=True)
