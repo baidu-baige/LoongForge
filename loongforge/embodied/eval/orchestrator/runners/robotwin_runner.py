@@ -172,8 +172,12 @@ def clear_episode_task_attrs(env: Any) -> None:
 
 
 def _write_worker_eval_step_limit(args: argparse.Namespace) -> Optional[pathlib.Path]:
-    """Run _write_worker_eval_step_limit."""
-    if not args.worker_local_files or args.step_limit_override is None:
+    """Copy ``task_config/`` into the unit's output dir and override one task's limit.
+
+    Always per-unit: the worker never edits the shared checkout, so concurrent
+    units cannot see each other's edits.
+    """
+    if args.step_limit_override is None:
         return None
     robotwin_path = pathlib.Path(args.robotwin_path)
     source_dir = robotwin_path / "task_config"
@@ -225,10 +229,14 @@ def _patch_online_slot_seeds(text: str, seed_stride: int) -> str:
     return "\n".join(lines)
 
 
-def _worker_eval_script(args: argparse.Namespace) -> Optional[pathlib.Path]:
-    """Run _worker_eval_script."""
-    if not args.worker_local_files:
-        return None
+def _worker_eval_script(args: argparse.Namespace) -> pathlib.Path:
+    """Write this unit's own copy of ``eval_policy.py`` and return its path.
+
+    Every unit gets a private copy under ``<output_dir>/worker_files`` and the
+    shared checkout is never modified, so concurrent units cannot race on one
+    file. ``worker_local_files`` is kept as an accepted config key for
+    compatibility but no longer has an off state.
+    """
     robotwin_path = pathlib.Path(args.robotwin_path)
     source = robotwin_path / "script" / "eval_policy.py"
     text = source.read_text(encoding="utf-8")
@@ -912,42 +920,6 @@ def _cleanup_robotwin_work_files(
         shutil.rmtree(worker_dir)
 
 
-def _override_step_limit(robotwin_path: pathlib.Path, task_name: str, step_limit: Optional[int]) -> Optional[str]:
-    """Run _override_step_limit."""
-    if step_limit is None:
-        return None
-    step_limit_path = robotwin_path / "task_config" / "_eval_step_limit.yml"
-    original_text = step_limit_path.read_text(encoding="utf-8")
-    data = yaml.safe_load(original_text) or {}
-    data[task_name] = int(step_limit)
-    step_limit_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    return original_text
-
-
-def _override_eval_policy_for_smoke(
-    robotwin_path: pathlib.Path,
-    test_num: Optional[int],
-    disable_expert_check: bool,
-    start_seed: Optional[int] = None,
-) -> Optional[str]:
-    """Run _override_eval_policy_for_smoke."""
-    if test_num is None and not disable_expert_check and start_seed is None:
-        return None
-    eval_policy_path = robotwin_path / "script" / "eval_policy.py"
-    original_text = eval_policy_path.read_text(encoding="utf-8")
-    patched_text = original_text
-    if start_seed is not None:
-        patched_text = patched_text.replace(
-            "    st_seed = 100000 * (1 + seed)\n", f"    st_seed = {int(start_seed)}\n", 1
-        )
-    if test_num is not None:
-        patched_text = patched_text.replace("    test_num = 100\n", f"    test_num = {int(test_num)}\n", 1)
-    if disable_expert_check:
-        patched_text = patched_text.replace("    expert_check = True\n", "    expert_check = False\n", 1)
-    eval_policy_path.write_text(patched_text, encoding="utf-8")
-    return original_text
-
-
 def _apply_config(args: argparse.Namespace, config: Dict[str, object]) -> argparse.Namespace:
     """Run _apply_config."""
     benchmark = config.get("benchmark") or {}
@@ -1340,19 +1312,9 @@ def run_evaluation(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     config_path: Optional[pathlib.Path] = None
     temp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
-    original_step_limit_text: Optional[str] = None
-    original_eval_policy_text: Optional[str] = None
     worker_eval_script = _worker_eval_script(args)
     start_time = time.time()
     try:
-        if not args.worker_local_files:
-            original_step_limit_text = _override_step_limit(robotwin_path, args.task_name, args.step_limit_override)
-            original_eval_policy_text = _override_eval_policy_for_smoke(
-                robotwin_path,
-                args.test_num_override,
-                args.disable_expert_check,
-                args.start_seed_override,
-            )
         if args.keep_config:
             config_path = output_dir / "deploy_policy_vla_eval_robotwin.yml"
         else:
@@ -1411,12 +1373,6 @@ def run_evaluation(args: argparse.Namespace) -> int:
         )
         return returncode
     finally:
-        if original_eval_policy_text is not None:
-            (robotwin_path / "script" / "eval_policy.py").write_text(original_eval_policy_text, encoding="utf-8")
-        if original_step_limit_text is not None:
-            (robotwin_path / "task_config" / "_eval_step_limit.yml").write_text(
-                original_step_limit_text, encoding="utf-8"
-            )
         if temp_dir is not None:
             temp_dir.cleanup()
 
