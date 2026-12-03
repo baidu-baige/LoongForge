@@ -1187,21 +1187,44 @@ def _prepare_resident_unit(args: argparse.Namespace) -> None:
     write_layout_restriction(args)
 
 
+def _read_resident_artifact(path: pathlib.Path, wanted: set) -> Dict[str, Any]:
+    """Reject corrupt source data before either coverage checks or recovery merges."""
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: artifact must be a mapping")
+    for key in ("success_nums", "fail_nums", "unstable_nums"):
+        if key in data and int(data[key]) < 0:
+            raise ValueError(f"{path}: {key} must be nonnegative")
+    details = data.get("details", {})
+    if not isinstance(details, dict):
+        raise ValueError(f"{path}: details must be a mapping")
+    layouts = []
+    for detail in details.values():
+        if not isinstance(detail, dict):
+            raise ValueError(f"{path}: detail must be a mapping")
+        layouts.append(int(detail["layout_id"]))
+        float(detail.get("score", float(bool(detail.get("success")))))
+    if len(layouts) != len(set(layouts)) or (wanted and not set(layouts) <= wanted):
+        raise ValueError(f"{path}: duplicate or unplanned layout")
+    return data
+
+
 def _resident_result(args: argparse.Namespace) -> Dict[str, Any]:
     """Recover real details from result AND original manifest, deduped by layout."""
     source = result_dir(args)
     payload = {}
     details = {}
+    wanted = set(int(i) for i in (args.layout_ids or []))
     for path in (source.parent / f"_resume_{args.run_id}.json", source / "_result.json"):
         try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
+            data = _read_resident_artifact(path, wanted)
+        except (OSError, KeyError, TypeError, ValueError):
+            # Failure is reported separately; recover only the other valid source.
             continue
         payload.update(data)
         for detail in (data.get("details") or {}).values():
             if isinstance(detail, dict) and "layout_id" in detail:
                 details[int(detail["layout_id"])] = detail
-    wanted = set(int(i) for i in (args.layout_ids or []))
     payload["details"] = {str(n): detail for n, (layout, detail) in enumerate(sorted(details.items()))
                           if not wanted or layout in wanted}
     marker_args = copy.copy(args)
@@ -1219,12 +1242,8 @@ def _resident_artifacts_valid(args: argparse.Namespace) -> bool:
         if not path.exists():
             continue
         try:
-            data = json.loads(path.read_text())
-            details = data.get("details") or {}
-            layouts = [int(detail["layout_id"]) for detail in details.values()]
-            if len(layouts) != len(set(layouts)) or (wanted and not set(layouts) <= wanted):
-                return False
-        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            _read_resident_artifact(path, wanted)
+        except (OSError, KeyError, TypeError, ValueError):
             return False
     return True
 
@@ -1242,6 +1261,7 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
     start = time.monotonic()
     deadline = start + float(args.timeout_sec) if args.timeout_sec and args.timeout_sec > 0 else float("inf")
     rc = 0
+    error = ""
     policy = None
     try:
         if not _resident_artifacts_valid(args):
@@ -1259,23 +1279,33 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
                 raise TimeoutError("resident unit deadline reached during policy startup")
             rc = session.transact(args, entry, remaining if deadline != float("inf") else 0,
                                   policy_process=policy)
-    except InterruptedError:
+    except InterruptedError as exc:
         session.close()
         rc = 143
-    except TimeoutError:
+        error = str(exc)
+    except TimeoutError as exc:
         session.close()
         rc = 124
-    except Exception:
+        error = str(exc)
+    except Exception as exc:
         session.close()
         rc = 1
+        error = f"{type(exc).__name__}: {exc}"
     finally:
         _stop_process_group(policy, grace_sec=0.2)
     result = _resident_result(args)
+    # If every reset was unstable, official main completes without run_eval()
+    # and therefore without _result.json. Only its persisted completion counts.
+    all_unstable = bool(args.layout_ids) and not result.get("details") and (
+        result.get("_official_completed") is True
+        and int(result.get("unstable_nums") or 0) == len(set(args.layout_ids)))
     completed = kit_reuse_driver.read_marker(entry) is not None and (
-        (result_dir(args) / "_result.json").is_file() and _resident_artifacts_valid(args)
+        ((result_dir(args) / "_result.json").is_file() or all_unstable)
+        and _resident_artifacts_valid(args)
         and result_complete(args, result))
     if not completed:
         rc = rc or 1
+        error = error or "official completion marker/result coverage missing"
         kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
         session.close()
     # Partial results are real episodes, never synthetic skipped rows. Their stable
@@ -1294,7 +1324,7 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
     if manifest.exists():
         shutil.copy2(manifest, block / "official_manifest.json")
     summary = {"returncode": rc, "completed": completed, "run_id": args.run_id,
-               "n_episodes": len(records), "output_dir": str(block)}
+               "n_episodes": len(records), "output_dir": str(block), "error": error}
     for target in (block, worker):
         (target / "robodojo_summary.json").write_text(json.dumps(summary))
     return summary

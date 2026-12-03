@@ -83,10 +83,10 @@ def main():
     if a.task_name == "missing": return
     details = state["details"]
     for i in wanted:
-        if a.task_name == "unstable" and i == 5:
+        if a.task_name == "allunstable" or (a.task_name == "unstable" and i == 5):
             state["unstable_nums"] += 1
             env.persist_resume_manifest()
-            break
+            continue
         if a.task_name == "short" and i == 5: break
         details[str(i)] = {"layout_id": i, "success": True, "score": 1.0}
         state["completed_layout_ids"].append(i)
@@ -100,6 +100,13 @@ def main():
         if a.task_name == "policygone" and i == 4:
             time.sleep(60)
         if a.task_name == "partial" and i == 4: raise RuntimeError("partial crash")
+    if a.task_name == "allunstable":
+        # Official reset can exhaust every seed as unstable before run_eval()
+        # writes any result file, then still reach main's completion hook.
+        _delete_resume_manifest(env)
+        simulation_app.close()
+        event("end", wanted)
+        return
     result = path / os.environ["ROBODOJO_RUN_ID"] / "_result.json"
     result.parent.mkdir(parents=True, exist_ok=True)
     result.write_text(json.dumps({"details": details, "success_rate": 1.0, "score": 100.0}))
@@ -126,7 +133,7 @@ while True: time.sleep(0.05)
     (root / "scripts" / "eval_policy.sh").write_text("# fake checkout\n")
     layouts = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
     layouts.mkdir(parents=True)
-    for task in ("a", "b", "slow", "fast", "missing", "short", "nomarker", "partial", "orphan", "policygone", "unstable"):
+    for task in ("a", "b", "slow", "fast", "missing", "short", "nomarker", "partial", "orphan", "policygone", "unstable", "allunstable"):
         for i in (4, 5):
             (layouts / f"{task}_{i}.json").write_text("{}")
     return root
@@ -547,3 +554,52 @@ def test_public_coordinator_exhausted_missing_result_is_failure(
     assert all(row["returncode"] != 0 for row in finishes)
     assert len({row["unit_id"] for row in launches}) == 1
     assert len({row["pid"] for row in events(tmp_path)}) == len(launches)
+
+
+@pytest.mark.parametrize("artifact", ["manifest", "result"])
+@pytest.mark.parametrize("corruption", [
+    "bad_layout", "bad_score", "details_list", "top_level_list", "scalar_detail",
+])
+def test_malformed_artifact_still_returns_auditable_failure(
+        checkout, tmp_path, artifact, corruption):
+    args = resident_args(checkout, tmp_path)
+    with runner.ResidentKitSession(tmp_path / "session") as session:
+        assert runner.run_resident_unit(args, session)["completed"]
+        source = runner.result_dir(args)
+        path = (source.parent / f"_resume_{args.run_id}.json"
+                if artifact == "manifest" else source / "_result.json")
+        payload = json.loads(path.read_text())
+        if corruption == "top_level_list":
+            payload = [payload]
+        elif corruption == "details_list":
+            payload["details"] = list(payload["details"].values())
+        elif corruption == "scalar_detail":
+            payload["details"] = {"0": 7}
+        else:
+            detail = next(iter(payload["details"].values()))
+            detail["layout_id" if corruption == "bad_layout" else "score"] = "bad"
+        path.write_text(json.dumps(payload))
+        result = runner.run_resident_unit(args, session)
+    assert result["returncode"] != 0 and not result["completed"]
+    assert result["error"]
+    persisted = json.loads(
+        (pathlib.Path(args.output_dir) / "robodojo_summary.json").read_text())
+    assert persisted == result
+    assert pathlib.Path(args.output_dir, "results.jsonl").is_file()
+    assert len([entry for entry in events(tmp_path) if entry["event"] == "start"]) == 1
+
+
+def test_all_official_unstable_layouts_complete_without_result_file(checkout, tmp_path):
+    args = resident_args(checkout, tmp_path, "allunstable")
+    with runner.ResidentKitSession(tmp_path / "session") as session:
+        result = runner.run_resident_unit(args, session)
+        args.output_dir = str(tmp_path / "worker_9")
+        repeated = runner.run_resident_unit(args, session)
+    assert result["completed"] and repeated["completed"]
+    assert result["returncode"] == repeated["returncode"] == 0
+    assert not (runner.result_dir(args) / "_result.json").exists()
+    rows = [json.loads(line) for line in
+            pathlib.Path(args.output_dir, "results.jsonl").read_text().splitlines()]
+    assert {row["layout_id"] for row in rows} == {4, 5}
+    assert all(row["skipped"] for row in rows)
+    assert len([entry for entry in events(tmp_path) if entry["event"] == "start"]) == 1

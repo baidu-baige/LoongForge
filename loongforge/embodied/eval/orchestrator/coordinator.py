@@ -992,7 +992,7 @@ def _run_kit_batch(
                 if not summary.get("completed"):
                     rc = rc or 1
                 returncodes[index] = rc
-                event("finish", index, slot, returncode=rc)
+                event("finish", index, slot, returncode=rc, error=summary.get("error") or "")
                 if rc and attempts[index] < max_attempts:
                     pending.appendleft(index)
                     event("retry", index, slot, attempt=attempts[index])
