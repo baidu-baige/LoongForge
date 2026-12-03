@@ -18,21 +18,16 @@ from vpp2_action_reference import (
 from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
 from loongforge.embodied.model.arch.factory.vpp2.modeling import (
     Vpp2ArchModel,
-    Vpp2Core,
     _action_loss_is_pad,
 )
 from loongforge.embodied.model.arch.losses import WeightRamp
-from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from test_arch_blocks import tiny_spec
 from test_arch_world_model import fake_batch
 
 
 def action_core(spec=None):
     spec = tiny_spec("vpp2") if spec is None else spec
-    core = Vpp2Core(
-        spec, engine=JointAttentionEngine(backend="dense"),
-        layout=spec.build_layout(),
-    )
+    core = Vpp2ArchModel.build_core(spec)
     Vpp2ArchModel.freeze_modules(SimpleNamespace(core=core))
     return core
 
@@ -103,9 +98,7 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
     from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 
     spec = tiny_spec("vpp2")
-    core = Vpp2Core(
-        spec, engine=JointAttentionEngine(backend="dense"), layout=spec.build_layout(),
-    )
+    core = Vpp2ArchModel.build_core(spec)
     wrapper = torch.nn.Module()
     wrapper.core = core
     wrapper.freeze_modules = lambda: Vpp2ArchModel.freeze_modules(wrapper)
@@ -129,10 +122,13 @@ def test_existing_trainer_freeze_hook_and_module_paths(freeze_str):
 
 
 def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
-    core = action_core().train()
-    assert Vpp2Core.__bases__ == (WorldModel,)
-    assert Vpp2Core.forward is WorldModel.forward
-    assert Vpp2Core.draw is WorldModel.draw
+    from test_arch_gate import make_shell, pixel_batch
+
+    shell = make_shell(tiny_spec("vpp2")).train()
+    core = shell.core
+    assert Vpp2ArchModel.core_cls is WorldModel
+    assert type(core) is WorldModel
+    assert core.frozen_streams == ("video",)
     observed = {}
     core.register_step_hook(lambda model, event, value: observed.update({event: value}))
     run = core.engine.run
@@ -142,8 +138,8 @@ def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
         return run(*args, **kwargs)
 
     monkeypatch.setattr(core.engine, "run", record_run)
-    batch = fake_batch(core.spec, context_mask=torch.ones(2, 3, dtype=torch.bool))
-    batch["proprio"].requires_grad_()
+    sample = pixel_batch(shell)
+    sample["proprio"].requires_grad_()
     before = {
         name: value.clone() for name, value in core.state_dict().items()
         if name.startswith(("blocks.video.", "heads.video_flow."))
@@ -153,7 +149,7 @@ def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
         lambda *args: video_head_calls.append(True)
     )
     try:
-        loss, metrics = core(batch)
+        loss, metrics = shell(sample)
         loss.backward()
     finally:
         hook.remove()
@@ -169,7 +165,8 @@ def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
     assert all(p.grad is None for p in core.blocks["video"].parameters())
     assert all(p.grad is None for p in core.heads["video_flow"].parameters())
     assert core.condition_encoders["proprio"].weight.grad.abs().sum() > 0
-    assert batch["proprio"].grad.abs().sum() > 0
+    assert sample["proprio"].grad.abs().sum() > 0
+    assert torch.equal(metrics["loss_action"], loss.detach())
     assert metrics["loss_video"] == 0
     assert torch.isfinite(loss)
     torch.optim.AdamW(
@@ -243,8 +240,7 @@ def test_generic_action_loss_matches_previous_runtime(dtype, padding):
         None, runtime, {"action_flow": prediction}, step=7, batch=batch)
     torch.testing.assert_close(metrics["loss_action_flow"], expected, rtol=0, atol=0)
     torch.testing.assert_close(total, 1.2 * expected, rtol=0, atol=0)
-    assert torch.equal(metrics["loss_action"], total.detach())
-    assert metrics["loss_video"] == 0
+    assert torch.equal(metrics["loss"], total.detach())
     total.backward()
     assert prediction.grad is not None
     if padding == "all":
@@ -252,22 +248,26 @@ def test_generic_action_loss_matches_previous_runtime(dtype, padding):
         assert torch.count_nonzero(prediction.grad) == 0
 
 
-@pytest.mark.parametrize("invalid", ["subset", "shape", "missing", "explicit"])
+@pytest.mark.parametrize("invalid", ["subset", "shape", "missing", "explicit", "context_mask"])
 def test_runtime_rejects_invalid_action_masks(invalid):
-    core = action_core()
-    batch = fake_batch(core.spec)
-    batch["action_is_pad"] = torch.zeros(2, 4, dtype=torch.bool)
-    batch["action_terminal_mask"] = torch.zeros(2, 4, dtype=torch.bool)
+    from test_arch_gate import make_shell, pixel_batch
+
+    shell = make_shell(tiny_spec("vpp2"))
+    sample = pixel_batch(shell)
+    sample["action_is_pad"] = torch.zeros(2, 4, dtype=torch.bool)
+    sample["action_terminal_mask"] = torch.zeros(2, 4, dtype=torch.bool)
     if invalid == "subset":
-        batch["action_terminal_mask"][:, 0] = True
+        sample["action_terminal_mask"][:, 0] = True
     elif invalid == "shape":
-        batch["action_terminal_mask"] = torch.zeros(2, 3, dtype=torch.bool)
+        sample["action_terminal_mask"] = torch.zeros(2, 3, dtype=torch.bool)
     elif invalid == "missing":
-        del batch["action_is_pad"]
+        del sample["action_is_pad"]
+    elif invalid == "context_mask":
+        del sample["context_mask"]
     else:
-        batch["action_loss_is_pad"] = torch.ones(2, 4, dtype=torch.bool)
+        sample["action_loss_is_pad"] = torch.ones(2, 4, dtype=torch.bool)
     with pytest.raises(ValueError):
-        core.add_noise(batch, core.draw(batch))
+        shell.encode_batch(sample)
 
 
 def test_terminal_mask_does_not_infer_tail_supervision():
@@ -306,7 +306,7 @@ def split_attention_case(key_valid=None):
 
 
 def test_split_mask_reused_and_rebuilt_for_new_batch_and_active_streams(monkeypatch):
-    from loongforge.embodied.model.arch.streams.blocks.frozen import (
+    from loongforge.embodied.model.arch.streams.engine import (
         SplitStreamAttention)
     from loongforge.embodied.model.arch.visibility.mask import AttentionPlan
 
@@ -351,7 +351,7 @@ def test_split_mask_reused_and_rebuilt_for_new_batch_and_active_streams(monkeypa
 
 
 def test_split_unconstrained_single_stream_mask_uses_requested_device():
-    from loongforge.embodied.model.arch.streams.blocks.frozen import (
+    from loongforge.embodied.model.arch.streams.engine import (
         SplitStreamAttention)
 
     layout, plan, _ = split_attention_case()
@@ -365,7 +365,7 @@ def test_split_unconstrained_single_stream_mask_uses_requested_device():
 
 @pytest.mark.parametrize("invalid", ["bidirectional", "edge", "padded_edge"])
 def test_split_attention_rejects_illegal_frozen_visibility(invalid):
-    from loongforge.embodied.model.arch.streams.blocks.frozen import (
+    from loongforge.embodied.model.arch.streams.engine import (
         SplitStreamAttention)
 
     layout, plan, qkvs = split_attention_case()
@@ -383,7 +383,7 @@ def test_split_attention_rejects_illegal_frozen_visibility(invalid):
 
 @pytest.mark.parametrize("padding", [False, True])
 def test_split_attention_cached_mask_preserves_outputs_and_gradients(padding):
-    from loongforge.embodied.model.arch.streams.blocks.frozen import (
+    from loongforge.embodied.model.arch.streams.engine import (
         SplitStreamAttention)
     from loongforge.embodied.model.arch.streams.state import QKV
 

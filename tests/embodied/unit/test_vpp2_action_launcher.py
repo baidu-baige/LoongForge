@@ -52,8 +52,7 @@ def environment(tmp_path):
         OmegaConf.load(ROOT / "configs/models/embodied/arch/vpp2.yaml").model))
     spec = cfg.build_spec()
     with torch.device("meta"):
-        core = Vpp2ArchModel.core_cls(
-            spec, engine=Vpp2ArchModel.build_engine(spec), layout=spec.build_layout())
+        core = Vpp2ArchModel.build_core(spec)
     export_projection_init(core, VPP2_PROJECTION_MODULE_PATHS, projection_init)
     env = dict(os.environ)
     for name in ("LOONGFORGE_PATH", "LOONGFORGE_PYTHON_BIN", "DETERMINISTIC_MODE",

@@ -9,8 +9,11 @@ import pytest
 import torch
 from torch import nn
 
-from loongforge.embodied.model.arch.streams.blocks.frozen import (
-    FrozenStreamAdapter, FrozenStreamExecution, pack_cross_kv,
+from loongforge.embodied.model.arch.streams.blocks.wan_streams import (
+    pack_cross_kv,
+)
+from loongforge.embodied.model.arch.streams.engine import (
+    FrozenStreamAdapter, FrozenStreamExecution,
 )
 from loongforge.embodied.model.arch.streams.state import StreamState
 

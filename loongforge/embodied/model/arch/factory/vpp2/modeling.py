@@ -7,27 +7,25 @@ The current policy freezes the video stream and video head while training the
 complete action stream, action head, and action-conditioning projections.
 Future extensions can customize freezing or apply parameter-efficient methods
 such as LoRA.
-Stream execution adapters live in ``streams/blocks/frozen.py``; the Wan tower
-dtype and conditioning contracts live in the family shell. This module selects
-the action-stage execution policy and keeps VPP2's padding and spec validation.
-Parameter freezing uses the trainer's existing module paths or default hook.
+Frozen-stream execution lives in ``streams/engine.py``; the Wan tower dtype
+and conditioning contracts live in the family shell. This module configures the
+shared ``WorldModel`` core directly and keeps VPP2's padding and spec
+validation. Parameter freezing uses the trainer's existing module paths or
+default hook.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
 
 import torch
 
 from loongforge.embodied.model.registry import register_model
 
 from ..families import DualStreamWanBase
-from ...builder import WorldModel
 from ...diffusion.timesteps import UniformShift
-from ...streams.blocks.frozen import FrozenStreamExecution, pack_cross_kv
 from ...streams.blocks.wan_clip import bind_wan_clip_contract
-from ...streams.conditions import ConditionBus, InjectionKind
+from ...streams.conditions import InjectionKind
 from .config import Vpp2Config
 from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
                        vpp2_to_arch)
@@ -56,110 +54,48 @@ def _action_loss_is_pad(batch):
     return loss_is_pad
 
 
-class Vpp2Core(WorldModel):
-    """VPP2 core: frozen video stream, trainable action path.
-
-    The video stream stays frozen and supplies cross-attention K/V; only the
-    action path is trained and contributes loss. This remains a core class
-    because ``ArchModelBase.core_cls`` instantiates it and delegates the shared
-    training loop to the core.
-    """
-
-    def __init__(self, spec, **kwargs):
-        super().__init__(spec, **kwargs)
-        sampler = spec.diffusion.sampler_for("action")
-        if not isinstance(sampler.distribution, UniformShift):
-            raise ValueError("VPP2 action requires shifted-uniform sampling")
-        if not sampler.broadcast.is_per_sample:
-            raise ValueError("VPP2 action requires per-sample timesteps")
-        action_heads = tuple(h for h in spec.heads if h.source_stream == "action")
-        if len(action_heads) != 1:
-            raise ValueError("VPP2 action requires exactly one action head")
-        if action_heads[0].weight != 1.0:
-            raise ValueError("VPP2 weights belong to LossSpec, not HeadSpec")
-        losses = tuple(t for t in spec.losses
-                       if t.head == action_heads[0].name)
-        if len(losses) != 1:
-            raise ValueError("VPP2 action requires exactly one action loss")
-        # Keep the video head's checkpoint namespace without dispatching it.
-        self.spec = replace(spec, heads=action_heads, losses=losses)
-        self.captures = self.spec.captures()
-        self.execution = FrozenStreamExecution(
-            streams=("video",), transforms={"video": pack_cross_kv})
-
-    def train(self, mode=True):
-        super().train(mode)
-        self.execution.set_eval(self.blocks)
-        active = {h.name for h in self.spec.heads}
-        for name, head in self.heads.items():
-            if name not in active:
-                head.eval()
-        return self
-
-    def run_group(self, group, inputs, conditions, runtime):
-        """Select stream execution without changing the shared training loop."""
-        index = self.spec.attention_groups.index(group)
-        return self.engine.run(
-            group, {n: inputs[n] for n in group.stream_names},
-            self.execution.modules(self.blocks, group.stream_names),
-            self.plans[index], self.layout, conditions=conditions,
-            timesteps={n: runtime.model_timesteps.get(n)
-                       for n in group.stream_names},
-            captures={n: layers for n, layers in self.captures.items()
-                      if n in group.stream_names},
-            override=self.execution.attention_override())
-
-    def build_conditions(self, batch):
-        bus = ConditionBus()
-        for cond in self.spec.conditions:
-            if not cond.enabled:
-                continue
-            if self.training and cond.dropout_prob:
-                raise NotImplementedError("VPP2 action CFG dropout is unsupported")
-            value = batch[cond.source_key]
-            if cond.encoder is not None:
-                value = self.condition_encoders[cond.name](value)
-            mask = None
-            if cond.name == "text":
-                mask = batch.get("context_mask")
-                if mask is None:
-                    raise ValueError("VPP2 action requires context_mask")
-                mask = mask.to(device=value.device, dtype=torch.bool)
-            elif cond.kind is InjectionKind.APPEND_TO_SLOT:
-                mask = torch.ones(value.shape[:2], device=value.device,
-                                  dtype=torch.bool)
-            bus.add(cond.materialize(value, key_valid=mask))
-        return bus
-
-    def add_noise(self, batch, draw):
-        # Retain the action stage's stricter terminal/explicit-mask validation;
-        # the provider's LossMaskSpec performs the actual masked reduction.
-        _action_loss_is_pad(batch)
-        return super().add_noise(batch, draw)
-
-    def compute_losses(self, output, runtime, outputs, *, step, batch=None):
-        total, metrics = super().compute_losses(
-            output, runtime, outputs, step=step, batch=batch)
-        metrics.update(loss_action=total.detach(),
-                       loss_video=total.detach().new_zeros(()))
-        return total, metrics
+def _validate_vpp2_action_spec(spec):
+    """Check VPP2's action-stage invariants before parameters are allocated."""
+    sampler = spec.diffusion.sampler_for("action")
+    if not isinstance(sampler.distribution, UniformShift):
+        raise ValueError("VPP2 action requires shifted-uniform sampling")
+    if not sampler.broadcast.is_per_sample:
+        raise ValueError("VPP2 action requires per-sample timesteps")
+    action_heads = tuple(h for h in spec.heads if h.source_stream == "action")
+    if len(action_heads) != 1:
+        raise ValueError("VPP2 action requires exactly one action head")
+    if action_heads[0].weight != 1.0:
+        raise ValueError("VPP2 weights belong to LossSpec, not HeadSpec")
+    losses = tuple(t for t in spec.losses if t.head == action_heads[0].name)
+    if len(losses) != 1:
+        raise ValueError("VPP2 action requires exactly one action loss")
 
 
 @register_model("vpp2")
 class Vpp2ArchModel(DualStreamWanBase):
     """Trainer-facing VPP2 entry: build, freeze, initialize.
 
-    Construction, freezing and initialization stay here; action-stage execution
-    and loss hooks stay in ``core_cls`` so the shared trainer loop is unchanged.
+    Uses the shared ``WorldModel`` directly via ``frozen_streams`` and
+    ``active_streams``; no model-specific ``WorldModel`` subclass is needed.
     """
 
     config_cls = Vpp2Config
     transfer = staticmethod(vpp2_to_arch)
-    core_cls = Vpp2Core
-    separate_video_conditioning = True
+    frozen_streams = ("video",)
+    active_streams = ("action",)
     tower_dtypes = {"vae": torch.float32, "image_encoder": torch.float16}
     passthrough_keys = ("action_is_pad", "action_loss_is_pad",
                         "action_terminal_mask", "context_mask")
+
+    @classmethod
+    def validate_spec(cls, spec):
+        super().validate_spec(spec)
+        _validate_vpp2_action_spec(spec)
+
+    @classmethod
+    def build_core(cls, spec):
+        _validate_vpp2_action_spec(spec)
+        return super().build_core(spec)
 
     def bind_image_encoder(self, encoder):
         """Apply VPP2's Wan CLIP encoding contract."""
@@ -171,6 +107,102 @@ class Vpp2ArchModel(DualStreamWanBase):
             raise NotImplementedError("VPP2 action gradient checkpointing is unsupported")
         self._training_rng_initialized = False
         self.freeze_modules()
+
+    @torch.no_grad()
+    def _video_latents(self, sample, video):
+        """Encode VPP2 conditioning frames and optional zeroed target latents."""
+        geo = self.spec.geometry
+        logical = sample.get("video_num_frames", geo.num_frames)
+        if isinstance(logical, torch.Tensor):
+            values = logical.detach().reshape(-1).tolist()
+            if not values or any(v != values[0] for v in values):
+                raise ValueError("video_num_frames must be identical across batch")
+            logical = values[0]
+        if logical != geo.num_frames:
+            raise ValueError("video_num_frames must match geometry pixel frames")
+        fast = getattr(self.config, "action_only_first_frame_fast_path", False)
+        if not fast and video.shape[2] != geo.num_frames:
+            raise ValueError(
+                "shortened video requires action-only first-frame fast path")
+        history = sample.get("condition_video")
+        observation = sample.get("condition_observation_video")
+        if history is None and observation is not None:
+            raise ValueError("condition_observation_video requires condition_video")
+        condition_pixels = video[:, :, :1] if history is None else history
+        if (condition_pixels.ndim != 5
+                or condition_pixels.shape[:2] != video.shape[:2]
+                or condition_pixels.shape[-2:] != video.shape[-2:]):
+            raise ValueError(
+                "condition and target video batch/spatial dimensions must match")
+        if fast:
+            condition_latents = self._encode_pixels(condition_pixels)
+            video_latents = condition_latents.new_zeros(
+                (video.shape[0], geo.latent_channels, *geo.latent_grid))
+        else:
+            video_latents = self._encode_pixels(video)
+            condition_latents = (video_latents[:, :, :1] if history is None
+                                 else self._encode_pixels(history))
+        if observation is not None:
+            if (observation.ndim != 5 or observation.shape[:2] != video.shape[:2]
+                    or observation.shape[2] != 1
+                    or observation.shape[-2:] != video.shape[-2:]):
+                raise ValueError("condition observation must be [B,3,1,H,W]")
+            condition_latents = torch.cat(
+                [condition_latents, self._encode_pixels(observation)], dim=2)
+        return video_latents, condition_latents, condition_pixels
+
+    def encode_batch(self, sample):
+        video = self._require(sample, "video").to(dtype=self._dtype)
+        if video.ndim != 5 or video.shape[1] != 3 or video.shape[2] <= 0:
+            raise ValueError("video must be [B,3,T,H,W] with at least one frame")
+        video_latents, condition_latents, condition_pixels = (
+            self._video_latents(sample, video))
+        self._condition_latents = condition_latents
+        try:
+            encoded = self._populate_batch(
+                sample, condition_pixels, video_latents)
+        finally:
+            self._condition_latents = None
+        if encoded.get("context_mask") is None:
+            raise ValueError("VPP2 action requires context_mask")
+        _action_loss_is_pad(encoded)
+        return encoded
+
+    def _condition_value(self, cond_spec, sample, video, video_latents):
+        condition_latents = getattr(self, "_condition_latents", None)
+        if (cond_spec.kind is InjectionKind.CHANNEL_CONCAT
+                and condition_latents is not None):
+            return self._vpp2_i2v_channels(
+                cond_spec, video_latents, condition_latents)
+        return super()._condition_value(
+            cond_spec, sample, video, video_latents)
+
+    @staticmethod
+    def _vpp2_i2v_channels(cond_spec, video_latents, condition_latents):
+        """Build VPP2's i2v block from split ``condition_latents``."""
+        latent_channels = video_latents.shape[1]
+        if cond_spec.width != 4 + latent_channels:
+            raise ValueError(
+                f"condition {cond_spec.name!r} declares width="
+                f"{cond_spec.width}, but the i2v block is 4 mask channels + "
+                f"{latent_channels} latent channels = {4 + latent_channels}")
+        cond_frames = condition_latents.shape[2]
+        if cond_frames > video_latents.shape[2]:
+            raise ValueError(
+                f"{cond_frames} conditioned frames exceed the "
+                f"{video_latents.shape[2]} latent frames the geometry produces")
+        block = video_latents.new_zeros((video_latents.shape[0],
+                                         cond_spec.width,
+                                         *video_latents.shape[2:]))
+        block[:, :4, :cond_frames] = 1.0
+        block[:, 4:, :cond_frames] = condition_latents
+        return block
+
+    def forward(self, batch, iteration=None):
+        total, metrics = super().forward(batch, iteration=iteration)
+        metrics.update(loss_action=total.detach(),
+                       loss_video=total.detach().new_zeros(()))
+        return total, metrics
 
     def freeze_modules(self):
         """Use FinetuneTrainer's existing default freeze hook."""

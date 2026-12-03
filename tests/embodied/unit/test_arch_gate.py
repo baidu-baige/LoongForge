@@ -45,7 +45,6 @@ from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
-from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.arch.towers import build_wan_clip, build_wan_vae
 from loongforge.embodied.model.registry import MODEL_REGISTRY
 from loongforge.embodied.train.config_map import get_config_path, get_model_schema
@@ -260,9 +259,7 @@ def make_shell(spec: WorldModelSpec) -> Vpp2ArchModel:
     """A shell around ``spec``, wired to stub encoders."""
     from loongforge.embodied.model.arch.factory import Vpp2Config
 
-    core = Vpp2ArchModel.core_cls(
-        spec, engine=JointAttentionEngine(backend="dense"),
-        layout=spec.build_layout())
+    core = Vpp2ArchModel.build_core(spec)
     return Vpp2ArchModel(
         Vpp2Config(dtype="float32"), core,
         vae=StubVAE(spec),
@@ -289,9 +286,7 @@ def shell() -> Vpp2ArchModel:
             for name in ("video", "action")
         })
     spec = cfg.build_spec()
-    core = Vpp2ArchModel.core_cls(
-        spec, engine=JointAttentionEngine(backend="dense"),
-        layout=spec.build_layout())
+    core = Vpp2ArchModel.build_core(spec)
     return Vpp2ArchModel(
         cfg, core,
         vae=StubVAE(spec),
@@ -387,11 +382,10 @@ def test_shell_passes_the_declared_masks_through(shell):
     assert "action_terminal_mask" not in encoded
 
 
-@pytest.mark.parametrize("separate_conditioning", [False, True])
+@pytest.mark.parametrize("use_base_path", [True, False])
 def test_history_pixels_keep_model_rounding_before_vae(
-        shell, separate_conditioning):
+        shell, use_base_path):
     shell._dtype = torch.bfloat16
-    shell.separate_video_conditioning = separate_conditioning
     sample = pixel_batch(shell)
     history = sample["video"][:, :, :1].clone()
     observed = history + 0.00123
@@ -405,9 +399,11 @@ def test_history_pixels_keep_model_rounding_before_vae(
         return hook(video, **kwargs)
 
     shell.vae.encode = record
-    shell.encode_batch(sample)
-    originals = ((history, observed) if separate_conditioning
-                 else (sample["video"],))
+    if use_base_path:
+        DualStreamWanBase.encode_batch(shell, sample)
+    else:
+        shell.encode_batch(sample)
+    originals = (sample["video"],) if use_base_path else (history, observed)
     assert len(seen) == len(originals)
     for actual, original in zip(seen, originals):
         assert actual.dtype == torch.float32
@@ -421,10 +417,9 @@ def test_full_video_encoder_rejects_valid_short_condition_clip(shell):
         shell.encode_video(video)
 
 
-def test_legacy_video_encoding_hook_is_preserved(shell):
-    shell.separate_video_conditioning = False
+def test_base_encode_batch_slices_leading_condition_frames(shell):
     sample = pixel_batch(shell)
-    expected = torch.zeros(
+    expected = torch.randn(
         BATCH, shell.spec.geometry.latent_channels,
         *shell.spec.geometry.latent_grid)
     calls = []
@@ -434,11 +429,15 @@ def test_legacy_video_encoding_hook_is_preserved(shell):
         return expected
 
     shell.encode_video = encode
-    latents, condition, video = shell._video_latents(sample, sample["video"])
+    encoded = DualStreamWanBase.encode_batch(shell, sample)
+    cond = shell.spec.condition("cond_latent")
+    block = encoded[cond.source_key]
     assert len(calls) == 1
-    assert latents is expected
-    assert condition is None
-    assert video is sample["video"]
+    assert encoded[shell.spec.stream("video").batch_key] is expected
+    assert torch.all(block[:, :4, :1] == 1.0)
+    assert torch.all(block[:, :4, 1:] == 0.0)
+    assert torch.equal(block[:, 4:, :1], expected[:, :, :1])
+    assert torch.all(block[:, 4:, 1:] == 0.0)
 
 
 def test_condition_frame_count_is_checked_before_slicing(shell):

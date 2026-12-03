@@ -11,8 +11,7 @@ Stream implementations here are ``nn.Module`` subclasses and own all parameters
 (INV-3: the engine holds no parameters). This is a subpackage rather than a
 single file because the WAN family and later non-WAN topologies share the
 ``StreamModule`` protocol but not the operators; keeping both operator sets
-in one file would make them reference each other. ``frozen.py`` also provides
-non-owning execution adapters for these modules; it registers no parameters.
+in one file would make them reference each other.
 """
 
 from __future__ import annotations
@@ -36,6 +35,7 @@ from .wan_streams import (
     WanDiTStream,
     WanVideoStream,
     build_context_projector,
+    pack_cross_kv,
 )
 
 __all__ = [
@@ -43,5 +43,6 @@ __all__ = [
     "SlottedCrossAttention", "WanClipEncoderComponent", "WanDiTBlock",
     "WanDiTStream", "WanVideoStream", "assemble_freqs_3d",
     "bind_wan_clip_contract", "build_context_projector", "modulate",
-    "rope_apply", "rope_freqs_1d", "rope_freqs_3d", "sinusoidal_embedding",
+    "pack_cross_kv", "rope_apply", "rope_freqs_1d", "rope_freqs_3d",
+    "sinusoidal_embedding",
 ]

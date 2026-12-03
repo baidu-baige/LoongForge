@@ -25,6 +25,7 @@ numbers:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -47,7 +48,25 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
     from ...spec.world import WorldModelSpec
 
 __all__ = ["ActionStream", "WanDiTStream", "WanVideoStream",
-           "build_context_projector"]
+           "build_context_projector", "pack_cross_kv"]
+
+
+def pack_cross_kv(state: StreamState) -> StreamState:
+    """Pack ``state.extras['cross_kv']`` slots into shared storage."""
+    context = state.extras["cross_kv"]
+    names = tuple(context)
+    if len(names) <= 1:
+        return state
+    packed = torch.cat([context[name] for name in names], dim=1)
+    sliced: dict[str, Tensor] = {}
+    offset = 0
+    for name in names:
+        length = context[name].shape[1]
+        sliced[name] = packed[:, offset:offset + length]
+        offset += length
+    extras = dict(state.extras)
+    extras["cross_kv"] = {**context, **sliced}
+    return replace(state, extras=extras)
 
 
 class _MLPProj(nn.Module):
@@ -342,8 +361,8 @@ class WanDiTStream(nn.Module):
             extras["t_embed"] = t_embed
             modulation = self.time_projection(t_embed).unflatten(
                 -1, (self.spec.modulation_slots.width, self.spec.residual_width))
-        return StreamState(stream=self.spec.name, hidden=tokens,
-                           modulation=modulation, extras=extras)
+        return pack_cross_kv(StreamState(stream=self.spec.name, hidden=tokens,
+                                         modulation=modulation, extras=extras))
 
     def pre_attn(self, state: StreamState, *, local_layer_id: int) -> QKV:
         block = self.blocks[local_layer_id]

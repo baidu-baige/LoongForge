@@ -76,8 +76,7 @@ def main():
         OmegaConf.structured(Vpp2Config), OmegaConf.load(args.config).get("model", {})))
     spec = cfg.build_spec()
     with torch.device("meta"):
-        core = Vpp2ArchModel.core_cls(
-            spec, engine=Vpp2ArchModel.build_engine(spec), layout=spec.build_layout())
+        core = Vpp2ArchModel.build_core(spec)
     export_projection_init(core, VPP2_PROJECTION_MODULE_PATHS, args.output, args.seed)
     print(f"Projection init checkpoint saved to: {args.output.resolve()}")
 

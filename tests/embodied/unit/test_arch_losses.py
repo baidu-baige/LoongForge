@@ -363,7 +363,7 @@ def test_shell_collects_mask_gate_and_target_keys():
     probe = _ProbeShell(spec)
     mask_keys = ArchModelBase._mask_keys(probe)
     target_keys = ArchModelBase._target_keys(probe)
-    assert mask_keys == ("action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action")
+    assert mask_keys == ("action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask")
     assert target_keys == ("teacher_action",)
 
 

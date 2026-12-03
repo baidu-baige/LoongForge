@@ -260,6 +260,8 @@ class ConditionSpec:
             which is why this one field is configurable.
         append_to: APPEND_TO_SLOT only: which slot to append to. The slot
             name is the host's ``ConditionSpec.name``.
+        mask_key: Optional batch key carrying a ``[B, Lc]`` boolean validity
+            mask for cross-attention keys. Omitted when absent from the batch.
         enabled: [YAML] Set False to switch this condition off.
         dropout_prob: [YAML] Condition dropout probability used for CFG.
     """
@@ -273,6 +275,7 @@ class ConditionSpec:
     source_key: str | None = None
     source_width: int | None = None
     append_to: str | None = None
+    mask_key: str | None = None
     enabled: bool = True
     dropout_prob: float = 0.0
 
@@ -334,6 +337,10 @@ class ConditionSpec:
             raise ValueError(
                 f"ConditionSpec({self.name!r}).dropout_prob must be in "
                 f"[0, 1), got {self.dropout_prob}"
+            )
+        if self.mask_key == "":
+            raise ValueError(
+                f"ConditionSpec({self.name!r}).mask_key must be non-empty or None"
             )
 
     def materialize(self, value: Tensor,

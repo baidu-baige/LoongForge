@@ -31,7 +31,7 @@ from torch import Tensor, nn
 from ...builder import WorldModel
 from ...spec.core import build
 from ...spec.world import WorldModelSpec
-from ...streams.conditions import InjectionKind
+from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.engine import JointAttentionEngine
 from ..base import ArchModelBase, ArchModelConfig
 
@@ -74,7 +74,6 @@ class DualStreamWanBase(ArchModelBase):
     """
 
     passthrough_keys: Tuple[str, ...] = ()
-    separate_video_conditioning: bool = False
     """Boolean batch keys ``encode_batch`` forwards to the core as-is.
 
     Padding and validity masks are produced by the data pipeline and consumed
@@ -96,42 +95,44 @@ class DualStreamWanBase(ArchModelBase):
         super().__init__(config, core)
         self.vae = vae
         self.image_encoder = image_encoder
-        for name, dtype in (self.tower_dtypes or {}).items():
-            module = getattr(self, name, None)
-            if module is not None:
-                module.to(dtype=dtype).requires_grad_(False).eval()
+        for tower_name, tower_dtype in (self.tower_dtypes or {}).items():
+            tower = getattr(self, tower_name, None)
+            if tower is not None:
+                tower.to(dtype=tower_dtype).requires_grad_(False).eval()
 
     def _apply(self, fn, recurse=True):
         """Cast the core, moving pinned towers without changing their dtype."""
         if self.tower_dtypes is None:
             return super()._apply(fn, recurse=recurse)
-        auxiliaries = {name: self._modules.pop(name)
-                       for name in self.tower_dtypes if name in self._modules}
+        pinned_towers = {
+            tower_name: self._modules.pop(tower_name)
+            for tower_name in self.tower_dtypes if tower_name in self._modules
+        }
         try:
             super()._apply(fn, recurse=recurse)
             self._dtype = next(self.core.parameters()).dtype
-            for name, module in auxiliaries.items():
-                if module is None:
+            for tower_name, tower in pinned_towers.items():
+                if tower is None:
                     continue
-                dtype = self.tower_dtypes[name]
+                tower_dtype = self.tower_dtypes[tower_name]
 
-                def move(tensor, dtype=dtype):
-                    device = fn(tensor.new_empty(0)).device
-                    return tensor.to(device=device, dtype=(
+                def move(tensor, dtype=tower_dtype):
+                    target_device = fn(tensor.new_empty(0)).device
+                    return tensor.to(device=target_device, dtype=(
                         dtype if tensor.is_floating_point() else tensor.dtype))
 
-                module._apply(move, recurse=recurse)
+                tower._apply(move, recurse=recurse)
         finally:
-            self._modules.update(auxiliaries)
+            self._modules.update(pinned_towers)
         return self
 
     def train(self, mode: bool = True) -> "DualStreamWanBase":
         """Keep pinned towers in ``eval`` through the trainer's ``train()``."""
         super().train(mode)
-        for name in self.tower_dtypes or {}:
-            module = getattr(self, name, None)
-            if module is not None:
-                module.eval()
+        for tower_name in self.tower_dtypes or {}:
+            tower = getattr(self, tower_name, None)
+            if tower is not None:
+                tower.eval()
         return self
 
     @classmethod
@@ -154,19 +155,21 @@ class DualStreamWanBase(ArchModelBase):
             ValueError: The video stream declares no ``source_encoder``, which
                 would leave the family with no way to reach latents.
         """
-        video = next((s for s in spec.streams if s.name == "video"), None)
-        if video is None or video.source_encoder is None:
+        video_stream = next(
+            (s for s in spec.streams if s.name == "video"), None)
+        if video_stream is None or video_stream.source_encoder is None:
             raise ValueError(
                 f"model {spec.model_type!r} is in the dual_stream_wan family "
                 "but its 'video' stream declares no source_encoder; the "
                 "family reads pixels and cannot reach latents without one")
-        clip = next((c for c in spec.conditions
-                     if c.name == "clip_image" and c.enabled), None)
+        clip_cond = next((c for c in spec.conditions
+                          if c.name == "clip_image" and c.enabled), None)
         return {
-            "vae": build(video.source_encoder, spec=spec, path=cfg.model_id),
+            "vae": build(
+                video_stream.source_encoder, spec=spec, path=cfg.model_id),
             "image_encoder": (
-                None if clip is None or clip.source_encoder is None
-                else build(clip.source_encoder, path=cfg.model_id)),
+                None if clip_cond is None or clip_cond.source_encoder is None
+                else build(clip_cond.source_encoder, path=cfg.model_id)),
         }
 
     def forward(self, batch: Any, iteration: Optional[int] = None
@@ -211,121 +214,57 @@ class DualStreamWanBase(ArchModelBase):
             KeyError: The sample lacks a key some stream or condition needs.
             ValueError: A stream tensor disagrees with the spec's geometry.
         """
-        geo = self.spec.geometry
         video = self._require(sample, "video").to(dtype=self._dtype)
         if video.ndim != 5 or video.shape[1] != 3 or video.shape[2] <= 0:
             raise ValueError("video must be [B,3,T,H,W] with at least one frame")
-        latents, condition, condition_video = self._video_latents(sample, video)
-        out: Dict[str, Any] = {}
+        video_latents = self.encode_video(video)
+        return self._populate_batch(sample, video, video_latents)
+
+    def _populate_batch(self, sample: Mapping[str, Any], video: Tensor,
+                        video_latents: Tensor) -> Dict[str, Any]:
+        """Fill the encoded batch from ``sample``, ``video`` and latents."""
+        geometry = self.spec.geometry
+        encoded_batch: Dict[str, Any] = {}
         if "global_step" in sample:
-            out["global_step"] = int(sample["global_step"])
-        for stream in self.spec.streams:
-            if stream.name == "video":
-                out[stream.batch_key] = latents
+            encoded_batch["global_step"] = int(sample["global_step"])
+        for stream_spec in self.spec.streams:
+            if stream_spec.name == "video":
+                encoded_batch[stream_spec.batch_key] = video_latents
                 continue
-            value = self._require(sample, stream.name).to(
-                device=latents.device, dtype=self._dtype)
-            if self.separate_video_conditioning and stream.name == "action" and value.shape != (
-                    video.shape[0], geo.action_horizon, geo.action_dim):
+            stream_tensor = self._require(sample, stream_spec.name).to(
+                device=video_latents.device, dtype=self._dtype)
+            if stream_spec.name == "action" and stream_tensor.shape != (
+                    video.shape[0], geometry.action_horizon,
+                    geometry.action_dim):
                 raise ValueError(
                     "action must match geometry [B,action_horizon,action_dim]")
-            out[stream.batch_key] = value
-        for cond in self.spec.conditions:
-            if not cond.enabled:
+            encoded_batch[stream_spec.batch_key] = stream_tensor
+        for cond_spec in self.spec.conditions:
+            if not cond_spec.enabled:
                 continue
-            out[cond.source_key] = self._condition_value(
-                cond, sample, condition_video, latents, condition)
-        for key in self._mask_keys():
-            value = sample.get(key)
-            if value is not None:
-                out[key] = value.to(device=latents.device, dtype=torch.bool,
-                                    non_blocking=True)
-        for key in self._target_keys():
-            value = sample.get(key)
-            if value is not None:
-                dtype = self._dtype if value.is_floating_point() else value.dtype
-                out[key] = value.to(device=latents.device, dtype=dtype,
-                                    non_blocking=True)
+            encoded_batch[cond_spec.source_key] = self._condition_value(
+                cond_spec, sample, video, video_latents)
+        for mask_key in self._mask_keys():
+            mask = sample.get(mask_key)
+            if mask is not None:
+                encoded_batch[mask_key] = mask.to(
+                    device=video_latents.device, dtype=torch.bool,
+                    non_blocking=True)
+        for target_key in self._target_keys():
+            target = sample.get(target_key)
+            if target is not None:
+                target_dtype = (
+                    self._dtype if target.is_floating_point() else target.dtype)
+                encoded_batch[target_key] = target.to(
+                    device=video_latents.device, dtype=target_dtype,
+                    non_blocking=True)
         for key in self.passthrough_keys:
-            if key not in out:
-                value = sample.get(key)
-                if value is not None:
-                    out[key] = value.to(device=latents.device, dtype=torch.bool)
-        return out
-
-    @torch.no_grad()
-    def _video_latents(self, sample: Mapping[str, Any], video: Tensor
-                       ) -> Tuple[Tensor, Optional[Tensor], Tensor]:
-        """Encode the stream's latents and the conditioned leading frames.
-
-        Three shapes of sample are covered by one path. Without a history the
-        conditioned frames are the target video's own first frame, which is
-        the plain i2v case. With ``condition_video`` the history is encoded
-        separately, and ``condition_observation_video`` appends one more
-        observed frame to it.
-
-        When the config asks for the first-frame fast path, only the
-        conditioned frames go through the VAE and the stream's latents are
-        allocated as zeros: an action-only stage never reads the noised video
-        latents, but the full logical allocation has to stay, because the
-        timestep and noise draws are shaped by it and the draw order is part
-        of the result.
-
-        Args:
-            sample: Collated batch in pixel space.
-            video: Target pixel video, already cast to the model dtype.
-
-        Returns:
-            Stream latents, conditioned latents (or ``None``), and the pixel
-            frames the CLIP slot should encode.
-
-        Raises:
-            ValueError: The condition and target videos disagree, or a
-                shortened video arrives without the fast path enabled.
-        """
-        if not self.separate_video_conditioning:
-            return self.encode_video(video), None, video
-        geo = self.spec.geometry
-        logical = sample.get("video_num_frames", geo.num_frames)
-        if isinstance(logical, Tensor):
-            values = logical.detach().reshape(-1).tolist()
-            if not values or any(v != values[0] for v in values):
-                raise ValueError("video_num_frames must be identical across batch")
-            logical = values[0]
-        if logical != geo.num_frames:
-            raise ValueError("video_num_frames must match geometry pixel frames")
-        fast = getattr(self.config, "action_only_first_frame_fast_path", False)
-        if not fast and video.shape[2] != geo.num_frames:
-            raise ValueError(
-                "shortened video requires action-only first-frame fast path")
-        history = sample.get("condition_video")
-        if history is None:
-            history = sample.get("conditionvideo")
-        observation = sample.get("condition_observation_video")
-        if history is None and observation is not None:
-            raise ValueError("condition_observation_video requires condition_video")
-        condition_video = video[:, :, :1] if history is None else history
-        if (condition_video.ndim != 5
-                or condition_video.shape[:2] != video.shape[:2]
-                or condition_video.shape[-2:] != video.shape[-2:]):
-            raise ValueError(
-                "condition and target video batch/spatial dimensions must match")
-        if fast:
-            condition = self._encode_pixels(condition_video)
-            latents = condition.new_zeros(
-                (video.shape[0], geo.latent_channels, *geo.latent_grid))
-        else:
-            latents = self._encode_pixels(video)
-            condition = (latents[:, :, :1] if history is None
-                         else self._encode_pixels(history))
-        if observation is not None:
-            if (observation.ndim != 5 or observation.shape[:2] != video.shape[:2]
-                    or observation.shape[2] != 1
-                    or observation.shape[-2:] != video.shape[-2:]):
-                raise ValueError("condition observation must be [B,3,1,H,W]")
-            condition = torch.cat(
-                [condition, self._encode_pixels(observation)], dim=2)
-        return latents, condition, condition_video
+            if key not in encoded_batch:
+                flag = sample.get(key)
+                if flag is not None:
+                    encoded_batch[key] = flag.to(
+                        device=video_latents.device, dtype=torch.bool)
+        return encoded_batch
 
     @torch.no_grad()
     def _encode_pixels(self, video: Tensor) -> Tensor:
@@ -334,23 +273,27 @@ class DualStreamWanBase(ArchModelBase):
         The VAE's own dtype wins over the model dtype when it is pinned: an
         FP32 VAE fed BF16 pixels silently computes in BF16.
         """
-        geo = self.spec.geometry
-        if (video.shape[2] - 1) % geo.vae_temporal_stride:
+        geometry = self.spec.geometry
+        if (video.shape[2] - 1) % geometry.vae_temporal_stride:
             raise ValueError("pixel transitions must divide by VAE temporal stride")
-        source = (self.tower_dtypes or {}).get("vae")
-        pixels = (video if source is None
-                  else video.to(dtype=self._dtype).to(dtype=source))
-        latents = self.vae.encode(pixels, tiled=False).to(dtype=self._dtype)
-        expected = ((video.shape[2] - 1) // geo.vae_temporal_stride + 1,
-                    *geo.latent_grid[1:])
-        if (latents.shape[1] != geo.latent_channels
-                or tuple(latents.shape[2:]) != expected):
+        vae_dtype = (self.tower_dtypes or {}).get("vae")
+        vae_input = (video if vae_dtype is None
+                     else video.to(dtype=self._dtype).to(dtype=vae_dtype))
+        video_latents = self.vae.encode(vae_input, tiled=False).to(
+            dtype=self._dtype)
+        expected_grid = (
+            (video.shape[2] - 1) // geometry.vae_temporal_stride + 1,
+            *geometry.latent_grid[1:],
+        )
+        if (video_latents.shape[1] != geometry.latent_channels
+                or tuple(video_latents.shape[2:]) != expected_grid):
             raise ValueError(
-                f"VAE produced a {tuple(latents.shape[1:])} latent block while "
-                f"the geometry says {(geo.latent_channels, *expected)}. Check "
+                f"VAE produced a {tuple(video_latents.shape[1:])} latent block "
+                f"while the geometry says "
+                f"{(geometry.latent_channels, *expected_grid)}. Check "
                 "num_frames / frame_height / frame_width / num_views against "
                 "the dataset, not the VAE")
-        return latents
+        return video_latents
 
     @torch.no_grad()
     def encode_video(self, video: Tensor) -> Tensor:
@@ -365,18 +308,19 @@ class DualStreamWanBase(ArchModelBase):
         Returns:
             ``[B, latent_channels, f, h, w]`` matching ``geometry.latent_grid``.
         """
-        latents = self._encode_pixels(video)
-        expected = self.spec.geometry.latent_grid
-        if tuple(latents.shape[2:]) != expected:
+        video_latents = self._encode_pixels(video)
+        expected_grid = self.spec.geometry.latent_grid
+        if tuple(video_latents.shape[2:]) != expected_grid:
             raise ValueError(
-                f"VAE produced a {tuple(latents.shape[2:])} latent grid while "
-                f"geometry says {expected}. Check num_frames / frame_height / "
-                "frame_width / num_views against the dataset, not the VAE")
-        return latents
+                f"VAE produced a {tuple(video_latents.shape[2:])} latent grid "
+                f"while geometry says {expected_grid}. Check num_frames / "
+                "frame_height / frame_width / num_views against the dataset, "
+                "not the VAE")
+        return video_latents
 
-    def _condition_value(self, cond: Any, sample: Mapping[str, Any],
-                         condition_video: Tensor, latents: Tensor,
-                         condition: Optional[Tensor] = None) -> Tensor:
+    def _condition_value(self, cond_spec: ConditionSpec,
+                         sample: Mapping[str, Any], video: Tensor,
+                         video_latents: Tensor) -> Tensor:
         """Materialise the raw input of one condition slot.
 
         Three conditions are produced here instead of by the data pipeline,
@@ -387,14 +331,10 @@ class DualStreamWanBase(ArchModelBase):
         is taken from the sample as-is.
 
         Args:
-            cond: The ``ConditionSpec`` being materialised.
+            cond_spec: The ``ConditionSpec`` being materialised.
             sample: Collated batch in pixel space.
-            condition_video: The pixel frames the conditioning describes,
-                i.e. the history when there is one and the target video's
-                first frame otherwise.
-            latents: The video stream's latents.
-            condition: Latents of the conditioned leading frames, when the
-                family encoded them separately.
+            video: Pixel video, already cast to the model dtype.
+            video_latents: Clean video latents from :meth:`encode_video`.
 
         Returns:
             A tensor shaped as the condition's consumer expects.
@@ -402,21 +342,22 @@ class DualStreamWanBase(ArchModelBase):
         Raises:
             KeyError: A pass-through condition has no value in the sample.
         """
-        if cond.name == "clip_image":
-            value = sample.get("clip_fea") if self.separate_video_conditioning else None
-            if value is None:
-                value = self.encode_first_frame(condition_video)
-            return value.to(device=latents.device, dtype=self._dtype)
-        if cond.kind is InjectionKind.CHANNEL_CONCAT:
-            return self._i2v_channels(cond, latents, condition)
-        value = self._require(sample, cond.source_key).to(
-            device=latents.device, dtype=self._dtype)
-        if cond.encoder is not None and value.ndim == 3:
+        if cond_spec.name == "clip_image":
+            clip_features = sample.get("clip_fea")
+            if clip_features is None:
+                clip_features = self.encode_first_frame(video)
+            return clip_features.to(
+                device=video_latents.device, dtype=self._dtype)
+        if cond_spec.kind is InjectionKind.CHANNEL_CONCAT:
+            return self._i2v_channels(cond_spec, video_latents)
+        raw_cond = self._require(sample, cond_spec.source_key).to(
+            device=video_latents.device, dtype=self._dtype)
+        if cond_spec.encoder is not None and raw_cond.ndim == 3:
             # The token encoder takes ``[B, source_width]``; the collator
             # repeats proprioception over the action horizon, so take the step
             # the official implementation takes — the first one.
-            value = value[:, 0, :]
-        return value
+            raw_cond = raw_cond[:, 0, :]
+        return raw_cond
 
     @torch.no_grad()
     def encode_first_frame(self, video: Tensor) -> Tensor:
@@ -443,19 +384,21 @@ class DualStreamWanBase(ArchModelBase):
             raise RuntimeError(
                 "the spec declares a 'clip_image' condition but this instance "
                 "was built without an image encoder")
-        pinned = (self.tower_dtypes or {}).get("image_encoder")
-        first = video[:, :, :1].transpose(1, 2).to(dtype=self._dtype)
-        if pinned is None:
-            return self.image_encoder.encode_image(first).to(dtype=self._dtype)
-        encoder = self.bind_image_encoder(self.image_encoder)
-        return encoder.encode_image(first.to(dtype=pinned)).to(dtype=self._dtype)
+        encoder_dtype = (self.tower_dtypes or {}).get("image_encoder")
+        first_frame = video[:, :, :1].transpose(1, 2).to(dtype=self._dtype)
+        if encoder_dtype is None:
+            return self.image_encoder.encode_image(first_frame).to(
+                dtype=self._dtype)
+        bound_encoder = self.bind_image_encoder(self.image_encoder)
+        return bound_encoder.encode_image(
+            first_frame.to(dtype=encoder_dtype)).to(dtype=self._dtype)
 
     def bind_image_encoder(self, encoder):
         """Return the image encoder with any model-specific contract applied."""
         return encoder
 
-    def _i2v_channels(self, cond: Any, latents: Tensor,
-                      condition: Optional[Tensor] = None) -> Tensor:
+    def _i2v_channels(self, cond_spec: ConditionSpec,
+                      video_latents: Tensor) -> Tensor:
         """Build the image-to-video channel-concat block.
 
         Layout, matching the upstream Wan i2v input: four mask channels that
@@ -466,42 +409,31 @@ class DualStreamWanBase(ArchModelBase):
         one condition of width ``4 + latent_channels`` and not two.
 
         Args:
-            cond: The channel-concat ``ConditionSpec``; its ``width`` is the
-                authority on the total channel count.
-            latents: The video stream's latents ``[B, C, f, h, w]``; only its
-                shape is used when ``condition`` is given.
-            condition: Latents of the conditioned frames, when the family
-                encoded them separately. Their frame count is then the
-                authority on how many frames are conditioned, which is the
-                only way a history longer than one frame can be described.
+            cond_spec: The channel-concat ``ConditionSpec``; its ``width`` is
+                the authority on the total channel count.
+            video_latents: Clean video latents ``[B, C, f, h, w]``.
 
         Returns:
-            ``[B, cond.width, f, h, w]``.
+            ``[B, cond_spec.width, f, h, w]``.
 
         Raises:
-            ValueError: ``cond.width`` is not ``4 + latent_channels``, or more
-                frames are conditioned than exist.
+            ValueError: ``cond_spec.width`` is not ``4 + latent_channels``, or
+                more frames are conditioned than exist.
         """
-        channels = latents.shape[1]
-        if cond.width != 4 + channels:
+        latent_channels = video_latents.shape[1]
+        if cond_spec.width != 4 + latent_channels:
             raise ValueError(
-                f"condition {cond.name!r} declares width={cond.width}, but the "
-                f"i2v block is 4 mask channels + {channels} latent channels = "
-                f"{4 + channels}")
-        if condition is None:
-            frames = getattr(self.config, "condition_frames", None) or 1
-            if frames > latents.shape[2]:
-                raise ValueError(
-                    f"condition_frames={frames} exceeds the {latents.shape[2]} "
-                    "latent frames the geometry produces")
-            condition = latents[:, :, :frames]
-        frames = condition.shape[2]
-        if frames > latents.shape[2]:
+                f"condition {cond_spec.name!r} declares width="
+                f"{cond_spec.width}, but the i2v block is 4 mask channels + "
+                f"{latent_channels} latent channels = {4 + latent_channels}")
+        cond_frames = getattr(self.config, "condition_frames", None) or 1
+        if cond_frames > video_latents.shape[2]:
             raise ValueError(
-                f"{frames} conditioned frames exceed the {latents.shape[2]} "
-                "latent frames the geometry produces")
-        block = latents.new_zeros((latents.shape[0], cond.width,
-                                   *latents.shape[2:]))
-        block[:, :4, :frames] = 1.0
-        block[:, 4:, :frames] = condition
-        return block
+                f"condition_frames={cond_frames} exceeds the "
+                f"{video_latents.shape[2]} latent frames the geometry produces")
+        cond_mask = video_latents.new_zeros(
+            (video_latents.shape[0], 4, *video_latents.shape[2:]))
+        cond_mask[:, :, :cond_frames] = 1.0
+        clean_latents = torch.zeros_like(video_latents)
+        clean_latents[:, :, :cond_frames] = video_latents[:, :, :cond_frames]
+        return torch.cat([cond_mask, clean_latents], dim=1)
