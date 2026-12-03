@@ -12,9 +12,8 @@ from torch.utils.data import DataLoader, Dataset
 _PRECOMPUTE_PATH = (
     Path(__file__).resolve().parents[3]
     / "loongforge"
-    / "embodied"
     / "data"
-    / "datasets"
+    / "embodied"
     / "fastwam"
     / "transforms"
     / "precompute_text_embeds.py"

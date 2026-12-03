@@ -20,7 +20,7 @@ from loongforge.models.foundation.deepseek_v41.deepseek_v41_model import (
 
 
 def test_meta_materialization_preserves_parameter_attributes():
-    from loongforge.train import training_utils
+    from loongforge.engines.megatron import runner as training_utils
 
     class ParameterModule(torch.nn.Module):
         def __init__(self):
@@ -49,7 +49,7 @@ def test_meta_materialization_preserves_parameter_attributes():
 
 def test_config_defaults_keep_vision_and_shared_expert():
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_config import DeepseekV41Config
-    from loongforge.utils.constants import LanguageModelFamilies, VisionLanguageModelFamilies
+    from loongforge.models.catalog import LanguageModelFamilies, VisionLanguageModelFamilies
 
     config = DeepseekV41Config(num_layers=40, hidden_size=5120, ffn_hidden_size=2304, num_attention_heads=64)
     assert config.model_type in VisionLanguageModelFamilies.names()
@@ -523,7 +523,7 @@ def test_carry_survives_two_virtual_chunk_boundaries():
 
 
 def test_native_pretrain_passes_its_loader_through_megatron(monkeypatch):
-    from loongforge.train.pretrain import pretrain_deepseek_v41 as training
+    from loongforge.training.vlm import pretrain_deepseek_v41 as training
 
     monkeypatch.setattr(training, "MegatronTrainer", lambda **kwargs: SimpleNamespace(**kwargs))
     args = SimpleNamespace(
@@ -548,7 +548,7 @@ def test_native_pretrain_passes_its_loader_through_megatron(monkeypatch):
 
 
 def test_native_get_batch_respects_vp_stage(monkeypatch):
-    from loongforge.train.pretrain import pretrain_deepseek_v41 as training
+    from loongforge.training.vlm import pretrain_deepseek_v41 as training
 
     class ReachedDataPath(Exception):
         pass
@@ -585,7 +585,7 @@ def test_native_get_batch_respects_vp_stage(monkeypatch):
 
 
 def test_native_collator_masks_image_targets_padding_and_sample_wrap(monkeypatch):
-    from loongforge.data.multimodal import deepseek_v41_task_encoder as encoding
+    import loongforge.data.vlm.encoder.deepseek_v41_task_encoder as encoding
 
     monkeypatch.setattr(
         encoding,
@@ -609,7 +609,7 @@ def test_native_collator_masks_image_targets_padding_and_sample_wrap(monkeypatch
 
 
 def test_native_chat_keeps_system_prompt_and_trains_only_assistant(monkeypatch):
-    from loongforge.data.multimodal.deepseek_v41_task_encoder import DeepseekV41TaskEncoder
+    from loongforge.data.vlm.encoder.deepseek_v41_task_encoder import DeepseekV41TaskEncoder
 
     encoder = DeepseekV41TaskEncoder.__new__(DeepseekV41TaskEncoder)
     encoder.args = SimpleNamespace(training_phase="sft")
@@ -633,7 +633,7 @@ def test_native_chat_keeps_system_prompt_and_trains_only_assistant(monkeypatch):
 
 
 def test_native_sample_and_batch_keep_installed_energon_metadata():
-    from loongforge.data.multimodal.deepseek_v41_task_encoder import DeepseekV41TaskEncoder
+    from loongforge.data.vlm.encoder.deepseek_v41_task_encoder import DeepseekV41TaskEncoder
 
     encoder = DeepseekV41TaskEncoder.__new__(DeepseekV41TaskEncoder)
     encoder.args = SimpleNamespace(seq_length=8)

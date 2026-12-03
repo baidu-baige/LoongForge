@@ -12,7 +12,8 @@ import torch.multiprocessing as mp
 
 
 def _build_on_tp_rank(rank, tmp_path):
-    from loongforge.data import BlendedHuggingFaceDatasetBuilder, SFTDataset
+    from loongforge.data.llm.blended_hf_dataset_builder import BlendedHuggingFaceDatasetBuilder
+    from loongforge.data.llm.sft_dataset import SFTDataset
 
     config = SimpleNamespace(
         mock=False,

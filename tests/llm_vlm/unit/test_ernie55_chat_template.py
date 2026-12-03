@@ -13,8 +13,8 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from loongforge.data.chat_template import MAPPING_NAME_TO_TEMPLATE
-from loongforge.tokenizer import build_tokenizer
+from loongforge.data.chat_templates.template import MAPPING_NAME_TO_TEMPLATE
+from loongforge.engines.megatron.tokenizer import build_tokenizer
 
 
 CASES = json.loads((Path(__file__).parent / "fixtures/ernie55_reference_template_cases.json").read_text())["cases"]

@@ -34,15 +34,15 @@ Run from inside the **benchmark** environment. The run scripts and eval YAMLs sh
 
 ```bash
 cd /path/to/LoongForge-VLA
-examples/embodied/pi05/eval/run_robotwin_eval.sh    # pi05, action_bridge: pi05_aloha_14d
-examples/embodied/xvla/eval/run_robotwin_eval.sh    # xvla, action_bridge: ee6d_dual
-examples/embodied/lingbot_va/eval/run_robotwin_eval.sh    # LingBot-VA, action_bridge: lingbot_va_ee_quat_16d (default config: robotwin_50tasks.yaml)
-examples/embodied/lingbot_vla_v2/eval/run_robotwin_eval.sh    # LingBot-VLA v2, action_bridge: lingbot_vla_v2_joint14 (default config: adjust_bottle_smoke.yaml)
+examples/pi05/eval/run_robotwin_eval.sh    # pi05, action_bridge: pi05_aloha_14d
+examples/xvla/eval/run_robotwin_eval.sh    # xvla, action_bridge: ee6d_dual
+examples/lingbot_va/eval/run_robotwin_eval.sh    # LingBot-VA, action_bridge: lingbot_va_ee_quat_16d (default config: robotwin_50tasks.yaml)
+examples/lingbot_vla_v2/eval/run_robotwin_eval.sh    # LingBot-VLA v2, action_bridge: lingbot_vla_v2_joint14 (default config: adjust_bottle_smoke.yaml)
 ```
 
 Environment variables: `CONFIG`, `BENCHMARK_PYTHON`, `CUDA_VISIBLE_DEVICES`, plus the SAPIEN Vulkan variables (`LD_LIBRARY_PATH` / `VK_ICD_FILENAMES`).
 
-Key config fields (see `examples/embodied/<model>/eval/configs/robotwin/adjust_bottle_smoke.yaml`):
+Key config fields (see `examples/<model>/eval/configs/robotwin/adjust_bottle_smoke.yaml`):
 
 - `benchmark.action_bridge` — selects the official-evaluator protocol:
 
@@ -53,7 +53,7 @@ Key config fields (see `examples/embodied/<model>/eval/configs/robotwin/adjust_b
 | `lingbot_va_ee_quat_16d` | LingBot-VA | 16-D dual-arm end-effector pose relative to the episode's initial pose, no proprio input; the community protocol also needs `benchmark.instruction_type: seen` (already set in `robotwin_50tasks.yaml`, see [LingBot-VA quick start](../../quick_start_lingbot_va.md)) |
 | `lingbot_vla_v2_joint14` | LingBot-VLA v2 | Absolute 14-D joint qpos, three raw RGB views and the float64 `joint_action.vector` in; the community protocol needs `benchmark.instruction_type: unseen` and FP32 inference (`server.use_bf16: false`). The community client replans once per 50-step chunk, so the shipped configs set `benchmark.return_action_chunk: true` + `skip_intra_chunk_obs: true` and leave `chunk_execute_steps` unset: one request and one camera render per chunk instead of per env step (~6x on long tasks) |
 
-- pi05 + RoboTwin additionally needs `server.dataset_statistics_path` pointing at a stats file derived from the weights' openpi `norm_stats.json`; a ready-made copy ships at `examples/embodied/pi05/eval/assets/pi05_robotwin2_dataset_stats.json`. To regenerate from another openpi-style weights:
+- pi05 + RoboTwin additionally needs `server.dataset_statistics_path` pointing at a stats file derived from the weights' openpi `norm_stats.json`; a ready-made copy ships at `examples/pi05/eval/assets/pi05_robotwin2_dataset_stats.json`. To regenerate from another openpi-style weights:
 
   ```python
   import json
@@ -84,7 +84,7 @@ behind a global queue. It is configured by adding `servers` and `pools` to the Y
 benchmark client is unchanged. Background: [Parallel evaluation](../parallel_eval.md).
 
 ```bash
-examples/embodied/pi05/eval/run_robotwin_eval_parallel.sh
+examples/pi05/eval/run_robotwin_eval_parallel.sh
 ```
 
 Start from `configs/robotwin/robotwin_pi05_parallel.yaml` (LingBot-VLA v2 has its own
@@ -168,7 +168,7 @@ directory — pointing it at the clean cache overwrites it.
 
 ## LingBot-VLA v2: correctness and parallel settings
 
-Template: `examples/embodied/lingbot_vla_v2/eval/configs/robotwin/robotwin_50tasks_parallel.yaml`,
+Template: `examples/lingbot_vla_v2/eval/configs/robotwin/robotwin_50tasks_parallel.yaml`,
 launched with `run_robotwin_eval_parallel.sh`. Protocol identical to the serial
 `robotwin_50tasks.yaml` (start seed 100000, 100 expert-valid episodes per task,
 `instruction_type: unseen`, official per-task step limits, FP32 + `torch.compile`,

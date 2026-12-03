@@ -18,7 +18,7 @@ The evaluator picks the path from the config:
 | `servers` and `pools` | coordinated | One inference service per GPU, `n_sims_per_server` sim workers per GPU, global FIFO queue |
 
 Both paths use the same runners and the same output schema, so an existing
-`examples/embodied/*/eval/configs/*.yaml` keeps working unchanged.
+`examples/*/eval/configs/*.yaml` keeps working unchanged.
 
 ## 2. Configuration reference
 
@@ -136,7 +136,7 @@ A trial run measures throughput at several `N` values before committing to a ful
 evaluation. Use the calibration entry point:
 
 ```bash
-python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
     --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
 ```
 
@@ -203,7 +203,7 @@ To stay as close to vanilla as possible, disable the corresponding switches:
 
 ## 9. Compatibility
 
-- Existing `examples/embodied/*/eval/*.sh` scripts and configs are unchanged.
+- Existing `examples/*/eval/*.sh` scripts and configs are unchanged.
 - Defaults are unchanged except LIBERO's `return_action_chunk`, which defaults to `true`
   on this branch (it was validated against the legacy cache path over 80 episodes: no
   success flips, 79/80 identical step counts, ~9.8× fewer requests).

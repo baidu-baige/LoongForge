@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-from importlib.util import module_from_spec, spec_from_file_location
+from importlib import import_module
 from pathlib import Path
 
 import yaml
@@ -10,11 +10,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _load_config_map():
-    path = ROOT / "loongforge/utils/config_map.py"
-    spec = spec_from_file_location("deepseek_v41_config_map", path)
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return import_module("loongforge.models.catalog")
 
 
 def test_deepseek_v41_schedule_and_model_names():
@@ -36,7 +32,7 @@ def test_deepseek_v41_schedule_and_model_names():
 def test_deepseek_v41_examples_use_full_parameter_optimizer_defaults():
     scripts = (
         ROOT / "examples/deepseek_v4.1/pretrain/pretrain_deepseek_v41_flash_bf16.sh",
-        ROOT / "examples/deepseek_v4.1/finetune/finetune_deepseek_v41_flash_bf16.sh",
+        ROOT / "examples/deepseek_v4.1/finetuning/finetune_deepseek_v41_flash_bf16.sh",
     )
     for path in scripts:
         text = path.read_text()

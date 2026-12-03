@@ -19,7 +19,7 @@ import pytest
 import torch
 import torchvision.transforms.functional as TF
 
-from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_transform import (
+from loongforge.data.embodied.fastwam.transforms.fastwam_transform import (
     FastWAMKeyMappingTransform,
 )
 
