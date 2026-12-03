@@ -38,6 +38,7 @@ import argparse
 import copy
 import datetime
 import json
+import math
 import os
 import pathlib
 import re
@@ -1193,8 +1194,9 @@ def _read_resident_artifact(path: pathlib.Path, wanted: set) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path}: artifact must be a mapping")
     for key in ("success_nums", "fail_nums", "unstable_nums"):
-        if key in data and int(data[key]) < 0:
-            raise ValueError(f"{path}: {key} must be nonnegative")
+        if key in data and (
+                not math.isfinite(float(data[key])) or int(data[key]) < 0):
+            raise ValueError(f"{path}: {key} must be finite and nonnegative")
     details = data.get("details", {})
     if not isinstance(details, dict):
         raise ValueError(f"{path}: details must be a mapping")
@@ -1202,8 +1204,11 @@ def _read_resident_artifact(path: pathlib.Path, wanted: set) -> Dict[str, Any]:
     for detail in details.values():
         if not isinstance(detail, dict):
             raise ValueError(f"{path}: detail must be a mapping")
+        if not math.isfinite(float(detail["layout_id"])):
+            raise ValueError(f"{path}: layout_id must be finite")
         layouts.append(int(detail["layout_id"]))
-        float(detail.get("score", float(bool(detail.get("success")))))
+        if not math.isfinite(float(detail.get("score", float(bool(detail.get("success")))))):
+            raise ValueError(f"{path}: score must be finite")
     if len(layouts) != len(set(layouts)) or (wanted and not set(layouts) <= wanted):
         raise ValueError(f"{path}: duplicate or unplanned layout")
     return data
@@ -1218,7 +1223,7 @@ def _resident_result(args: argparse.Namespace) -> Dict[str, Any]:
     for path in (source.parent / f"_resume_{args.run_id}.json", source / "_result.json"):
         try:
             data = _read_resident_artifact(path, wanted)
-        except (OSError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
             # Failure is reported separately; recover only the other valid source.
             continue
         payload.update(data)
@@ -1243,7 +1248,7 @@ def _resident_artifacts_valid(args: argparse.Namespace) -> bool:
             continue
         try:
             _read_resident_artifact(path, wanted)
-        except (OSError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
             return False
     return True
 

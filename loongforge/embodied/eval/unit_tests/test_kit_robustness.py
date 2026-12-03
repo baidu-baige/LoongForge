@@ -559,6 +559,7 @@ def test_public_coordinator_exhausted_missing_result_is_failure(
 @pytest.mark.parametrize("artifact", ["manifest", "result"])
 @pytest.mark.parametrize("corruption", [
     "bad_layout", "bad_score", "details_list", "top_level_list", "scalar_detail",
+    "nonfinite_layout", "nonfinite_count", "nonfinite_score",
 ])
 def test_malformed_artifact_still_returns_auditable_failure(
         checkout, tmp_path, artifact, corruption):
@@ -575,6 +576,11 @@ def test_malformed_artifact_still_returns_auditable_failure(
             payload["details"] = list(payload["details"].values())
         elif corruption == "scalar_detail":
             payload["details"] = {"0": 7}
+        elif corruption == "nonfinite_count":
+            payload["unstable_nums"] = float("inf")
+        elif corruption in ("nonfinite_layout", "nonfinite_score"):
+            detail = next(iter(payload["details"].values()))
+            detail["layout_id" if corruption == "nonfinite_layout" else "score"] = float("inf")
         else:
             detail = next(iter(payload["details"].values()))
             detail["layout_id" if corruption == "bad_layout" else "score"] = "bad"
