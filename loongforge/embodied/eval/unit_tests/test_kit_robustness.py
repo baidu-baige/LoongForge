@@ -378,6 +378,29 @@ def test_late_reply_cannot_complete_a_new_request(checkout, tmp_path, monkeypatc
     assert [entry["event"] for entry in log] == ["start", "end"]
 
 
+def test_resident_detects_shutdown_hang_before_unit_deadline(checkout, tmp_path, monkeypatch):
+    args = resident_args(checkout, tmp_path, "policygone")
+    args.timeout_sec = 15
+    monkeypatch.setattr(runner, "SHUTDOWN_HANG_SEC", 0.1)
+    session = runner.ResidentKitSession(tmp_path / "session")
+    outcome = []
+    worker = threading.Thread(
+        target=lambda: outcome.append(runner.run_resident_unit(args, session)))
+    try:
+        worker.start()
+        wait_for(lambda: session.active_args is not None and session.log is not None)
+        session.log.write("[83.764s] Simulation App Shutting Down\n")
+        session.log.flush()
+        worker.join(timeout=4)
+        assert not worker.is_alive(), "resident shutdown hang must not wait 6h for unit deadline"
+        assert outcome[0]["returncode"] != 0 and not outcome[0]["completed"]
+        assert session.process is None
+    finally:
+        session.cancel_event.set()
+        worker.join(timeout=5)
+        session.close()
+
+
 def test_policy_bridge_exit_invalidates_the_active_resident(checkout, tmp_path, monkeypatch):
     args = resident_args(checkout, tmp_path, "policygone")
     args.timeout_sec = 15

@@ -1134,6 +1134,9 @@ class ResidentKitSession:
         self.active_args = args
         kit_reuse_driver.atomic_json(self.ipc / "request.json",
                                     {"request_id": request_id, "unit": entry})
+        shutdown = {}
+        hang = {}
+        last_probe = 0.0
         try:
             while True:
                 if policy_process is not None and policy_process.poll() is not None:
@@ -1156,6 +1159,13 @@ class ResidentKitSession:
                     rc = self.process.returncode or 1
                     self.close()
                     return rc
+                now = time.monotonic()
+                if now - last_probe >= 1.0:
+                    last_probe = now
+                    log_path = self.ipc / "official.log"
+                    if _shutdown_hung(log_path, shutdown) or _zenity_hung(log_path, hang):
+                        self.close()
+                        return 137
                 time.sleep(0.02)
         except BaseException:
             self.close()
