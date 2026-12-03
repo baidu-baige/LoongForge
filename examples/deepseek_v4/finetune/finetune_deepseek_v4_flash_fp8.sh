@@ -97,9 +97,7 @@ TRAINING_ARGS=(
   --eval-iters 10        # eval 执行步长，可调整
   --no-load-optim
   --no-load-rng
-  --recompute-granularity full
-  --recompute-method block
-  --recompute-num-layers 43
+  --recompute-granularity selective
   --custom-pipeline-layers 11,11,11,10
   --fp8-format e4m3
   --fp8-recipe blockwise
@@ -145,7 +143,6 @@ MODEL_PARALLEL_ARGS=(
   --use-distributed-optimizer
   --moe-permute-fusion
   --overlap-grad-reduce
-  --overlap-param-gather
 )
 
 MTP_ARGS=(

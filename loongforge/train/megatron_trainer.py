@@ -211,6 +211,8 @@ def pretrain_with_mcore(
     set_loongforge_extra_global_vars(train_args, build_tokenizer=True)
     parse_args_from_config(train_args)
     model_config = get_model_config()
+    if hasattr(model_config, "moe_num_hash_layers"):
+        train_args.moe_num_hash_layers = model_config.moe_num_hash_layers
     _validate_linear_ce_entrypoint(train_args)
     _validate_chunkpipe_entrypoint(
         train_args, model_config, allow_chunkpipe=allow_chunkpipe
