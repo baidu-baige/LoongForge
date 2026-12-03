@@ -618,18 +618,26 @@ class _OptimizerArgs:
         default="AdamW",
         metadata={
             "help": "Optimizer name. Supported: AdamW, TorchFusedAdamW, "
-                    "TEFusedAdamW, ApexFusedAdamW, COATAdamW, "
-                    "Adam, SGD, Dmuon, "
-                    "muon. TEFusedAdamW requires TransformerEngine; "
-                    "ApexFusedAdamW requires Apex. COATAdamW stores both Adam "
-                    "moments in FP8 (E4M3) and needs Triton + DDP without "
-                    "--zero-optimizer. Dmuon is the third-party "
+                    "TEFusedAdamW, ApexFusedAdamW, Adam, SGD, Dmuon, muon. "
+                    "TEFusedAdamW requires TransformerEngine; ApexFusedAdamW "
+                    "requires Apex. For the capturable fused kernel (matches "
+                    "cosmos-framework's capturable FusedAdam) set "
+                    "--optimizer-capturable. Dmuon is the third-party "
                     "package's FSDP2 Muon (--distributed-strategy fsdp). muon "
                     "is LoongForge's Muon for --distributed-strategy ddp: "
                     "2-D weights except embeddings and the output head "
                     "use Muon, the rest (including 3-D tensors) AdamW; 3-D "
                     "expert stacks on Muon need a tensor_wise trainer. "
                     "Incompatible with --zero-optimizer and --lr-group."
+        },
+    )
+    optimizer_capturable: bool = field(
+        default=False,
+        metadata={
+            "help": "Use the CUDA-graph-capturable fused update (lr/step kept on the "
+                    "device) for TEFusedAdamW / ApexFusedAdamW. This is the path that "
+                    "matches cosmos-framework's capturable FusedAdam; ignored by other "
+                    "optimizers."
         },
     )
     clip_grad: float = field(
