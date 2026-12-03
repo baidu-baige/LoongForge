@@ -29,6 +29,19 @@ def _fp32_layer_norm(self, x):
                         self.eps).type_as(x)
 
 
+def _is_wan_layer_norm(module):
+    """Whether ``module`` is the tower's own LayerNorm subclass.
+
+    The tower declares a ``LayerNorm`` subclass for the norms the Wan contract
+    computes in FP32, while its attention blocks use plain ``nn.LayerNorm``.
+    Only the subclass is rebound: matching every ``nn.LayerNorm`` would change
+    the numbers of layers the contract leaves alone. The tower implementation is
+    being deprecated, so the subclass is recognised without importing it.
+    """
+    return (isinstance(module, torch.nn.LayerNorm)
+            and type(module) is not torch.nn.LayerNorm)
+
+
 class WanClipEncoderComponent:
     """Adapter that gives a built image tower the Wan encoding contract.
 
@@ -45,7 +58,7 @@ class WanClipEncoderComponent:
         if visual is None:
             return
         for module in visual.modules():
-            if (isinstance(module, torch.nn.LayerNorm)
+            if (_is_wan_layer_norm(module)
                     and not getattr(module, "_wan_fp32_layer_norm", False)):
                 module.forward = MethodType(_fp32_layer_norm, module)
                 module._wan_fp32_layer_norm = True
