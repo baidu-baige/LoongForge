@@ -8,10 +8,11 @@
 
 import os
 import torch
-from pathlib import Path
 from typing import Optional
 from importlib.metadata import version
 from packaging.version import Version as PkgVersion
+
+from loongforge.config_paths import resolve_config
 
 from .constants import DEFAULT_DATASET_CONFIG
 
@@ -45,7 +46,10 @@ def build_transformer_config(args, config_class=None):
 
 def get_default_sft_dataset_config() -> Optional[str]:
     """get default sft dataset config"""
-    config_dir = Path(__file__).parent.parent.parent / "configs" / "data"
+    try:
+        config_dir = resolve_config("configs/data")
+    except FileNotFoundError:
+        return None
     candidates = [
         config_dir / DEFAULT_DATASET_CONFIG,
         config_dir / "sft_dataset_config.yml",
