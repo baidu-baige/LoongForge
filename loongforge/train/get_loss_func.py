@@ -12,6 +12,12 @@ from megatron.core import mpu
 import torch.distributed as dist
 
 
+def _masked_sum(losses: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Sum weighted losses after masking zero-weight positions."""
+    safe_losses = torch.where(weights != 0, losses, torch.zeros_like(losses))
+    return torch.sum(safe_losses * weights)
+
+
 def default_loss_func(
     loss_mask: torch.Tensor,
     output_tensor: torch.Tensor,
@@ -53,9 +59,9 @@ def default_loss_func(
             shift_weights_sum = shift_weights_sum / mpu.get_data_parallel_world_size(
                 with_context_parallel=True
             )
-        loss = torch.sum(losses * shift_weights)
+        loss = _masked_sum(losses, shift_weights)
     else:
-        loss = torch.sum(losses * loss_mask)
+        loss = _masked_sum(losses, loss_mask)
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     if args.check_for_nan_in_loss_and_grad:
@@ -133,9 +139,9 @@ def loss_func_internvl(
             shift_weights_sum = shift_weights_sum / mpu.get_data_parallel_world_size(
                 with_context_parallel=True
             )
-        loss = torch.sum(losses * shift_weights)
+        loss = _masked_sum(losses, shift_weights)
     else:
-        loss = torch.sum(losses * loss_mask)
+        loss = _masked_sum(losses, loss_mask)
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     if args.check_for_nan_in_loss_and_grad:

@@ -45,10 +45,13 @@ def convert_megatron_transformer_config_args(megatron_args, config_class=None):
     transformer_config_args["persist_layer_norm"] = not megatron_args[
         "no_persist_layer_norm"
     ]
-    transformer_config_args["layernorm_zero_centered_gamma"] = megatron_args[
-        "apply_layernorm_1p"
-    ]
-    transformer_config_args["layernorm_epsilon"] = megatron_args["norm_epsilon"]
+    transformer_config_args["layernorm_zero_centered_gamma"] = megatron_args.get(
+        "layernorm_zero_centered_gamma",
+        megatron_args.get("apply_layernorm_1p", False),
+    )
+    transformer_config_args["layernorm_epsilon"] = megatron_args.get(
+        "layernorm_epsilon", megatron_args.get("norm_epsilon", 1e-5)
+    )
     transformer_config_args["deallocate_pipeline_outputs"] = True
     transformer_config_args["pipeline_dtype"] = megatron_args["params_dtype"]
     transformer_config_args["batch_p2p_comm"] = not megatron_args["overlap_p2p_comm"]
@@ -140,6 +143,7 @@ def build_model_config(args, config):
                 if name == "peft_config":
                     model_cfgs[name] = instantiate(config_values)
                 else:
+                    merged.setdefault("_convert_", "partial")
                     model_cfgs[name] = instantiate(config_values, **merged)
             else:
                 model_cfgs[name] = config_values
@@ -154,6 +158,7 @@ def build_model_config(args, config):
         merged = deepcopy(args_dict)
         merged = convert_megatron_transformer_config_args(merged)
         merged.update(OmegaConf.to_container(model_config, resolve=True))
+        merged.setdefault("_convert_", "partial")
         model_cfgs = instantiate(model_config, **merged)
     elif model_type in constants.VisionLanguageActionModelFamilies.names():
         # Vision-language-action models are self-contained (no Megatron config merge yet)

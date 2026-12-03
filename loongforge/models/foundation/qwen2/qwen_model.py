@@ -218,6 +218,9 @@ class Qwen2Model(BaseGPTModel):
             and config.position_embedding_type == "rope"
             and not config.multi_latent_attention
         ):
+            # Keep the legacy Qwen2.5-VL mRoPE numerically aligned with the
+            # pre-0.20 stack.  Native mRoPE remains opt-in through an explicit
+            # ``position_embedding_type: mrope`` config.
             rotary_pos_emb = Qwen2VLRotaryEmbedding(
                 dim=config.hidden_size // config.num_attention_heads,
                 theta=config.rotary_base,
@@ -303,9 +306,32 @@ class Qwen2Model(BaseGPTModel):
         # Rotary positional embeddings (embedding is None for PP intermediate devices)
         if (
             rotary_pos_emb is None
+            and self.config.rotary_emb_func == "Qwen2VLRotaryEmbedding"
             and self.position_embedding_type == "rope"
             and not self.config.multi_latent_attention
-            and self.config.rotary_emb_func != "Qwen2VLRotaryEmbedding"
+        ):
+            rotary_pos_emb = self.rotary_pos_emb(
+                position_ids,
+                packed_seq=packed_seq_params,
+            )
+        elif (
+            rotary_pos_emb is None
+            and self.position_embedding_type == "mrope"
+            and not self.config.multi_latent_attention
+        ):
+            rotary_pos_emb = self.rotary_pos_emb(
+                position_ids,
+                self.mrope_section,
+                cp_group=(
+                    packed_seq_params.cp_group
+                    if packed_seq_params is not None
+                    else None
+                ),
+            )
+        elif (
+            rotary_pos_emb is None
+            and self.position_embedding_type == "rope"
+            and not self.config.multi_latent_attention
         ):
             rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
                 inference_params,

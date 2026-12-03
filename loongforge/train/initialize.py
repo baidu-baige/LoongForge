@@ -39,6 +39,8 @@ from loongforge.utils import get_model_config
 
 import inspect
 
+from megatron.training.argument_utils import pretrain_cfg_container_from_args
+
 _ParallelStatesDict = {}
 _CurrentParallelStateModel = "defaults"
 _DecoderTensorParallelSize = 1
@@ -170,6 +172,30 @@ def create_parallel_state(
 logger = logging.getLogger(__name__)
 
 
+def initialize_mimo_encoder_parallel_state(module_name, encoder_config):
+    """Create an encoder parallel state with the legacy hetero-DP flags."""
+    global _DecoderTensorParallelSize
+    _DecoderTensorParallelSize = mpu.get_tensor_model_parallel_world_size()
+    save_parallel_state("text_decoder")
+    try:
+        from megatron.training import get_args
+
+        args = get_args()
+        create_parallel_state(
+            module_name,
+            encoder_config.tensor_model_parallel_size,
+            getattr(args, "enable_encoder_hetero_dp", False),
+            getattr(args, "enable_full_hetero_dp", False),
+        )
+    finally:
+        change_parallel_state("text_decoder")
+
+
+def initialize_mimo_vision_parallel_state(image_config):
+    """Make the legacy Qwen vision layer specs available during native MiMo construction."""
+    initialize_mimo_encoder_parallel_state("image_encoder", image_config)
+
+
 def initialize_loongforge_megatron(
     args,
     allow_no_cuda=False,
@@ -193,12 +219,17 @@ def initialize_loongforge_megatron(
     if args.async_save and args.use_persistent_ckpt_worker:
         init_persistent_async_worker()
 
-    # set global args, build tokenizer, and set adlr-autoresume,
-    # tensorboard-writer, and timers.
-    set_megatron_global_variables(args, build_tokenizer=False)
+    # Build LoongForge's Hydra model config before Megatron 0.20 stores its
+    # PretrainConfigContainer global. LoongForge owns checkpoint bridging and
+    # tokenizer construction, so Megatron's tokenizer builder stays disabled.
+    from .parser import parse_args_from_config
 
-    # set loongforge extra global args
     set_loongforge_extra_global_vars(args, build_tokenizer=True)
+    parse_args_from_config(args)
+    cfg_container = pretrain_cfg_container_from_args(args, get_model_config())
+    set_megatron_global_variables(
+        args, cfg_container, build_tokenizer=False
+    )
 
     # set logging level
     setup_logging(args)
@@ -229,11 +260,6 @@ def initialize_loongforge_megatron(
     # torch.distributed initialization
     def finish_mpu_init():
         """torch.distributed initialization"""
-
-        from .parser import parse_args_from_config
-        # set model config from args and hydra config (must be before _initialize_distributed,
-        # because get_embedding_ranks may depend on get_model_config())
-        parse_args_from_config(args)
 
         # Pytorch distributed.
         _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store)
@@ -313,7 +339,7 @@ def initialize_loongforge_megatron(
 
         # Setup MoE aux loss scale value.
         if args.num_experts is not None:
-            from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
+            from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
 
