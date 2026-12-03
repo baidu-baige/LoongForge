@@ -1283,6 +1283,18 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
             raise ValueError("resident artifacts contain duplicate, extra or malformed layouts")
         if kit_reuse_driver.read_marker(entry) is None or not result_complete(args, _resident_result(args)):
             kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
+            manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
+            if manifest.is_file() and args.layout_ids:
+                state = json.loads(manifest.read_text())
+                completed_ids = {int(detail["layout_id"])
+                                 for detail in (state.get("details") or {}).values()}
+                pending_ids = set(int(i) for i in args.layout_ids) - completed_ids
+                # PhysX abandonment is attempt-local. Keep layouts outside the
+                # original unit restricted, but release owed layouts for retry.
+                state["abandoned_layout_ids"] = [
+                    int(i) for i in state.get("abandoned_layout_ids", [])
+                    if int(i) not in pending_ids]
+                kit_reuse_driver.atomic_json(manifest, state)
             deploy = block / "xpolicylab_deploy.yml"
             write_policy_deploy_config(args, deploy)
             policy = start_policy_server(args, deploy, block / "policy.log")

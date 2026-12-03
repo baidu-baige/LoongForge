@@ -632,3 +632,18 @@ def test_all_official_unstable_layouts_complete_without_result_file(checkout, tm
     assert {row["layout_id"] for row in rows} == {4, 5}
     assert all(row["skipped"] for row in rows)
     assert len([entry for entry in events(tmp_path) if entry["event"] == "start"]) == 1
+
+
+def test_retry_releases_abandoned_planned_layout_without_replaying_completed(checkout, tmp_path):
+    args = resident_args(checkout, tmp_path, "partial")
+    with runner.ResidentKitSession(tmp_path / "session0") as session:
+        assert not runner.run_resident_unit(args, session)["completed"]
+    path = runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
+    state = json.loads(path.read_text())
+    state["abandoned_layout_ids"].append(5)
+    path.write_text(json.dumps(state))
+    with runner.ResidentKitSession(tmp_path / "session1") as session:
+        result = runner.run_resident_unit(args, session)
+    assert result["completed"] and result["returncode"] == 0
+    starts = [row for row in events(tmp_path) if row["event"] == "start"]
+    assert [row["layouts"] for row in starts] == [[4, 5], [5]]
