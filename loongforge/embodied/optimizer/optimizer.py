@@ -33,144 +33,6 @@ def _local_numel(tensor: torch.Tensor) -> int:
     return tensor.to_local().numel() if isinstance(tensor, DTensor) else tensor.numel()
 
 
-def _local_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Rank-local shard of a DTensor, or the tensor itself."""
-    if isinstance(tensor, DTensor):
-        local = tensor.to_local()
-        return local.wait() if hasattr(local, "wait") else local
-    return tensor
-
-
-class CapturableFusedAdamW(torch.optim.Optimizer):
-    """AdamW (decoupled weight decay) via TE ``multi_tensor_adam_capturable``.
-
-    Port of cosmos-framework's ``utils/generator/fused_adam.FusedAdam`` with the
-    master-weight and fp16/bf16 branches dropped: every parameter must be the fp32
-    (FSDP) master, so a group occupies a single fusion list. ``lr`` and the
-    per-group ``step`` are held as device tensors, which is what lets the update be
-    captured in a CUDA graph.
-    """
-
-    def __init__(self, params, lr=1e-3, bias_correction=True, betas=(0.9, 0.999), eps=1e-8,
-                 adam_w_mode=True, weight_decay=0.0):
-        import transformer_engine_torch as tex
-
-        lr = torch.tensor(lr, dtype=torch.float32)
-        defaults = dict(lr=lr, bias_correction=bias_correction, betas=betas, eps=eps, weight_decay=weight_decay)
-        super().__init__(params, defaults)
-        self.adam_w_mode = 1 if adam_w_mode else 0
-        self.capturable = True
-        # Hold each group's LR as a device fp32 tensor from the start (as cosmos does): the LR
-        # scheduler captures these as its base LRs, so schedule factors are applied in fp32.
-        for group in self.param_groups:
-            if not group["params"]:
-                continue
-            device = group["params"][0].device
-            if not isinstance(group["lr"], torch.Tensor):
-                group["lr"] = torch.tensor(group["lr"], dtype=torch.float32)
-            group["lr"] = group["lr"].to(device=device)
-        self._dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device="cuda")
-        self._kernel = tex.multi_tensor_adam_capturable
-
-    def add_param_group(self, param_group):
-        for p in param_group["params"]:
-            if p.dtype != torch.float32:
-                raise ValueError("CapturableFusedAdamW requires fp32 parameters (use fp32 FSDP masters).")
-        super().add_param_group(param_group)
-
-    def load_state_dict(self, state_dict):
-        """Restore state and re-place the device tensors the capturable kernel reads.
-
-        ``Optimizer.load_state_dict`` copies param groups verbatim from the
-        checkpoint, so ``lr``/``step`` may come back as Python scalars or on a
-        different device than the params. Both are re-materialised on the params'
-        own device here (not the current CUDA device). The per-group ``step`` is
-        additionally broadcast from rank 0: under FSDP every rank resumes the same
-        checkpoint, and a divergent counter would silently skew the Adam bias
-        correction.
-        """
-        super().load_state_dict(state_dict)
-        dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
-        for group in self.param_groups:
-            if group["params"]:
-                device = group["params"][0].device
-            else:
-                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-            group["lr"] = (
-                group["lr"].to(device=device, dtype=torch.float32)
-                if isinstance(group["lr"], torch.Tensor)
-                else torch.tensor(group["lr"], dtype=torch.float32, device=device)
-            )
-
-            if "step" in group:
-                step = (
-                    group["step"].to(device=device, dtype=torch.int32)
-                    if isinstance(group["step"], torch.Tensor)
-                    else torch.tensor([group["step"]], dtype=torch.int32, device=device)
-                )
-                if dist_ready:
-                    torch.distributed.broadcast(step, 0)
-                group["step"] = step
-
-            for p in group["params"]:
-                state = self.state[p]
-                if "exp_avg" in state:
-                    state["exp_avg"] = state["exp_avg"].float()
-                    state["exp_avg_sq"] = state["exp_avg_sq"].float()
-
-    @torch.no_grad()
-    def step(self, closure=None):
-        from transformer_engine.pytorch.optimizers import multi_tensor_applier
-
-        loss = closure() if closure is not None else None
-        for group in self.param_groups:
-            if not group["params"]:
-                continue
-            device = group["params"][0].device
-            bias_correction = 1 if group.get("bias_correction") else 0
-            beta1, beta2 = group["betas"]
-            if "step" in group:
-                group["step"] = (
-                    group["step"].to(device=device)
-                    if isinstance(group["step"], torch.Tensor)
-                    else torch.tensor(group["step"], dtype=torch.int32, device=device)
-                )
-                group["step"] += (self._dummy_overflow_buf != 1).to(torch.int)
-            else:
-                group["step"] = torch.tensor([1], dtype=torch.int, device=device)
-            group["lr"] = (
-                group["lr"].to(device=device)
-                if isinstance(group["lr"], torch.Tensor)
-                else torch.tensor(group["lr"], dtype=torch.float32, device=device)
-            )
-
-            g_32, p_32, m_32, v_32 = [], [], [], []
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                state = self.state[p]
-                if len(state) == 0:
-                    state["exp_avg"] = torch.zeros_like(p).float()
-                    state["exp_avg_sq"] = torch.zeros_like(p).float()
-                if _local_tensor(p).numel() == 0:
-                    continue
-                g_32.append(_local_tensor(p.grad))
-                p_32.append(_local_tensor(p))
-                m_32.append(_local_tensor(state["exp_avg"]))
-                v_32.append(_local_tensor(state["exp_avg_sq"]))
-
-            self._dummy_overflow_buf.copy_(torch.zeros((1,), device=device))
-            inv_scale = torch.ones((1,), device=device, dtype=torch.float32)
-            if g_32:
-                multi_tensor_applier(
-                    self._kernel, self._dummy_overflow_buf, [g_32, p_32, m_32, v_32],
-                    group["lr"], beta1, beta2, group["eps"], group["step"],
-                    self.adam_w_mode, bias_correction, group["weight_decay"], inv_scale,
-                )
-        return loss
-
-
 if _TERawFusedAdam is not None:
 
     class _TEFusedAdam(_TERawFusedAdam):
@@ -179,9 +41,43 @@ if _TERawFusedAdam is not None:
         Under FSDP2, small parameters can have a zero-element local shard on some ranks. TE's
         multi-tensor Adam mis-updates a param group whose last tensor is such an empty shard
         (TE 2.9.0). An empty shard has nothing to update, so it is hidden from ``step`` (its
-        optimizer state is still created so every rank holds the same state keys), matching
-        cosmos-framework's FusedAdam, which skips ``numel() == 0`` local tensors.
+        optimizer state is still created so every rank holds the same state keys).
         """
+
+        def load_state_dict(self, state_dict):
+            """Restore state and keep capturable ``lr``/``step`` on the params' device.
+
+            TE's ``load_state_dict`` re-initialises the per-parameter state on the
+            params' device but copies ``param_groups`` verbatim, so a capturable
+            group's ``lr``/``step`` can come back as CPU tensors or on another device.
+            They are re-materialised here and the per-group ``step`` is broadcast from
+            rank 0 so a multi-GPU resume cannot diverge on the Adam bias correction.
+            """
+            super().load_state_dict(state_dict)
+            if not self.capturable:
+                return
+            dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
+            for group in self.param_groups:
+                if group["params"]:
+                    device = group["params"][0].device
+                else:
+                    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+                group["lr"] = (
+                    group["lr"].to(device=device, dtype=torch.float32)
+                    if isinstance(group["lr"], torch.Tensor)
+                    else torch.tensor(group["lr"], dtype=torch.float32, device=device)
+                )
+
+                if "step" in group:
+                    step = (
+                        group["step"].to(device=device, dtype=torch.int32)
+                        if isinstance(group["step"], torch.Tensor)
+                        else torch.tensor([group["step"]], dtype=torch.int32, device=device)
+                    )
+                    if dist_ready:
+                        torch.distributed.broadcast(step, 0)
+                    group["step"] = step
 
         @torch.no_grad()
         def step(self, closure=None, grad_scaler=None):
@@ -213,7 +109,6 @@ OPTIMIZER_REGISTRY = {
     "TorchFusedAdamW": torch.optim.AdamW,
     "TEFusedAdamW": _TEFusedAdam,
     "ApexFusedAdamW": _ApexFusedAdam,
-    "CapturableFusedAdamW": CapturableFusedAdamW,
     "Adam": torch.optim.Adam,
     "SGD": torch.optim.SGD,
 }
@@ -511,9 +406,18 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
         kwargs.update(betas=(training_args.adam_beta1, training_args.adam_beta2), eps=training_args.adam_eps)
         if optimizer_name == "TorchFusedAdamW":
             kwargs["fused"] = True
-    elif optimizer_name in ("TEFusedAdamW", "ApexFusedAdamW", "CapturableFusedAdamW"):
+    elif optimizer_name in ("TEFusedAdamW", "ApexFusedAdamW"):
         kwargs.update(betas=(training_args.adam_beta1, training_args.adam_beta2), eps=training_args.adam_eps)
         kwargs["adam_w_mode"] = True
+        capturable = training_args.optimizer_capturable
+        kwargs["capturable"] = capturable
+        if capturable:
+            # Both classes convert only ``defaults["lr"]`` and then call
+            # ``group["lr"].to(device)``; the per-group lr built by
+            # ``build_param_groups`` is a Python float, so make it a tensor first.
+            for group in groups:
+                if not isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"] = torch.tensor(group["lr"], dtype=torch.float32)
         logger.info("Using %s optimizer", optimizer_name)
 
     use_zero = training_args.zero_optimizer

@@ -87,7 +87,8 @@ TRAINING_ARGS=(
     --lambda-cycle-length 100000
     --lr-warmup-iters 0
     # Optimizer
-    --optimizer CapturableFusedAdamW
+    --optimizer TEFusedAdamW
+    --optimizer-capturable          # TE capturable fused kernel (matches cosmos-framework)
     --clip-grad 1.0
     --weight-decay 0.05
     --adam-beta1 0.9

@@ -684,10 +684,21 @@ def _natten_varlen_attention(
     from natten.functional import attention as natten_attention
 
     if not _NATTEN_CONFIGURED:
-        from natten.context import set_memory_usage_preference, use_kv_parallelism_in_fused_na
+        from natten.context import (
+            set_memory_usage_preference,
+            use_deterministic_algorithms,
+            use_kv_parallelism_in_fused_na,
+        )
 
         set_memory_usage_preference("unrestricted")
-        use_kv_parallelism_in_fused_na(True)
+        if torch.are_deterministic_algorithms_enabled():
+            # NATTEN's own deterministic mode disables auto-tuning (fixed kernel
+            # selection); torch's global flag only disables KV parallelism. Both are
+            # needed for run-to-run reproducibility.
+            use_deterministic_algorithms(True)
+            use_kv_parallelism_in_fused_na(False)
+        else:
+            use_kv_parallelism_in_fused_na(True)
         _NATTEN_CONFIGURED = True
 
     backend = "cutlass-fmha" if torch.cuda.get_device_capability(query.device)[0] < 9 else None

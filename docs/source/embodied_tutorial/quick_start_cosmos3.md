@@ -137,7 +137,8 @@ Cosmos3-Nano's action head (`action2llm` / `llm2action` / `action_modality_embed
 --lr-decay-style lambda_linear       # Learning-rate decay: linear
 --lambda-cycle-length 100000         # Linear cycle length, matching the official cycle_lengths=[100000]
 --lr-warmup-iters 0
---optimizer CapturableFusedAdamW
+--optimizer TEFusedAdamW
+--optimizer-capturable              # TE capturable fused kernel (matches the official run)
 --clip-grad 1.0
 --weight-decay 0.05
 --adam-beta1 0.9
@@ -147,16 +148,16 @@ Cosmos3-Nano's action head (`action2llm` / `llm2action` / `action_modality_embed
 
 `TorchFusedAdamW` can also be used when bit-for-bit agreement with the official run is not required; the two differ only in last-bit rounding.
 
-**The `CapturableFusedAdamW` optimizer:**
+**The `TEFusedAdamW` optimizer (capturable mode):**
 
-`CapturableFusedAdamW` is a fused implementation of AdamW (decoupled weight decay). It calls NVIDIA Transformer Engine's `multi_tensor_adam_capturable` kernel and is ported from cosmos-framework's `FusedAdam` (implementation in `loongforge/embodied/optimizer/optimizer.py`); select it with `--optimizer CapturableFusedAdamW`.
+`TEFusedAdamW` wraps NVIDIA Transformer Engine's `FusedAdam`. With `--optimizer-capturable` it calls the `multi_tensor_adam_capturable` kernel, the same numerical path as the official cosmos-framework capturable FusedAdam (`--optimizer TEFusedAdamW --optimizer-capturable`).
 
 - **What it does**: it fuses the first/second-moment updates, bias correction, weight decay and the parameter update into one kernel, and submits all parameters of a group in a single multi-tensor apply, reducing the optimizer step's kernel launches from "one per tensor" to "one per group". `lr` and the per-group `step` are stored as device tensors, so the whole update is CUDA-graph capturable.
-- **Constraints**: it accepts fp32 parameters only (the FSDP fp32 master), so pair it with `--fsdp-original-param-dtype fp32`; any other dtype fails immediately when the param group is built. It requires Transformer Engine and a GPU, and is unavailable without them. Training runs in bf16 and needs no loss scaling, so it does not take a grad scaler.
+- **Constraints**: it requires Transformer Engine and a GPU, and is unavailable without them. Bit-for-bit agreement with the official run needs `--optimizer-capturable` and fp32 parameter storage (`--fsdp-original-param-dtype fp32`); without the flag TE uses its non-capturable kernel and the numerics differ in the last bits.
 - **When to use it**: the recommended choice for Cosmos3 SFT, especially when you need bit-for-bit agreement with the official cosmos-framework (`optimizer_type="FusedAdam"`), or when you want the optimizer step to be CUDA-graph capturable to cut launch overhead.
-- **Resume semantics**: when restoring from a checkpoint it re-places `lr`/`step` on the parameters' device and broadcasts each group's `step` from rank 0, so a divergent step on a multi-GPU resume cannot skew the Adam bias correction.
+- **Resume semantics**: in capturable mode, restoring from a checkpoint re-places `lr`/`step` on the parameters' device and broadcasts each group's `step` from rank 0, so a divergent step on a multi-GPU resume cannot skew the Adam bias correction.
 
-`TorchFusedAdamW` is torch's built-in fused AdamW: it neither requires fp32 parameters nor broadcasts the step, so it is only a lightweight alternative when bit-for-bit agreement with the official run is not required.
+`TorchFusedAdamW` is torch's built-in fused AdamW: it does not use the TE capturable kernel, so it is only a lightweight alternative when bit-for-bit agreement with the official run is not required.
 
 To adjust for actual training scale, the common approach is to:
 
@@ -183,7 +184,7 @@ With identical data, weights and training configuration, the loss was compared s
 
 ![cosmos3-nano loss alignment](../../assets/images/precision/cosmos3.png)
 
-To reproduce the comparison, in addition to the fp32 master, `--no-fsdp-cast-forward-inputs`, `CapturableFusedAdamW` and `--lambda-cycle-length 100000` from section 2.3, LoongForge also needs:
+To reproduce the comparison, in addition to the fp32 master, `--no-fsdp-cast-forward-inputs`, `TEFusedAdamW --optimizer-capturable` and `--lambda-cycle-length 100000` from section 2.3, LoongForge also needs:
 
 ```bash
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
