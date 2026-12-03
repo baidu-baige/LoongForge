@@ -214,16 +214,11 @@ class DualStreamWanBase(ArchModelBase):
             KeyError: The sample lacks a key some stream or condition needs.
             ValueError: A stream tensor disagrees with the spec's geometry.
         """
+        geometry = self.spec.geometry
         video = self._require(sample, "video").to(dtype=self._dtype)
         if video.ndim != 5 or video.shape[1] != 3 or video.shape[2] <= 0:
             raise ValueError("video must be [B,3,T,H,W] with at least one frame")
         video_latents = self.encode_video(video)
-        return self._populate_batch(sample, video, video_latents)
-
-    def _populate_batch(self, sample: Mapping[str, Any], video: Tensor,
-                        video_latents: Tensor) -> Dict[str, Any]:
-        """Fill the encoded batch from ``sample``, ``video`` and latents."""
-        geometry = self.spec.geometry
         encoded_batch: Dict[str, Any] = {}
         if "global_step" in sample:
             encoded_batch["global_step"] = int(sample["global_step"])

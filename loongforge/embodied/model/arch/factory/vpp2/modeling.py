@@ -157,23 +157,29 @@ class Vpp2ArchModel(DualStreamWanBase):
             raise ValueError("video must be [B,3,T,H,W] with at least one frame")
         video_latents, condition_latents, condition_pixels = (
             self._video_latents(sample, video))
-        self._condition_latents = condition_latents
+        self._vpp2_latents = (video_latents, condition_latents)
         try:
-            encoded = self._populate_batch(
-                sample, condition_pixels, video_latents)
+            encoded = super().encode_batch(
+                {**sample, "video": condition_pixels})
         finally:
-            self._condition_latents = None
+            self._vpp2_latents = None
         if encoded.get("context_mask") is None:
             raise ValueError("VPP2 action requires context_mask")
         _action_loss_is_pad(encoded)
         return encoded
 
+    def encode_video(self, video):
+        vpp2_latents = getattr(self, "_vpp2_latents", None)
+        if vpp2_latents is not None:
+            return vpp2_latents[0]
+        return super().encode_video(video)
+
     def _condition_value(self, cond_spec, sample, video, video_latents):
-        condition_latents = getattr(self, "_condition_latents", None)
+        vpp2_latents = getattr(self, "_vpp2_latents", None)
         if (cond_spec.kind is InjectionKind.CHANNEL_CONCAT
-                and condition_latents is not None):
+                and vpp2_latents is not None):
             return self._vpp2_i2v_channels(
-                cond_spec, video_latents, condition_latents)
+                cond_spec, video_latents, vpp2_latents[1])
         return super()._condition_value(
             cond_spec, sample, video, video_latents)
 

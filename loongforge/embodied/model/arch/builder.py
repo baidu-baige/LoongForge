@@ -4,7 +4,7 @@
 """``WorldModel``: the implementation that makes the specs collaborate.
 
 Signatures and step order follow
-``docs/design/mot_spec_model_matrix.zh-CN.md`` §4.5 (three ``__init__`` steps,
+``docs/design/mot_spec_model_matrix.zh-CN.md`` §4.5 (four ``__init__`` steps,
 seven training steps, three inference steps, six extension points).
 
 This class does **assembly and orchestration only**, and contains no model
@@ -271,13 +271,14 @@ StepHook = Callable[["WorldModel", str, Any], None]
 class WorldModel(nn.Module):
     """The world model. ``spec`` in, ``(loss, metrics)`` out (interface I4).
 
-    The three ``__init__`` steps:
+    The four ``__init__`` steps (model_matrix §4.5.1, order is fixed):
       1. build each stream's block per spec (``build(stream.impl, ...)``) plus
          the encoders of conditions that declare one (``condition_encoders``);
       2. materialize structural visibility into ``AttentionPlan`` (once at
          construction, not once per step);
       3. build the output heads, and derive the engine's ``captures`` requests
-         from the head table.
+         from the head table;
+      4. resolve each stream's "joint layer index to local layer index" map.
 
     Why step 2 happens at construction: the structural channel is a
     batch-shared constant, so recomputing it every step would push the
@@ -357,6 +358,12 @@ class WorldModel(nn.Module):
                 loss for loss in spec.losses if loss.head in active_names)
             self.spec = replace(spec, heads=active_heads, losses=active_losses)
         self.captures: dict[str, tuple[int, ...]] = self.spec.captures()
+
+        # 4. Layer index maps. Resolved once at construction, looked up during
+        #    forward.
+        self.layer_index_maps: dict[str, dict[int, int]] = {}
+        for group in spec.attention_groups:
+            self.layer_index_maps.update(group.layer_index_maps())
 
     def train(self, mode: bool = True) -> WorldModel:
         """Keep ``frozen_streams`` and inactive heads in eval mode."""
