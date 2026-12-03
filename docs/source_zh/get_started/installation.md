@@ -135,10 +135,10 @@ uv pip install -e ".[gpu]"
 
 ### 设置 TransformerEngine（仅 GPU）
 
-`setup_env.py` 脚本会克隆、打补丁并编译 TransformerEngine：
+`tools/setup_env.py` 脚本会克隆、打补丁并编译 TransformerEngine：
 
 ```bash
-python setup_env.py --te-tag v2.9
+python tools/setup_env.py --te-tag v2.9
 ```
 
 此脚本将自动：

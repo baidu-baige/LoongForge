@@ -10,6 +10,9 @@ import torch
 
 from datasets import concatenate_datasets, interleave_datasets, Dataset, IterableDataset
 
+from megatron.core.datasets.blended_megatron_dataset_builder import (
+    BlendedMegatronDatasetBuilder,
+)
 from megatron.core.utils import log_single_rank
 from megatron.core.datasets.utils import Split, normalize
 from megatron.core.parallel_state import get_virtual_pipeline_model_parallel_rank
@@ -202,17 +205,21 @@ class BlendedHuggingFaceDatasetBuilder(object):
         Returns:
             List[Optional[Union[Dataset, IterableDataset]]]: A list containing a dataset instance (or None)
         """
-        split_datasets = [None] * len(Split)
-
-        # only build on the needed rank
-        if torch.distributed.is_initialized():
-            if not self.is_built_on_rank():
-                return split_datasets
-
-        # build low-level dataset
-        hf_dataset = self.cls(dataset_name, dataset_path, self.config)
-        split_datasets = hf_dataset.split(split)
-        return split_datasets
+        # All ranks must join the cache barrier, including those that skip the dataset.
+        synchronize_ranks = self.config.path_to_cache is not None and not getattr(
+            self.config, "is_tokenized", False
+        )
+        hf_dataset = BlendedMegatronDatasetBuilder.build_generic_dataset(
+            self.cls,
+            self.is_built_on_rank,
+            synchronize_ranks,
+            dataset_name,
+            dataset_path,
+            self.config,
+        )
+        if hf_dataset is None:
+            return [None] * len(Split)
+        return hf_dataset.split(split)
 
     def _build_blend_huggingface_dataset_splits(
         self,

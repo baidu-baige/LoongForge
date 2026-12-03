@@ -25,6 +25,10 @@
   &nbsp;<a href="https://huggingface.co/collections/LoongForge/loongforge-vlda"><img src="https://img.shields.io/badge/Hugging_Face-Model-FFD21E?style=for-the-badge&logo=huggingface&logoColor=white&labelColor=4F46E5" alt="Hugging Face model"></a>
 </p>
 
+<p align="center">
+  <b>🎉 The LoongForge-VLDA paper has been accepted to AAAI 2027!</b>
+</p>
+
 We introduce **LoongForge-VLDA** (Vision-Language-Delta-Action), a new model
 architecture that learns compact Deltas as actionable transition interfaces for
 robotic manipulation. It extends π₀.₅ with latent world modeling and

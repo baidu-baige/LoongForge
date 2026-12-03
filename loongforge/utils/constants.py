@@ -90,11 +90,13 @@ class LanguageModelFamilies(_BaseFamilies):
     MIMO = "mimo"
     GLM = "glm"
     GLM5_NEXT = "glm5_next"
+    ERNIE5_5 = "ernie5_5"
 
 
 class VisionLanguageModelFamilies(_BaseFamilies):
     """Vision language model families"""
 
+    DEEPSEEK_V41 = "deepseek_v41"
     QWEN2_VL = "qwen2_vl"
     QWEN2_5_VL = "qwen2_5_vl"
     QWEN3_VL = "qwen3_vl"
