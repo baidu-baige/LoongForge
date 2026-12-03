@@ -45,12 +45,14 @@ DATA_PATH=/path/to/robotwin-clean-and-aug-lerobot \
 OUTPUT_DIR=/path/to/outputs/lingbot_va_robotwin \
 SAVE_INTERVAL=2000 \
 bash examples/lingbot_va/finetuning/run_lingbot_va_robotwin_fsdp_finetune.sh
+
 # LIBERO-Long: 5000 steps, 8 GPUs x GA 10 = global batch 80
 CHECKPOINT_PATH=/path/to/lingbot-va-base \
 DATA_PATH=/path/to/libero-long-lerobot \
 OUTPUT_DIR=/path/to/outputs/lingbot_va_libero \
 SAVE_INTERVAL=1000 \
 bash examples/lingbot_va/finetuning/run_lingbot_va_libero_fsdp_finetune.sh
+
 # Smoke test: run only 20 steps to validate the training pipeline
 TRAIN_ITERS=20 bash examples/lingbot_va/finetuning/run_lingbot_va_robotwin_fsdp_finetune.sh
 ```

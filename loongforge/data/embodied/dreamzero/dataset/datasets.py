@@ -246,10 +246,9 @@ class DreamZeroLeRobotDataset(
 
         # NOTE(YL): method to predict the task progress
         if "action.task_progress" in self._modality_keys["action"]:
-            from .schema import StateActionMetadata
+            from ..schema import StateActionMetadata
 
             logger.info("Adding task progress to the action modality")
-            self._modality_keys["action"].append("action.task_progress")
             self._metadata.modalities.action["task_progress"] = StateActionMetadata(
                 absolute=True, rotation_type=None, shape=(1,), continuous=True
             )

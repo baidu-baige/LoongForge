@@ -146,20 +146,26 @@ export WANDB_MODE=disabled
 
 # 5B Full with FSDP + Delta-FP8, default 200000 steps
 bash examples/dreamzero/finetuning/run_dreamzero_wan22_5b_full_fsdp_finetune.sh
+
 # 5B LoRA
 TRAIN_ITERS=10000 SAVE_INTERVAL=1000 \
     bash examples/dreamzero/finetuning/run_dreamzero_wan22_5b_lora_fsdp_finetune.sh
+
 # 14B Full
 bash examples/dreamzero/finetuning/run_dreamzero_wan21_14b_full_fsdp_finetune.sh
+
 # 14B LoRA, DROID
 TRAIN_ITERS=10000 SAVE_INTERVAL=1000 \
     bash examples/dreamzero/finetuning/run_dreamzero_wan21_14b_lora_fsdp_finetune.sh
+
 # LIBERO 5B Full
 MODEL_NAME=dreamzero_libero_wan22_5b DATA_PATH="$LIBERO_DATA_ROOT" \
     bash examples/dreamzero/finetuning/run_dreamzero_wan22_5b_full_fsdp_finetune.sh
+
 # AgiBot / YAM 14B LoRA (initialized from DreamZero-AgiBot)
 MODEL_NAME=dreamzero_agibot_wan21_14b DATA_PATH=/path/to/agibot_lerobot \
     bash examples/dreamzero/finetuning/run_dreamzero_wan21_14b_lora_fsdp_finetune.sh
+
 MODEL_NAME=dreamzero_yam_wan21_14b DATA_PATH=/path/to/yam_lerobot \
     bash examples/dreamzero/finetuning/run_dreamzero_wan21_14b_lora_fsdp_finetune.sh
 ```

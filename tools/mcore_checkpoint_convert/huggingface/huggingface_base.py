@@ -48,6 +48,7 @@ from mcore_checkpoint_convert.common.common_checkpoint import (
     LAYER_NEED_TRANSPOSE,
     LAYER_DTYPE
 )
+from mcore_checkpoint_convert.common.common_checkpoint import ENGRAM_EMBED
 
 from mcore_checkpoint_convert.huggingface.util.hf_attn_converter import HfAttnQkvConverter, HfAttnGateQkvConverter
 from mcore_checkpoint_convert.huggingface.util.hf_mixer_attn_converter import HfMixerAttnConverter
@@ -60,10 +61,21 @@ def is_dsv4_hybrid_config(c_config):
     except (AttributeError, KeyError, TypeError):
         common_args = {}
     module_args = c_config.get("module", {}) if hasattr(c_config, "get") else {}
+    if module_args.get("model_type") == "ernie5_5":
+        return False
     return (
         common_args.get("experimental_attention_variant") == "dsv4_hybrid"
         or module_args.get("experimental_attention_variant") == "dsv4_hybrid"
     )
+
+
+def is_dsv41_config(c_config):
+    """Return whether the conversion config targets DeepSeek-V4.1."""
+    if c_config is None:
+        return False
+    module_args = c_config.get("module", {}) if hasattr(c_config, "get") else {}
+    return module_args.get("model_type") == "deepseek_v41"
+
 
 class HuggingfaceBase:
     """
@@ -170,6 +182,12 @@ class HuggingfaceBase:
     def _get_output_dtype(self):
         return self.output_dtype
 
+    def _weight_scale_path(self, name, hf_name):
+        """Return the released scale suffix for a named tensor."""
+        if is_dsv41_config(self.c_config) and name == ENGRAM_EMBED:
+            return f"{hf_name}.scale"
+        return f"{hf_name}.{self.weight_scale_suffix}"
+
     def _materialize_fp8_weight_if_needed(self, weight, weight_scale):
         if weight is None:
             return weight, weight_scale
@@ -248,6 +266,8 @@ class HuggingfaceBase:
                     since we capture the rotary_emb op"
         hf_name, is_direct_name, is_dict_for_expert, need_transpose, no_layer_id, depend_on_key, _ = \
                 self.get_hf_name_and_args(self.name_map[spec_name])
+        if need_transpose and name != MLP_DENSE_H_TO_4H and expert_name is None and weight is not None:
+            weight = weight.T.contiguous()
         if hf_layer_id is None or no_layer_id:
             if is_direct_name:
                 hf_weight_path = hf_name
@@ -255,7 +275,7 @@ class HuggingfaceBase:
                 hf_weight_path = f"{hf_name}.{WEIGHT}"
             hf_bias_path = self.name_map[f"{spec_name}.{BIAS}"] \
                     if f"{spec_name}.{BIAS}" in self.name_map else f"{hf_name}.{BIAS}"
-            hf_weight_scale_path = f"{hf_name}.{self.weight_scale_suffix}"
+            hf_weight_scale_path = self._weight_scale_path(name, hf_name)
             # Clone MTP word embedding to avoid shared memory with main embedding
             
             if is_dsv4_hybrid_config(self.c_config) and name == MTP_WORD_EMBEDDING:
@@ -298,7 +318,9 @@ class HuggingfaceBase:
                 bias_name = f"{name}.{BIAS}"
                 hf_bias_path = self._build_path(transformer, layer_prefix, hf_layer_id, self.name_map[bias_name]) \
                         if bias_name in self.name_map else f"{hf_prefix_path}.{BIAS}"
-                hf_weight_scale_path = f"{hf_prefix_path}.{self.weight_scale_suffix}"
+                hf_weight_scale_path = self._weight_scale_path(
+                    name, hf_prefix_path
+                )
                 if self.num_padded_heads != 0:
                     if name == ATTENTION_DENSE:
                         weight = weight[:, :self.heads * self.hidden_size_per_head].contiguous()
@@ -378,11 +400,11 @@ class HuggingfaceBase:
             layer_id = None
         common_key = CommonCheckpoint.get_key(name, layer_id=layer_id)
         if is_valid_name:
-            hf_name, is_direct_name, _, _, no_layer_id, depend_on_key, _ = \
+            hf_name, is_direct_name, _, need_transpose, no_layer_id, depend_on_key, _ = \
                     self.get_hf_name_and_args(self.name_map[spec_name])
             if depend_on_key is not None:
                 assert depend_on_key in self.name_map, f"depend_on_key {depend_on_key} is not in self.name_map"
-                d_hf_name, is_direct_name_2, no_layer_id_2, _, _, _, _ = self.get_hf_name_and_args(self.name_map[depend_on_key])
+                d_hf_name, is_direct_name_2, _, _, no_layer_id_2, _, _ = self.get_hf_name_and_args(self.name_map[depend_on_key])
                 depend_weight, _, _ = self.get_weight(depend_on_key, h_dict, layer_id, hf_layer_id, layer_prefix,
                                                       expert_name, transformer, d_hf_name, is_direct_name_2, no_layer_id_2, True)
                 if depend_weight is None:
@@ -395,9 +417,12 @@ class HuggingfaceBase:
                 hf_name = self.name_map[WORD_EMBEDDINGS]
             is_direct_name = False
             no_layer_id = False
+            need_transpose = False
         weight, bias, weight_scale = self.get_weight(name, h_dict, layer_id, hf_layer_id, layer_prefix,
                                                      expert_name, transformer, hf_name, is_direct_name,
                                                      no_layer_id, is_valid_name, spec_name=spec_name)
+        if need_transpose and name != MLP_DENSE_H_TO_4H and expert_name is None and weight is not None:
+            weight = weight.T.contiguous()
         c_ckpt.set(common_key, weight, bias, weight_scale)
 
     def get_weight(self, name, h_dict, layer_id, hf_layer_id, layer_prefix, expert_name,
@@ -413,7 +438,7 @@ class HuggingfaceBase:
                     hf_weight_path = f"{hf_name}.{WEIGHT}"
                 hf_bias_path = self.name_map[f"{name}.{BIAS}"] \
                         if f"{name}.{BIAS}" in self.name_map else f"{hf_name}.{BIAS}"
-                hf_weight_scale_path = f"{hf_name}.{self.weight_scale_suffix}"
+                hf_weight_scale_path = self._weight_scale_path(name, hf_name)
                 weight, bias, weight_scale = self.get_from_state_dict(
                         h_dict, hf_weight_path, hf_bias_path=hf_bias_path, hf_weight_scale_path=hf_weight_scale_path)
             if (name == WORD_EMBEDDINGS_FOR_HEAD or name == MTP_WORD_EMBEDDING) and weight is None and WORD_EMBEDDINGS in self.name_map:
@@ -460,7 +485,9 @@ class HuggingfaceBase:
                 bias_name = f"{name}.{BIAS}"
                 hf_bias_path = self._build_path(transformer, layer_prefix, hf_layer_id, self.name_map[bias_name]) \
                         if bias_name in self.name_map else f"{hf_prefix_path}.{BIAS}"
-                hf_weight_scale_path = f"{hf_prefix_path}.{self.weight_scale_suffix}"
+                hf_weight_scale_path = self._weight_scale_path(
+                    name, hf_prefix_path
+                )
                 weight, bias, weight_scale = self.get_from_state_dict(
                         h_dict, hf_weight_path, hf_bias_path=hf_bias_path, hf_weight_scale_path=hf_weight_scale_path)
                 if ATTENTION_ROTARY_EMB_INV_FREQ == name and weight is None:

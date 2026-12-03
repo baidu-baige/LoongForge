@@ -21,13 +21,13 @@ This chapter describes the directory layout and launch script convention under e
 The training pipeline is:
 
 ```text
-examples/<model>/finetuning/sft_*.sh
+examples/<model>/finetuning/run_*.sh
     ↓
-loongforge/train.py            # distinguishes Megatron and Torch recipes
+loongforge/train.py
     ↓
 parse_train_args()
     ↓
-registered trainer for (engine, model type, training phase)
+build_model_trainer()
     ↓
 trainer.train()
 ```
@@ -318,7 +318,7 @@ The Trainer module orchestrates the training lifecycle, including distributed co
 
 ### 4.1 Trainer Selection
 
-The trainer is chosen by the model and `--training-phase` (default `sft`): each family registers its trainer with `@register_model_trainer(..., engine="torch")` in its own trainer module, and `FinetuneTrainer` covers every family that has no model-specific trainer. `--trainer-type` selects a trainer that was registered without a model family, currently only `TensorWiseTrainer`; a family's own trainer is chosen by the model and cannot be selected by name. For multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom Trainer class in the new module and add that module to the import list in `loongforge/training/trainer_builder.py`.
+The model family and `--training-phase` select the registered trainer. `--trainer-type` selects a trainer registered without a model family. The default `FinetuneTrainer` covers standard single-data-stream supervised fine-tuning. For multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom trainer class. Import its module in `loongforge/training/trainer_builder.py`.
 
 ### 4.2 Distributed Strategy
 

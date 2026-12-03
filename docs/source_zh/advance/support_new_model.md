@@ -22,9 +22,7 @@ num_attention_heads: 64
 ```
 
 ### 1.2 注册模型名称
-在 `loongforge/models/catalog.py` 的统一 `MODEL_CONFIG_REGISTRY` 的 Megatron
-分组中，按模型家族注册，之后即可直接通过名称引用模型（如
-`llama3-70b`）。
+在 loongforge/models/catalog.py 的 MODEL_CONFIG_REGISTRY 中注册，之后即可直接通过名称引用模型（如 `llama3-70b`）。
 
 ```python
 MODEL_CONFIG_REGISTRY = {
@@ -115,7 +113,7 @@ model:
 ```
 
 ### 2.4 模型注册
-在 `loongforge/models/catalog.py` 的 Megatron 分组中，按对应模型家族添加条目：
+你需要在 loongforge/models/catalog.py 中注册。打开 loongforge/models/catalog.py 并向 MODEL_CONFIG_REGISTRY 字典中添加条目：
 
 ```python
 MODEL_CONFIG_REGISTRY = {
@@ -129,35 +127,6 @@ MODEL_CONFIG_REGISTRY = {
 ```
 
 注册成功后，即可直接通过名称引用模型（如 `my-custom-vlm-8b`）。
-
-### 2.5 添加 Torch 模型
-
-Torch 模型也使用同一个模型目录。Torch YAML 目前只有 `model` 和 `data`
-字段，没有 Megatron YAML 使用的 `_target_`；解析器需要这两个类型化配置类
-来提供字段类型、默认值和校验。Torch 条目使用三元组
-`(yaml_file, model_config_type, data_config_type)`：
-
-```python
-MODEL_CONFIG_REGISTRY = {
-    "torch": {
-        EmbodiedModelFamilies.PI05: {
-            "my_torch_model": (
-                "my_torch_model/my_torch_model.yaml",
-                "loongforge.models.embodied.my_torch_model.model_configuration_my_torch_model"
-                ".MyTorchModelConfig",
-                "loongforge.data.embodied.my_torch_model.transforms.data_configuration_my_torch_model"
-                ".MyTorchDataConfig",
-            ),
-        },
-    },
-}
-```
-
-YAML 中的 `model_type` 必须与 Torch trainer 注册使用的 family 一致。
-Torch 条目的键使用下划线：查找时会先把 `-` 换成 `_` 再比较。
-注册表分组会在解析参数前选择 engine，默认 trainer 再按
-`(engine, model_type, training_phase)` 选择。`--trainer-type` 只能选择
-没有登记家族的 Torch trainer，目前只有 `TensorWiseTrainer`。
 
 ## 3. 支持自定义模型（以 Wan 为例）
 Wan 系列模型配置位于 `configs/models/wan/`，例如：

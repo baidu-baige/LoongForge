@@ -26,6 +26,9 @@ TASK_ENCODER_REGISTRY = {
     "minicpmv46taskencoder": (
         "loongforge.data.vlm.encoder.minicpm_v_4_6_task_encoder.MiniCPMV46TaskEncoder"
     ),
+    "deepseekv41taskencoder": (
+        "loongforge.data.vlm.encoder.deepseek_v41_task_encoder.DeepseekV41TaskEncoder"
+    ),
 }
 
 

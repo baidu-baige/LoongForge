@@ -57,9 +57,8 @@ Or for breaking changes:
    - `loongforge/models/encoder/`, `loongforge/models/omni_models/` → `vlm`
    - `loongforge/engines/`, `loongforge/training/` → `train`
    - `loongforge/data/` → `data`
-   - `loongforge/train.py` → `train`
    - `tools/mcore_checkpoint_convert/` → `ckpt`
-   - `loongforge/models/common/peft/` → `peft`
+   - `loongforge/models/peft/` → `peft`
    - `ops/` → `ops`
    - `configs/` → relevant model type (`llm`/`vlm`)
    - `examples_xpu/` → `xpu`
@@ -69,7 +68,6 @@ Or for breaking changes:
    - `.github/workflows/` → `ci`
    - `examples/`, `scripts/` → `scripts`
    - `loongforge/models/embodied/` → check model type (`diffusion`/`vla`)
-   - `loongforge/models/diffusion/` → `diffusion`
 3. Determine type from commit messages and nature of changes
 4. Write a concise description (imperative mood, lowercase start)
 
@@ -154,12 +152,12 @@ After PR is created:
 | llm | `loongforge/models/foundation/`, `configs/models/<llm>/` |
 | vlm | `loongforge/models/encoder/`, `loongforge/models/omni_models/` |
 | vla | `loongforge/models/embodied/` (VLA models) |
-| diffusion | `loongforge/models/diffusion/`, `loongforge/models/embodied/` (diffusion models) |
-| train | `loongforge/engines/`, `loongforge/training/`, `loongforge/train.py` |
+| diffusion | `loongforge/models/diffusion/` (diffusion models) |
+| train | `loongforge/engines/`, `loongforge/training/` |
 | data | `loongforge/data/` |
 | ops | `ops/` |
 | ckpt | `tools/mcore_checkpoint_convert/` |
-| peft | `loongforge/models/common/peft/` |
+| peft | `loongforge/models/peft/` |
 | docker | `docker/` |
 | xpu | `examples_xpu/` |
 | ci | `.github/workflows/` |

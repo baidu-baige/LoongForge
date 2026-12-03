@@ -116,7 +116,46 @@ Notes:
 | libero_10 | 94.20% (471/500) |
 | **TOTAL** | **97.00% (1940/2000)** |
 
-## 4. Evaluation
+## 4. Validated Recipe (RoboTwin 2.0)
+
+This recipe reproduces the official standalone FastWAM RoboTwin 2.0 SFT. It uses the
+`robotwin_t` multi-camera layout (3 cameras: head on top, left/right wrist below) and
+z-score normalization, and matches the official GBS 1024 via gradient accumulation
+(per-device 16 × grad-accum 8 × 8 GPUs).
+
+### 4.1 Prepare the RoboTwin dataset and text embeds
+
+```bash
+export DIFFSYNTH_MODEL_BASE_PATH=/path/to/models
+DATASET_PATH=/path/to/robotwin2.0/robotwin2.0 \
+TEXT_EMBEDDING_CACHE_DIR=/path/to/text_embeds_cache/robotwin \
+PRETRAINED_NORM_STATS=/path/to/robotwin2.0/dataset_stats.json \
+    bash examples/fastwam/finetuning/precompute_text_embeds.sh
+```
+
+### 4.2 Launch
+
+```bash
+DATASET_PATH=/path/to/robotwin2.0/robotwin2.0 \
+TEXT_EMBEDDING_CACHE_DIR=/path/to/text_embeds_cache/robotwin \
+PRETRAINED_NORM_STATS=/path/to/robotwin2.0/dataset_stats.json \
+DIFFSYNTH_MODEL_BASE_PATH=/path/to/models \
+OUTPUT_DIR=/path/to/outputs/fastwam_sft_robotwin \
+TRAIN_ITERS=30000 PER_DEVICE_BATCH_SIZE=16 GRADIENT_ACCUMULATION_STEPS=8 SEED=42 \
+bash examples/fastwam/finetuning/run_fastwam_sft_ddp_zero1_robotwin.sh
+```
+
+Notes:
+
+- The launcher defaults `ACTION_DIT_PRETRAINED_PATH` to the interpolated Wan2.2 action
+  backbone under `DIFFSYNTH_MODEL_BASE_PATH` and loads it (`skip_dit_load_from_pretrain=false`),
+  so the 1.02B action expert is initialized from the pretrained backbone rather than random init.
+- `data.camera_layout=robotwin_t` packs the 3 cameras into a 384×320 frame; this is
+  RoboTwin-only and leaves the LIBERO `horizontal2` path unchanged.
+- The official recipe uses 30k steps with 5% warmup + cosine (`min-lr 1e-6`), grad clip 1.0,
+  fp32 master params and dcp async save; the launcher sets these to match.
+
+## 5. Evaluation
 
 See the [LIBERO benchmark page](eval_docs/benchmarks/libero.md) for environment setup and protocol notes. Fill the `/path/to/...` placeholders in the suite YAML (checkpoint, Wan2.2 root, `dataset_stats.json`) first:
 

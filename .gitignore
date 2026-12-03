@@ -62,7 +62,9 @@ coverage.xml
 # IDE / Editor
 .idea/
 .vscode/
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/skills
 *.swp
 *.swo
 *~

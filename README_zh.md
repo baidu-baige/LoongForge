@@ -87,6 +87,10 @@
 
 ## 🔥 最新动态
 
+- **[2026/12]** 🎉 **LoongForge 两篇论文获 AAAI 2027 接收** —— **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** 学习视觉变化的紧凑表征，用于指导机器人操作，**[TAOT](https://arxiv.org/abs/2608.03676)** 则优化大规模 MoE 训练中的专家负载均衡。
+- **[2026/11]** ✨ 新增 **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)** 训练支持。
+- **[2026/11]** 📄 发布 **[LoongForge-Embodied](https://arxiv.org/abs/2611.25460v1)** 技术报告 —— 面向异构具身模型的统一训练框架。
+- **[2026/11]** ✨ 新增 **[ERNIE-5.5-Flash-Base](./examples/ernie5.5/)** 和 **[ERNIE-5.5-Flash-Preview](./examples/ernie5.5/)** 的 BF16 预训练与监督微调（SFT）支持。
 - **[2026/10]** 🤖 新增 **[LingBot-VLA-v2](./examples/lingbot_vla_v2/)** VLA 训练支持，基于新的 tensor_wise 分布式优化器与 Muon；`--optimizer muon` 也可在普通 DDP 下用于任意模型。
 - **[2026/10]** 🤖 推出 **[LoongForge-VLDA](./cookbook/loongforge-vlda/)**，基于 LoongForge 训练的 Vision-Language-Delta-Action 模型：LIBERO **98.5%**，LIBERO-Plus 零样本 **84.5%**，真机实验较 π0.5 提升 **17–18 个百分点**。[[项目主页](https://baidu-baige.github.io/LoongForge/projects/vlda.html)] [[论文](https://arxiv.org/abs/2610.25874)]
 - **[2026/10]** 🦾 开源 **[ego2robot](./tools/ego2robot/)** —— 实现第一人称人类操作视频到双臂机器人训练数据的转换管线，输出 **LeRobot v3.0** 格式，覆盖 **16 种机械臂本体**。
@@ -144,6 +148,10 @@
   <tr>
     <td><img align="top" alt="第一人称视角下的人类操作视频" src="./docs/assets/images/demo/ego2robot-human.webp" width="100%"></td>
     <td><img align="top" alt="同一动作被转换到多种机械臂本体上的合成视频" src="./docs/assets/images/demo/ego2robot-robots.webp" width="100%"></td>
+  </tr>
+  <tr>
+    <td><img align="top" alt="第一人称视角下的人类操作视频" src="./docs/assets/images/demo/ego2robot-human-2.webp" width="100%"></td>
+    <td><img align="top" alt="同一动作被转换到多种机械臂本体上的合成视频" src="./docs/assets/images/demo/ego2robot-robots-2.webp" width="100%"></td>
   </tr>
 </table>
 
@@ -335,6 +343,7 @@ bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh
 <li><a href="examples/glm5/">GLM-5</a></li>
 <li><a href="examples/glm5.2/">GLM-5.2</a></li>
 <li><a href="examples/kimi_k3/">Kimi-K3</a></li>
+<li><a href="examples/ernie5.5/">ERNIE-5.5-Flash</a></li>
 </ul>
 </td>
 <td valign="top">
@@ -353,6 +362,7 @@ bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh
 <li><a href="examples/llava_onevision_1.5/">LLaVA-OneVision-1.5</a></li>
 <li><a href="examples/internvl2.5/">InternVL2.5</a></li>
 <li><a href="examples/internvl3.5/">InternVL3.5</a></li>
+<li><a href="examples/deepseek_v4.1/">DeepSeek-V4.1-Flash</a></li>
 </ul>
 </td>
 <td valign="top">
@@ -421,10 +431,9 @@ LoongForge/
 │   │   ├── diffusion/            #   Diffusion 模型
 │   │   ├── common/               #   公共基类配置、Layer 与工具
 │   │   └── embodied/             #   具身模型实现
-│   ├── data/                     # 数据流水线与对话模板
-│   │   ├── llm/ vlm/ embodied/ diffusion/
-│   │   └── chat_templates/       #   对话模板
-│   └── evaluation/embodied/      # 具身评测
+│   ├── data/                     # 数据加载与处理流水线
+│   ├── evaluation/embodied/      # 具身评测
+│   └── utils/                    # 公共工具
 ├── third_party/                  # 第三方依赖与补丁
 │   ├── Loong-Megatron/            # Patched Megatron-LM（git submodule）
 │   └── patches/                  # TransformerEngine 补丁
@@ -475,6 +484,18 @@ LoongForge/
   journal = {arXiv preprint arXiv:2610.25874},
   year    = {2026},
   url     = {https://arxiv.org/abs/2610.25874}
+}
+```
+
+如果您觉得 LoongForge-Embodied 对您的工作有帮助，欢迎引用我们的论文：
+
+```bibtex
+@article{team2026loongforge,
+  title   = {LoongForge-Embodied: A Unified Framework for Training Heterogeneous Embodied Models},
+  author  = {Team, LoongForge},
+  journal = {arXiv preprint arXiv:2611.25460},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2611.25460}
 }
 ```
 

@@ -1,6 +1,6 @@
 # 离线评测
 
-LoongForge 在 `loongforge/evaluation/embodied` 下提供了离线评测模块，通过 WebSocket / msgpack-numpy RPC 将基准测试客户端和模型策略服务器作为两个独立进程连接。目前支持 LoongForge **pi0.5** 和 **X-VLA** 作为策略后端，覆盖五个基准测试：**LIBERO**、**CALVIN**、**SimplerEnv**、**RoboTwin (2.0)** 和 **ManiSkill**。用户侧只需要一个 YAML 配置文件和一个启动脚本，无需修改 Python 入口代码。本指南涵盖支持范围、运行方法、各基准测试的配置方式，以及如何扩展新模型。
+LoongForge 在 `loongforge/evaluation/embodied` 下提供了离线评测模块，通过 WebSocket / msgpack-numpy RPC 将基准测试客户端和模型策略服务器作为两个独立进程连接。目前支持 LoongForge **pi0.5** 和 **X-VLA** 作为策略后端，覆盖五个基准测试：**LIBERO**、**CALVIN**、**SimplerEnv**、**RoboTwin (2.0)** 和 **ManiSkill**；**RoboDojo** 另有八个模型的接入（见 *4.6 章节*）。用户侧只需要一个 YAML 配置文件和一个启动脚本，无需修改 Python 入口代码。本指南涵盖支持范围、运行方法、各基准测试的配置方式，以及如何扩展新模型。
 
 ---
 
@@ -52,7 +52,7 @@ X-VLA + SimplerEnv 达成任务成功需要上游 SimplerEnv 的一次性补丁 
 
 GPU 要求：模型推理需要至少 1 张 NVIDIA GPU（显存 ≥16 GB，推荐 A100/A800）。基准测试侧渲染（SimplerEnv、RoboTwin、ManiSkill）同样要求 GPU 支持 Vulkan。
 
-各基准测试的依赖和已知兼容版本记录在 [benchmark_envs.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/evaluation/embodied/benchmark_envs.md) 中。
+各基准测试的依赖和已知兼容版本记录在 [benchmark_envs.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/embodied/eval/benchmark_envs.md) 中。
 
 ### 2.2 运行 pi0.5 + LIBERO
 
@@ -141,7 +141,7 @@ timeouts:
 
 | 字段 | 含义 |
 |---|---|
-| `benchmark.name` | 选择运行器：`libero`、`calvin`、`simplerenv`、`robotwin`、`maniskill`。 |
+| `benchmark.name` | 选择运行器：`libero`、`calvin`、`simplerenv`、`robotwin`、`maniskill`、`robodojo`。 |
 | `model.backend` | `loongforge` 启动真实模型服务器。`mock` 启动仅协议服务器用于连通性检查。 |
 | `model.*` | 与各 `ModelConfig` dataclass 匹配的模型结构字段（`action_dim`、`action_horizon`、`compile_model` 等）。 |
 | `server.ckpt_path` | 包含 `model.safetensors` 的目录，或权重文件本身。 |
@@ -181,6 +181,34 @@ examples/<model>/eval/
 - X-VLA（任务成功）：`examples/xvla/eval/configs/libero/libero_weight_object_smoke.yaml`
 
 默认 suite 为 `libero_object`。在同一 YAML 中修改 `suite`（`libero_object`、`libero_spatial`、`libero_goal`、`libero_10`）、`max_tasks` 和 `episodes_per_task` 即可进行完整扫描。X-VLA 通常需要 `max_steps: 800` 和 `chunk_execute_steps: 10`。
+
+#### 场景快照（`per_task` + episode 级分片）
+
+`benchmark.env_seed_mode: per_task` 下，一个 episode 看到的场景取决于「本进程已 reset 过多少次」，所以一个 task 不能拆到多个 worker。场景快照记录的是每次 reset 之前的 RNG 状态，回放它就能让任意 episode 在任意 worker 里复现同一个场景。按 `(suite, seed, episodes_per_task)` 生成一次，然后让 `benchmark.scene_snapshot_dir` 指向该目录。
+
+```bash
+# 单个 task
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
+    --suite libero_10 --task 3 --seed 7 --episodes 50 --out /path/to/snapshots
+
+# 一个 suite 的全部 task，10 路并行
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
+    --suite libero_10 --seed 7 --episodes 50 --out /path/to/snapshots --jobs 10
+
+# 多个 suite 写到同一目录（每个 task 是独立进程）
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
+    --suites libero_10,libero_object,libero_goal,libero_spatial \
+    --seed 7 --episodes 50 --out /path/to/snapshots --jobs 40
+```
+
+注意事项：
+
+- **成本**：约 90–105 s/task（建 env + `episodes` 次 reset + 写 ~300 KB）。单 suite 10 个 task 串行约 15 min；4 个 suite 40 个 task 串行约 1 h，`--jobs 40` 在 128 核机器上 **~4 min**（实测 40 task × 50 快照 245 s）。纯 CPU、task 之间完全独立。
+- **多 suite 必须放同一目录**：文件名自带 suite（`{suite}__task{k}__seed{seed}.pkl`），所以 `scene_snapshot_dir` 指向父目录即可被多 suite 并行评测直接使用。
+- **`--seed` 必须与评测配置里的 `run.seed` 一致**（模板是 `7`）：`per_task` 模式下每个 task 的所有 episode 都用这一个 seed 建环境，快照按文件名查找，不一致就是「文件不存在」（runner 会直接报错并给出生成命令）。
+- **`--episodes` 必须 ≥ `benchmark.episodes_per_task`**，否则运行时会报 `scene snapshot ... has N states but episode_idx=...`。生成阶段会把每个文件读回校验长度，不匹配直接非零退出，避免跑到一半才失败。
+- 文件带 `SNAPSHOT_VERSION`，加载时校验版本；换版本或改了 benchmark 资源 / reset 逻辑后需要重新生成。
+- 生成过程每完成一个 task 打印一行 `[i/N]`，结束时汇总 `written / failed`；单个 task 失败不影响其余 task，但退出码非零。
 
 ### 4.2 RoboTwin
 
@@ -301,6 +329,35 @@ ManiSkill 是基于 SAPIEN 的 GPU 友好操作套件。pi0.5 和 X-VLA 目前�
 
 > **注意：这不同于 RLinf PutOnPlate。** RLinf 的 pi0.5 ManiSkill SFT 训练在 `PutOnPlateInScene25Main-v3`（WidowX Bridge real2sim）上，而非标准 `PickCube-v1` + Panda。LoongForge 不提供该环境；PickCube YAML 仅用于验证 ManiSkill 运行器和 RPC 通路。
 
+### 4.6 RoboDojo
+
+RoboDojo 是基于 Isaac Sim 5.1 的双臂 ARX X5（`arx_x5`）基准：42 个任务 + 12 个 `_random` 布局变体，共 54 个配置。LoongForge 原样调用 RoboDojo 官方 Isaac Sim 客户端，通过 XPolicyLab 插件接入，成功与否仍由官方奖励模块判定。
+
+参考权重在 [RoboDojo-Benchmark/RoboDojo](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo) 的 `ckpt/RoboDojo/<policy>/` 下。各模型的 `action_bridge`：
+
+| `action_bridge` | 模型 | 动作空间 |
+|---|---|---|
+| `lingbot_va_joint30` | LingBot-VA | 30 维动作里的 14 个关节通道 |
+| `pi05_joint14` | pi0.5 | 14 维关节（增量，按动作块起始状态转绝对） |
+| `pi05_sf_joint14` | Spatial_Forcing | 14 维关节（绝对） |
+| `xvla_ee20` | X-VLA | 20 维末端位姿 |
+| `fastwam_joint14` | FastWAM | 14 维关节（绝对），每块执行 24 步 |
+| `gr00t_n17_joint14` / `gr00t_n16_joint14` | GR00T-N1.7 / N1.6 | 14 维关节，16 步动作块 |
+| `dreamzero_joint14` | DreamZero-AgiBot | 14 维关节，24 步动作块 |
+
+需要两个互不替代的 Python：`env.robodojo_python` 是跑 `scripts/eval_policy.sh` 的 Isaac Sim 环境（RoboDojo 固定 `websockets 12`）；`env.policy_python` 跑承载 LoongForge bridge 的 XPolicyLab 策略服务器（需要 `websockets>=14`）。
+
+```bash
+examples/lingbot_va/eval/run_robodojo_eval.sh    # CONFIG=... 选择配置
+# 其余模型的示例配置：examples/{pi05,xvla,fastwam,gr00t_n1_7,gr00t_n1_6,dreamzero}/eval/configs/robodojo/
+```
+
+RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找插件包，所以运行器会在每轮评测自动生成这个包（episode 循环、`Model` 入口、`deploy.yml`），不需要手动往 RoboDojo 检出里放文件；不是 LoongForge 生成的同名包会被原样保留并让本轮失败。
+
+一个 Isaac Sim 进程跑多个环境：置 `benchmark.eval_batch: true` 与 `benchmark.num_envs: <k>`。运行器会把插件按 `LoongForgeBatch` 这个名字生成、`deploy.yml` 里写 `eval_batch: true`（RoboDojo 在仿真进程里从这里读），并在运行目录写一份只改两行的 `eval_policy.sh` 副本——官方脚本从仿真配置取 `num_envs` 且会丢掉多余参数，传不进去。限制来自显存：ARX X5 场景下每个 Isaac Sim 进程约 10 GB，96 GB 卡上大致是 2 进程 × 10 环境。
+
+全量对齐（54 配置 × seed 0，2100 episode，与官方同布局运行对比，括号为差值的 95% CI）：Spatial_Forcing 9.29% vs 9.38%（−0.10 pp ±1.76）、pi0.5 8.43% vs 9.19%（−0.76 pp ±1.71）、X-VLA 7.05% vs 6.95%、FastWAM 1.43% vs 1.33%（+0.10 pp ±0.71）、GR00T-N1.7 0.76% vs 1.00%（−0.24 pp ±0.57）、LingBot-VA 0/2100 vs 1/2100（逐 episode 成功标记 2099/2100 一致）。GR00T-N1.6 与 DreamZero 没有官方 RoboDojo 策略可比（既无权重也无插件），只做冒烟与对官方同族源码的逐项单测。更多细节见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+
 ---
 
 ## 5. 输出
@@ -374,7 +431,7 @@ vulkaninfo
 上游 `simpler-env/SimplerEnv` 默认不提供绝对 EE 控制，但 X-VLA 输出绝对 EE 位姿。两种解决方案：
 
 - 使用 [`255isWhite/SimplerEnv`](https://github.com/255isWhite/SimplerEnv) fork（官方 X-VLA SIMPLER 评测使用的 fork），或
-- 应用 `examples/xvla/eval/SIMPLERENV_PATCH_en.md` 中记录的两个本地补丁。
+- 应用 `examples/embodied/xvla/eval/SIMPLERENV_PATCH_en.md` 中记录的两个本地补丁。
 
 若两者都未应用，环境要么在构造时因缺少控制模式报错，要么静默地将绝对动作当作增量动作应用从而永远无法成功。
 
@@ -384,5 +441,119 @@ vulkaninfo
 
 本节面向需要集成新模型的开发者。如需集成 pi0.5 / X-VLA 之外的模型，核心思路是：复用共享的 `predict_action` 接口和 `GenericPredictActionPolicy`，保持基准测试协议和适配器不变，将模型差异放在一个轻量工厂中。不要 fork 基准测试运行器或直接修改 LoongForge 训练代码。详细的集成步骤、模型语义对比（动作空间、归一化归属、chunk 长度等）和最小检查清单，请参见：
 
-- [model_integration_guide.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/evaluation/embodied/model_integration_guide.md) — 新模型语义检查清单，含 pi0.5 与 X-VLA 的并排对比
-- [predict_action_interface.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/evaluation/embodied/predict_action_interface.md) — `predict_action` 接口契约（签名、shape、反归一化归属、后处理 vs 模型）
+- [model_integration_guide.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/embodied/eval/model_integration_guide.md) — 新模型语义检查清单，含 pi0.5 与 X-VLA 的并排对比
+- [predict_action_interface.md](https://github.com/baidu-baige/LoongForge/blob/master/loongforge/embodied/eval/predict_action_interface.md) — `predict_action` 接口契约（签名、shape、反归一化归属、后处理 vs 模型）
+
+---
+
+## 8. 并行评测（多卡编排）
+
+在配置中加入 `servers` 和 `pools`，评测会切换为「每张卡一个推理服务 + 每卡 N 个仿真 worker + 全局队列」：
+
+```yaml
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+pools:
+  # GPU-sim 家族（RoboTwin / SimplerEnv / ManiSkill）用 gpu_sim；
+  # CPU-sim 家族（LIBERO / CALVIN）改成 cpu_sim，且不支持 placement。
+  gpu_sim:
+    n_sims_per_server: 8
+    placement: co_locate
+```
+
+现有配置若不含 `servers` / `pools` / `coordinator`，仍走原来的单 run 路径，行为不变。可直接复制 `configs/libero/libero_pi05_parallel.yaml`、`configs/robotwin/robotwin_pi05_parallel.yaml`，用 `run_*_eval_parallel.sh` 启动。
+
+### 8.1 关键配置
+
+| 配置 | 作用 |
+|---|---|
+| `pools.gpu_sim.n_sims_per_server` | **GPU-sim 家族**（RoboTwin / SimplerEnv / ManiSkill）每卡仿真数（N） |
+| `pools.cpu_sim.n_sims_per_server` | **CPU-sim 家族**（LIBERO / CALVIN）每卡仿真数（N） |
+| `pools.gpu_sim.placement` | 仅 GPU-sim 家族：`co_locate`（仿真与推理服务同卡，推荐）或 `separate` |
+| `coordinator.n_workers` | 未配置对应池时 N 的回退值（默认 1） |
+| `benchmark.episodes_per_chunk` | 一个评测单元连续跑多少集 |
+| `benchmark.plan_order` | `lpt_long`：长任务的**所有** chunk 先派发，其余再轮转（RoboTwin 推荐） |
+| `benchmark.long_task_steps` | 长任务判定阈值（官方 step_limit，如 `1200`） |
+| `benchmark.long_task_episodes_per_chunk` | 只对长任务使用的更细分片（如 `10`），把最后一个 unit 的尾段从 ~83 min 压到 ~33 min |
+| `benchmark.sim_cpu_threads` | 仅 RoboTwin；多仿真共卡时设为 1，避免线程超订 |
+
+**池的 key 必须和 benchmark 家族匹配**：LIBERO / CALVIN 读 `pools.cpu_sim`，GPU-sim 家族读 `pools.gpu_sim`。写错 key 会被忽略（coordinator 会打印一行 warning），N 回退到 `coordinator.n_workers or 1`，表现只是「比校准表慢很多」。另外 **N 是每个 service（每张卡）的仿真数**，总并发 = 卡数 × N（如 8 卡 N=48 → 384 个仿真）。
+
+单元数应接近 slot 数：`episodes_per_chunk ≈ max(1, floor(总集数 / (卡数 × N)))`，这样一波跑完、每单元只付一次进程启动。未显式设置时，planner 的默认值是 `ceil(E / (4 × slot 数))`（约每 slot 4 个单元），让后续波次可以回填空出的 slot；已知一波能跑完时请显式设为上式。单任务且总集数 ≤ slot 数时该值取 1，此时继续增大 N 不会提高并发。
+
+任务长度差异大时（RoboTwin 的 step_limit 从 400 到 1700），makespan 由**最长任务的最后一个 shard** 决定，而不是平均值：一个 1,500 步任务的 25 集 unit 要跑 ~83 min。`lpt` 只排任务顺序、之后仍会打散，长任务的后几个 shard 会被排到队列深处。用 `lpt_long` 把长任务的全部 shard 前置，并只给它们更细的 chunk：
+
+```yaml
+benchmark:
+  plan_order: lpt_long
+  long_task_steps: 1200
+  long_task_episodes_per_chunk: 10
+```
+
+50 任务 × 100 集实测：`lpt` + chunk 25 → **1.88 h（21.8×）**；`lpt_long`(1200) + 长任务 chunk 10 → **1.77 h（23.2×）**，成功率不变（85.9% vs 86.0%，同种子）。
+
+### 8.2 加速开关
+
+| 开关 | 默认 | 说明 |
+|---|---|---|
+| `benchmark.return_action_chunk` | `false`（LIBERO 为 `true`） | 客户端持有动作块，请求数从每步一次降到每块一次 |
+| `server.chunk_execute_steps` | 0（全部） | 一块执行多少步后重新规划。RoboTwin 也认 `benchmark.` 别名；LIBERO/CALVIN 只读 `server.` |
+| `benchmark.skip_intra_chunk_obs` | `false` | 仅 RoboTwin；块内不渲染相机，是长任务加速的主要来源 |
+
+`return_action_chunk` + `skip_intra_chunk_obs` 会让策略在块内开环（每 `chunk_execute_steps` 步才重新感知），因此逐集结果不会与逐步闭环完全一致，详见 8.5。
+
+单元以独立进程组启动；超过 `run.unit_timeout_sec` 或 coordinator 退出（含被 `SIGTERM` 停止）时整组被 kill，避免 sim 脱离 unit 继续占卡占核。补跑阶段默认按 **1 集一个 unit** 派发（`run.repair_episodes_per_chunk`，默认 1）：补跑时大部分槽位空闲，重跑整个 shard 会让尾部时长等于一个 unit，拆成一集一个才能用满空闲槽。RoboTwin 的缓存消费模式会进一步只派**没有产出结果的槽位**（unit 带 `repair_slot`），已经跑过的集不再整段重放；同槽位重试时 `benchmark.retry_attempt` 逐次递增，候选种子整体前移，不会重复烧同一组候选。
+
+### 8.3 标定（试跑）
+
+```bash
+python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
+    --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
+```
+
+两个口径：**墙钟吞吐**（不含模型加载、含每单元进程启动，适合一波跑完的小规模）和**稳态吞吐**（只算 rollout，适合每个 slot 连续跑很多集的全量评测）。RoboTwin 上每单元进程启动约 150–340 s，而单集 rollout 只有约 20 s，两个口径可能相差数倍，按实际场景选择。
+
+参考实测（8×A800）：
+
+- **LIBERO + FastWAM**（每卡一个推理服务，`chunk_execute_steps=10`）：N=16/24/48/80 时稳态容量 70.7 / 77.8 / 81.8 / 81.9 eps/min，本机在 N≈48 附近出平台。
+- **RoboTwin + pi05**（`adjust_bottle`，官方 400 步，`E=16N`，每单元 2 集）：
+
+| N | 单元墙钟 | 启动 | rollout/集 | 墙钟吞吐（每卡） | 稳态吞吐（每卡） | 峰值显存 |
+|---|---|---|---|---|---|---|
+| 6 | 204.5 s | 167 s | 17.0 s | 3.52 ep/min | 21.1 ep/min | — |
+| 8 | 266.6 s | 221 s | 20.8 s | 3.60 ep/min | 23.1 ep/min | — |
+| 10 | 323.8 s | 275 s | 22.0 s | 3.71 ep/min | 27.3 ep/min | ~58–60 GB |
+| 12 | 389.0 s | 341 s | 21.9 s | 3.70 ep/min | 32.9 ep/min | ~75 GB |
+
+稳态吞吐到 N=12 仍在上升；峰值显存随 N 近似线性增长，在本机 80 GB 卡上 N=12 已接近上限。显存上限取决于场景、模型与渲染设置，请在自己的环境实测并留余量。
+
+### 8.4 加速实测
+
+| 场景 | 基线 | 并行配置 | 加速 |
+|---|---|---|---|
+| LIBERO + FastWAM，2000 集 | 官方脚本 173.7 min（8 卡折合） | 16.3 min 端到端（979 s；其中 worker 阶段 13.2 min）/ N=24 即 192 槽位，chunk 4，`skip_intra_chunk_obs` 开 | **10.6×**（worker 口径 13.2×） |
+| RoboTwin + pi05，`adjust_bottle` 50 集 | 1040 s（评测阶段 699 s） | 513 s（199 s） | 2.0× / 3.5× |
+| RoboTwin + pi05，`open_microwave` 50 集 | 4984 s（4701 s） | 756 s（453 s） | 6.6× / 10.4× |
+
+端到端 = coordinator 启动（含 8 个服务加载与健康检查）→ 最后一集落盘。固定开销约 190 s，在 LIBERO 这轮 16 min 里占约 19%，在 RoboTwin 约 1.8 h 的全量里只占约 6%：**小批量任务（集数少、总时长与启动同量级）的端到端倍数会被 IO 和进程启动明显压低，全量任务影响很小**。跨 benchmark 比较时统一用端到端口径，但不要据此认为小任务的加速能力更差。关闭 `skip_intra_chunk_obs`、`N=48` 时同一 2,000 集需 36.0 min（2,161 s，约 4.8×）；注意这次对照同时改了 `N`，两者的贡献尚未拆开。RoboTwin 的第二个数去掉了模型加载与服务启动（8 个服务约 5 min），仿真 worker 的进程启动仍计入。
+
+> **可复现性说明**：该链路上不是逐位可复现的——同一配置连续跑两次（固定 `model.noise_seed`、`max_batch_size: 1`），同一 seed 的步数仍会差 1–3 步。因此逐集回归不能作为等价性判据，只能比较聚合成功率（n≥50 时二项噪声约 ±7pt @1σ、±14pt @95%）。这也是 RoboTwin 的动作块开关默认关闭的原因：其逐集影响无法与噪声底分开。
+
+### 8.5 结果对齐
+
+开启加速后，评测集或执行路径会变化，逐集结果不会与 vanilla 逐位一致：
+
+- RoboTwin 会跳过不稳定场景并顺延后续 seed；LIBERO 的 `per_task` 场景由「seed + 进程内第几次 reset」决定，分片且未启用场景快照时场景会变；
+- 动作块执行让策略每 `chunk_execute_steps` 步才重新感知；
+- batching 改变批内归约顺序，差异在噪声级。
+
+评测集足够大时（每任务/套件 ≥50–100 集），这些差异表现为抽样噪声（n=50 约 ±7pt @1σ，n=100 约 ±5pt @1σ），可视为随机性的一部分；**不要**用单集或少集结果做逐位回归对比。需要严格对齐时关闭 `return_action_chunk`、`skip_intra_chunk_obs`，使用 `env_seed_mode: per_episode`（或 `per_task` + 场景快照），并关闭 batching。
+
+### 8.6 RoboTwin 离线专家检查
+
+RoboTwin 官方流程会先跑专家 rollout 过滤不可解场景，可缓存复用：
+
+1. **扫描**：`benchmark.offline_expert_check_scan: <dir>` 只跑专家分支（不启动推理服务），`offline_expert_check_scan_shards: k` 按残差类分片，跑完自动 merge；
+2. **消费**：`benchmark.offline_expert_check: <dir>` 跳过专家分支、按索引取 seed；`start_seed` 仍是 seed 值，不用于索引；
+3. **失效**：缓存只在**生成它的环境**有效。「环境」指完整计算栈：GPU 型号、驱动与 CUDA 版本、Python 与依赖版本（torch、SAPIEN/svulkan、cuRobo）、benchmark 资产以及任务/场景定义。GPU 或驱动变化可能改变 seed 的稳定性，异地生成的缓存可能放入一个本地不稳定的 seed。当前实现**不记录也不校验环境摘要**，上述任一项变化都必须重新扫描，缓存应视为某一机器配置的产物；
+4. **stale 回退**：消费时遇到本地不稳定的 seed 不会让单元失败，而是对**该集**改用官方专家流程，并换一个**计划外**的 seed（按 shard 取残差类，两个 stale 的 shard 不会撞到同一个），取第一个被专家接受且本进程还没用过的候选，然后把新 seed 写回本 unit 的计划并重跑这一集。日志依次是 `CACHE STALE` → `candidate N rejected: <原因>` → `REPLACED seed X -> Y`。原因分两类且都计数：`UnStableError` 是场景建不出来，`expert-unsolved` 是场景建好了但专家解不了。**连续 3 个候选失败**分两种情况：本进程一集都没跑成 → 判定进程坏了、立即退出；已经跑成过 → 只跳过这一集，chunk 其余继续。替换集跑在计划 seed 范围之外，validation 会计为 `unexpected`，但仍计入聚合成功率。

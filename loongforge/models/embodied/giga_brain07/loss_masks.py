@@ -63,3 +63,4 @@ def _get_flow_action_horizon(model: Any) -> int | None:
         if flow_action_horizon is not None:
             return int(flow_action_horizon)
     return None
+

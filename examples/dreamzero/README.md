@@ -61,9 +61,11 @@ Omit `CACHE_DIR` to compute features online. When using a cache, keep
 CACHE_DIR=/path/to/dreamzero/cache/dreamzero_full_wan22_5b \
 SAMPLE_TRANSFORM_SEED=0 \
   bash examples/dreamzero/finetuning/run_dreamzero_wan22_5b_full_fsdp_finetune.sh
+
 CACHE_DIR=/path/to/dreamzero/cache/dreamzero_full_wan22_5b \
 SAMPLE_TRANSFORM_SEED=0 \
   bash examples/dreamzero/finetuning/run_dreamzero_wan22_5b_full_ddp_zero1_finetune.sh
+
 CACHE_DIR=/path/to/dreamzero/cache/dreamzero_full_wan21_14b \
 SAMPLE_TRANSFORM_SEED=0 \
   bash examples/dreamzero/finetuning/run_dreamzero_wan21_14b_full_fsdp_finetune.sh

@@ -110,10 +110,7 @@ def build_model_config(args, config):
 
     model_cfgs = {}
 
-    if (hasattr(config, "model_type") and config.model_type in
-            (set(constants.LanguageModelFamilies.names()) |
-            set(constants.DiffusionModelFamilies.names()) |
-            set(constants.EmbodiedModelFamilies.names()))):
+    if hasattr(config, "model_type") and config.model_type in constants.get_all_model_families():
         model_type = config.model_type
         model_config = config
     else:
@@ -124,7 +121,9 @@ def build_model_config(args, config):
 
     # assert hasattr(config.model, "model_type"), "model_type is required in model config"
     vision_custom_names = {*constants.VisionLanguageModelFamilies.names(), *constants.DiffusionModelFamilies.names()}
-    if model_type in vision_custom_names:
+    if model_type in vision_custom_names and (
+        model_type in constants.DiffusionModelFamilies.names() or "_target_" not in model_config
+    ):
         # get the global args dict which contains all model component args
         global_args_dict = get_args_dict()
         for name, config_values in model_config.items():
@@ -145,7 +144,8 @@ def build_model_config(args, config):
                 model_cfgs[name] = config_values
         model_cfgs = VLMModelConfig(**model_cfgs)
     elif model_type in (set(constants.LanguageModelFamilies.names())
-                        | set(constants.DiffusionModelFamilies.names())):
+                        | set(constants.DiffusionModelFamilies.names())
+                        | set(constants.VisionLanguageModelFamilies.names())):
         if "_target_" not in model_config:
             raise ValueError(
                 "Model config missing '_target_' field.\n"
@@ -156,7 +156,7 @@ def build_model_config(args, config):
         merged.update(OmegaConf.to_container(model_config, resolve=True))
         model_cfgs = instantiate(model_config, **merged)
     elif model_type in constants.EmbodiedModelFamilies.names():
-        # Embodied models are self-contained (no Megatron config merge yet).
+        # Embodied configs define model-specific architecture parameters.
         if "_target_" not in model_config:
             raise ValueError("Model config missing '_target_' field for embodied type.\n")
 
@@ -166,9 +166,7 @@ def build_model_config(args, config):
             embodied_config.pop("model_type", None)
         elif "model_type" in getattr(embodied_config, "keys", lambda: [])():
             # DictConfig / OmegaConf path
-            embodied_config = OmegaConf.create(
-                OmegaConf.to_container(embodied_config, resolve=True)
-            )
+            embodied_config = OmegaConf.create(OmegaConf.to_container(embodied_config, resolve=True))
             embodied_config.pop("model_type", None)
         embodied_config.random_fallback_cpu = args.random_fallback_cpu
         model_cfgs = instantiate(embodied_config)

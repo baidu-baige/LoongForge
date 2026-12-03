@@ -90,6 +90,7 @@ def _megatron():
     from loongforge.training.llm import sft_llm  # noqa: F401
     from loongforge.training.vlm import sft_vlm, sft_internvl, sft_ernie  # noqa: F401
     from loongforge.training.diffusion import pretrain_wan, pretrain_qwen_image  # noqa: F401
+    from loongforge.training.vlm import pretrain_deepseek_v41  # noqa: F401 - registers family-specific recipes
     return args.model_family, args.training_phase, None, (args,)
 
 

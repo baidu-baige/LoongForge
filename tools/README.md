@@ -16,3 +16,9 @@ is one tool; see its own README for usage.
 | [`vlm_data_preprocess/`](./vlm_data_preprocess) | Convert VLM annotations + media to WebDataset, plus offline sequence packing |
 | [`dreamzero_data_preprocess/`](./dreamzero_data_preprocess) | Prepare DreamZero datasets and precompute/validate feature caches |
 | [`ego2robot/`](./ego2robot) | Convert first-person human manipulation video into LeRobot v3.0 training data across dual-arm robot morphologies |
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| [`setup_env.py`](./setup_env.py) | Clone, patch, and build TransformerEngine (run from the repository root) |

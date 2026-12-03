@@ -694,3 +694,4 @@ class GigaBrain07Loss(nn.Module):
                 loss_dict['traj_loss'] = model_pred['traj_pred'].sum() * 0.0
 
         return loss_dict
+

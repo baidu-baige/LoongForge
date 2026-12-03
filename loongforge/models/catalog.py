@@ -46,11 +46,13 @@ class LanguageModelFamilies(_BaseFamilies):
     MIMO = "mimo"
     GLM = "glm"
     GLM5_NEXT = "glm5_next"
+    ERNIE5_5 = "ernie5_5"
 
 
 class VisionLanguageModelFamilies(_BaseFamilies):
     """Vision-language model families."""
 
+    DEEPSEEK_V41 = "deepseek_v41"
     QWEN2_VL = "qwen2_vl"
     QWEN2_5_VL = "qwen2_5_vl"
     QWEN3_VL = "qwen3_vl"
@@ -87,6 +89,7 @@ class EmbodiedModelFamilies(_BaseFamilies):
     COSMOS3 = "cosmos3"
     DREAMZERO = "dreamzero"
     WALL_OSS_0_5 = "wall_oss_0_5"
+    VPP2 = "vpp2"
     GIGA_BRAIN07 = "giga_brain07"
 
 
@@ -108,9 +111,6 @@ class ModelSchema:
     data_config_cls: Type
 
 
-# Torch entries include the YAML path and typed model/data config paths.
-# The outer key selects the execution engine; the next key is the model family.
-# The same family may appear under both engines when implementations diverge.
 MODEL_CONFIG_REGISTRY = {
     "megatron": {
         LanguageModelFamilies.DEEPSEEK: {
@@ -126,6 +126,12 @@ MODEL_CONFIG_REGISTRY = {
             "deepseek-v4-flash-lite-4l": "deepseek4/deepseek_v4_flash_lite_4l.yaml",
             "deepseek-v4-flash-lite-6l": "deepseek4/deepseek_v4_flash_lite_6l.yaml",
             "deepseek-v4-pro": "deepseek4/deepseek_v4_pro_base.yaml",
+        },
+        VisionLanguageModelFamilies.DEEPSEEK_V41: {
+            "deepseek-v4.1-flash": "deepseek4.1/deepseek_v41_flash.yaml",
+        },
+        LanguageModelFamilies.ERNIE5_5: {
+            "ernie-5.5-flash-base": "ernie5_5/ernie5_5_flash_base.yaml",
         },
         LanguageModelFamilies.INTERNLM2_5: {
             "internlm2.5-8b": "internlm2.5/internlm2_5_8b.yaml",
@@ -387,6 +393,13 @@ MODEL_CONFIG_REGISTRY = {
                 ),
             ),
         },
+        EmbodiedModelFamilies.VPP2: {
+            "vpp2": (
+                "vpp2/vpp2.yaml",
+                "loongforge.models.embodied.vpp2.modeling_configuration_vpp2.VPP2ModelConfig",
+                "loongforge.data.embodied.vpp2.transforms.data_configuration_vpp2.VPP2DataConfig",
+            ),
+        },
         EmbodiedModelFamilies.GIGA_BRAIN07: {
             "giga_brain07": (
                 "giga_brain07/giga_brain07.yaml",
@@ -426,22 +439,18 @@ def get_model_spec(model_name: str) -> ModelSpec:
     )
 
 
-def _config_file(spec: ModelSpec) -> Path:
-    return _CONFIGS_DIR / spec.yaml_file
-
-
 def get_config_from_model_name(model_name: str):
     """Return the Hydra config directory and name for a Megatron model."""
     spec = get_model_spec(model_name)
     if spec.engine != "megatron":
         raise ValueError(f"Model {model_name!r} does not use Megatron configs")
-    config_file = _config_file(spec)
+    config_file = _CONFIGS_DIR / spec.yaml_file
     return str(config_file.parent), config_file.stem
 
 
 def get_config_path(model_name: str) -> str:
     """Return the existing default YAML path for a model name."""
-    config_file = _config_file(get_model_spec(model_name))
+    config_file = _CONFIGS_DIR / get_model_spec(model_name).yaml_file
     if not config_file.is_file():
         raise FileNotFoundError(f"Config file not found: {config_file}")
     return str(config_file)

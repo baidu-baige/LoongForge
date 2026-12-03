@@ -21,13 +21,13 @@
 训练链路如下：
 
 ```text
-examples/<model>/finetuning/sft_*.sh
+examples/<model>/finetuning/run_*.sh
     ↓
-loongforge/train.py            # 区分 Megatron 和 Torch 配方
+loongforge/train.py
     ↓
 parse_train_args()
     ↓
-按 (引擎, 模型类型, 训练阶段) 登记的 trainer
+build_model_trainer()
     ↓
 trainer.train()
 ```
@@ -317,7 +317,7 @@ Trainer 模块负责训练生命周期编排，包括分布式上下文初始化
 
 ### 4.1 Trainer 选择
 
-训练器由模型和 `--training-phase`（默认 `sft`）决定：每个家族在自己的 trainer 模块里用 `@register_model_trainer(..., engine="torch")` 登记，没有专属 trainer 的家族使用 `FinetuneTrainer`。`--trainer-type` 用于选择没有登记家族的 trainer，目前只有 `TensorWiseTrainer`；家族自己的 trainer 由模型决定，不能按名字选。若涉及多数据流、特殊 loss 组合或非标准 step 调度，在新模块里登记自定义 Trainer 类，并把该模块加入 `loongforge/training/trainer_builder.py` 的导入列表。
+模型家族和 `--training-phase` 决定训练器。`--trainer-type` 用于选择没有登记模型家族的训练器。默认 `FinetuneTrainer` 覆盖标准单数据流监督微调。若涉及多数据流、特殊 loss 组合或非标准 step 调度，登记自定义 trainer 类。在 `loongforge/training/trainer_builder.py` 中导入该类所在的模块。
 
 ### 4.2 分布式策略
 

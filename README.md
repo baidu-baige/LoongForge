@@ -87,6 +87,10 @@ Since optimal training strategies differ across model families and scales, Loong
 
 ## 🔥 Latest News
 
+- **[2026/12]** 🎉 **Two LoongForge papers accepted at AAAI 2027** — **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** on learning compact representations of visual changes for robotic manipulation, and **[TAOT](https://arxiv.org/abs/2608.03676)** on balancing expert workloads in large-scale MoE training.
+- **[2026/11]** ✨ Added training support for **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)**.
+- **[2026/11]** 📄 Released the **[LoongForge-Embodied](https://arxiv.org/abs/2611.25460v1)** technical report — a unified framework for training heterogeneous embodied models.
+- **[2026/11]** ✨ Added BF16 pretraining and supervised fine-tuning (SFT) support for **[ERNIE-5.5-Flash-Base](./examples/ernie5.5/)** and **[ERNIE-5.5-Flash-Preview](./examples/ernie5.5/)**.
 - **[2026/10]** 🤖 Added VLA training support for **[LingBot-VLA-v2](./examples/lingbot_vla_v2/)**, built on the new tensor_wise distributed optimizer with Muon. `--optimizer muon` also runs under plain DDP for any model.
 - **[2026/10]** 🤖 Introducing **[LoongForge-VLDA](./cookbook/loongforge-vlda/)**, a Vision-Language-Delta-Action model trained with LoongForge: **98.5%** on LIBERO, **84.5%** zero-shot on LIBERO-Plus, and **+17–18 points** over π0.5 on real robots. [[project page](https://baidu-baige.github.io/LoongForge/projects/vlda.html)] [[paper](https://arxiv.org/abs/2610.25874)]
 - **[2026/10]** 🦾 Open-sourced **[ego2robot](./tools/ego2robot/)** — a pipeline that converts first-person videos of human manipulation into dual-arm robot training data, outputting **LeRobot v3.0** format across **16 robot morphologies**.
@@ -144,6 +148,10 @@ Since optimal training strategies differ across model families and scales, Loong
   <tr>
     <td><img align="top" alt="First-person video of a human manipulation task" src="./docs/assets/images/demo/ego2robot-human.webp" width="100%"></td>
     <td><img align="top" alt="The same action retargeted onto multiple robot morphologies" src="./docs/assets/images/demo/ego2robot-robots.webp" width="100%"></td>
+  </tr>
+  <tr>
+    <td><img align="top" alt="First-person video of a human manipulation task" src="./docs/assets/images/demo/ego2robot-human-2.webp" width="100%"></td>
+    <td><img align="top" alt="The same action retargeted onto multiple robot morphologies" src="./docs/assets/images/demo/ego2robot-robots-2.webp" width="100%"></td>
   </tr>
 </table>
 
@@ -336,6 +344,7 @@ Click any model for its training examples; see [`configs/models/`](./configs/mod
 <li><a href="examples/glm5/">GLM-5</a></li>
 <li><a href="examples/glm5.2/">GLM-5.2</a></li>
 <li><a href="examples/kimi_k3/">Kimi-K3</a></li>
+<li><a href="examples/ernie5.5/">ERNIE-5.5-Flash</a></li>
 </ul>
 </td>
 <td valign="top">
@@ -354,6 +363,7 @@ Click any model for its training examples; see [`configs/models/`](./configs/mod
 <li><a href="examples/llava_onevision_1.5/">LLaVA-OneVision-1.5</a></li>
 <li><a href="examples/internvl2.5/">InternVL2.5</a></li>
 <li><a href="examples/internvl3.5/">InternVL3.5</a></li>
+<li><a href="examples/deepseek_v4.1/">DeepSeek-V4.1-Flash</a></li>
 </ul>
 </td>
 <td valign="top">
@@ -422,10 +432,9 @@ LoongForge/
 │   │   ├── diffusion/            #   Diffusion models
 │   │   ├── common/               #   Shared base configs, layers and utilities
 │   │   └── embodied/             #   Embodied model implementations
-│   ├── data/                     # Data pipelines and chat templates
-│   │   ├── llm/ vlm/ embodied/ diffusion/
-│   │   └── chat_templates/       #   Chat templates
-│   └── evaluation/embodied/      # Embodied evaluation
+│   ├── data/                     # Data loading and processing pipelines
+│   ├── evaluation/embodied/      # Embodied evaluation
+│   └── utils/                    # Shared helpers
 ├── third_party/                  # Third-party dependencies and patches
 │   ├── Loong-Megatron/            # Patched Megatron-LM (git submodule)
 │   └── patches/                  # TransformerEngine patches
@@ -476,6 +485,18 @@ If you find LoongForge-VLDA helpful, please consider citing our paper:
   journal = {arXiv preprint arXiv:2610.25874},
   year    = {2026},
   url     = {https://arxiv.org/abs/2610.25874}
+}
+```
+
+If you find LoongForge-Embodied helpful, please consider citing our paper:
+
+```bibtex
+@article{team2026loongforge,
+  title   = {LoongForge-Embodied: A Unified Framework for Training Heterogeneous Embodied Models},
+  author  = {Team, LoongForge},
+  journal = {arXiv preprint arXiv:2611.25460},
+  year    = {2026},
+  url     = {https://arxiv.org/abs/2611.25460}
 }
 ```
 

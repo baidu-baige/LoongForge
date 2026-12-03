@@ -22,9 +22,7 @@ num_attention_heads: 64
 ```
 
 ### 1.2 Register Model Name
-Register the model in the Megatron section of the single
-`MODEL_CONFIG_REGISTRY` in `loongforge/models/catalog.py`, under its model
-family, then reference it by name (for example, `llama3-70b`).
+Register in the MODEL_CONFIG_REGISTRY in loongforge/models/catalog.py, then you can reference the model directly by name (e.g., `llama3-70b`).
 
 ```python
 MODEL_CONFIG_REGISTRY = {
@@ -115,8 +113,7 @@ model:
 ```
 
 ### 2.4 Model Registration
-Register the model in the Megatron section of
-`loongforge/models/catalog.py` by adding it under the matching family:
+You need to register in loongforge/models/catalog.py. Open loongforge/models/catalog.py and add entries to the MODEL_CONFIG_REGISTRY dictionary:
 
 ```python
 MODEL_CONFIG_REGISTRY = {
@@ -130,37 +127,6 @@ MODEL_CONFIG_REGISTRY = {
 ```
 
 After successful registration, you can reference the model directly by name (e.g., `my-custom-vlm-8b`).
-
-### 2.5 Adding a Torch model
-
-Torch models use the same catalog. Their YAML currently contains only
-`model` and `data` fields, without the `_target_` used by Megatron YAML. The
-parser therefore needs the typed model/data config classes for field types,
-defaults, and validation. A Torch entry uses the tuple
-`(yaml_file, model_config_type, data_config_type)`:
-
-```python
-MODEL_CONFIG_REGISTRY = {
-    "torch": {
-        EmbodiedModelFamilies.PI05: {
-            "my_torch_model": (
-                "my_torch_model/my_torch_model.yaml",
-                "loongforge.models.embodied.my_torch_model.model_configuration_my_torch_model"
-                ".MyTorchModelConfig",
-                "loongforge.data.embodied.my_torch_model.transforms.data_configuration_my_torch_model"
-                ".MyTorchDataConfig",
-            ),
-        },
-    },
-}
-```
-
-The YAML `model_type` must match the family used by the Torch trainer
-registration. Torch keys use underscores: the lookup converts `-` to `_` before
-comparing. The registry group selects the engine before parsing; the
-default trainer is then selected by `(engine, model_type, training_phase)`.
-`--trainer-type` selects only a Torch trainer registered without a model family,
-currently `TensorWiseTrainer`.
 
 ## 3. Supporting Custom Models (Using Wan as Example)
 Wan series model configurations are located in `configs/models/wan/`, for example:
