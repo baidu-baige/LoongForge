@@ -319,10 +319,8 @@ class ArchModelConfig:
     def provider_kwargs(self) -> Dict[str, Any]:
         """Collect the per-model provider arguments.
 
-        Every field a *model* config declares is a provider argument, so the
-        set is computed as "fields of this class that no ancestor declares".
-        Listing them by hand in each subclass would be a second place to
-        forget.
+        Fields declared on the model config are provider arguments by default.
+        A runtime-only field on that config can set ``metadata={"provider": False}``.
 
         The excluded set is the union over **every dataclass ancestor**, not
         the fields of this class alone: a family config sits between the two
@@ -341,7 +339,8 @@ class ArchModelConfig:
             f.name for ancestor in type(self).__mro__[1:]
             if is_dataclass(ancestor) for f in fields(ancestor))
         return {f.name: getattr(self, f.name) for f in fields(self)
-                if f.name not in inherited and getattr(self, f.name) is not None}
+                if f.name not in inherited and f.metadata.get("provider", True)
+                and getattr(self, f.name) is not None}
 
     def build_spec(self) -> WorldModelSpec:
         """Build the ``WorldModelSpec`` this config describes.

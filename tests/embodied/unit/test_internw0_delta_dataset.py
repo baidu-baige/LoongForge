@@ -25,11 +25,11 @@ def test_episode_query_matches_community_boundary_semantics() -> None:
         recent_lag=32,
     )
 
-    indices, padding = query(None, 0, 0, 3)
+    indices, padding = query.query_v2(None, 0, 0, 3)
     assert indices == [0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2]
     assert padding == [False, True, False, True, True, True, True, True, True, True, True]
 
-    indices, padding = query(None, 33, 33, 70)
+    indices, padding = query.query_v2(None, 33, 33, 70)
     assert indices[:2] == [0, 1]
     assert indices[2:] == [33, 37, 41, 45, 49, 53, 57, 61, 65]
     assert padding == [False] * 11
@@ -48,7 +48,7 @@ def test_episode_query_uses_absolute_v3_episode_ranges() -> None:
     class _Dataset:
         meta = _Meta()
 
-    indices, padding = query(_Dataset(), 100, 0)
+    indices, padding = query.query_v3(_Dataset(), 100, 0)
     assert indices["observation.images.camera"] == [100, 100, 100, 102, 102, 102, 102, 102, 102, 102, 102]
     assert padding["observation.images.camera_is_pad"] == [
         False,

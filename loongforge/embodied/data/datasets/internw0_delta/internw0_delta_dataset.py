@@ -5,19 +5,27 @@
 
 from __future__ import annotations
 
-import os
 import json
+import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
+from lerobot.datasets.lerobot_dataset import MultiLeRobotDataset
 
+from loongforge.embodied.data.datasets.compute_stats import aggregate_stats
 from loongforge.embodied.data.datasets.lerobot_dataset import (
+    LeRobotV2Dataset,
+    LeRobotV3Dataset,
     MultiLeRobotV2Dataset,
     MultiLeRobotV3Dataset,
     _build_lerobot_dataset,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,18 +56,20 @@ class _InternW0EpisodeQuery:
             [False, not recent_is_real, *window_is_pad],
         )
 
-    def __call__(self, dataset: Any, *args):
-        if len(args) == 3:
-            _, step_idx, episode_length = args
-            return self._layout(step_idx, episode_length)
-        if len(args) != 2:
-            raise TypeError("InternW0 episode query expects either v2 or v3 dataset arguments")
+    def query_v2(
+        self, _dataset: Any, _episode_index: int, step_idx: int, episode_length: int,
+    ) -> tuple[list[int], list[bool]]:
+        """Return frame indices relative to the v2 episode."""
+        return self._layout(step_idx, episode_length)
 
-        abs_idx, episode_index = (int(value) for value in args)
-        episode = dataset.meta.episodes[episode_index]
+    def query_v3(
+        self, dataset: Any, abs_idx: int, episode_index: int,
+    ) -> tuple[dict[str, list[int]], dict[str, list[bool]]]:
+        """Return absolute frame indices and padding for each v3 camera."""
+        episode = dataset.meta.episodes[int(episode_index)]
         episode_start = int(episode["dataset_from_index"])
         episode_end = int(episode["dataset_to_index"])
-        relative_indices, padding = self._layout(abs_idx - episode_start, episode_end - episode_start)
+        relative_indices, padding = self._layout(int(abs_idx) - episode_start, episode_end - episode_start)
         indices = [episode_start + value for value in relative_indices]
         camera_keys = getattr(dataset.meta, "camera_keys", None)
         if camera_keys is None:
@@ -88,8 +98,20 @@ def _build_internw0_delta_timestamps(
     return timestamps
 
 
+class _InternW0V2Dataset(LeRobotV2Dataset):
+    """Read the raw state components needed by the InternW0 transform."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._state_keys += tuple(
+            key for key in self.info.get("features", {}) if key.startswith("observation.states.")
+        )
+
+
 class _InternW0MultiV2Dataset(MultiLeRobotV2Dataset):
     """Apply cache lookups only after assigning the concatenated global index."""
+
+    _dataset_cls = _InternW0V2Dataset
 
     def __init__(self, *args, transform=None, **kwargs):
         self._internw0_transform = transform
@@ -107,6 +129,48 @@ class _InternW0MultiV2Dataset(MultiLeRobotV2Dataset):
         dataset_index, local_index = self._locate_index(index)
         sample = self._datasets[dataset_index][local_index]
         sample["dataset_index"] = torch.tensor(dataset_index, dtype=torch.int64)
+        sample["index"] = torch.tensor(index, dtype=torch.int64)
+        return self._transform(sample) if self._transform is not None else sample
+
+
+class _InternW0MultiV3Dataset(MultiLeRobotV3Dataset):
+    """Build each source's temporal queries using its own metadata and FPS."""
+
+    def __init__(
+        self, *, repo_ids, root, action_horizon, video_backend,
+        observation_query_fn, observation_frame_offsets, query_proprio_window,
+    ):
+        self.repo_ids = repo_ids
+        self.root = root
+        self._transform = None
+        self._length_fn = None
+        self.tolerances_s = dict.fromkeys(repo_ids, 1e-4)
+        self._datasets = [
+            LeRobotV3Dataset(
+                repo_id=repo_id,
+                root=root / repo_id,
+                action_horizon=action_horizon,
+                video_backend=video_backend,
+                delta_timestamps_fn=_build_internw0_delta_timestamps,
+                observation_query_fn=observation_query_fn,
+                observation_frame_offsets=observation_frame_offsets,
+                query_proprio_window=query_proprio_window,
+            )
+            for repo_id in repo_ids
+        ]
+        feature_sets = [set(dataset.features) for dataset in self._datasets]
+        common = set.intersection(*feature_sets)
+        if not common:
+            raise RuntimeError("InternW0 v3 datasets must have at least one common feature")
+        self.disabled_features = set.union(*feature_sets) - common
+        if self.disabled_features:
+            logger.warning("Disabled non-shared dataset features: %s", sorted(self.disabled_features))
+        self.image_transforms = None
+        self.delta_timestamps = self._datasets[0].delta_timestamps
+        self.stats = aggregate_stats([dataset.meta.stats for dataset in self._datasets])
+
+    def __getitem__(self, index):
+        sample = MultiLeRobotDataset.__getitem__(self, index)
         sample["index"] = torch.tensor(index, dtype=torch.int64)
         return self._transform(sample) if self._transform is not None else sample
 
@@ -176,18 +240,15 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
 
         state_action_query = LiberoStateActionQuery()
     if version in ("v2.0", "v2.1"):
+        query_v2 = observation_query.query_v2 if observation_query is not None else None
         if len(roots) == 1:
-            dataset = _build_lerobot_dataset(
-                repo_id=roots[0].name,
-                root=str(roots[0]),
+            dataset = _InternW0V2Dataset(
+                root=roots[0],
                 action_horizon=geometry.action_horizon,
-                streaming=False,
                 episodes=episodes,
                 video_backend=training_args.video_backend,
-                tolerance_s=1e-4,
-                lerobotdataset_version=version,
                 observation_delta_indices=offsets,
-                observation_query_fn=observation_query,
+                observation_query_fn=query_v2,
                 state_action_query_fn=state_action_query,
             )
         else:
@@ -197,7 +258,7 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
                 episodes=episodes,
                 video_backend=training_args.video_backend,
                 observation_delta_indices=offsets,
-                observation_query_fn=observation_query,
+                observation_query_fn=query_v2,
                 state_action_query_fn=state_action_query,
             )
         if data_cfg.native_posttrain_recipe is not None:
@@ -206,6 +267,7 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
 
     if version != "v3.0":
         raise ValueError(f"Unsupported lerobotdataset_version: {version!r}")
+    query_v3 = observation_query.query_v3 if observation_query is not None else None
     if len(roots) == 1:
         dataset = _build_lerobot_dataset(
             repo_id=roots[0].name,
@@ -218,7 +280,7 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
             lerobotdataset_version="v3.0",
             observation_delta_indices=offsets,
             delta_timestamps_fn=_build_internw0_delta_timestamps,
-            observation_query_fn=observation_query,
+            observation_query_fn=query_v3,
             observation_frame_offsets=offsets,
             query_proprio_window=data_cfg.native_posttrain_recipe == "libero",
         )
@@ -230,14 +292,12 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
     repo_ids = [str(root.relative_to(common_root)) for root in roots]
     if any(repo_id in {"", "."} for repo_id in repo_ids):
         raise ValueError("internw0_delta v3.0 dataset roots must be distinct child paths under a common parent")
-    dataset = MultiLeRobotV3Dataset(
+    dataset = _InternW0MultiV3Dataset(
         repo_ids=repo_ids,
-        root=str(common_root),
+        root=common_root,
         action_horizon=geometry.action_horizon,
-        episodes=None,
         video_backend=training_args.video_backend,
-        delta_timestamps_fn=_build_internw0_delta_timestamps,
-        observation_query_fn=observation_query,
+        observation_query_fn=query_v3,
         observation_frame_offsets=offsets,
         query_proprio_window=data_cfg.native_posttrain_recipe == "libero",
     )

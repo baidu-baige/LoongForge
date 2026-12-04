@@ -35,6 +35,7 @@ from ..conditions import ConditionBus, InjectionKind
 from ..spec import StreamSpec
 from ..state import QKV, StreamState
 from .wan_dit import (
+    SlottedCrossAttention,
     WanDiTBlock,
     assemble_freqs_3d,
     rope_freqs_1d,
@@ -80,13 +81,14 @@ class _MLPProj(nn.Module):
 
 def build_context_projector(form: str, *, in_width: int,
                             out_width: int) -> nn.Module:
-    """Build a condition projector: condition width to stream residual width.
+    """Build a condition projector from input width to slot width.
 
     Both shapes come from the existing code and are **not** interchangeable:
       - ``"mlp2"`` = ``Linear -> GELU(tanh) -> Linear``, the existing
         ``text_embedding`` (``wan_video_dit.py:373-377``);
       - ``"mlp_proj"`` = the five-stage form with two LayerNorms, the
         existing ``img_emb`` (``:398``, the CLIP path).
+      - ``"identity"`` passes the condition at its declared width.
 
     The shape name is a **pure implementation detail** carried by
     ``Spec.params`` (key ``context_proj``) and appears in no spec field: it
@@ -94,16 +96,20 @@ def build_context_projector(form: str, *, in_width: int,
     arranged.
 
     Args:
-        form: ``"mlp2"`` or ``"mlp_proj"``.
+        form: ``"mlp2"``, ``"mlp_proj"`` or ``"identity"``.
         in_width: Condition width before projection.
-        out_width: Stream residual width.
+        out_width: Width consumed by the cross-attention slot.
 
     Returns:
         The projector module.
 
     Raises:
-        ValueError: If ``form`` is not one of the two known names.
+        ValueError: If the projector form or its widths are incompatible.
     """
+    if form == "identity":
+        if in_width != out_width:
+            raise ValueError(f"identity context projector requires matching widths, got {in_width} and {out_width}")
+        return nn.Identity()
     if form == "mlp2":
         return nn.Sequential(
             nn.Linear(in_width, out_width),
@@ -114,8 +120,7 @@ def build_context_projector(form: str, *, in_width: int,
         return _MLPProj(in_width, out_width)
     raise ValueError(
         f"build_context_projector: unknown projector shape {form!r}; "
-        "valid names are 'mlp2' (existing text_embedding) and "
-        "'mlp_proj' (existing img_emb)"
+        "valid names are 'mlp2', 'mlp_proj' and 'identity'"
     )
 
 
@@ -175,12 +180,11 @@ class WanDiTStream(nn.Module):
         world: The world model spec holding conditions.
     """
 
-    _block_cls: type[WanDiTBlock] = WanDiTBlock
-
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, context_proj: Mapping[str, str] | None = None,
                  eps: float = 1e-6, qk_norm: bool = True,
-                 cross_attn_norm: bool = True) -> None:
+                 cross_attn_norm: bool = True, norm_cls: type[nn.LayerNorm] | None = None,
+                 cross_attn_cls: type[SlottedCrossAttention] = SlottedCrossAttention) -> None:
         """Build the per-stream parameters from the spec.
 
         Args:
@@ -193,6 +197,8 @@ class WanDiTStream(nn.Module):
             eps: Epsilon for the norms inside each block.
             qk_norm: Whether to use RMSNorm on q and k.
             cross_attn_norm: Whether ``norm3`` is affine.
+            norm_cls: LayerNorm implementation for the block residuals.
+            cross_attn_cls: Cross-attention implementation for each block.
 
         Raises:
             ValueError: If ``context_proj`` names a slot that is not in
@@ -212,11 +218,16 @@ class WanDiTStream(nn.Module):
                 f"from this stream's cross_kv_slots="
                 f"{list(spec.cross_kv_slots)}"
             )
+        context_widths = {slot: _condition_width(world, slot) for slot in spec.cross_kv_slots}
+        kv_widths = {
+            slot: context_width if forms.get(slot) == "identity" else width
+            for slot, context_width in context_widths.items()
+        }
         self.context_embedding = nn.ModuleDict({
             slot: build_context_projector(
                 forms.get(slot, "mlp2"),
-                in_width=_condition_width(world, slot),
-                out_width=width)
+                in_width=context_widths[slot],
+                out_width=kv_widths[slot])
             for slot in spec.cross_kv_slots
         })
         if spec.needs_timestep:
@@ -232,12 +243,13 @@ class WanDiTStream(nn.Module):
             self.time_embedding = None
             self.time_projection = None
         self.blocks = nn.ModuleList([
-            self._block_cls(
+            WanDiTBlock(
                 residual_width=width, num_heads=spec.num_heads,
                 head_dim=spec.head_dim, ffn_width=spec.mlp_width,
                 num_modulation_slots=spec.modulation_slots.width,
                 cross_kv_slots=spec.cross_kv_slots, eps=eps,
-                qk_norm=qk_norm, cross_attn_norm=cross_attn_norm)
+                qk_norm=qk_norm, cross_attn_norm=cross_attn_norm,
+                cross_kv_widths=kv_widths, norm_cls=norm_cls, cross_attn_cls=cross_attn_cls)
             for _ in range(spec.num_layers)
         ])
         # Per-token RoPE frequency table, ``[L, 1, head_dim/2]`` complex;
@@ -307,8 +319,10 @@ class WanDiTStream(nn.Module):
                 f"residual_width={self.spec.residual_width}"
             )
         context = self._embed_context(conditions)
-        t_embed: Tensor | None = None
-        modulation: Tensor | None = None
+        t_embed, modulation = self._embed_timestep(timestep)
+        return self._build_state(tokens, context, t_embed, modulation)
+
+    def _embed_timestep(self, timestep: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
         if self.time_embedding is None:
             if timestep is not None:
                 raise ValueError(
@@ -316,15 +330,14 @@ class WanDiTStream(nn.Module):
                     "but received a timestep; it has no time_embedding to "
                     "consume it"
                 )
-        else:
-            if timestep is None:
-                raise ValueError(
-                    f"stream {self.spec.name!r} has needs_timestep=True but "
-                    "prepare received no timestep (V5 should have caught "
-                    "this at construction time)"
-                )
-            t_embed, modulation = self._prepare_timestep(timestep)
-        return self._build_state(tokens, context, t_embed, modulation)
+            return None, None
+        if timestep is None:
+            raise ValueError(
+                f"stream {self.spec.name!r} has needs_timestep=True but "
+                "prepare received no timestep (V5 should have caught "
+                "this at construction time)"
+            )
+        return self._project_timestep(self._expand_timestep(timestep))
 
     def _build_state(
         self, tokens: Tensor, context: tuple[dict[str, Tensor], dict[str, Tensor]],
@@ -339,10 +352,6 @@ class WanDiTStream(nn.Module):
             extras["t_embed"] = t_embed
         return StreamState(stream=self.spec.name, hidden=tokens,
                            modulation=modulation, extras=extras)
-
-    def _prepare_timestep(self, timestep: Tensor) -> tuple[Tensor, Tensor]:
-        """Expand and project per-sample or per-token timesteps."""
-        return self._project_timestep(self._expand_timestep(timestep))
 
     def _project_timestep(self, values: Tensor) -> tuple[Tensor, Tensor]:
         """Project timesteps already expanded to their stream positions."""

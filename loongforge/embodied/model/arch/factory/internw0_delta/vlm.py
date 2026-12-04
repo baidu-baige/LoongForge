@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rank-local frozen VLM materialization, outside model/checkpoint ownership."""
+"""Encode rank-local VLM cache misses for the InternW0-Delta model shell."""
 
 from __future__ import annotations
 
@@ -67,9 +67,8 @@ def materialize_vlm_batch(
 ) -> None:
     """Encode compact CPU misses by RGB shape, then scatter into full rows.
 
-    ``encoder`` belongs to the caller's training rank. It is never retained on
-    the model or batch. A false cache-hit flag alone does not trigger encoding;
-    online rows that already contain context/mask are complete.
+    ``encoder`` belongs to the caller's training rank. Online rows with
+    context and mask already present are complete, regardless of their hit flag.
     """
     indices = _get(batch, "vlm_miss_indices")
     if indices is None:
@@ -77,10 +76,7 @@ def materialize_vlm_batch(
     if width is None:
         raise ValueError("InternW0 VLM misses require action_vlm_context_width")
     if encoder is None:
-        raise RuntimeError(
-            "InternW0 VLM cache misses require model.action_vlm_encoder.model_path in the CLI "
-            "or args.internw0_vlm_encoder for direct calls"
-        )
+        raise RuntimeError("InternW0 VLM cache misses require model.action_vlm_encoder.model_path")
     if not isinstance(indices, Tensor) or indices.ndim != 1 or indices.dtype != torch.long:
         raise ValueError("InternW0 vlm_miss_indices must be a 1D int64 tensor")
     images, views, prompts = (_get(batch, key) for key in _MISS_FIELDS[1:4])

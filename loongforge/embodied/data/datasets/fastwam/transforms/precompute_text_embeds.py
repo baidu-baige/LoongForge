@@ -190,7 +190,13 @@ def main() -> None:
         logger.warning("CUDA is not available; falling back to CPU")
         args.device = "cpu"
     dtype = _resolve_dtype(args.dtype)
-    text_encoder, tokenizer = _load_text_encoder(args, args.device, dtype)
+    text_encoder, tokenizer = _load_text_encoder(
+        model_id=args.model_id,
+        tokenizer_model_id=args.tokenizer_model_id,
+        context_len=args.context_len,
+        device=args.device,
+        dtype=dtype,
+    )
 
     for start in range(0, len(pending), args.batch_size):
         batch_prompts = pending[start:start + args.batch_size]

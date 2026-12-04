@@ -21,6 +21,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configurat
     InternW0DataConfig,
 )
 from loongforge.embodied.data.datasets.lerobot_dataset import (
+    LeRobotV2Dataset,
     LeRobotV3Dataset,
     MultiLeRobotV2Dataset,
     MultiLeRobotV3Dataset,
@@ -108,6 +109,29 @@ def test_shared_v2_reader_preserves_child_index_after_transform(roots):
     assert sample["task"] == "task 1"
     assert int(sample["index"]) == sample["cache_lookup_index"] == 0
     assert sample["transform_count"] == 1
+    assert "observation.state" in sample
+    assert "observation.states.joint_state" not in sample
+
+
+def test_v2_reader_retains_padding_for_samples_without_video_fields(roots):
+    dataset = LeRobotV2Dataset(roots / "v2/suite0", observation_delta_indices=[-2, 0, 100])
+    assert dataset[0]["image_is_pad"].tolist() == [True, False, True]
+    assert dataset[3]["image_is_pad"].tolist() == [False, False, True]
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_single_root_v2_exposes_the_internw0_state_fields(roots, version):
+    args = SimpleNamespace(
+        dataset_path=str(roots / "v2/suite1"),
+        streaming=False,
+        lerobotdataset_version=version,
+        video_backend="pyav",
+    )
+    dataset = build_internw0_delta_dataset(InternW0DeltaConfig(), InternW0DataConfig(), args)
+    sample = dataset[0]
+    assert sample["observation.states.joint_state"].tolist() == [1.0] * 7
+    assert sample["action"][0].tolist() == [1.0] * 7
+    assert sample["action_is_pad"][:5].tolist() == [False, False, False, False, True]
 
 
 @pytest.mark.parametrize("version", ["v2.0", "v2.1", "v3.0"])
@@ -158,7 +182,7 @@ def test_official_v3_filtered_episode_keeps_absolute_index_for_memory_queries(ro
         sample = dataset[local]
         assert int(sample["index"]) == 37 + local
         assert int(sample["episode_index"]) == 1
-        indices, padding = query(owner, int(sample["index"]), int(sample["episode_index"]))
+        indices, padding = query.query_v3(owner, int(sample["index"]), int(sample["episode_index"]))
         assert indices["camera"][:3] == [37, recent, 37 + local]
         assert padding["camera_is_pad"][:3] == [False, pad, False]
         assert bool(sample["action_is_pad"].any()) is False
@@ -173,7 +197,7 @@ def test_episode_query_includes_embedded_image_cameras():
         )
     )
     query = _InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32)
-    indices, padding = query(dataset, 132, 0)
+    indices, padding = query.query_v3(dataset, 132, 0)
     assert indices["observation.images.image"][:3] == [100, 100, 132]
     assert padding["observation.images.image_is_pad"][:3] == [False, False, False]
 
@@ -205,7 +229,8 @@ def test_v3_hook_replaces_embedded_image_indices(monkeypatch):
         camera_keys=["observation.images.image"],
         video_keys=[],
     )
-    dataset._observation_query_fn = _InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32)
+    query = _InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32)
+    dataset._observation_query_fn = query.query_v3
     monkeypatch.setattr(LeRobotDataset, "_get_query_indices", lambda self, a, e: ({"action": [a]}, {}))
     indices, padding = dataset._get_query_indices(132, 0)
     assert indices["action"] == [132]

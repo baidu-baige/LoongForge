@@ -14,7 +14,7 @@ import torch
 import yaml
 from torch.utils.data import ConcatDataset, Dataset
 
-from loongforge.embodied.data.datasets.lerobot_dataset import _build_lerobot_dataset
+from loongforge.embodied.data.datasets.lerobot_dataset import LeRobotV2Dataset, LeRobotV3Dataset
 from loongforge.embodied.data.datasets.video_backends import decode_video_frames_by_timestamps
 
 from .internw0_delta_dataset import _InternW0EpisodeQuery
@@ -195,36 +195,39 @@ class InternW0PretrainDataset(ConcatDataset):
         return sample
 
 
-def _query_v3_videos(reader, timestamps, episode_index):
-    """Use the shared decoder for v3 files containing multiple episodes."""
-    episode = reader.meta.episodes[episode_index]
-    result = {}
-    for key, values in timestamps.items():
-        start = float(episode[f"videos/{key}/from_timestamp"])
-        path = reader.root / reader.meta.get_video_file_path(episode_index, key)
-        frames = decode_video_frames_by_timestamps(str(path), [start + value for value in values], reader.video_backend)
-        result[key] = (torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0).squeeze(0)
-    return result
+class _InternW0PretrainV3Dataset(LeRobotV3Dataset):
+    """Read native pretraining sources with their original parquet fields."""
 
+    def _query_videos(self, query_timestamps: dict[str, list[float]], ep_idx: int) -> dict[str, torch.Tensor]:
+        """Use the shared decoder for v3 files containing multiple episodes."""
+        episode = self.meta.episodes[ep_idx]
+        result = {}
+        for key, values in query_timestamps.items():
+            start = float(episode[f"videos/{key}/from_timestamp"])
+            path = self.root / self.meta.get_video_file_path(ep_idx, key)
+            timestamps = [start + value for value in values]
+            frames = decode_video_frames_by_timestamps(str(path), timestamps, self.video_backend)
+            result[key] = (torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0).squeeze(0)
+        return result
 
-def _load_v3_source_fields(reader):
-    """Keep the source parquet schema, including one-element numeric arrays."""
-    import datasets
-    import pyarrow.parquet as pq
-    from lerobot.datasets.utils import get_hf_features_from_features, hf_transform_to_torch, load_nested_dataset
+    def load_hf_dataset(self):
+        """Keep the source parquet schema, including one-element numeric arrays."""
+        import datasets
+        import pyarrow.parquet as pq
+        from lerobot.datasets.utils import get_hf_features_from_features, hf_transform_to_torch, load_nested_dataset
 
-    data_dir = reader.root / "data"
-    paths = sorted(data_dir.glob("*/*.parquet"))
-    if not paths:
-        raise FileNotFoundError(f"InternW0 pretrain source has no parquet files: {data_dir}")
-    features = datasets.Features.from_arrow_schema(pq.read_schema(paths[0]).remove_metadata())
-    declared = get_hf_features_from_features(reader.features)
-    for name, feature in reader.features.items():
-        if feature.get("dtype") == "image":
-            features[name] = declared[name]
-    dataset = load_nested_dataset(data_dir, features=features, episodes=reader.episodes)
-    dataset.set_transform(hf_transform_to_torch)
-    return dataset
+        data_dir = self.root / "data"
+        paths = sorted(data_dir.glob("*/*.parquet"))
+        if not paths:
+            raise FileNotFoundError(f"InternW0 pretrain source has no parquet files: {data_dir}")
+        features = datasets.Features.from_arrow_schema(pq.read_schema(paths[0]).remove_metadata())
+        declared = get_hf_features_from_features(self.features)
+        for name, feature in self.features.items():
+            if feature.get("dtype") == "image":
+                features[name] = declared[name]
+        dataset = load_nested_dataset(data_dir, features=features, episodes=self.episodes)
+        dataset.set_transform(hf_transform_to_torch)
+        return dataset
 
 
 def build_internw0_pretrain_dataset(model_cfg, data_cfg, training_args):
@@ -256,9 +259,10 @@ def build_internw0_pretrain_dataset(model_cfg, data_cfg, training_args):
         raw_horizon = horizon // factor
         frame_offsets = tuple(range(0, raw_horizon + 1, geometry.action_video_freq_ratio // factor))
         query = _InternW0EpisodeQuery(frame_offsets, raw_horizon)
+        is_v2 = source.version.startswith("v2")
         offsets = [0, -raw_horizon, *frame_offsets]
         camera_keys = source.camera_keys
-        if source.version.startswith("v2"):
+        if is_v2:
             camera_keys = tuple(
                 key if key.startswith("observation.images.") else f"observation.images.{key}" for key in camera_keys
             )
@@ -276,23 +280,25 @@ def build_internw0_pretrain_dataset(model_cfg, data_cfg, training_args):
             text_embedding_cache_tag=source.text_embedding_cache_tag,
             text_cache_attend_zero_padding=True,
         )
-        reader = _build_lerobot_dataset(
-            repo_id=Path(source.root).name,
-            root=source.root,
-            action_horizon=horizon,
-            streaming=False,
-            episodes=None,
-            video_backend=training_args.video_backend,
-            tolerance_s=1e-4,
-            lerobotdataset_version=source.version,
-            observation_delta_indices=offsets,
-            observation_query_fn=query,
-            observation_frame_offsets=offsets,
-            state_action_query_fn=fields.query_v2,
-            delta_timestamps_fn=fields.delta_timestamps,
-            video_query_fn=_query_v3_videos,
-            hf_dataset_loader_fn=_load_v3_source_fields,
-        )
+        if is_v2:
+            reader = LeRobotV2Dataset(
+                root=source.root,
+                action_horizon=horizon,
+                video_backend=training_args.video_backend,
+                observation_delta_indices=offsets,
+                observation_query_fn=query.query_v2,
+                state_action_query_fn=fields.query_v2,
+            )
+        else:
+            reader = _InternW0PretrainV3Dataset(
+                repo_id=Path(source.root).name,
+                root=source.root,
+                action_horizon=horizon,
+                video_backend=training_args.video_backend,
+                observation_query_fn=query.query_v3,
+                observation_frame_offsets=offsets,
+                delta_timestamps_fn=fields.delta_timestamps,
+            )
         transform = InternW0PretrainTransform(model_cfg, source_data, fields, source)
         datasets.append(_PretrainSourceDataset(reader, transform, source, raw_horizon))
     mixture = PretrainMixtureConfig(**manifest["mixture"]) if manifest.get("mixture") else None

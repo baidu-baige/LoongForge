@@ -35,6 +35,7 @@ from loongforge.embodied.model.arch.spec.core import build, get_provider
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.blocks import (
     ActionStream, WanVideoStream, build_context_projector)
+from loongforge.embodied.model.arch.streams.blocks.wan_dit import FP32LayerNorm
 from loongforge.embodied.model.arch.streams.conditions import (
     ConditionBus, InjectionKind)
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
@@ -319,6 +320,33 @@ def test_context_projector_form_follows_the_params(spec):
         assert clip == {f"context_embedding.clip_image.proj.{i}.{suffix}"
                         for i in (0, 1, 3, 4)
                         for suffix in ("weight", "bias")}
+
+
+def test_stream_blocks_use_the_provider_layer_norm(spec):
+    expected = torch.nn.LayerNorm if spec.model_type == "internw0_delta" else FP32LayerNorm
+    for stream in build_streams(spec).values():
+        block = stream.blocks[0]
+        assert type(block.norm1) is type(block.norm2) is type(block.norm3) is expected
+
+
+def test_cross_attention_mask_layout_follows_the_provider(spec, monkeypatch):
+    attention = build_streams(spec)["action"].blocks[0].cross_attn
+    query = torch.randn(1, 3, attention.q.in_features)
+    context = torch.randn(1, 4, attention.kv["text"].k.in_features)
+    valid = torch.tensor([[True, False, True, False]])
+    masks = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record_mask(q, k, v, *, attn_mask):
+        masks.append(attn_mask)
+        return sdpa(q, k, v, attn_mask=attn_mask)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_mask)
+    attention(query, {"text": context}, key_valid={"text": valid})
+    (mask,) = masks
+    rows = query.shape[1] if spec.model_type == "internw0_delta" else 1
+    torch.testing.assert_close(mask, valid[:, None, None, :].expand(1, 1, rows, 4))
+    assert mask.is_contiguous()
 
 
 # ---- 3. entry-stage and condition shape checks ----

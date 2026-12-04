@@ -34,8 +34,8 @@ __all__ = [
 class Phase(IntEnum):
     """Phase codes carried by the ``phase`` label.
 
-    The first four partition real video. InternW0-Delta appends ``DELTA``
-    queries within its video stream. ``ACTION`` labels the action stream.
+    The first four partition real video. ``DELTA`` labels auxiliary video
+    queries, and ``ACTION`` labels the action stream.
     """
 
     ANCHOR = 0

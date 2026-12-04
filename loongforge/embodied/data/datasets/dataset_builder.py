@@ -134,20 +134,15 @@ _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
 def build_dataset_by_strategy(model_cfg, data_cfg, training_args):
     """Build a lerobot dataset via the strategy named by ``training_args.dataset_strategy``.
 
-    When no strategy is specified, InternW0-Delta uses its episode-aware
-    reader and other models use the generic reader. Unknown strategy names
-    raise during setup.
+    A model config can declare its default strategy. Models without a
+    declared strategy retain the generic fallback.
     """
-    name = training_args.dataset_strategy or (
-        "internw0_delta"
-        if getattr(model_cfg, "model_type", None) == "internw0_delta"
-        else "default"
-    )
-    try:
-        loader = _DATASET_STRATEGY_LOADERS[name]
-    except KeyError:
+    model_default = getattr(model_cfg, "default_dataset_strategy", None)
+    name = training_args.dataset_strategy or model_default or "default"
+    if model_default is not None and name not in _DATASET_STRATEGY_LOADERS:
         available = ", ".join(sorted(_DATASET_STRATEGY_LOADERS))
         raise ValueError(
             f"Unknown dataset strategy {name!r}. Available: {available}"
-        ) from None
+        )
+    loader = _DATASET_STRATEGY_LOADERS.get(name, _default_strategy_builder)
     return loader()(model_cfg, data_cfg, training_args)

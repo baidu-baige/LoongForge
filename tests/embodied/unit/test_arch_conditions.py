@@ -224,6 +224,16 @@ def cross_attention() -> SlottedCrossAttention:
                                  slots=("text",)).eval()
 
 
+def test_cross_attention_slots_use_their_declared_input_widths():
+    attn = SlottedCrossAttention(residual_width=8, num_heads=2, head_dim=4,
+                                 slots=("text", "vlm"), context_widths={"vlm": 12})
+    assert attn.kv["text"].k.in_features == attn.kv["text"].v.in_features == 8
+    assert attn.kv["vlm"].k.in_features == attn.kv["vlm"].v.in_features == 12
+    query = torch.randn(BATCH, 3, 8)
+    context = {"text": torch.randn(BATCH, 4, 8), "vlm": torch.randn(BATCH, 5, 12)}
+    assert attn(query, context).shape == query.shape
+
+
 def test_masking_the_padded_tail_equals_passing_a_shorter_context():
     """The invariant that makes the mask worth having.
 

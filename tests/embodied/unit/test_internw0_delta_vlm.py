@@ -130,7 +130,7 @@ def test_full_batch_scatter_ragged_context_and_release_raw_inputs(as_dict, all_m
 
 def test_missing_runtime_encoder_keeps_misses_for_diagnosis():
     batch = _collate([_miss(1)])
-    with pytest.raises(RuntimeError, match="args.internw0_vlm_encoder"):
+    with pytest.raises(RuntimeError, match=r"model\.action_vlm_encoder\.model_path"):
         _materialize(batch, None)
     assert batch.vlm_miss_indices.tolist() == [0]
 
@@ -183,10 +183,11 @@ class _WorkerDataset(Dataset):
 
 def test_spawn_workers_never_hold_runtime_encoder_and_emit_compact_misses():
     encoder = _Encoder()
-    cfg = InternW0DataConfig(require_text_embedding_cache=False, require_vlm_cache=False, use_image_transform=False)
+    cfg = InternW0DataConfig(require_text_embedding_cache=False, require_vlm_cache=False, use_image_transform=False,
+                            defer_vlm_online_encoding=True)
     assert "vlm_online_encoder" not in {field.name for field in fields(cfg)}
     model_cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4)
-    args = SimpleNamespace(internw0_vlm_encoder=encoder)
+    args = SimpleNamespace()
     (transform,) = build_internw0_transforms(TransformBuilderContext(model_cfg, cfg, args, None, {}))
     assert transform._vlm_online_encoder is None
     dataset = _WorkerDataset(transform)

@@ -30,9 +30,8 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.heads.flow import (
-    IdentityHead, LinearHead, PatchFlowHead, build_flow_head)
-from loongforge.embodied.model.arch.spec.core import Spec, build
-from loongforge.embodied.model.arch.spec.providers.internw0_delta.spec import FutureDeltaHead
+    IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
+from loongforge.embodied.model.arch.spec.core import build
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 
 from test_arch_blocks import (BATCH, MODEL_TYPES, build_streams, fake_bus,
@@ -44,7 +43,7 @@ HEAD_FORMS = {
     "vpp2": {"video_flow": PatchFlowHead, "action_flow": LinearHead},
     "fastwam": {"video_flow": PatchFlowHead, "action_flow": LinearHead},
     "internw0_delta": {"video_flow": PatchFlowHead, "action_flow": LinearHead,
-                       "future_delta": FutureDeltaHead,
+                       "future_delta": NormLinearHead,
                        "semantic_future": IdentityHead},
 }
 UNBUILT_HEADS = {}
@@ -305,24 +304,34 @@ def test_base_recipe_does_not_construct_track_alignment(spec):
     assert "track_align" not in {loss.name for loss in spec.losses}
 
 
-def test_delta_projection_preserves_future_frame_axis():
+@pytest.mark.parametrize("groups", (1, 2))
+def test_delta_projection_orders_groups_before_query_tokens(groups):
     spec = tiny_spec("internw0_delta")
-    head = build_heads(spec)["future_delta"]
-    hidden = torch.randn(BATCH, spec.geometry.video_seq_len + spec.geometry.tokens_per_frame,
+    delta = spec.head("future_delta")
+    impl = replace(delta.impl, params={**delta.impl.params, "output_groups": groups})
+    head = build(impl, spec=delta, geometry=spec.geometry, world=spec)
+    start, stop = impl.params["token_range"]
+    hidden = torch.randn(BATCH, stop,
                          spec.stream("video").residual_width, requires_grad=True)
     result = head(hidden)
-    future = spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
-    assert result.shape == (BATCH, future * spec.geometry.tokens_per_frame, head.output_width)
+    projected = head.head(head.norm(hidden[:, start:stop]))
+    expected = torch.cat(projected.split(head.output_width, dim=-1), dim=1)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
     result.square().mean().backward()
     assert all(parameter.grad is not None for parameter in head.parameters())
-    assert torch.count_nonzero(hidden.grad[:, :spec.geometry.video_seq_len]) == 0
+    assert torch.count_nonzero(hidden.grad[:, :start]) == 0
 
 
-def test_head_impl_params_carry_only_the_form(spec):
-    """No params other than ``form`` are allowed: everything else is already a
-    field on one of the spec layers."""
+def test_head_impls_use_the_common_factory(spec):
     for head in spec.heads:
-        if head.impl.impl is build_flow_head:
+        assert head.impl.impl is build_flow_head
+        if spec.model_type != "internw0_delta" or head.name in ("action_flow", "semantic_future"):
             assert set(head.impl.params) == {"form"}, head.name
-        else:
-            assert isinstance(head.impl, Spec)
+    if spec.model_type == "internw0_delta":
+        video = spec.head("video_flow").impl.params
+        assert video["token_range"] == (0, spec.geometry.video_seq_len)
+        assert video["norm_cls"] is torch.nn.LayerNorm
+        delta = spec.head("future_delta").impl.params
+        start = spec.geometry.padded_seq_len
+        assert delta["token_range"] == (start, start + spec.geometry.tokens_per_frame)
+        assert delta["output_groups"] == spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix

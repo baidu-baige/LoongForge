@@ -1,10 +1,11 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Trainer-owned VLM lifecycle and real community encoder dispatch."""
+"""Frozen VLM tower lifecycle and real community encoder dispatch."""
 
-from dataclasses import asdict, replace
-import hashlib
+from dataclasses import asdict
+import os
+import runpy
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -23,7 +24,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_
 from loongforge.embodied.data.datasets.transforms.registry import TransformBuilderContext
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig, InternW0VlmEncoderConfig
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
-from loongforge.embodied.model.arch.factory.internw0_delta import runtime as runtime_module
+from loongforge.embodied.model.arch.factory.internw0_delta import modeling as model_module
 from loongforge.embodied.train import parser as train_parser
 from loongforge.embodied.train.training_args import TrainingArgs
 from loongforge.embodied.train.trainers.base_trainer import BaseTrainer
@@ -45,22 +46,24 @@ def _threads():
 def loader(monkeypatch):
     calls = []
 
-    def build(config, *, device, dtype):
+    def build(*, config, device, dtype):
         # Simulate random initialization while loading pretrained weights.
         torch.rand(13)
-        encoder = _Encoder().to(device=device, dtype=dtype)
+        encoder = _Encoder().to(device=device, dtype=dtype).requires_grad_(False).eval()
         encoder.context_dim = 4
         calls.append((config, device, dtype, encoder))
         return encoder
 
-    monkeypatch.setattr(runtime_module, "build_frozen_vlm", build)
+    monkeypatch.setattr(model_module, "RynnBrainEncoder", build)
     return calls
 
 
-def _model():
-    cfg = InternW0DeltaConfig(
-        dtype="float32", action_vlm_context_width=4, action_vlm_encoder={"model_path": "/fake/runtime-only-model"}
-    )
+def _model(cfg=None):
+    if cfg is None:
+        cfg = InternW0DeltaConfig(
+            dtype="float32", action_vlm_context_width=4,
+            action_vlm_encoder={"model_path": "/fake/online-vlm"},
+        )
     model = InternW0DeltaArchModel(
         cfg,
         InternW0DeltaArchModel.build_core(_tiny_spec(action_vlm_context_width=4)),
@@ -82,46 +85,58 @@ def _trainer(model):
     return trainer
 
 
-def test_real_frozen_training_args_stay_unchanged_and_model_never_holds_encoder(loader):
+def _encode_batch(model, batch):
+    sample = batch.to_sample()
+    geometry = model.spec.geometry
+    frames, height, width = geometry.latent_grid
+    batch_size = sample["vlm_context_cache"].shape[0]
+    memory = torch.zeros(batch_size, geometry.latent_channels, 1, height, width)
+    sample.update(
+        video_latents=torch.zeros(batch_size, geometry.latent_channels, frames - 2, height, width),
+        memory_video_anchor_latents=memory,
+        memory_video_recent_latents=memory,
+        action=torch.zeros(batch_size, geometry.action_horizon, geometry.action_dim),
+        context=torch.zeros(batch_size, 3, model.spec.condition("text").width),
+        proprio=torch.zeros(batch_size, model.spec.condition("proprio").source_width),
+    )
+    return model.encode_batch(sample)
+
+
+def test_model_owns_lazy_frozen_tower_outside_checkpoint(loader):
     model = _model()
     trainer = _trainer(model)
     original_args = asdict(trainer.training_args)
     parameter_names = set(dict(model.named_parameters()))
+    checkpoint_names = set(model.state_dict())
     trainer._on_after_data_iterators_initialized()
-    owner = trainer._model_train_runtime
-    assert owner.encoder is None and not loader
-    # Hit-only batches do not load an encoder, even with an online model path.
-    trainer._on_after_train_batch_fetch(_collate([_hit(0)]), micro_step=0)
-    assert not loader
-    batch = _collate([_hit(0), _miss(1, views=2)])
+    _encode_batch(model, _collate([_hit(0)]))
+    assert model._vlm_cache is None and not loader
+
     rng = torch.random.get_rng_state().clone()
-    trainer._on_after_train_batch_fetch(batch, micro_step=1)
+    encoded = _encode_batch(model, _collate([_hit(0), _miss(1, views=2)]))
     assert torch.equal(rng, torch.random.get_rng_state())
     assert len(loader) == 1
-    encoder = owner.encoder
+    _, encoder = model._vlm_cache
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
     assert set(dict(model.named_parameters())) == parameter_names
+    assert set(model.state_dict()) == checkpoint_names
     assert not any(module is encoder for module in model.modules())
-    assert batch.vlm_miss_indices is None and batch.vlm_context_cache.shape == (2, 3, 4)
+    assert encoded["vlm_context_cache"].shape == (2, 3, 4)
     assert asdict(trainer.training_args) == original_args
-    assert not hasattr(trainer.training_args, "internw0_vlm_encoder")
-    trainer._on_after_data_iterators_initialized()
-    assert trainer._model_train_runtime is owner
-    trainer._on_after_train_batch_fetch(_collate([_miss(2)]), micro_step=2)
+
+    _encode_batch(model, _collate([_miss(2)]))
     assert len(loader) == 1
-    trainer._close_model_train_runtime()
-    assert owner.closed and owner.encoder is None
-    trainer._close_model_train_runtime()
+    trainer._close_training_towers()
+    assert model._vlm_cache is None
 
 
-def test_runtime_is_closed_on_training_error(monkeypatch, loader):
-    trainer = _trainer(_model())
-    owners = []
+def test_tower_is_closed_on_training_error(monkeypatch, loader):
+    model = _model()
+    trainer = _trainer(model)
 
     def setup(instance):
-        instance._on_after_data_iterators_initialized()
-        owners.append(instance._model_train_runtime)
-        instance._on_after_train_batch_fetch(_collate([_miss(1)]), micro_step=0)
+        _encode_batch(instance.model, _collate([_miss(1)]))
+        assert instance.model._vlm_cache is not None
 
     def fail(instance):
         raise RuntimeError("training failed")
@@ -130,36 +145,49 @@ def test_runtime_is_closed_on_training_error(monkeypatch, loader):
     monkeypatch.setattr(BaseTrainer, "_training_loop", fail)
     with pytest.raises(RuntimeError, match="training failed"):
         trainer.train()
-    assert owners[0].closed and owners[0].encoder is None
-    assert trainer._model_train_runtime is None
+    assert model._vlm_cache is None
 
 
-def test_runtime_closes_before_generic_finalizer(monkeypatch, loader):
-    trainer = _trainer(_model())
-    trainer._on_after_data_iterators_initialized()
-    owner = trainer._model_train_runtime
-    monkeypatch.setattr(BaseTrainer, "_finalize", lambda instance: owner.closed)
+def test_tower_closes_before_generic_finalizer(monkeypatch, loader):
+    model = _model()
+    trainer = _trainer(model)
+    _encode_batch(model, _collate([_miss(1)]))
+    assert model._vlm_cache is not None
+    monkeypatch.setattr(BaseTrainer, "_finalize", lambda instance: instance.model._vlm_cache is None)
     assert trainer._finalize() is True
+
+
+def test_training_closes_tower_once_before_finalization_on_each_run(monkeypatch):
+    trainer = _trainer(_model())
+    events = []
+    monkeypatch.setattr(trainer.model, "close_training_towers", lambda: events.append("close"))
+    monkeypatch.setattr(BaseTrainer, "_setup", lambda instance: None)
+    monkeypatch.setattr(BaseTrainer, "_training_loop", lambda instance: None)
+    monkeypatch.setattr(BaseTrainer, "_finalize", lambda instance: events.append("finalize"))
+    trainer.train()
+    trainer.train()
+    assert events == ["close", "finalize", "close", "finalize"]
 
 
 def test_other_model_hooks_keep_original_training_args():
     seen = []
 
     class OtherModel(nn.Module):
+        def on_after_data_iterators_initialized(self, *, args, completed_steps, optimizer, ctx):
+            seen.append((args, completed_steps, optimizer, ctx))
+
         def on_after_train_batch_fetch(self, *, args, completed_steps, micro_step, batch):
             seen.append((args, completed_steps, micro_step, batch))
 
     trainer = _trainer(_model())
     trainer.model = OtherModel()
     trainer._on_after_data_iterators_initialized()
-    assert trainer._model_train_runtime is None
     trainer._on_after_train_batch_fetch("batch", micro_step=2)
-    assert seen == [(trainer.training_args, 7, 2, "batch")]
+    assert seen == [(trainer.training_args, 7, None, trainer.ctx), (trainer.training_args, 7, 2, "batch")]
 
 
 def test_internw0_binds_loss_group_and_pool_schema_without_online_vlm():
-    model = _model()
-    model.config = replace(model.config, action_vlm_encoder=None)
+    model = _model(InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4))
     trainer = _trainer(model)
     group = object()
     trainer.ctx.data_parallel_group = group
@@ -167,10 +195,10 @@ def test_internw0_binds_loss_group_and_pool_schema_without_online_vlm():
     trainer._on_after_data_iterators_initialized()
     assert model.core.loss_process_group is group
     assert model.core.action_loss_pool_count == 2
-    assert trainer._model_train_runtime is None
+    assert model._vlm_factory is None and model._vlm_cache is None
 
 
-def test_online_config_dotlist_and_worker_builder_do_not_load_runtime(loader):
+def test_online_config_dotlist_and_worker_builder_do_not_load_tower(loader):
     config = OmegaConf.to_object(
         OmegaConf.merge(
             OmegaConf.structured(InternW0DeltaConfig),
@@ -206,17 +234,6 @@ def _parse_libero_recipe(monkeypatch, *overrides):
     return train_parser.parse_train_args()
 
 
-@pytest.fixture
-def verified_encoder_source(tmp_path, monkeypatch):
-    root = tmp_path / "community"
-    path = root / "src/wam/model/modules/understanding/qwen_vl_encoder.py"
-    path.parent.mkdir(parents=True)
-    body = b"raise AssertionError('CLI preflight must not import this encoder')\n"
-    path.write_bytes(body)
-    monkeypatch.setattr(runtime_module, "QWEN_SOURCE_SHA256", hashlib.sha256(body).hexdigest())
-    return root, path
-
-
 @pytest.mark.parametrize(
     ("overrides", "should_raise"),
     [
@@ -236,10 +253,8 @@ def test_libero_recipe_validates_online_vlm_path_at_cli_parse(
     monkeypatch,
     overrides,
     should_raise,
-    verified_encoder_source,
 ):
-    root, _ = verified_encoder_source
-    monkeypatch.setenv("INTERNW0_DELTA_SOURCE_ROOT", str(root))
+    monkeypatch.delenv("INTERNW0_DELTA_SOURCE_ROOT", raising=False)
     if should_raise:
         with pytest.raises(ValueError, match=r"LIBERO augmentation requires model\.action_vlm_encoder\.model_path"):
             _parse_libero_recipe(monkeypatch, *overrides)
@@ -247,39 +262,29 @@ def test_libero_recipe_validates_online_vlm_path_at_cli_parse(
         _parse_libero_recipe(monkeypatch, *overrides)
 
 
-@pytest.mark.parametrize(
-    ("source", "error", "message"),
-    [
-        ("missing", ValueError, "source_root or INTERNW0_DELTA_SOURCE_ROOT"),
-        ("missing-file", FileNotFoundError, "Qwen encoder was not found"),
-        ("wrong-digest", ValueError, "must match fixed community"),
-    ],
-)
-def test_cli_rejects_invalid_online_vlm_source(monkeypatch, verified_encoder_source, source, error, message):
-    root, path = verified_encoder_source
+def test_cli_rejects_missing_local_vlm_weights(monkeypatch, tmp_path):
+    with pytest.raises(FileNotFoundError, match="VLM weights directory does not exist"):
+        _parse_libero_recipe(monkeypatch, f"model.action_vlm_encoder.model_path={tmp_path / 'missing'}")
+
+
+def test_libero_cli_requires_a_vlm_source_without_augmentation(monkeypatch):
+    with pytest.raises(ValueError, match="LIBERO requires .*model_path or data.vlm_cache_dir"):
+        _parse_libero_recipe(monkeypatch, "data.libero_augmentation=false")
+
+
+@pytest.mark.parametrize("cache_field", ("vae_cache_dir", "vlm_cache_dir"))
+def test_libero_cli_rejects_cache_with_augmentation(monkeypatch, cache_field):
+    with pytest.raises(ValueError, match="LIBERO augmentation requires online visual features"):
+        _parse_libero_recipe(
+            monkeypatch,
+            "model.action_vlm_encoder.model_path=org/model",
+            f"data.{cache_field}=/cache",
+        )
+
+
+def test_cli_accepts_local_vlm_weights_without_community_checkout(monkeypatch, tmp_path):
     monkeypatch.delenv("INTERNW0_DELTA_SOURCE_ROOT", raising=False)
-    overrides = ["model.action_vlm_encoder.model_path=org/model"]
-    if source == "missing-file":
-        empty = root / "empty"
-        empty.mkdir()
-        overrides.append(f"model.action_vlm_encoder.source_root={empty}")
-    if source == "wrong-digest":
-        path.write_text("class QwenVLUnderstandingEncoder: pass\n")
-        overrides.append(f"model.action_vlm_encoder.source_root={root}")
-    with pytest.raises(error, match=message):
-        _parse_libero_recipe(monkeypatch, *overrides)
-
-
-@pytest.mark.parametrize("explicit", [True, False], ids=["checkout-root", "src-env"])
-def test_cli_verifies_online_vlm_source_without_loading_encoder(monkeypatch, verified_encoder_source, explicit):
-    root, _ = verified_encoder_source
-    overrides = ["model.action_vlm_encoder.model_path=org/model"]
-    if explicit:
-        monkeypatch.setenv("INTERNW0_DELTA_SOURCE_ROOT", str(root / "unused"))
-        overrides.append(f"model.action_vlm_encoder.source_root={root}")
-    else:
-        monkeypatch.setenv("INTERNW0_DELTA_SOURCE_ROOT", str(root / "src"))
-    _parse_libero_recipe(monkeypatch, *overrides)
+    _parse_libero_recipe(monkeypatch, f"model.action_vlm_encoder.model_path={tmp_path}")
 
 
 def test_required_vlm_cache_does_not_need_community_source(monkeypatch):
@@ -293,31 +298,17 @@ def test_required_vlm_cache_does_not_need_community_source(monkeypatch):
     )
 
 
-def test_loader_refuses_changed_community_source(tmp_path):
-    file = tmp_path / "wam/model/modules/understanding/qwen_vl_encoder.py"
-    file.parent.mkdir(parents=True)
-    file.write_text("class QwenVLUnderstandingEncoder: pass\n")
-    with pytest.raises(ValueError, match="fixed community"):
-        runtime_module.load_community_qwen_class(str(tmp_path))
-
-
-def test_pinned_community_encoder_class_loads_without_wam_imports(monkeypatch):
-    root = Path("/tmp/internw0_delta_prereq_20261130/src")
-    if not root.is_dir():
-        pytest.skip("fixed community source is not available")
-    cls = runtime_module.load_community_qwen_class(str(root))
-    module_name = cls.__module__
-    assert module_name.startswith("_loongforge_internw0_qwen_")
-    assert cls.__name__ == "QwenVLUnderstandingEncoder"
-
-
-def test_rank_runtime_matches_real_community_qwen_dispatch_with_tiny_hf_backend(monkeypatch):
+def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(monkeypatch):
     import transformers
-    from loongforge.embodied.model.arch.factory.internw0_delta.runtime import InternW0TrainRuntime
 
-    root = Path("/tmp/internw0_delta_prereq_20261130/src")
-    if not root.is_dir():
-        pytest.skip("fixed community source is not available")
+    root = Path(os.environ.get("INTERNW0_DELTA_SOURCE_ROOT", "/tmp/internw0_delta_prereq_20261130/src"))
+    source = root / "wam/model/modules/understanding/qwen_vl_encoder.py"
+    if not source.is_file():
+        source = root / "src/wam/model/modules/understanding/qwen_vl_encoder.py"
+    if not source.is_file():
+        pytest.skip("fixed community encoder unavailable for source comparison")
+    oracle_cls = runpy.run_path(str(source))["QwenVLUnderstandingEncoder"]
+    monkeypatch.delenv("INTERNW0_DELTA_SOURCE_ROOT", raising=False)
     processors = []
 
     class Processor:
@@ -359,8 +350,8 @@ def test_rank_runtime_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
 
     monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", processor_factory)
     monkeypatch.setattr(transformers.AutoModelForImageTextToText, "from_pretrained", lambda *a, **kw: Model())
-    config = InternW0VlmEncoderConfig(model_path="/fake/hf-weights", source_root=str(root), precompute_metadata=False)
-    owner = InternW0TrainRuntime(config, width=4, device=torch.device("cpu"), dtype=torch.float32)
+    config = InternW0VlmEncoderConfig(model_path="/fake/hf-weights", precompute_metadata=False)
+    model = _model(InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4, action_vlm_encoder=config))
     raw = _miss(1, views=2)
     raw["vlm_current_images"] = torch.stack((torch.full((3, 8, 12), 51.0), torch.full((3, 8, 12), 153.0)))
     raw["vlm_current_view_valid_mask"] = torch.ones(2, dtype=torch.bool)
@@ -368,20 +359,21 @@ def test_rank_runtime_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
     raw["vlm_prompt"] = "A video recorded from a robot's point of view executing the following instruction: pick object"
     batch = _collate([_hit(0), raw])
     rng = torch.random.get_rng_state().clone()
-    owner.on_after_train_batch_fetch(batch=batch, completed_steps=0, micro_step=0)
+    encoded = _encode_batch(model, batch)
     assert torch.equal(rng, torch.random.get_rng_state())
-    cls = runtime_module.load_community_qwen_class(str(root))
-    oracle = cls(vlm_model_path=config.model_path, device="cpu", dtype=torch.float32, precompute_metadata=False)
+    oracle = oracle_cls(vlm_model_path=config.model_path, device="cpu", dtype=torch.float32,
+                        precompute_metadata=False)
     expected = oracle(
         frames=raw["vlm_current_images"][None, None].clone(),
         prompts=[raw["vlm_prompt"]],
         view_valid_mask=torch.ones(1, 1, 2, dtype=torch.bool),
         view_names=["image|wrist_image"],
     )
-    torch.testing.assert_close(batch.vlm_context_cache[1], expected["vlm_context"][0], rtol=0, atol=0)
-    assert torch.equal(batch.vlm_mask_cache[1], expected["vlm_mask"][0])
+    torch.testing.assert_close(encoded["vlm_context_cache"][1], expected["vlm_context"][0], rtol=0, atol=0)
+    assert torch.equal(encoded["vlm_mask_cache"][1], expected["vlm_mask"][0])
     assert "Task: pick object" in processors[0].texts[0]
     assert "main camera, wrist camera" in processors[0].texts[0]
     torch.testing.assert_close(processors[0].images[0], torch.full((3, 8, 12), 0.2), rtol=0, atol=0)
-    assert not owner.encoder.training and all(not p.requires_grad for p in owner.encoder.parameters())
-    owner.close()
+    _, encoder = model._vlm_cache
+    assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
+    model.close_training_towers()

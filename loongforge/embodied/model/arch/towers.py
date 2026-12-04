@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
@@ -39,10 +38,12 @@ logger = logging.getLogger(__name__)
 __all__ = ["build_wan_clip", "build_wan_vae"]
 
 # The VAE generation is selected by latent width rather than by a YAML string.
-# Presets bind each latent width to its weight filename and spatial/temporal strides.
-_VAE_PRESETS: Dict[int, Tuple[str, int, int]] = {
-    16: ("Wan2.1_VAE.pth", 8, 4),
-    48: ("Wan2.2_VAE.pth", 16, 4),
+# The two generations differ in channel count *and* spatial stride, and
+# ``GeometrySpec`` already carries both numbers, so a separate preset name in
+# the config would be a second place for the same fact to live.
+_VAE_PRESETS: Dict[int, Tuple[str, int]] = {
+    16: ("Wan2.1_VAE.pth", 8),      # Wan2.1: 16 latent channels, /8 spatially
+    48: ("Wan2.2_VAE.pth", 16),     # Wan2.2: 48 latent channels, /16
 }
 
 _CLIP_FILENAME = "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth"
@@ -72,7 +73,7 @@ def _optional_file(root: str, filename: str) -> Optional[str]:
     return candidate if os.path.isfile(candidate) else None
 
 
-def _load_into(module: nn.Module, weights: Optional[str], what: str, *, strict: bool = False) -> dict:
+def _load_into(module: nn.Module, weights: Optional[str], what: str) -> None:
     """Load a plain state dict into a frozen tower, logging the key counts.
 
     ``strict=False`` on purpose: the published Wan files carry the trunk only,
@@ -86,79 +87,53 @@ def _load_into(module: nn.Module, weights: Optional[str], what: str, *, strict: 
         what: Component name used in the log line.
     """
     if weights is None:
-        return {"loaded": False, "strict": strict}
-    if Path(weights).suffix == ".safetensors":
-        from safetensors.torch import load_file
-
-        state = load_file(weights, device="cpu")
-    else:
-        state = torch.load(weights, map_location="cpu", weights_only=True)
+        return
+    state = torch.load(weights, map_location="cpu")
     for key in ("state_dict", "model_state"):
         if isinstance(state, dict) and key in state:
             state = state[key]
-    missing, unexpected = module.load_state_dict(state, strict=strict)
-    logger.info("[arch] %s loaded from %s; missing=%d unexpected=%d", what, weights, len(missing), len(unexpected))
-    return {
-        "loaded": True,
-        "path": str(Path(weights).resolve()),
-        "strict": strict,
-        "tensor_keys": len(state),
-        "missing_keys": list(missing),
-        "unexpected_keys": list(unexpected),
-    }
+    missing, unexpected = module.load_state_dict(state, strict=False)
+    logger.info("[arch] %s loaded from %s; missing=%d unexpected=%d",
+                what, weights, len(missing), len(unexpected))
 
 
-def build_wan_vae(
-    *, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
-) -> nn.Module:
+def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     """Build the frozen video VAE matching the spec's latent geometry.
 
     Args:
-        spec: Built world-model spec providing the latent channel count
-            and spatial and temporal strides.
+        spec: Built world-model spec; its geometry fixes both the latent
+            channel count and the spatial stride the VAE must have.
         path: Directory (or file) holding the Wan encoder weights. Empty
             leaves the tower randomly initialised.
-        require_weights: Fail if the file is missing or has incompatible keys.
 
     Returns:
         A frozen, eval-mode VAE module.
 
     Raises:
         ValueError: The geometry asks for a latent width no Wan VAE produces,
-            or a declared stride differs from the selected preset.
+            or the declared spatial stride disagrees with that generation's.
     """
+    from loongforge.embodied.model.dreamzero.modules.wan_video_vae import (
+        WanVideoVAE, WanVideoVAE38)
+
     channels = spec.geometry.latent_channels
     if channels not in _VAE_PRESETS:
         raise ValueError(
             f"geometry.latent_channels={channels} matches no Wan VAE; "
-            f"known generations produce {sorted(_VAE_PRESETS)} channels"
-        )
-    filename, spatial_stride, temporal_stride = _VAE_PRESETS[channels]
-    if spec.geometry.vae_spatial_stride != spatial_stride:
+            f"known generations produce {sorted(_VAE_PRESETS)} channels")
+    filename, stride = _VAE_PRESETS[channels]
+    if spec.geometry.vae_spatial_stride != stride:
         raise ValueError(
             f"geometry says vae_spatial_stride="
             f"{spec.geometry.vae_spatial_stride}, but a {channels}-channel "
-            f"Wan VAE compresses by {spatial_stride}. The latent grid would be off by "
-            f"{spatial_stride / spec.geometry.vae_spatial_stride:g}x in each spatial "
+            f"Wan VAE compresses by {stride}. The latent grid would be off by "
+            f"{stride / spec.geometry.vae_spatial_stride:g}x in each spatial "
             "axis, which shows up as a token-count mismatch, not as a "
-            "shape error"
-        )
-    if spec.geometry.vae_temporal_stride != temporal_stride:
-        raise ValueError(
-            f"geometry.vae_temporal_stride={spec.geometry.vae_temporal_stride}, "
-            f"but {filename} requires temporal stride {temporal_stride}."
-        )
+            "shape error")
     weights = _optional_file(path, filename)
-    if weights is None and os.path.isdir(path):
-        weights = _optional_file(path, Path(filename).with_suffix(".safetensors").name)
-    if require_weights and weights is None:
-        raise FileNotFoundError(f"Required Wan VAE weights {filename} were not found under {path!r}")
-    from loongforge.embodied.model.dreamzero.modules.wan_video_vae import WanVideoVAE, WanVideoVAE38
-
     factory = WanVideoVAE if channels == 16 else WanVideoVAE38
-    # The wrapper initializes only; load once here so strictness is auditable.
-    vae = factory(z_dim=channels, vae_pretrained_path=None)
-    vae._arch_weight_receipt = _load_into(getattr(vae, "model", vae), weights, "VAE", strict=require_weights)
+    vae = factory(z_dim=channels, vae_pretrained_path=weights)
+    _load_into(getattr(vae, "model", vae), weights, "VAE")
     return vae.eval().requires_grad_(False)
 
 
@@ -176,7 +151,8 @@ def build_wan_clip(*, path: str = "") -> nn.Module:
     Returns:
         A frozen, eval-mode ``WanImageEncoder``.
     """
-    from loongforge.embodied.model.dreamzero.modules.wan_video_image_encoder import WanImageEncoder
+    from loongforge.embodied.model.dreamzero.modules.wan_video_image_encoder \
+        import WanImageEncoder
 
     weights = _optional_file(path, _CLIP_FILENAME)
     encoder = WanImageEncoder(image_encoder_pretrained_path=weights)

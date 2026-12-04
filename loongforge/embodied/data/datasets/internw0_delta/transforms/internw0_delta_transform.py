@@ -1166,7 +1166,7 @@ class InternW0KeyMappingTransform(BaseTransform):
                 raise ValueError("LIBERO augmentation requires online VAE and VLM features for the augmented pixels")
             augmentation = LiberoAugmentation.sample()
         posttrain_augmentation = None
-        if self.training and self.data_cfg.uses_bimanual_fields and self.data_cfg.native_posttrain_augmentation:
+        if self.training and self.data_cfg.uses_bimanual_augmentation:
             posttrain_augmentation = PosttrainAugmentation.sample(self.data_cfg.native_posttrain_recipe)
             if posttrain_augmentation is not None:
                 if self.data_cfg.vae_cache_dir or self.data_cfg.vlm_cache_dir:
@@ -1236,11 +1236,7 @@ def build_internw0_transforms(ctx: TransformBuilderContext):
     """Build the native InternW0 per-sample transform."""
     if getattr(ctx.dataset, "is_prepared_internw0_dataset", False):
         return []
-    defer = (
-        ctx.data_cfg.defer_vlm_online_encoding
-        or ctx.model_cfg.has_online_vlm
-        or getattr(ctx.training_args, "internw0_vlm_encoder", None) is not None
-    )
+    defer = ctx.data_cfg.defer_vlm_online_encoding or ctx.model_cfg.has_online_vlm
     return [
         InternW0KeyMappingTransform(
             model_cfg=ctx.model_cfg,

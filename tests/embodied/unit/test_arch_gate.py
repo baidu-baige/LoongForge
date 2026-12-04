@@ -217,11 +217,13 @@ def test_internw0_uses_a_registered_native_dataset_strategy():
     [
         ("internw0_delta", None, "internw0_delta"),
         ("vpp2", None, "default"),
+        ("vpp2", "unregistered", "default"),
         ("internw0_delta", "default", "default"),
         ("internw0_delta", "fastwam", "fastwam"),
     ],
 )
 def test_dataset_strategy_uses_cli_default_or_explicit_value(monkeypatch, model_name, strategy, expected):
+    from loongforge.embodied.data.datasets import dataset_builder
     from loongforge.embodied.data.datasets.dataset_builder import (
         _DATASET_STRATEGY_LOADERS,
         build_dataset_by_strategy,
@@ -237,8 +239,17 @@ def test_dataset_strategy_uses_cli_default_or_explicit_value(monkeypatch, model_
 
     for name in ("internw0_delta", "default", "fastwam"):
         monkeypatch.setitem(_DATASET_STRATEGY_LOADERS, name, lambda name=name: lambda *_: name)
+    monkeypatch.setattr(dataset_builder, "_default_strategy_builder", _DATASET_STRATEGY_LOADERS["default"])
 
     assert build_dataset_by_strategy(load_config(args.model_name), None, args) == expected
+
+
+def test_internw0_rejects_an_unregistered_dataset_strategy():
+    from loongforge.embodied.data.datasets.dataset_builder import build_dataset_by_strategy
+
+    args = SimpleNamespace(dataset_strategy="unregistered")
+    with pytest.raises(ValueError, match="Unknown dataset strategy 'unregistered'"):
+        build_dataset_by_strategy(load_config("internw0_delta"), None, args)
 
 
 def test_internw0_real_yaml_declares_the_frozen_action_vlm_contract():

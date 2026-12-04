@@ -71,7 +71,7 @@ class InternW0PreparedBatch(PreparedBatch):
     action_loss_weighted_valid_cells_pool: torch.Tensor | None = None
 
     def to(self, device: torch.device) -> "InternW0PreparedBatch":
-        """Keep compact raw VLM inputs on CPU until the rank-local hook."""
+        """Keep compact raw VLM inputs on CPU until the model encodes the batch."""
         for field in fields(self):
             if field.name not in VLM_MISS_FIELDS:
                 setattr(self, field.name, _move_to_device(getattr(self, field.name), device))

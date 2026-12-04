@@ -162,10 +162,7 @@ def _parse_contract(
 
 def load_tensor_payload(path: Path) -> Any:
     """Load cached tensor payloads on CPU."""
-    try:
-        return torch.load(path, map_location="cpu", weights_only=True)
-    except TypeError:
-        return torch.load(path, map_location="cpu")
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 class TensorShardArtifactReader:

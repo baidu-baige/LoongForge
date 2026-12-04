@@ -20,13 +20,14 @@ Two hard conventions carry the properties of all of L2:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
+from torch.utils.checkpoint import checkpoint
 
 from ..layout import SegmentRange, TokenLayout
 from ..visibility.mask import AttentionPlan, LayerAttentionOverride
@@ -404,14 +405,16 @@ def restrict_to_streams(layout: TokenLayout, plan: AttentionPlan,
                                      key_valid=key_valid, layout=sub_layout)
 
 
-def _joint_attention(packed: QKV, mask: Any, *, backend: str) -> Tensor:
+def _joint_attention(packed: QKV, mask: Any, *, backend: str,
+                     flex_kernel: Callable[..., Tensor] | None = None) -> Tensor:
     """Run one joint attention call.
 
     Args:
         packed: Concatenated Q/K/V, each ``[B, L, num_heads, head_dim]``.
-        mask: Backend-specific mask: a ``BlockMask`` for flex, a dense
-            boolean tensor for dense/sdpa.
+        mask: Backend-specific mask: a ``BlockMask`` for flex, a boolean
+            tensor for dense, or a floating-point bias for sdpa.
         backend: One of ``"flex"``, ``"dense"``, ``"sdpa"``.
+        flex_kernel: Optional override for the FlexAttention call.
 
     Returns:
         ``[B, L, num_heads, head_dim]``. ``QKV`` stores heads and head_dim
@@ -429,13 +432,12 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str) -> Tensor:
     k = packed.k.transpose(1, 2)
     v = packed.v.transpose(1, 2)
     if backend == "flex":
-        from torch.nn.attention.flex_attention import flex_attention
-        out = flex_attention(q, k, v, block_mask=mask)
+        if flex_kernel is None:
+            from torch.nn.attention.flex_attention import flex_attention
+
+            flex_kernel = flex_attention
+        out = flex_kernel(q, k, v, block_mask=mask)
     elif backend in ("dense", "sdpa"):
-        # The planner uses fp32 additive masks, but fused CUDA SDPA expects
-        # an additive bias with the query dtype.
-        if mask is not None and mask.is_floating_point():
-            mask = mask.to(dtype=q.dtype)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     else:
         raise ValueError(
@@ -474,15 +476,20 @@ class JointAttentionEngine:
 
     SUPPORTED_BACKENDS: tuple[str, ...] = ("dense", "sdpa", "flex")
 
-    def __init__(self, *, backend: str = "dense",
-                 block_size: int | None = None) -> None:
-        """Configure the attention backend.
+    def __init__(self, *, backend: str = "dense", block_size: int | None = None,
+                 checkpoint_joint_attention: bool = False,
+                 checkpoint_post_attn_streams: Iterable[str] = ()) -> None:
+        """Configure the attention backend and activation checkpointing.
 
         Args:
             backend: ``"dense"``, ``"sdpa"`` or ``"flex"``.
             block_size: BlockMask block size. Required when
                 ``backend == "flex"`` because it changes the BlockMask shape
                 and the BlockMask is captured by ``torch.compile``.
+            checkpoint_joint_attention: Recompute the engine's joint attention
+                kernel during backward. Layer overrides handle their own calls.
+            checkpoint_post_attn_streams: Stream names whose ``post_attn``
+                stages are recomputed during backward.
 
         Raises:
             ValueError: If the backend is unsupported, or if flex is chosen
@@ -502,6 +509,8 @@ class JointAttentionEngine:
             )
         self.backend = backend
         self.block_size = block_size
+        self.checkpoint_joint_attention = checkpoint_joint_attention
+        self.checkpoint_post_attn_streams = frozenset(checkpoint_post_attn_streams)
 
     def run(self, group: AttentionGroup,
             inputs: Mapping[str, Tensor],
@@ -613,16 +622,27 @@ class JointAttentionEngine:
         assert_shape_signature(live, final)
         return EngineOutput(states=final, captured=captured)
 
-    def _materialize_attention_mask(self, plan: AttentionPlan) -> Any:
+    def _materialize_attention_mask(self, plan: AttentionPlan, *, query_dtype: torch.dtype) -> Any:
         """Lower a scoped attention plan using the selected backend."""
-        return plan.materialize(self.backend, block_size=self.block_size)
+        mask = plan.materialize(self.backend, block_size=self.block_size)
+        if self.backend == "sdpa" and mask is not None:
+            # Planner biases are binary (0/-inf); fused SDPA needs the query dtype.
+            mask = mask.to(dtype=query_dtype)
+        return mask
 
     def _joint_attention(self, packed: QKV, mask: Any) -> Tensor:
-        """Apply the selected kernel; model engines may specialize execution."""
+        """Apply the selected kernel with optional activation checkpointing."""
+        if self.checkpoint_joint_attention and torch.is_grad_enabled():
+            return checkpoint(self._execute_attention, packed, mask, use_reentrant=False)
+        return self._execute_attention(packed, mask)
+
+    def _execute_attention(self, packed: QKV, mask: Any) -> Tensor:
         return _joint_attention(packed, mask, backend=self.backend)
 
     def _post_attn(self, module, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
-        """Run a stream's post-attention block; model engines may checkpoint it."""
+        """Run a stream's post-attention block with optional checkpointing."""
+        if state.stream in self.checkpoint_post_attn_streams and torch.is_grad_enabled():
+            return checkpoint(module.post_attn, state, attention, local_layer_id=local_layer_id, use_reentrant=False)
         return module.post_attn(state, attention, local_layer_id=local_layer_id)
 
     def _attend(self, active: tuple[str, ...],
@@ -675,7 +695,7 @@ class JointAttentionEngine:
                     layout=sub_layout)
             masks[active] = (
                 sub_layout,
-                self._materialize_attention_mask(sub_plan),
+                self._materialize_attention_mask(sub_plan, query_dtype=q.dtype),
             )
         sub_layout, mask = masks[active]
         if q.shape[1] != sub_layout.total:

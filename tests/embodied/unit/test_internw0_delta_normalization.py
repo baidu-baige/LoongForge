@@ -75,7 +75,7 @@ def _sample():
 @pytest.mark.parametrize("step,recent,pad", [(31, 0, True), (32, 0, False), (33, 1, False)])
 def test_recent_is_previous_action_block_origin(step, recent, pad):
     query = _InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32)
-    indices, padding = query(None, step, step, 100)
+    indices, padding = query.query_v2(None, step, step, 100)
     assert indices[:3] == [0, recent, step]
     assert padding[:3] == [False, pad, False]
     # The v3 adapter preserves the same boundary at a nonzero absolute origin.
@@ -84,7 +84,7 @@ def test_recent_is_previous_action_block_origin(step, recent, pad):
             episodes=[{"dataset_from_index": 100, "dataset_to_index": 200}], video_keys=["observation.images.image"]
         )
     )
-    abs_indices, abs_padding = query(dataset, step + 100, 0)
+    abs_indices, abs_padding = query.query_v3(dataset, step + 100, 0)
     assert abs_indices["observation.images.image"][:3] == [100, recent + 100, step + 100]
     assert abs_padding["observation.images.image_is_pad"][:3] == [False, pad, False]
 
@@ -192,7 +192,7 @@ def test_native_libero_preserves_state_window_and_absolute_padded_gripper(tmp_pa
 
 def test_libero_reader_derives_window_offsets_from_model_geometry(monkeypatch):
     monkeypatch.setattr(
-        "loongforge.embodied.data.datasets.internw0_delta.internw0_delta_dataset._build_lerobot_dataset",
+        "loongforge.embodied.data.datasets.internw0_delta.internw0_delta_dataset._InternW0V2Dataset",
         lambda **kwargs: kwargs,
     )
     args = SimpleNamespace(
@@ -206,7 +206,9 @@ def test_libero_reader_derives_window_offsets_from_model_geometry(monkeypatch):
     reader = build_internw0_delta_dataset(model, cfg, args)
     assert reader["action_horizon"] == 16
     assert reader["observation_delta_indices"] == [-8, -16, *range(0, 17, 2)]
-    assert reader["observation_query_fn"].window_frame_offsets == tuple(range(0, 17, 2))
+    indices, padding = reader["observation_query_fn"](None, 0, 16, 40)
+    assert indices == [0, 0, *range(16, 33, 2)]
+    assert not any(padding)
 
     short_window = InternW0DataConfig(num_video_frames=5, memory_recent_offset=-16, require_libero_state_fields=True)
     with pytest.raises(ValueError, match=r"video window must cover model\.geometry\.action_horizon"):

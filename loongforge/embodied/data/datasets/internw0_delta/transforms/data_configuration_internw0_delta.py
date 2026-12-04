@@ -57,8 +57,7 @@ class InternW0DataConfig:
     vlm_cache_dir: str | None = None
     require_vlm_cache: bool | None = None
     vlm_cache_build_id: str | None = None
-    # Workers emit CPU inputs only. The rank-local runtime owns the encoder
-    # through a trainer-owned runtime, outside the data objects.
+    # Workers emit compact CPU inputs for the model shell's online tower.
     defer_vlm_online_encoding: bool | None = None
 
     # Optional VAE cache. When absent, the model encodes the three pixel inputs.
@@ -154,6 +153,15 @@ class InternW0DataConfig:
     def uses_bimanual_fields(self) -> bool:
         """Whether the recipe uses the bimanual state/action field query hook."""
         return self.native_posttrain_recipe in {"robotwin", "robodojo", "ebench", "ebench_joint_ee"}
+
+    @property
+    def uses_bimanual_augmentation(self) -> bool:
+        """Whether the bimanual recipe augments the training views."""
+        return (
+            self.native_posttrain_augmentation
+            and self.uses_bimanual_fields
+            and self.native_posttrain_recipe != "ebench"
+        )
 
     @property
     def action_loss_pool_order(self) -> tuple[str, ...]:

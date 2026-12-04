@@ -92,7 +92,13 @@ def main():
         return
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; select --device cpu or run on a GPU host")
-    encoder, tokenizer = load_text_encoder(args, args.device, resolve_dtype(args.dtype))
+    encoder, tokenizer = load_text_encoder(
+        model_id=args.model_id,
+        tokenizer_model_id=args.tokenizer_model_id,
+        context_len=args.context_len,
+        device=args.device,
+        dtype=resolve_dtype(args.dtype),
+    )
     prompts = list(destinations)
     with torch.inference_mode():
         for start in range(0, len(prompts), args.batch_size):

@@ -1,55 +1,78 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""InternW0-Delta video stream and its static future-delta query bank."""
+"""Wan stream extensions for InternW0-Delta queries and conditioning."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor, nn
 
 from ....geometry import GeometrySpec
-from ....heads.flow import PatchFlowHead
-from ....streams.blocks import WanVideoStream
-from ....streams.blocks.wan_dit import sinusoidal_embedding
-from ....streams.conditions import ConditionBus
-from ....streams.state import StreamState
+from ....streams.blocks.wan_dit import SlottedCrossAttention, sinusoidal_embedding
+from ....streams.blocks.wan_streams import ActionStream, WanVideoStream, build_context_projector
+from ....streams.conditions import ConditionBus, ConditionSpec
+from ....streams.encoders import TokenEncoder
 from ....streams.spec import StreamSpec
-from .blocks import InternW0DiTBlock
+from ....streams.state import StreamState
 
 if TYPE_CHECKING:
     from ...world import WorldModelSpec
 
-__all__ = [
-    "InternW0DeltaConditions",
-    "InternW0DeltaVideoStream",
-    "InternW0VideoFlowHead",
-    "delta_token_slice",
-]
+
+class InternW0CrossAttention(SlottedCrossAttention):
+    """Materialize one contiguous key-mask row per query, as in the community path."""
+
+    def _attend(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None) -> Tensor:
+        if mask is not None:
+            mask = mask.expand(-1, -1, q.shape[-2], -1).contiguous()
+        return super()._attend(q, k, v, mask)
 
 
+class InternW0ProprioEncoder(TokenEncoder):
+    """Keep the Linear bias and the token type embedding separately trainable."""
+
+    def __init__(self, *, spec: ConditionSpec, geometry: GeometrySpec,
+                 world: WorldModelSpec) -> None:
+        del geometry, world
+        if spec.source_width is None or spec.width is None:
+            raise ValueError(f"condition {spec.name!r} needs both proprio widths")
+        super().__init__(spec.source_width, spec.width)
+        self.type_embedding = nn.Parameter(self.bias.new_zeros(spec.width))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return super().forward(x) + self.type_embedding
+
+
+class InternW0ActionStream(ActionStream):
+    """Project action inputs in community order and retain checkpoint projectors."""
+
+    def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
+                 world: WorldModelSpec, **kwargs: Any) -> None:
+        super().__init__(spec=spec, geometry=geometry, world=world, **kwargs)
+        if "vlm" in spec.cross_kv_slots:
+            text_width = world.condition("text").width
+            assert text_width is not None
+            # Community VLM checkpoints retain the frozen text projector.
+            self.context_embedding["text"] = build_context_projector(
+                "mlp2", in_width=text_width, out_width=spec.residual_width).requires_grad_(False)
+
+    def prepare(self, x: Tensor, *, timestep: Tensor | None = None,
+                conditions: ConditionBus | None = None) -> StreamState:
+        """Project time before the action and context embeddings."""
+        t_embed, modulation = self._embed_timestep(timestep)
+        tokens = self._embed(x, conditions)
+        return self._build_state(tokens, self._embed_context(conditions), t_embed, modulation)
+
+
+@dataclass
 class InternW0DeltaConditions(ConditionBus):
     """Condition bus carrying the per-sample video query validity mask."""
 
-    def __init__(
-        self,
-        conditions: Mapping[str, Any] | None = None,
-        video_query_valid: Tensor | None = None,
-    ) -> None:
-        super().__init__(
-            conditions={} if conditions is None else dict(conditions)
-        )
-        self.video_query_valid = video_query_valid
-
-
-def delta_token_slice(geometry: GeometrySpec) -> slice:
-    """Return the static one-frame query range after the real video range."""
-    start = geometry.padded_seq_len
-    return slice(start, start + geometry.tokens_per_frame)
+    video_query_valid: Tensor | None = None
 
 
 def _axis_rope_freqs(dim: int, positions: Tensor, base_dtype: torch.dtype) -> Tensor:
@@ -104,8 +127,6 @@ def _video_rope_freqs(
 class InternW0DeltaVideoStream(WanVideoStream):
     """WAN video stream with one static spatial future-delta query map."""
 
-    _block_cls = InternW0DiTBlock
-
     def __init__(
         self,
         *,
@@ -130,8 +151,6 @@ class InternW0DeltaVideoStream(WanVideoStream):
             raise ValueError(
                 "InternW0DeltaVideoStream requires clean_prefix >= 1"
             )
-        frames = geometry.patch_grid[0]
-
         num_tokens = geometry.tokens_per_frame
         reference = next(self.parameters())
         self.future_delta_queries = nn.Parameter(
@@ -145,10 +164,6 @@ class InternW0DeltaVideoStream(WanVideoStream):
             / spec.residual_width**0.5
         )
         self.future_delta_num_tokens = num_tokens
-        self.future_delta_num_frames = frames - timestep.clean_prefix
-        self.future_delta_patch_dim = (
-            geometry.latent_channels * math.prod(geometry.patch_size)
-        )
 
         self._rope_base_dtype = torch.float64
         self._freqs = self._build_rope_freqs(self._freqs.device)
@@ -243,17 +258,9 @@ class InternW0DeltaVideoStream(WanVideoStream):
             token_count=state.hidden.shape[1],
             device=state.hidden.device,
         )
-        if query_valid is None:
-            return state
-        extras = dict(state.extras)
-        extras["query_valid"] = query_valid
-        hidden = state.hidden.masked_fill(~query_valid.unsqueeze(-1), 0.0)
-        return StreamState(
-            stream=state.stream,
-            hidden=hidden,
-            modulation=state.modulation,
-            extras=extras,
-        )
+        if query_valid is not None:
+            state.extras["query_valid"] = query_valid
+        return self._masked_state(state)
 
     @staticmethod
     def _masked_state(state: StreamState) -> StreamState:
@@ -284,39 +291,4 @@ class InternW0DeltaVideoStream(WanVideoStream):
             attn_out,
             local_layer_id=local_layer_id,
         )
-        valid = updated.extras.get("query_valid")
-        if valid is None:
-            return updated
-        return updated.replace_hidden(
-            updated.hidden.masked_fill(~valid.unsqueeze(-1), 0.0)
-        )
-
-
-class InternW0VideoFlowHead(PatchFlowHead):
-    """Video flow head that removes the appended query map before projection."""
-
-    _norm_cls = nn.LayerNorm
-
-    def forward(
-        self,
-        hidden: Tensor,
-        *,
-        timestep_embedding: Tensor | None = None,
-        conditions: Mapping[str, Any] | None = None,
-    ) -> Tensor:
-        timestep_embedding = self._check_timestep_embedding(timestep_embedding)
-        self._check_hidden(hidden)
-        real = self.geometry.video_seq_len
-        if hidden.shape[1] < real:
-            raise ValueError(
-                f"InternW0 video flow head received {hidden.shape[1]} tokens, "
-                f"fewer than video_seq_len={real}"
-            )
-        hidden = hidden[:, :real]
-        if timestep_embedding is not None and self.per_token_timestep:
-            timestep_embedding = timestep_embedding[:, :real]
-        return super().forward(
-            hidden,
-            timestep_embedding=timestep_embedding,
-            conditions=conditions,
-        )
+        return self._masked_state(updated)

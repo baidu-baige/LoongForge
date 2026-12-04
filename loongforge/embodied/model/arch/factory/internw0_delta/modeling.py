@@ -9,177 +9,68 @@ The core consumes encoded [anchor, recent, window] video and action.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import Tensor
+from torch import Tensor, nn
 
 from loongforge.embodied.model.registry import register_model
 
 from ...builder import DiffusionDraw, DiffusionRuntime, WorldModel
 from ...layout import TokenLayout
+from ...losses import LossSpec
+from ...spec.core import Spec, build
+from ...spec.providers.internw0_delta.masks import action_valid_mask, read_batch_mask
 from ...spec.providers.internw0_delta.spec import INTERNW0_CONDITION_FRAMES, SEMANTIC_TEACHER_LAYER
-from ...spec.providers.internw0_delta.video import InternW0DeltaConditions, delta_token_slice
+from ...spec.providers.internw0_delta.streams import InternW0DeltaConditions
+from ...spec.providers.internw0_delta.visibility import delta_token_slice
 from ...spec.world import WorldModelSpec
 from ...streams.conditions import ConditionBus
-from ...streams.engine import AttentionGroup, EngineOutput, StreamEngine
+from ...streams.engine import EngineOutput, JointAttentionEngine, StreamEngine, _joint_attention
+from ...streams.state import QKV
+from ...visibility.mask import AttentionPlan
 from ..base import resolve_dtype
 from ..families import DualStreamWanBase
-from .attention import InternW0DeltaJointAttentionEngine
 from .config import InternW0DeltaConfig
 from .transfer import internw0_delta_to_arch
+from .rynnbrain import RynnBrainEncoder
+from .vlm import materialize_vlm_batch
 
 __all__ = ["InternW0DeltaArchModel", "InternW0DeltaWorldModel"]
+logger = logging.getLogger(__name__)
 
 
-def _sum_detached(values: Tensor, group: dist.ProcessGroup | None) -> tuple[Tensor, int]:
-    """SUM loss statistics on the DP group, including empty/no_sync steps."""
-    result = values.detach().clone()
-    if not dist.is_available() or not dist.is_initialized():
-        return result, 1
-    dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
-    return result, dist.get_world_size(group)
+class _InternW0JointAttentionEngine(JointAttentionEngine):
+    """Select the community's compiled FlexAttention or padded-batch SDPA."""
 
+    def __init__(self, *, backend: str = "dense", block_size: int | None = None) -> None:
+        super().__init__(backend=backend, block_size=block_size)
+        self._compiled_flex = None
+        if backend == "flex":
+            from torch.nn.attention.flex_attention import flex_attention
 
-def _masked_mean(element: Tensor, valid: Tensor, *,
-                 group: dist.ProcessGroup | None = None) -> Tensor:
-    """Global logged mean with the local gradient scaled for DDP/FSDP averaging."""
-    if element.shape != valid.shape:
-        raise ValueError(f"loss mask shape {valid.shape} does not match {element.shape}")
-    counted = valid.to(device=element.device, dtype=element.dtype)
-    numerator = (element * counted).sum()
-    statistics, size = _sum_detached(torch.stack((numerator, counted.sum())), group)
-    total, count = statistics.unbind()
-    count = count.clamp(min=1.0)
-    backward = size * numerator / count
-    return backward + (total / count - backward.detach())
+            self._compiled_flex = torch.compile(flex_attention, dynamic=True, fullgraph=True)
 
+    def _materialize_attention_mask(self, plan: AttentionPlan, *, query_dtype: torch.dtype) -> Any:
+        if self.backend == "flex" and plan.key_valid is not None:
+            if not bool(plan.key_valid.all()):
+                return plan.dense_bool()
+            plan = replace(plan, key_valid=None)
+        return super()._materialize_attention_mask(plan, query_dtype=query_dtype)
 
-def _mask(batch: Mapping[str, Any], key: str, shape: tuple[int, ...],
-          like: Tensor) -> Tensor | None:
-    value = batch.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, Tensor) or tuple(value.shape) != shape:
-        raise ValueError(f"{key} must have shape {shape}, got {getattr(value, 'shape', None)}")
-    return value.to(device=like.device, dtype=torch.bool)
-
-
-def _action_valid(batch: Mapping[str, Any], action: Tensor) -> Tensor:
-    if action.ndim != 3:
-        raise ValueError("action must have shape [B,T,D]")
-    valid = torch.ones_like(action, dtype=torch.bool)
-    cell = _mask(batch, "action_mask", tuple(action.shape), action)
-    time_pad = _mask(batch, "action_is_pad", tuple(action.shape[:2]), action)
-    dim_pad = _mask(batch, "action_dim_is_pad",
-                    (action.shape[0], action.shape[2]), action)
-    if cell is not None:
-        valid &= cell
-    if time_pad is not None:
-        valid &= ~time_pad.unsqueeze(-1)
-    if dim_pad is not None:
-        valid &= ~dim_pad.unsqueeze(1)
-    return valid
-
-
-def _action_loss(prediction: Tensor, target: Tensor, weight: Tensor, *,
-                 batch: Mapping[str, Any],
-                 group: dist.ProcessGroup | None = None,
-                 expected_pool_count: int | None = None) -> Tensor:
-    """Community legacy-sample and family-weighted-cell mixture, before lambda.
-
-    ``weight`` is quantized-t bsmntw, ``batch`` carries canonical action masks,
-    dimension/sample weights and [B,K] pool membership. All ranks supply the
-    same ordered K pools, even when a pool is empty locally.
-    """
-    if prediction.shape != target.shape or prediction.ndim != 3:
-        raise ValueError("action prediction and target must have the same [B,T,D] shape")
-    raw = F.mse_loss(prediction.float(), target.float(), reduction="none")
-    valid = _action_valid(batch, target).to(dtype=raw.dtype)
-    dimension_weight = batch.get("action_dim_loss_weight")
-    if dimension_weight is not None:
-        if tuple(dimension_weight.shape) != (raw.shape[0], raw.shape[2]):
-            raise ValueError("action_dim_loss_weight must have shape [B,D]")
-        dimension_weight = dimension_weight.to(device=raw.device, dtype=raw.dtype)
-    element = raw if dimension_weight is None else raw * dimension_weight.unsqueeze(1)
-    per_sample = (element * valid).sum(dim=(1, 2)) / valid.sum(dim=(1, 2)).clamp(min=1.0)
-    weight = weight.to(device=raw.device, dtype=raw.dtype).reshape(-1)
-    if weight.numel() != raw.shape[0]:
-        raise ValueError("action timestep weight must have shape [B]")
-    policy = batch.get("action_loss_weighted_valid_cells")
-    supplied_policy = policy is not None
-    policy = (torch.zeros_like(per_sample, dtype=torch.bool) if policy is None
-              else policy.to(device=raw.device, dtype=torch.bool).reshape(-1))
-    if policy.numel() != raw.shape[0]:
-        raise ValueError("action_loss_weighted_valid_cells batch mismatch")
-    pools = batch.get("action_loss_weighted_valid_cells_pool")
-    if pools is None:
-        if expected_pool_count is not None and expected_pool_count > 1:
-            if bool(policy.any()):
-                raise ValueError(
-                    "InternW0 weighted samples require explicit membership when multiple pools are configured"
-                )
-            pools = policy.new_zeros((raw.shape[0], expected_pool_count))
-        else:
-            pools = policy[:, None]
-    else:
-        pools = pools.to(device=raw.device, dtype=torch.bool)
-        if pools.ndim == 1:
-            pools = pools.unsqueeze(-1)
-        if pools.ndim != 2 or pools.shape[0] != raw.shape[0] or pools.shape[1] <= 0:
-            raise ValueError("action_loss_weighted_valid_cells_pool must have shape [B,K], K>0")
-        if expected_pool_count is not None and pools.shape[1] != expected_pool_count:
-            raise ValueError(f"InternW0 action-loss pool membership requires {expected_pool_count} configured columns")
-        memberships = pools.sum(dim=1)
-        if bool((memberships > 1).any()):
-            raise ValueError("each action sample may belong to at most one family pool")
-        pool_policy = memberships == 1
-        if supplied_policy and not torch.equal(pool_policy, policy):
-            raise ValueError("action weighted-cell policy disagrees with family pool membership")
-        policy = pool_policy
-    legacy = ~policy
-    cell_weight = valid if dimension_weight is None else valid * dimension_weight.unsqueeze(1)
-    sample_weight = batch.get("action_loss_weight")
-    sample_weight = (torch.ones_like(per_sample) if sample_weight is None
-                     else sample_weight.to(device=raw.device, dtype=raw.dtype).reshape(-1))
-    if sample_weight.numel() != raw.shape[0]:
-        raise ValueError("action_loss_weight batch mismatch")
-    if not bool(torch.isfinite(sample_weight).all()) or bool((sample_weight <= 0).any()):
-        raise ValueError("action_loss_weight must be finite and positive")
-    # Non-unit legacy source weights replace canonical dimension weights.
-    nonunit_legacy = legacy & ((sample_weight - 1.0).abs() > 1e-7)
-    uniform = (raw * valid).sum(dim=(1, 2)) / valid.sum(dim=(1, 2)).clamp(min=1.0)
-    per_sample = torch.where(nonunit_legacy, uniform * sample_weight, per_sample)
-    legacy_sum = (per_sample[legacy] * weight[legacy]).sum()
-    legacy_count = legacy.sum().to(per_sample.dtype)
-    numerators, denominators, counts = [], [], []
-    for index in range(pools.shape[1]):
-        members = pools[:, index]
-        absolute = cell_weight[members]
-        relative = absolute / sample_weight[members, None, None]
-        denominators.append(relative.sum())
-        counts.append((relative.sum(dim=(1, 2)) > 0).sum().to(per_sample.dtype))
-        numerators.append((raw[members] * absolute * weight[members, None, None]).sum())
-    statistics, size = _sum_detached(torch.stack((
-        legacy_sum, legacy_count, *numerators, *denominators, *counts)), group)
-    pool_count = pools.shape[1]
-    global_numerator = statistics[2:2 + pool_count]
-    global_denominator = statistics[2 + pool_count:2 + 2 * pool_count].clamp(min=1e-12)
-    global_count = statistics[2 + 2 * pool_count:2 + 3 * pool_count]
-    total_count = (statistics[1] + global_count.sum()).clamp(min=1.0)
-    local_pools = legacy_sum.new_zeros(())
-    global_pools = statistics[0].new_zeros(())
-    for index in range(pool_count):
-        scale = global_count[index] / global_denominator[index]
-        local_pools = local_pools + numerators[index] * scale
-        global_pools = global_pools + global_numerator[index] * scale
-    backward = size * (legacy_sum + local_pools) / total_count
-    global_loss = (statistics[0] + global_pools) / total_count
-    return backward + (global_loss - backward.detach())
+    def _execute_attention(self, packed: QKV, mask: Any) -> Tensor:
+        if self.backend == "flex" and isinstance(mask, Tensor):
+            return _joint_attention(packed, mask, backend="dense")
+        if self._compiled_flex is not None and packed.q.device.type == "cuda":
+            return _joint_attention(packed, mask, backend=self.backend, flex_kernel=self._compiled_flex)
+        return super()._execute_attention(packed, mask)
 
 
 @dataclass
@@ -244,25 +135,23 @@ class InternW0DeltaWorldModel(WorldModel):
             value = bus.conditions.get(name)
             if value is None:
                 continue
-            valid = _mask(batch, key, tuple(value.value.shape[:2]), value.value)
+            valid = read_batch_mask(batch, key, tuple(value.value.shape[:2]), value.value)
             if valid is not None:
                 bus.conditions[name] = replace(value, key_valid=valid)
             elif name == "vlm":
                 raise ValueError("vlm_mask_cache is required with vlm_context_cache")
         return bus
 
-    def run_group(self, group: AttentionGroup, inputs: Mapping[str, Tensor],
-                  conditions: ConditionBus, runtime: DiffusionRuntime) -> EngineOutput:
+    def _prepare_group_attention(self, plan: AttentionPlan, conditions: ConditionBus,
+                                 runtime: DiffusionRuntime) -> tuple[AttentionPlan, ConditionBus]:
         """Apply per-step key validity and pass spatial query validity to video."""
         if not isinstance(runtime, _InternW0DeltaRuntime):
             raise TypeError("InternW0 needs the masks computed by add_noise")
-        index = self.spec.attention_groups.index(group)
-        plan = replace(self.plans[index], key_valid=runtime.key_valid)
-        bus = InternW0DeltaConditions(conditions.conditions, runtime.video_query_valid)
-        return self.engine.run(
-            group, inputs, {name: self.blocks[name] for name in group.stream_names},
-            plan, self.layout, conditions=bus, timesteps=runtime.model_timesteps,
-            captures=self.captures)
+        bus = InternW0DeltaConditions(
+            conditions=dict(conditions.conditions),
+            video_query_valid=runtime.video_query_valid,
+        )
+        return replace(plan, key_valid=runtime.key_valid), bus
 
     def _video_masks(self, batch: Mapping[str, Any], video: Tensor
                      ) -> tuple[Tensor | None, Tensor | None, Tensor]:
@@ -282,7 +171,7 @@ class InternW0DeltaWorldModel(WorldModel):
                       >= 1.0 - 1e-6).flatten(1)
         future_frames = video.shape[2] - 3
         stride = self.spec.geometry.vae_temporal_stride
-        padded = _mask(batch, "image_is_pad",
+        padded = read_batch_mask(batch, "image_is_pad",
                        (video.shape[0], 1 + future_frames * stride), video)
         valid = (torch.ones((video.shape[0], future_frames), dtype=torch.bool,
                             device=video.device) if padded is None else
@@ -350,7 +239,7 @@ class InternW0DeltaWorldModel(WorldModel):
                     window_noise = window_noise.masked_fill(~spatial[:, None, None], 0.0)
                 noise[name] = torch.cat((torch.zeros_like(raw[:, :, :2]), window_noise), dim=2)
             else:
-                valid = _action_valid(batch, raw)
+                valid = action_valid_mask(batch, raw)
                 noise[name] = torch.randn_like(raw.masked_fill(~valid, 0.0)).masked_fill(~valid, 0.0)
             sampled = sampler.sample(raw.shape[0], device=raw.device, dtype=torch.float32)
             sigma[name], timesteps[name] = sampler.rng.quantize(
@@ -382,7 +271,7 @@ class InternW0DeltaWorldModel(WorldModel):
         if spatial is not None:
             video_valid = video_valid & spatial[:, None, None]
         action = self._raw_tensor(batch, self.spec.stream("action"))
-        action_valid = _action_valid(batch, action)
+        action_valid = action_valid_mask(batch, action)
         action = action.masked_fill(~action_valid, 0.0)
         action_noise = draw.noise["action"].masked_fill(~action_valid, 0.0)
         action_sigma = draw.sigma["action"].to(action.dtype).reshape(-1, 1, 1)
@@ -419,67 +308,59 @@ class InternW0DeltaWorldModel(WorldModel):
     def compute_losses(self, output: EngineOutput, runtime: DiffusionRuntime,
                        outputs: Mapping[str, Tensor], *, step: int,
                        batch: Mapping[str, Any] | None = None) -> tuple[Tensor, dict[str, Any]]:
-        """Compute community four-term math; metrics are unweighted detached scalars."""
-        batch = batch if batch is not None else {}
+        """Provide the online teacher to the shared loss loop."""
+        if any(loss.name == "semantic_future" for loss in self.spec.losses):
+            teacher = output.require_capture("video", SEMANTIC_TEACHER_LAYER)
+            runtime = replace(runtime, targets={**runtime.targets, "semantic_future": teacher})
+        return super().compute_losses(output, runtime, outputs, step=step, batch=batch)
+
+    def _loss_value(self, loss: LossSpec, runtime: DiffusionRuntime, outputs: Mapping[str, Tensor], *,
+                    batch: Mapping[str, Any] | None = None, active: Tensor | None = None) -> Tensor:
+        """Prepare InternW0-specific targets and distributed reduction inputs."""
+        prediction = outputs[str(loss.head)]
         group = self.loss_process_group
-        terms, metrics = [], {}
-        for loss in self.spec.losses:
-            prediction = outputs[str(loss.head)]
-            if loss.name in ("video_flow", "action_flow"):
-                stream = self.spec.head(str(loss.head)).source_stream
-                weight = loss.weight_of(
-                    runtime.model_timesteps[stream],
-                    sampler=self.spec.diffusion.sampler_for(stream),
-                    num_train_timesteps=self.spec.diffusion.schedule.num_train_timesteps)
-                if weight is None:
-                    weight = torch.ones_like(runtime.model_timesteps[stream])
-                if loss.name == "video_flow":
-                    target = runtime.targets["video"][:, :, 3:]
-                    prediction = prediction[:, :, 3:]
-                    if prediction.shape != target.shape:
-                        raise ValueError("video flow prediction and target shapes differ")
-                    element = F.mse_loss(prediction.float(), target.float(), reduction="none")
-                    value = _masked_mean(element * weight.reshape(-1, 1, 1, 1, 1),
-                                         runtime.loss_valid["video"], group=group)
-                else:
-                    value = _action_loss(prediction, runtime.targets["action"], weight,
-                                         batch=batch, group=group,
-                                         expected_pool_count=self.action_loss_pool_count)
-            elif loss.name == "future_delta":
-                target = runtime.targets["future_delta"]
-                if prediction.shape != target.shape:
-                    raise ValueError("future_delta prediction and target shapes differ")
-                element = F.mse_loss(prediction.float(), target.float(), reduction="none").mean(dim=2)
-                value = _masked_mean(element, runtime.loss_valid["future_delta"], group=group)
-            elif loss.name == "semantic_future":
-                real = self.spec.geometry.video_seq_len
-                count = self.spec.geometry.tokens_per_frame
-                teacher = output.captured[("video", SEMANTIC_TEACHER_LAYER)]
-                if prediction.shape[1] != self.delta_slice.stop or teacher.shape != prediction.shape:
-                    raise ValueError("semantic_future requires the static video.delta segment in captures")
-                student = prediction[:, self.delta_slice]
-                teacher = teacher[:, real - count:real].detach()
-                _, spatial_tokens, future = self._video_masks(batch, runtime.noised["video"])
-                active = runtime.model_timesteps["video"].float() <= (
-                    0.5 * self.spec.diffusion.schedule.num_train_timesteps)
-                valid = (active & future[:, -1])[:, None].expand(-1, count)
-                if spatial_tokens is not None:
-                    valid = valid & spatial_tokens
-                element = loss.objective.unreduced(student, teacher)
-                value = _masked_mean(element, valid, group=group)
-                metrics["loss_semantic_future_active"] = active.float().mean().detach()
-            else:
-                raise ValueError(f"unsupported InternW0 base loss {loss.name!r}")
-            weighted = loss.weight_at(step)
-            terms.append(weighted * value)
-            metrics[f"loss_{loss.name}"] = value.detach()
-            metrics[f"{loss.name}/weight"] = weighted
-        # Preserve the community left-to-right four-term accumulation order.
+        batch = {} if batch is None else batch
+        if loss.name in ("video_flow", "action_flow"):
+            stream = self.spec.head(str(loss.head)).source_stream
+            weight = self._loss_timestep_weight(loss, runtime, stream)
+            if weight is None:
+                weight = torch.ones_like(runtime.model_timesteps[stream])
+            if loss.name == "action_flow":
+                error = loss.objective.unreduced(prediction, runtime.targets["action"])
+                return loss.reducer(error, weight=weight, batch=batch, group=group,
+                                    expected_pool_count=self.action_loss_pool_count)
+            target = runtime.targets["video"]
+            prefix = self._clean_prefix("video", target)
+            error = loss.objective.unreduced(prediction[:, :, prefix:], target[:, :, prefix:])
+            return loss.reducer(error, weight=weight, valid=runtime.loss_valid["video"], group=group)
+        if loss.name == "future_delta":
+            target = runtime.targets["future_delta"]
+            error = loss.objective.unreduced(prediction, target).mean(dim=2)
+            return loss.reducer(error, valid=runtime.loss_valid["future_delta"], group=group)
+        if loss.name == "semantic_future":
+            if active is None:
+                raise ValueError("semantic_future requires a teacher capture and an active-sample mask")
+            real = self.spec.geometry.video_seq_len
+            count = self.spec.geometry.tokens_per_frame
+            teacher = runtime.targets["semantic_future"]
+            if prediction.shape[1] != self.delta_slice.stop or teacher.shape != prediction.shape:
+                raise ValueError("semantic_future requires the static video.delta segment in captures")
+            student = prediction[:, self.delta_slice]
+            teacher = teacher[:, real - count:real].detach()
+            _, spatial_tokens, future = self._video_masks(batch, runtime.noised["video"])
+            valid = (active & future[:, -1])[:, None].expand(-1, count)
+            if spatial_tokens is not None:
+                valid = valid & spatial_tokens
+            error = loss.objective.unreduced(student, teacher)
+            return loss.reducer(error, valid=valid, group=group)
+        raise ValueError(f"unsupported InternW0 base loss {loss.name!r}")
+
+    def _sum_loss_terms(self, terms: Sequence[Tensor]) -> Tensor:
+        """Preserve the community's left-to-right floating-point accumulation."""
         total = terms[0]
         for term in terms[1:]:
             total = total + term
-        metrics["loss"] = total.detach()
-        return total, metrics
+        return total
 
 
 @register_model("internw0_delta")
@@ -487,15 +368,24 @@ class InternW0DeltaArchModel(DualStreamWanBase):
     """The InternW0-Delta world model."""
 
     config_cls = InternW0DeltaConfig
-    engine_cls = InternW0DeltaJointAttentionEngine
+    engine_cls = _InternW0JointAttentionEngine
     transfer = staticmethod(internw0_delta_to_arch)
+
+    def __init__(self, config: InternW0DeltaConfig, core: InternW0DeltaWorldModel, *, vae: nn.Module,
+                 image_encoder: nn.Module | None, vlm_factory: Callable[..., nn.Module] | None = None) -> None:
+        super().__init__(config, core, vae=vae, image_encoder=image_encoder)
+        self._vlm_factory = vlm_factory if vlm_factory is not None else self._build_vlm_factory(config)
+        # Cache the frozen tower outside the registered modules and training checkpoints.
+        self._vlm_cache: tuple[torch.device, nn.Module] | None = None
 
     @classmethod
     def from_pretrained(cls, cfg: InternW0DeltaConfig) -> InternW0DeltaArchModel:
-        """Use the recipe precision for the video RoPE frequency bases."""
+        """Apply the recipe's RoPE precision and attention checkpointing."""
         model = super().from_pretrained(cfg)
         model.core.blocks["video"].set_rope_base_dtype(model._dtype)
-        model.core.engine.checkpoint_mixed_attn = cfg.mot_checkpoint_mixed_attn
+        if cfg.mot_checkpoint_mixed_attn:
+            model.core.engine.checkpoint_joint_attention = True
+            model.core.engine.checkpoint_post_attn_streams = frozenset(model.spec.stream_names)
         return model
 
     def _remap_pretrained_state_dict(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -510,58 +400,87 @@ class InternW0DeltaArchModel(DualStreamWanBase):
 
     @classmethod
     def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> dict[str, Any]:
-        """Load the declared VAE with explicit training weight requirements."""
-        from ...spec.core import build
-
+        """Build the VAE and bind the optional rank-local VLM tower factory."""
         video = spec.stream("video")
         if video.source_encoder is None:
             raise ValueError("InternW0 video stream requires a VAE source encoder")
-        kwargs = {"spec": spec, "path": cfg.vae_weight_path or cfg.model_id}
-        if cfg.require_vae_weights:
-            kwargs["require_weights"] = True
-        vae = build(video.source_encoder, **kwargs)
+        vae = cls._build_video_vae(video.source_encoder, spec=spec, path=cfg.vae_weight_path or cfg.model_id or "",
+                                   require_weights=cfg.require_vae_weights)
         dtype = resolve_dtype(cfg.dtype)
         # The community casts the scaling statistics before taking the reciprocal.
         vae.mean = vae.mean.to(dtype=dtype)
         vae.std = vae.std.to(dtype=dtype)
         vae.scale = [vae.mean, 1.0 / vae.std]
-        return {"vae": vae, "image_encoder": None}
+        return {"vae": vae, "image_encoder": None, "vlm_factory": cls._build_vlm_factory(cfg)}
 
-    def build_train_runtime(self, *, args: Any, data_cfg: Any, ctx: Any):
-        """Return rank-owned services without retaining them on the model."""
-        del args
-        from .runtime import InternW0TrainRuntime
+    @staticmethod
+    def _build_video_vae(source_encoder: Spec, *, spec: WorldModelSpec, path: str, require_weights: bool) -> nn.Module:
+        """Initialize the shared Wan VAE and apply the InternW0 weight policy."""
+        geometry = spec.geometry
+        stem = {16: "Wan2.1_VAE", 48: "Wan2.2_VAE"}.get(geometry.latent_channels)
+        if stem is None:
+            raise ValueError(f"geometry.latent_channels={geometry.latent_channels} matches no Wan VAE")
+        if geometry.vae_temporal_stride != 4:
+            raise ValueError(f"geometry.vae_temporal_stride={geometry.vae_temporal_stride}, "
+                             f"but {stem} requires temporal stride 4.")
+        weights = None
+        if path:
+            root = Path(path).expanduser()
+            candidates = (root / f"{stem}.pth", root / f"{stem}.safetensors") if root.is_dir() else (root,)
+            weights = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if weights is None and require_weights:
+            raise FileNotFoundError(f"Required Wan VAE weights {stem}.pth were not found under {path!r}")
 
+        vae = build(source_encoder, spec=spec)
+        if weights is None:
+            vae._arch_weight_receipt = {"loaded": False, "strict": require_weights}
+            return vae
+        if weights.suffix == ".safetensors":
+            from safetensors.torch import load_file
+
+            state = load_file(str(weights), device="cpu")
+        else:
+            state = torch.load(weights, map_location="cpu", weights_only=True)
+        for key in ("state_dict", "model_state"):
+            if isinstance(state, dict) and key in state:
+                state = state[key]
+        missing, unexpected = getattr(vae, "model", vae).load_state_dict(state, strict=require_weights)
+        vae._arch_weight_receipt = {
+            "loaded": True, "path": str(weights.resolve()), "strict": require_weights, "tensor_keys": len(state),
+            "missing_keys": list(missing), "unexpected_keys": list(unexpected),
+        }
+        logger.info("[arch] VAE loaded from %s; missing=%d unexpected=%d", weights, len(missing), len(unexpected))
+        return vae
+
+    @staticmethod
+    def _build_vlm_factory(cfg: InternW0DeltaConfig) -> Callable[..., nn.Module] | None:
+        if not cfg.has_online_vlm:
+            return None
+        return partial(RynnBrainEncoder, config=cfg.action_vlm_encoder)
+
+    def on_after_data_iterators_initialized(self, *, data_cfg: Any, ctx: Any, **_: Any) -> None:
+        """Bind the configured source pools to the training data-parallel group."""
         if data_cfg is not None:
             group = getattr(ctx, "data_parallel_group", self.core.loss_process_group)
             self.core._configure_action_loss(data_cfg.action_loss_pool_order, group)
-        if not self.config.has_online_vlm:
+
+    def close_training_towers(self) -> None:
+        """Release the online tower when training exits."""
+        self._vlm_cache = None
+
+    def _get_vlm_encoder(self, *, width: int | None, device: torch.device) -> nn.Module | None:
+        if width is None or self._vlm_factory is None:
             return None
-        return InternW0TrainRuntime(
-            self.config.action_vlm_encoder,
-            width=self.spec.condition("vlm").width,
-            device=ctx.device,
-            dtype=self._dtype,
-        )
-
-    @torch.no_grad()
-    def on_after_train_batch_fetch(
-        self, *, args: Any, completed_steps: int, micro_step: int, batch: Any = None,
-    ) -> None:
-        """Materialize this rank's misses after fetching a CPU worker batch."""
-        del completed_steps, micro_step
-        from .vlm import materialize_vlm_batch
-
-        if batch is None:
-            return
-        materialize_vlm_batch(
-            batch,
-            encoder=getattr(args, "internw0_vlm_encoder", None),
-            width=(self.spec.condition("vlm").width
-                   if "vlm" in self.spec.stream("action").cross_kv_slots else None),
-            device=next(self.core.parameters()).device,
-            dtype=self._dtype,
-        )
+        if self._vlm_cache is None or self._vlm_cache[0] != device:
+            self._vlm_cache = None
+            # Loading the tower must not advance the diffusion RNG.
+            devices = [device] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=devices):
+                encoder = self._vlm_factory(device=device, dtype=self._dtype)
+            if int(encoder.context_dim) != width:
+                raise ValueError(f"InternW0 VLM hidden width {encoder.context_dim} does not match action width {width}")
+            self._vlm_cache = (device, encoder)
+        return self._vlm_cache[1]
 
     @torch.no_grad()
     def _encode_raw_video(
@@ -600,9 +519,13 @@ class InternW0DeltaArchModel(DualStreamWanBase):
                 latent-cache fields. Action, cached conditions and native
                 mask/weight/pool fields are passed through.
         """
-        if sample.get("vlm_miss_indices") is not None:
-            raise ValueError("InternW0 deferred VLM inputs require on_after_train_batch_fetch before forward")
         device = next(self.core.parameters()).device
+        if sample.get("vlm_miss_indices") is not None:
+            sample = dict(sample)
+            width = self.spec.condition("vlm").width if "vlm" in self.spec.stream("action").cross_kv_slots else None
+            with torch.autocast(device_type=device.type, enabled=False):
+                materialize_vlm_batch(sample, encoder=self._get_vlm_encoder(width=width, device=device),
+                                      width=width, device=device, dtype=self._dtype)
         geometry = self.spec.geometry
         latent_keys = (
             "video_latents",
@@ -660,14 +583,6 @@ class InternW0DeltaArchModel(DualStreamWanBase):
                     expected_frames=1,
                     name="memory_video_recent",
                 ),
-            ]
-        elif sample.get("input_latents") is not None:
-            window = self._require(sample, "input_latents").to(
-                device=device, dtype=self._dtype
-            )
-            memories = [
-                self._require(sample, key).to(device=device, dtype=self._dtype)
-                for key in latent_keys[1:]
             ]
         else:
             raise ValueError(

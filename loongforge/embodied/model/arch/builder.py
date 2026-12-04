@@ -734,15 +734,22 @@ class WorldModel(nn.Module):
         do not work around it).
         """
         index = self.spec.attention_groups.index(group)
+        plan, conditions = self._prepare_group_attention(self.plans[index], conditions, runtime)
         captures = {name: layers for name, layers in self.captures.items()
                     if name in group.stream_names}
         return self.engine.run(
             group, {name: inputs[name] for name in group.stream_names},
             {name: self.blocks[name] for name in group.stream_names},
-            self.plans[index], self.layout, conditions=conditions,
+            plan, self.layout, conditions=conditions,
             timesteps={name: runtime.model_timesteps.get(name)
                        for name in group.stream_names},
             captures=captures)
+
+    def _prepare_group_attention(self, plan: AttentionPlan, conditions: ConditionBus,
+                                 runtime: DiffusionRuntime) -> tuple[AttentionPlan, ConditionBus]:
+        """Bind any model-specific per-step attention inputs before running the group."""
+        del runtime
+        return plan, conditions
 
     def _run_heads(self, output: EngineOutput) -> dict[str, Tensor]:
         """Step 6. **Deliberately not an extension point**: §4.5.4's six do not
@@ -850,11 +857,7 @@ class WorldModel(nn.Module):
         elif loss.target_key is not None and stream not in (
                 self.spec.diffusion.timesteps if self.spec.diffusion is not None else ()):
             valid = runtime.loss_valid.get(stream)
-        weight = None
-        if self.spec.diffusion is not None and stream in self.spec.diffusion.timesteps:
-            weight = loss.weight_of(
-                runtime.model_timesteps[stream], sampler=self.spec.diffusion.sampler_for(stream),
-                num_train_timesteps=self.spec.diffusion.schedule.num_train_timesteps)
+        weight = self._loss_timestep_weight(loss, runtime, stream)
         if loss.reducer is not None:
             unreduced_fn = getattr(loss.objective, "unreduced", None)
             error = (unreduced_fn(prediction, target) if callable(unreduced_fn)
@@ -874,13 +877,24 @@ class WorldModel(nn.Module):
         gated = (per_sample * counted).sum() / counted.sum().clamp(min=1.0)
         return gated + 0.0 * prediction.reshape(-1)[:1].sum().float()
 
+    def _loss_timestep_weight(self, loss: LossSpec, runtime: DiffusionRuntime, stream: str) -> Tensor | None:
+        diffusion = self.spec.diffusion
+        if diffusion is None or stream not in diffusion.timesteps:
+            return None
+        return loss.weight_of(runtime.model_timesteps[stream], sampler=diffusion.sampler_for(stream),
+                              num_train_timesteps=diffusion.schedule.num_train_timesteps)
+
+    def _sum_loss_terms(self, terms: Sequence[Tensor]) -> Tensor:
+        """Combine the weighted loss terms."""
+        return torch.stack(terms).sum()
+
     def compute_losses(self, output: EngineOutput,
                        runtime: DiffusionRuntime,
                        outputs: Mapping[str, Tensor], *,
                        step: int,
                        batch: Mapping[str, Any] | None = None) -> tuple[Tensor, dict[str, Any]]:
         """Extension point 6, step 7. Weighted sum over ``WorldModelSpec.losses``."""
-        del output              # Heads already ran in step 6; only outputs used
+        del output
         terms: list[Tensor] = []
         metrics: dict[str, Any] = {}
         for loss in self.spec.losses:
@@ -909,7 +923,7 @@ class WorldModel(nn.Module):
             metrics[f"{loss.name}/weight"] = weight
             if active is not None:
                 metrics[f"loss_{loss.name}_active"] = active.float().mean().detach()
-        total = torch.stack(terms).sum()
+        total = self._sum_loss_terms(terms)
         metrics["loss"] = total.detach()
         return total, metrics
 

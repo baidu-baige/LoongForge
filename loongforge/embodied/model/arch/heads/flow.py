@@ -32,11 +32,9 @@ The form name is a **pure implementation detail**, so it travels in the
 no externally visible shape (the exit width is already
 ``HeadSpec.output_width``), it only decides how these few layers are arranged.
 
-One convention runs through all four forms: **a head's output shape equals the
-shape of that stream's raw input tensor**. The video head emits
-``[B, C, F, H, W]`` (the unflatten happens inside the head), the action head
-emits ``[B, T, D]``. L3's regression target therefore has the same shape as the
-head's output, and the loss step needs no further shape shuffling.
+Video and action flow heads match the raw stream shapes. A normalized linear
+head can also project a token range into several output groups, ordered by
+group and then by token, for auxiliary targets.
 """
 
 from __future__ import annotations
@@ -76,10 +74,13 @@ class _HeadBase(nn.Module):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
+                 world: WorldModelSpec, token_range: tuple[int, int] | None = None) -> None:
         super().__init__()
+        if token_range is not None and not 0 <= token_range[0] < token_range[1]:
+            raise ValueError(f"head {spec.name!r} needs a nonempty non-negative token range, got {token_range}")
         self.spec = spec
         self.geometry = geometry
+        self.token_range = token_range
         source = world.stream(spec.source_stream)
         self.input_width = source.residual_width
         self.per_token_timestep = source.token_timestep is not None
@@ -149,6 +150,14 @@ class _HeadBase(nn.Module):
             )
         return hidden
 
+    def _select_tokens(self, values: Tensor) -> Tensor:
+        if self.token_range is None:
+            return values
+        start, stop = self.token_range
+        if values.shape[1] < stop:
+            raise ValueError(f"head {self.spec.name!r} needs tokens [{start}, {stop}), got {values.shape[1]}")
+        return values[:, start:stop]
+
 
 class IdentityHead(_HeadBase):
     """Parameter-free head: returns the hidden state as is.
@@ -201,26 +210,30 @@ class LinearHead(_HeadBase):
 
 
 class NormLinearHead(_HeadBase):
-    """``LayerNorm`` + ``Linear``. InternW0-Δ's existing ``future_delta``.
+    """Project each selected token into one or more output groups.
 
-    The existing code writes it as one ``nn.Sequential``
-    (``wan_video_dit.py:557-563``), so the keys are ``0.*`` / ``1.*``. Here it
-    is split into two named members, ``norm`` and ``head``: once each stage has
-    a name, porting weights is one definite rename instead of "is index 0 the
-    norm or the linear", which can only be settled by reading the source.
+    The projection emits ``output_groups * output_width`` features per token.
+    Output rows are ordered by group and then by token, with shape
+    ``[B, output_groups * selected_tokens, output_width]``.
     """
 
-    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, eps: float = 1e-6) -> None:
-        super().__init__(spec=spec, geometry=geometry, world=world)
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
+                 eps: float = 1e-6, token_range: tuple[int, int] | None = None, output_groups: int = 1) -> None:
+        super().__init__(spec=spec, geometry=geometry, world=world, token_range=token_range)
+        if output_groups < 1:
+            raise ValueError(f"head {spec.name!r} needs a positive output group count, got {output_groups}")
+        self.output_groups = output_groups
         self.norm = nn.LayerNorm(self.input_width, eps=eps)
-        self.head = nn.Linear(self.input_width, spec.output_width)
+        self.head = nn.Linear(self.input_width, output_groups * spec.output_width)
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
                 conditions: Mapping[str, Any] | None = None) -> Tensor:
         del conditions
         self._check_timestep_embedding(timestep_embedding)
-        return self.head(self.norm(self._check_hidden(hidden)))
+        tokens = self._select_tokens(self._check_hidden(hidden))
+        projected = self.head(self.norm(tokens))
+        grouped = projected.unflatten(-1, (self.output_groups, self.output_width))
+        return grouped.transpose(1, 2).flatten(1, 2)
 
 
 class PatchFlowHead(_HeadBase):
@@ -246,11 +259,10 @@ class PatchFlowHead(_HeadBase):
        needs a token axis added, a per-token slot is already ``[B, L, W]``.
     """
 
-    _norm_cls: type[nn.LayerNorm] = FP32LayerNorm
-
-    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, eps: float = 1e-6) -> None:
-        super().__init__(spec=spec, geometry=geometry, world=world)
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
+                 eps: float = 1e-6, token_range: tuple[int, int] | None = None,
+                 norm_cls: type[nn.LayerNorm] | None = None) -> None:
+        super().__init__(spec=spec, geometry=geometry, world=world, token_range=token_range)
         slots = spec.modulation_slots
         if slots.names != ("shift_out", "scale_out"):
             raise ValueError(
@@ -259,7 +271,8 @@ class PatchFlowHead(_HeadBase):
                 f"{list(slots.names)}"
             )
         self.patch_size = tuple(geometry.patch_size)
-        self.norm = self._norm_cls(self.input_width, eps=eps, elementwise_affine=False)
+        norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
+        self.norm = norm_cls(self.input_width, eps=eps, elementwise_affine=False)
         self.head = nn.Linear(self.input_width,
                               spec.output_width * math.prod(self.patch_size))
         self.modulation = nn.Parameter(
@@ -271,7 +284,9 @@ class PatchFlowHead(_HeadBase):
         del conditions
         timestep_embedding = self._check_timestep_embedding(timestep_embedding)
         assert timestep_embedding is not None            # guaranteed by needs_timestep_embedding=True
-        self._check_hidden(hidden)
+        hidden = self._select_tokens(self._check_hidden(hidden))
+        if self.per_token_timestep:
+            timestep_embedding = self._select_tokens(timestep_embedding)
         slots = self.spec.modulation_slots.unpack(
             self.modulation + timestep_embedding.unsqueeze(-2), slot_axis=-2)
         shift, scale = slots["shift_out"], slots["scale_out"]

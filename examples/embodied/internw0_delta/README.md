@@ -1,9 +1,9 @@
 # InternW0-Delta training
 
 The pretraining and posttraining examples use the native LeRobot data strategy
-and the standard LoongForge embodied trainer. The online frozen RynnBrain
-encoder currently requires `INTERNW0_DELTA_SOURCE_ROOT` or `VLM_SOURCE_ROOT` to
-point to the fixed upstream release.
+and the standard LoongForge embodied trainer. The model shell encodes online
+RynnBrain features using the Transformers Qwen backbone and the weights at
+`VLM_MODEL_PATH`.
 
 ## Prepare pretraining data
 
@@ -51,7 +51,6 @@ DATASET_PATH=/data/internw0_delta/native/local_manifest.yaml \
 PRETRAINED_CHECKPOINT=/data/models/pretrain.pt \
 VAE_WEIGHT_PATH=/data/models/Wan2.2_VAE.safetensors \
 VLM_MODEL_PATH=/data/models/RynnBrain1.1-2B \
-VLM_SOURCE_ROOT=/data/source/InternW0-Delta \
 bash examples/embodied/internw0_delta/run_internw0_delta_ddp_zero1_train.sh
 ```
 
@@ -60,6 +59,9 @@ The launcher exposes `GPUS_PER_NODE`, `NNODES`, `NODE_RANK`, `MASTER_ADDR`,
 `TRAIN_ITERS`, `LR_DECAY_ITERS`, `LR_WARMUP_ITERS`, `NUM_WORKERS`, `SAVE_INTERVAL`,
 and the usual model/data dotlist overrides. `--preflight` parses the full
 configuration without launching GPU workers.
+
+The BF16 launcher uses `--grad-clip-in-fp32` to compute the clipping norm for
+replicated gradients. Pass `--no-grad-clip-in-fp32` to use the standard clipping path.
 
 `CHECKPOINT_MIXED_ATTN` controls joint-attention and post-attention activation
 recomputation. It defaults to enabled for pretraining, LIBERO, RoboTwin and

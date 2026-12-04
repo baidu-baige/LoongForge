@@ -83,10 +83,6 @@ class LeRobotV3Dataset(LeRobotDataset):
       identity).
     - ``observation_query_fn(dataset, abs_idx, ep_idx)``: overrides camera
       indices and their padding for episode-aware temporal windows.
-    - ``video_query_fn(dataset, timestamps, ep_idx)``: supplies a different
-      video decoder while retaining LeRobot's episode metadata and timestamps.
-    - ``hf_dataset_loader_fn(dataset)``: supplies the local tabular reader when
-      the source parquet schema must be preserved.
 
     See ``motus/motus_dataset.py`` for the Motus multi-frame hook set, and
     ``fastwam/fastwam_dataset.py`` for the FastWAM multi-frame-observation hook.
@@ -102,8 +98,7 @@ class LeRobotV3Dataset(LeRobotDataset):
         tolerance_s: Timestamp tolerance for sync checks
         download_videos: Whether to download videos from Hub
         transform: Per-sample transform applied after lerobot decode
-        delta_timestamps_fn / length_fn / index_map_fn / observation_query_fn /
-        video_query_fn / hf_dataset_loader_fn: Optional behaviour hooks
+        delta_timestamps_fn / length_fn / index_map_fn / observation_query_fn: Optional behaviour hooks
             (see above).
         **strategy_kwargs: Extra params consumed by the hooks.
     """
@@ -123,10 +118,8 @@ class LeRobotV3Dataset(LeRobotDataset):
         delta_timestamps_fn: Callable | None = None,
         length_fn: Callable | None = None,
         index_map_fn: Callable | None = None,
-        observation_query_fn: Callable | None = None,
-        video_query_fn: Callable | None = None,
-        hf_dataset_loader_fn: Callable | None = None,
         meta_name: str | None = None,
+        observation_query_fn: Callable | None = None,
         **strategy_kwargs,
     ):
         self._action_horizon = action_horizon
@@ -134,8 +127,6 @@ class LeRobotV3Dataset(LeRobotDataset):
         self._length_fn = length_fn
         self._index_map_fn = index_map_fn
         self._observation_query_fn = observation_query_fn
-        self._video_query_fn = video_query_fn
-        self._hf_dataset_loader_fn = hf_dataset_loader_fn
         # When set, attach the dataset-level meta object under this key in every
         # returned sample (route-B parity with giga's ``meta_name`` injection).
         # Default ``None`` keeps the stock output untouched for all other models.
@@ -209,16 +200,6 @@ class LeRobotV3Dataset(LeRobotDataset):
                 )
         return query_indices, padding
 
-    def _query_videos(self, query_timestamps, ep_idx):
-        if self._video_query_fn is not None:
-            return self._video_query_fn(self, query_timestamps, ep_idx)
-        return super()._query_videos(query_timestamps, ep_idx)
-
-    def load_hf_dataset(self):
-        if self._hf_dataset_loader_fn is not None:
-            return self._hf_dataset_loader_fn(self)
-        return super().load_hf_dataset()
-
 
 class MultiLeRobotV3Dataset(MultiLeRobotDataset):
     """Multi-task counterpart of :class:`LeRobotV3Dataset` (wraps several repos).
@@ -249,7 +230,6 @@ class MultiLeRobotV3Dataset(MultiLeRobotDataset):
         self,
         repo_ids: list[str],
         root: str | Path | None = None,
-        action_horizon: int = 50,
         episodes: dict | None = None,
         image_transforms: Callable | None = None,
         video_backend: str = "torchcodec",
@@ -258,67 +238,43 @@ class MultiLeRobotV3Dataset(MultiLeRobotDataset):
         delta_timestamps_fn: Callable | None = None,
         length_fn: Callable | None = None,
         index_map_fn: Callable | None = None,
-        observation_query_fn: Callable | None = None,
         **strategy_kwargs,
     ):
-        self._action_horizon = action_horizon
         self._transform = transform
         self._length_fn = length_fn
         self._index_map_fn = index_map_fn
         self._strategy_kwargs = dict(strategy_kwargs)
 
-        if not repo_ids:
-            raise ValueError("MultiLeRobotV3Dataset requires at least one repo_id")
+        # Resolve the first repo's root to read info.json before parent __init__.
+        base_root = Path(root) if root is not None else None
+        info: Dict[str, Any] = {}
+        if base_root is not None and repo_ids:
+            first_repo_root = base_root / repo_ids[0]
+            if first_repo_root.exists():
+                info = _read_dataset_info(first_repo_root)
+        fps = info.get("fps", 10)
 
-        self.repo_ids = list(repo_ids)
-        self.root = Path(root) if root is not None else Path(".")
-        self.tolerances_s = dict.fromkeys(self.repo_ids, 1e-4)
-        self._datasets = [
-            LeRobotV3Dataset(
-                repo_id=repo_id,
-                root=self.root / repo_id,
-                action_horizon=action_horizon,
-                episodes=None if episodes is None else episodes.get(repo_id),
-                image_transforms=image_transforms,
-                video_backend=video_backend,
-                download_videos=download_videos,
-                delta_timestamps_fn=delta_timestamps_fn,
-                observation_query_fn=observation_query_fn,
-                **strategy_kwargs,
+        # Build delta_timestamps: custom hook, else pi05 default.
+        if delta_timestamps_fn is not None:
+            delta_timestamps = delta_timestamps_fn(self, info, fps)
+        else:
+            delta_timestamps = _build_delta_timestamps(
+                self._strategy_kwargs.get("action_horizon", 50), fps
             )
-            for repo_id in self.repo_ids
-        ]
 
-        self.disabled_features = set()
-        intersection_features = set(self._datasets[0].features)
-        for dataset in self._datasets:
-            intersection_features.intersection_update(dataset.features)
-        if not intersection_features:
-            raise RuntimeError(
-                "Multiple datasets were provided but they had no keys common to "
-                "all of them."
-            )
-        for repo_id, dataset in zip(self.repo_ids, self._datasets, strict=True):
-            extra_keys = set(dataset.features).difference(intersection_features)
-            if extra_keys:
-                logging.warning(
-                    "keys %s of %s were disabled because they are not contained "
-                    "in all the other datasets.",
-                    extra_keys,
-                    repo_id,
-                )
-                self.disabled_features.update(extra_keys)
-
-        self.image_transforms = image_transforms
-        self.delta_timestamps = self._datasets[0].delta_timestamps
-        self.stats = aggregate_stats([dataset.meta.stats for dataset in self._datasets])
+        super().__init__(
+            repo_ids=repo_ids,
+            root=root,
+            episodes=episodes,
+            image_transforms=image_transforms,
+            delta_timestamps=delta_timestamps,
+            download_videos=download_videos,
+            video_backend=video_backend,
+        )
 
         logger.info(
-            "MultiLeRobotV3Dataset: repo_ids=%s, len=%s, fps=%s, video_backend=%s",
-            self.repo_ids,
-            len(self),
-            self.fps,
-            video_backend,
+            f"MultiLeRobotV3Dataset: repo_ids={repo_ids}, len={len(self)}, "
+            f"fps={fps}, video_backend={video_backend}"
         )
 
     def __len__(self):
@@ -330,7 +286,6 @@ class MultiLeRobotV3Dataset(MultiLeRobotDataset):
         if self._index_map_fn is not None:
             idx = self._index_map_fn(self, idx)
         data = super().__getitem__(idx)
-        data["index"] = torch.tensor(idx, dtype=torch.int64)
         if self._transform is not None:
             data = self._transform(data)
         return data
@@ -378,10 +333,7 @@ class LeRobotV2Dataset(Dataset):
         # Identify keys from features (video dtype entries)
         features = self.info.get("features", {})
         self._video_keys = [k for k, v in features.items() if v.get("dtype") == "video"]
-        self._state_keys = (
-            "observation.state",
-            *(key for key in features if key.startswith("observation.states.")),
-        )
+        self._state_keys = ("observation.state",)
         self._video_path_tpl = self.info.get(
             "video_path",
             "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
@@ -564,26 +516,23 @@ class LeRobotV2Dataset(Dataset):
 
         sample = {}
 
-        # Video frames
         ep_len = len(ep_data)
+        frame_indices = None
+        if self._observation_delta_indices:
+            if self._observation_query_fn is None:
+                requested = [step_idx + offset for offset in self._observation_delta_indices]
+                frame_indices = [max(0, min(frame, ep_len - 1)) for frame in requested]
+                image_is_pad = [not 0 <= frame < ep_len for frame in requested]
+            else:
+                frame_indices, image_is_pad = self._observation_query_fn(
+                    self, episode_index, step_idx, ep_len
+                )
+            sample["image_is_pad"] = torch.as_tensor(image_is_pad, dtype=torch.bool)
+
+        # Video frames
         for vkey in self._video_keys:
             out_key = vkey if vkey.startswith("observation.images.") else f"observation.images.{vkey}"
-            if self._observation_delta_indices:
-                if self._observation_query_fn is None:
-                    # Multi-frame: clamp indices within episode bounds, returns
-                    # [T, C, H, W].
-                    frame_indices = [
-                        max(0, min(step_idx + d, ep_len - 1))
-                        for d in self._observation_delta_indices
-                    ]
-                    image_is_pad = [
-                        (step_idx + d) < 0 or (step_idx + d) > (ep_len - 1)
-                        for d in self._observation_delta_indices
-                    ]
-                else:
-                    frame_indices, image_is_pad = self._observation_query_fn(
-                        self, episode_index, step_idx, ep_len
-                    )
+            if frame_indices is not None:
                 sample[out_key] = self._decode_video_frames(vkey, episode_index, frame_indices)
             elif vkey in ep_data.columns:
                 img_data = ep_data.iloc[step_idx][vkey]
@@ -597,16 +546,6 @@ class LeRobotV2Dataset(Dataset):
                     sample[out_key] = self._decode_video_frame(vkey, episode_index, step_idx)
             else:
                 sample[out_key] = self._decode_video_frame(vkey, episode_index, step_idx)
-
-        # Image padding mask: mark observation frames whose requested index fell
-        # outside the episode. In the multi-frame branch above such indices are
-        # clamped to the last valid frame (i.e. duplicated), so they must be
-        # excluded from the video loss.
-        if self._observation_delta_indices and self._video_keys:
-            sample["image_is_pad"] = torch.tensor(
-                image_is_pad,
-                dtype=torch.bool,
-            )
 
         if self._state_action_query_fn is not None:
             sample.update(self._state_action_query_fn(ep_data, step_idx, self.action_horizon))
@@ -665,6 +604,8 @@ class MultiLeRobotV2Dataset(Dataset):
     frame-count-weighted sampling across suites.
     """
 
+    _dataset_cls: type[LeRobotV2Dataset] = LeRobotV2Dataset
+
     def __init__(
         self,
         roots: List[str | Path],
@@ -685,7 +626,7 @@ class MultiLeRobotV2Dataset(Dataset):
                 "(got an empty list)."
             )
         self._datasets = [
-            LeRobotV2Dataset(
+            self._dataset_cls(
                 root=root,
                 action_horizon=action_horizon,
                 episodes=episodes,

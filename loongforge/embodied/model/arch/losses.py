@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
 
@@ -33,6 +34,7 @@ __all__ = [
     "BatchGate",
     "LossMaskSpec",
     "CosineDistance",
+    "DistributedMaskedMean",
     "LossGate",
     "LossObjective",
     "LossSpec",
@@ -42,6 +44,7 @@ __all__ = [
     "TokenMeanSquaredError",
     "UniformWeight",
     "WeightRamp",
+    "sum_detached_loss_statistics",
 ]
 
 
@@ -86,6 +89,49 @@ class Reducer(Protocol):
                  layout: TokenLayout | None = None) -> Tensor:
         """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
         ...
+
+
+def sum_detached_loss_statistics(
+    values: Tensor, group: dist.ProcessGroup | None,
+) -> tuple[Tensor, int]:
+    """SUM loss statistics on the DP group, including empty/no_sync steps."""
+    result = values.detach().clone()
+    if not dist.is_available() or not dist.is_initialized():
+        return result, 1
+    dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
+    return result, dist.get_world_size(group)
+
+
+@dataclass(frozen=True)
+class DistributedMaskedMean:
+    """Average valid elements across ranks, accumulating low-precision errors in FP32."""
+
+    def __call__(
+        self, error: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
+        active: Tensor | None = None, layout: TokenLayout | None = None, group: dist.ProcessGroup | None = None,
+    ) -> Tensor:
+        del layout
+        if valid is None:
+            valid = torch.ones_like(error, dtype=torch.bool)
+        if error.shape != valid.shape:
+            raise ValueError(f"loss mask shape {valid.shape} does not match {error.shape}")
+        if active is not None:
+            valid = valid.to(device=error.device) & self._expand(active, error)
+        if error.dtype in (torch.float16, torch.bfloat16):
+            error = error.float()
+        if weight is not None:
+            error = error * self._expand(weight, error)
+        counted = valid.to(device=error.device, dtype=error.dtype)
+        numerator = (error * counted).sum()
+        statistics, size = sum_detached_loss_statistics(torch.stack((numerator, counted.sum())), group)
+        total, count = statistics.unbind()
+        count = count.clamp(min=1.0)
+        backward = size * numerator / count
+        return backward + (total / count - backward.detach())
+
+    @staticmethod
+    def _expand(value: Tensor, error: Tensor) -> Tensor:
+        return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
 
 
 class LossGate(Protocol):

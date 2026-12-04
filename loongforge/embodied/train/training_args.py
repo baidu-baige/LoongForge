@@ -639,6 +639,13 @@ class _OptimizerArgs:
             "help": "Max global gradient norm for clipping; <=0 disables clipping."
         },
     )
+    grad_clip_in_fp32: bool = field(
+        default=False,
+        metadata={
+            "help": "Accumulate the clipping norm in FP32 for replicated gradients "
+                    "handled by FinetuneTrainer."
+        },
+    )
     weight_decay: float = field(
         default=0.01,
         metadata={
@@ -783,9 +790,8 @@ class _DataArgs:
     dataset_strategy: Optional[str] = field(
         default=None,
         metadata={
-            "help": "LeRobot dataset build strategy. If omitted, InternW0-Delta "
-                    "uses 'internw0_delta' and other models use 'default'. "
-                    "An explicit strategy takes precedence."
+            "help": "LeRobot dataset build strategy. If omitted, use the model's "
+                    "declared strategy or the generic 'default' strategy."
         },
     )
     split: str = field(

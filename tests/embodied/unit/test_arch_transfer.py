@@ -390,10 +390,7 @@ def test_internw0_delta_future_delta_queries_land_on_the_video_expert():
 def test_internw0_delta_refuses_the_siblings_with_no_module(sibling):
     """Each refused sibling is named, with its reason, before any remapping.
 
-    Both are real top-level payload keys under their own config gates, and
-    for each one the new architecture has no module at all -- not a renaming
-    gap. Refusing here rather than at ``strict=True`` is the difference between
-    a sentence saying which component is missing and a list of tensor names.
+    Both are top-level keys outside the MoT subtree that strict load receives.
 
     An **empty** sibling counts as absent, which is the normal shape of
     ``understanding`` when the tower is frozen.
@@ -481,4 +478,18 @@ def test_internw0_delta_rejects_incompatible_action_condition_before_loading(
 
     monkeypatch.setattr(core, "load_state_dict", fail_on_copy)
     with pytest.raises(ValueError, match=message):
+        model.load_pretrained(str(path))
+
+
+def test_internw0_delta_strict_load_checks_later_action_kv_weights(tmp_path):
+    spec = loadable_internw0_delta()
+    core = InternW0DeltaArchModel.build_core(spec)
+    model = InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"), core, vae=nn.Identity(), image_encoder=None)
+    payload = internw0_delta_payload(core)
+    key = "mixtures.action.blocks.1.cross_attn.v.weight"
+    payload["mot"][key] = payload["mot"][key][:, :-1].contiguous()
+    path = tmp_path / "source.pt"
+    torch.save(payload, path)
+
+    with pytest.raises(RuntimeError, match=r"size mismatch for blocks.action.blocks.1.cross_attn.kv.text.v"):
         model.load_pretrained(str(path))

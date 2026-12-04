@@ -48,15 +48,13 @@ from loongforge.embodied.model.arch.factory.internw0_delta.config import (
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import (
     InternW0DeltaArchModel,
     InternW0DeltaWorldModel,
-    _action_loss,
-    _masked_mean,
 )
 from loongforge.embodied.model.arch.factory.internw0_delta.transfer import (
     internw0_delta_to_arch,
 )
-from loongforge.embodied.model.arch.spec.providers.internw0_delta.spec import (
-    FutureDeltaHead,
-)
+from loongforge.embodied.model.arch.heads.flow import NormLinearHead, build_flow_head
+from loongforge.embodied.model.arch.losses import DistributedMaskedMean, MeanSquaredError
+from loongforge.embodied.model.arch.spec.providers.internw0_delta.losses import InternW0ActionLossReducer
 from loongforge.embodied.model.arch.streams.engine import (
     EngineOutput,
     JointAttentionEngine,
@@ -456,11 +454,21 @@ def test_joint_training_matches_community_through_adamw(community, tmp_path, mas
         )
 
 
-def test_internw0_joint_checkpointing_preserves_loss_and_gradients():
+def test_internw0_joint_checkpointing_preserves_loss_and_gradients(monkeypatch):
     spec = _tiny_spec()
-    core = InternW0DeltaArchModel.build_core(spec)
-    model = InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"), core, vae=nn.Identity(), image_encoder=None)
-    sample = _batch(core, torch.float32, masked=False)
+    monkeypatch.setattr(InternW0DeltaConfig, "build_spec", lambda self: spec)
+    monkeypatch.setattr(
+        InternW0DeltaArchModel, "build_towers",
+        classmethod(lambda cls, config, spec: {"vae": nn.Identity(), "image_encoder": None}),
+    )
+    model = InternW0DeltaArchModel.from_pretrained(InternW0DeltaConfig(dtype="float32"))
+    checkpointed_model = InternW0DeltaArchModel.from_pretrained(
+        InternW0DeltaConfig(dtype="float32", mot_checkpoint_mixed_attn=True)
+    )
+    checkpointed_model.load_state_dict(model.state_dict(), strict=True)
+    assert checkpointed_model.core.engine.checkpoint_joint_attention
+    assert checkpointed_model.core.engine.checkpoint_post_attn_streams == {"video", "action"}
+    sample = _batch(model.core, torch.float32, masked=False)
     video = sample.pop("video")
     sample.update(
         video_latents=video[:, :, 2:].contiguous(),
@@ -479,19 +487,18 @@ def test_internw0_joint_checkpointing_preserves_loss_and_gradients():
             name: parameter.grad.clone()
             for name, parameter in model.named_parameters() if parameter.grad is not None
         }
-        model.zero_grad(set_to_none=True)
-        core.engine.checkpoint_mixed_attn = True
         torch.manual_seed(17)
-        checkpointed, _ = model(sample, iteration=0)
+        checkpointed, _ = checkpointed_model(sample, iteration=0)
         checkpointed.backward()
     torch.testing.assert_close(checkpointed, eager, rtol=0, atol=0)
-    for name, parameter in model.named_parameters():
+    for name, parameter in checkpointed_model.named_parameters():
         if name in gradients:
             torch.testing.assert_close(parameter.grad, gradients[name], rtol=0, atol=0)
 
 
 def test_fp32_norm_clips_bf16_gradients_before_master_update():
-    from loongforge.embodied.optimizer.clip_gradients import clip_gradients
+    from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
+    from loongforge.embodied.train.training_args import TrainingArgs, build_arg_parser
 
     model = nn.Linear(3, 2).to(dtype=torch.bfloat16)
     model.weight.grad = torch.tensor([[0.5, -0.6, 0.7], [0.2, 0.4, -0.9]], dtype=torch.bfloat16)
@@ -500,7 +507,10 @@ def test_fp32_norm_clips_bf16_gradients_before_master_update():
     expected_norm = sum(gradient.float().norm(2).square() for gradient in original).sqrt()
     coefficient = (1.0 / (expected_norm + 1e-6)).clamp(max=1)
     expected = [gradient.mul_(coefficient) for gradient in original]
-    actual_norm = clip_gradients(model, 1.0, norm_dtype=torch.float32)
+    parsed = vars(build_arg_parser().parse_args(["--grad-clip-in-fp32"]))
+    parsed.pop("overrides")
+    trainer = SimpleNamespace(model=model, optimizer=None, training_args=TrainingArgs(**parsed))
+    actual_norm = FinetuneTrainer._clip_gradients(trainer, 1.0)
     assert actual_norm == float(expected_norm)
     for parameter, gradient in zip(model.parameters(), expected, strict=True):
         torch.testing.assert_close(parameter.grad, gradient, rtol=0, atol=0)
@@ -537,7 +547,8 @@ def test_base_recipe_defaults_have_four_terms_and_community_timestep_scale(confi
     assert tuple(loss_spec.name for loss_spec in spec.losses) == TERMS
     assert tuple(loss_spec.weight_at(0) for loss_spec in spec.losses) == LAMBDAS
     assert spec.head("semantic_future").source.layer == 8
-    assert spec.head("future_delta").impl.impl is FutureDeltaHead
+    assert spec.head("future_delta").impl.impl is build_flow_head
+    assert spec.head("future_delta").impl.params["form"] == "norm_linear"
     assert spec.stream("video").token_timestep.clean_prefix == 3
     assert spec.stream("video").num_layers >= 21
     assert spec.diffusion.schedule.num_train_timesteps == 1000, (
@@ -563,7 +574,7 @@ def test_real_from_pretrained_selects_the_specialized_core(monkeypatch, dtype):
     model = InternW0DeltaArchModel.from_pretrained(config)
     assert tower_calls == [(InternW0DeltaArchModel, config, tiny)]
     assert type(model.core) is InternW0DeltaWorldModel
-    assert isinstance(model.core.heads["future_delta"], FutureDeltaHead)
+    assert isinstance(model.core.heads["future_delta"], NormLinearHead)
     assert set(model.core.heads) == set(TERMS)
     assert model.core.captures["video"] == (8, 20)
     assert model.core.spec is tiny
@@ -931,7 +942,7 @@ def test_future_delta_head_loads_source_parameters_predictions_and_gradients(cor
         }
         report = head.load_state_dict(state, strict=True)
         assert not report.missing_keys and not report.unexpected_keys
-        assert head.future_frames == 2
+        assert head.output_groups == 2
         assert head.head.out_features == 2 * spec.head("future_delta").output_width
         hidden = torch.randn(
             2, geo.video_seq_len + geo.tokens_per_frame, stream.residual_width, dtype=dtype, requires_grad=True
@@ -959,9 +970,10 @@ def test_missing_delta_segment_and_unexpected_head_modulation_fail_explicitly(co
     geo = core.spec.geometry
     head = core.heads["future_delta"]
     width = core.spec.stream("video").residual_width
-    for shape in ((2, geo.video_seq_len, width), (2, geo.video_seq_len + geo.tokens_per_frame, width + 1)):
-        with pytest.raises(ValueError, match="video.delta"):
-            head(torch.zeros(shape))
+    with pytest.raises(ValueError, match="future_delta.*needs tokens"):
+        head(torch.zeros(2, geo.video_seq_len, width))
+    with pytest.raises(ValueError, match="future_delta.*consumes the hidden state"):
+        head(torch.zeros(2, geo.video_seq_len + geo.tokens_per_frame, width + 1))
     full = torch.zeros(2, geo.video_seq_len + geo.tokens_per_frame, width)
     with pytest.raises(ValueError, match="timestep"):
         head(full, timestep_embedding=torch.zeros(2, width))
@@ -1071,16 +1083,30 @@ def test_runtime_rejects_rgb_padding_for_aggregate_instead_of_window(core):
         core.draw(batch)
 
 
+def _action_loss(prediction, target, weight, **kwargs):
+    error = MeanSquaredError().unreduced(prediction, target)
+    return InternW0ActionLossReducer()(error, weight=weight, **kwargs)
+
+
 def test_masked_mean_has_exact_value_gradient_empty_behavior_and_shape_check():
     element = torch.tensor([1.0, 9.0, 999.0], requires_grad=True)
-    value = _masked_mean(element, torch.tensor([True, True, False]))
+    value = DistributedMaskedMean()(element, valid=torch.tensor([True, True, False]))
     _assert_close(value, torch.tensor(5.0))
     _assert_close(torch.autograd.grad(value, element)[0], torch.tensor([0.5, 0.5, 0.0]))
-    empty = _masked_mean(element, torch.zeros(3, dtype=torch.bool))
+    empty = DistributedMaskedMean()(element, valid=torch.zeros(3, dtype=torch.bool))
     assert empty.requires_grad and empty.item() == 0
     assert not torch.autograd.grad(empty, element)[0].any()
     with pytest.raises(ValueError, match="shape"):
-        _masked_mean(element, torch.ones(3, 1, dtype=torch.bool))
+        DistributedMaskedMean()(element, valid=torch.ones(3, 1, dtype=torch.bool))
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_distributed_masked_mean_accumulates_low_precision_errors_in_fp32(dtype):
+    error = torch.ones(65536, dtype=dtype, requires_grad=True)
+    value = DistributedMaskedMean()(error)
+    torch.testing.assert_close(value, torch.tensor(1.0))
+    (grad,) = torch.autograd.grad(value, error)
+    torch.testing.assert_close(grad, torch.full_like(error, 1 / error.numel()), rtol=0, atol=0)
 
 
 class _DistributedLossProbe(nn.Module):
@@ -1093,7 +1119,9 @@ class _DistributedLossProbe(nn.Module):
         self.expected_pool_count = expected_pool_count
 
     def forward(self, video, action, target, valid, weight, batch):
-        video_loss = _masked_mean((self.coefficients[0] * video - target).square(), valid, group=self.group)
+        video_loss = DistributedMaskedMean()(
+            (self.coefficients[0] * video - target).square(), valid=valid, group=self.group,
+        )
         action_loss = _action_loss(
             self.coefficients[1] * action, target, weight, batch=batch, group=self.group,
             expected_pool_count=self.expected_pool_count,
@@ -1209,7 +1237,7 @@ def test_two_rank_global_means_action_families_empty_rank_and_ddp_no_sync():
 
 
 @pytest.mark.parametrize("as_dict", (False, True))
-def test_rank_fetch_hook_materializes_vlm_before_model_forward(as_dict):
+def test_model_encodes_vlm_misses_before_core_forward(as_dict):
     from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator import (
         InternW0DeltaPreprocessor,
     )
@@ -1217,8 +1245,11 @@ def test_rank_fetch_hook_materializes_vlm_before_model_forward(as_dict):
 
     spec = _tiny_spec(action_vlm_context_width=4)
     core = InternW0DeltaArchModel.build_core(spec)
+    encoder = _Encoder()
+    encoder.context_dim = 4
     model = InternW0DeltaArchModel(
-        InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4), core, vae=nn.Identity(), image_encoder=None
+        InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4), core, vae=nn.Identity(), image_encoder=None,
+        vlm_factory=lambda **_: encoder.requires_grad_(False).eval(),
     )
     sample = _batch(core, torch.float32)
     video = sample.pop("video")
@@ -1239,13 +1270,7 @@ def test_rank_fetch_hook_materializes_vlm_before_model_forward(as_dict):
     batch = preprocessor(examples).to(torch.device("cpu"))
     if as_dict:
         batch = batch.to_sample()
-    with pytest.raises(ValueError, match="on_after_train_batch_fetch"):
-        model(batch)
-    encoder = _Encoder()
     before = set(model.state_dict())
-    # The hook runs for every rank; it has no main-rank gate or distributed collective.
-    args = SimpleNamespace(internw0_vlm_encoder=encoder)
-    model.on_after_train_batch_fetch(args=args, completed_steps=7, micro_step=1, batch=batch)
     torch.manual_seed(2)
     loss, metrics = model(batch)
     assert loss.isfinite() and metrics

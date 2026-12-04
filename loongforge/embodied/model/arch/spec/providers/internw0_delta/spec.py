@@ -11,37 +11,38 @@ static region of the video stream.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from math import prod
 from typing import Any
 
-import torch
-from torch import Tensor, nn
+from torch import nn
 
 from ....diffusion.schedule import RectifiedFlow
 from ....diffusion.spec import DiffusionSpec
 from ....diffusion.stepping import EulerSampler, UniformSteps
 from ....diffusion.timesteps import TimestepSampler, UniformShift
 from ....diffusion.weights import Bsmntw
-from ....geometry import GeometrySpec
 from ....heads.flow import build_flow_head
 from ....heads.hidden_ref import HiddenStateRef
 from ....heads.spec import HeadSpec
 from ....layout import TokenLayout
-from ....losses import CosineDistance, LossSpec
+from ....losses import CosineDistance, DistributedMaskedMean, LossSpec
 from ....streams.conditions import ConditionSpec, InjectionKind
 from ....streams.engine import AttentionGroup
 from ....streams.spec import TokenTimestep
-from ....visibility.combine import Visibility
-from ....visibility.phases import (CONDITION, REAL_VIDEO, Phase, phase_labels)
-from ....visibility.rules import frame_causal, label_edge, same_stream
+from ....visibility.phases import phase_labels
 from ...core import Spec, register_provider
 from ...overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
 from ...world import WorldModelSpec
 from ..dual_stream_wan import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
-from .conditioning import (InternW0ActionStream, InternW0ProprioEncoder,
-                           InternW0VLMActionStream)
-from .video import InternW0DeltaVideoStream, InternW0VideoFlowHead, delta_token_slice
+from .losses import InternW0ActionLossReducer, SemanticFutureGate
+from .streams import InternW0ActionStream, InternW0CrossAttention, InternW0DeltaVideoStream, InternW0ProprioEncoder
+from .visibility import (
+    build_internw0_delta_layout,
+    internw0_delta_visibility,
+    delta_token_slice,
+)
 
 
 INTERNW0_CONDITION_FRAMES = 3
@@ -67,117 +68,7 @@ width have to be two separate fields.
 
 class _InternW0DeltaSpec(WorldModelSpec):
     def build_layout(self) -> TokenLayout:
-        """Extend the video range with a labelled query map, then pack action."""
-        base = super().build_layout()
-        video, action = base.segments
-        count = self.geometry.tokens_per_frame
-        query = delta_token_slice(self.geometry)
-        spatial = slice(video.start, video.start + count)
-        labels = {}
-        for name, values in base.labels.items():
-            query_values = values[spatial]
-            if name == "phase":
-                query_values = torch.full_like(query_values, Phase.DELTA)
-                values = values.clone()
-                values[spatial] = Phase.ANCHOR
-            elif name == "frame":
-                # Only real latent frames participate in frame-axis broadcasts.
-                query_values = torch.full_like(query_values, -1)
-            labels[name] = torch.cat((values[:video.stop], query_values, values[video.stop:]))
-        return TokenLayout(segments=(
-            replace(video, stop=query.stop),
-            replace(action, start=query.stop, stop=action.stop + count),
-        ), labels=labels)
-
-
-class FutureDeltaHead(nn.Module):
-    """Project one spatial query map onto all future latent differences.
-
-    Args:
-        spec: Head declaration; output_width is the width of one latent patch.
-        geometry: Real-video geometry, excluding delta queries.
-        world: Supplies the source width and clean condition-frame count.
-    """
-
-    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
-        super().__init__()
-        source = world.stream(spec.source_stream)
-        self.output_width = spec.output_width
-        self.query_slice = delta_token_slice(geometry)
-        self.query_tokens = geometry.tokens_per_frame
-        prefix = source.token_timestep.clean_prefix
-        self.future_frames = geometry.latent_grid[0] - prefix
-        if geometry.patch_size[0] != 1 or self.future_frames <= 0:
-            raise ValueError("future_delta requires spatial patches and future latent frames")
-        self.norm = nn.LayerNorm(source.residual_width, eps=1e-6)
-        self.head = nn.Linear(source.residual_width,
-                              self.future_frames * self.output_width)
-
-    def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Any] | None = None) -> Tensor:
-        """Read real-video plus delta hidden; reject an absent query segment."""
-        del conditions
-        if timestep_embedding is not None:
-            raise ValueError("future_delta has no timestep modulation")
-        expected = self.query_slice.stop
-        if (hidden.ndim != 3 or hidden.shape[1] != expected
-                or hidden.shape[2] != self.head.in_features):
-            raise ValueError(
-                "future_delta requires a static video.delta segment after the "
-                f"{self.query_slice.start} video slots: expected "
-                f"[B,{expected},{self.head.in_features}], got {tuple(hidden.shape)}")
-        prediction = self.head(self.norm(hidden[:, self.query_slice]))
-        return prediction.view(
-            hidden.shape[0], self.query_tokens, self.future_frames,
-            self.output_width).permute(0, 2, 1, 3).reshape(
-                hidden.shape[0], self.future_frames * self.query_tokens,
-                self.output_width)
-
-
-def _internw0_delta_visibility() -> dict[str, Visibility]:
-    """Build InternW0-Δ's L1 visibility.
-
-    The visibility below follows the legacy InternW0-Delta frame-attention
-    implementation.
-
-    Current layout (single camera, 96 tokens per frame): video 0-479 =
-    anchor 0-95 + recent 96-191 + current-clean 192-287 +
-    noisy-future 288-479; **delta 480-575**; action 576-607.
-
-    The seven writes in the code: ``:27-31`` per-frame causality over the
-    three condition frames; ``:35`` ``mask[288:480, :480] = True`` (the noisy
-    future is **fully bidirectional** over all real video and sees neither
-    delta nor action); ``:38-46`` delta reads ``[96, 288)`` (recent plus
-    current-clean, **excluding anchor**); ``:47-50`` delta reads delta;
-    ``:52`` action reads ``[0, 288)`` (condition frames only, so it **never**
-    sees the noisy future); ``:53-54`` action reads delta; ``:55`` action
-    reads action.
-
-    Both halves of the mask are written as phase edges rather than as token
-    counts:
-
-      - the condition rows are causal among themselves while the noisy-future
-        rows are bidirectional over all real video. That is two different
-        intra-stream rules inside one stream, which needs a query-side
-        selector; ``frame_causal()`` alone measured 48/784 cells too strict;
-      - "the action rows read the condition frames" was previously
-        ``prefix_only(condition_frames x tokens_per_frame)``, equal to
-        ``[0, 288)`` only because the condition frames happen to sit at the
-        front of the joint sequence. The phase edge says what is meant, and
-        takes no token count, so the expression no longer depends on geometry.
-
-    Returns:
-        ``{"video": ..., "action": ...}`` visibility rules.
-    """
-    return {
-        "video": ((label_edge("phase", CONDITION, CONDITION) & frame_causal())
-                  | label_edge("phase", REAL_VIDEO, (Phase.FUTURE,))
-                  | label_edge("phase", (Phase.RECENT, Phase.CURRENT, Phase.DELTA),
-                               (Phase.DELTA,))),
-        "action": (same_stream()
-                   | label_edge("phase", CONDITION + (Phase.DELTA,), (Phase.ACTION,))),
-    }
+        return build_internw0_delta_layout(super().build_layout(), self.geometry)
 
 
 @dataclass(frozen=True)
@@ -241,9 +132,15 @@ def _internw0_delta(config: Any = None, *,
     scalars = resolve_scalars("internw0_delta",
                               _INTERNW0_DELTA_STREAM_SCALARS, stream_scalars,
                               STREAM_SCALAR_KEYS)
+    norm_cls = nn.LayerNorm
+    block_params = {"norm_cls": norm_cls, "cross_attn_cls": InternW0CrossAttention}
+    action_params = {
+        **block_params,
+        "context_proj": {"vlm": "identity"} if use_vlm else {},
+    }
     video, action = _dual_stream_wan_streams(
-        video_impl=Spec(InternW0DeltaVideoStream),
-        action_impl=Spec(InternW0VLMActionStream if use_vlm else InternW0ActionStream),
+        video_impl=Spec(InternW0DeltaVideoStream, block_params),
+        action_impl=Spec(InternW0ActionStream, action_params),
         cross_kv_slots=("vlm",) if use_vlm else ("text",),
         video_cross_kv_slots=("text",),
         video_token_timestep=TokenTimestep(clean_prefix=condition_frames),
@@ -335,13 +232,20 @@ def _internw0_delta(config: Any = None, *,
     # Base recipe only; track parameters are not constructed when unused.
     losses = (
         LossSpec(name="video_flow", head="video_flow", weight=0.5,
-                 weight_of=Bsmntw()),
+                 weight_of=Bsmntw(), reducer=DistributedMaskedMean()),
         LossSpec(name="action_flow", head="action_flow", weight=1.0,
-                 weight_of=Bsmntw()),
-        LossSpec(name="future_delta", head="future_delta", weight=0.5),
+                 weight_of=Bsmntw(), reducer=InternW0ActionLossReducer()),
+        LossSpec(name="future_delta", head="future_delta", weight=0.5, reducer=DistributedMaskedMean()),
         LossSpec(name="semantic_future", head="semantic_future",
-                 objective=CosineDistance(eps=1e-6), weight=0.1),
+                 objective=CosineDistance(eps=1e-6), weight=0.1, reducer=DistributedMaskedMean(),
+                 gate=SemanticFutureGate(0.5 * diffusion.schedule.num_train_timesteps)),
     )
+
+    delta_tokens = delta_token_slice(geometry)
+    future_frames = geometry.latent_grid[0] - condition_frames
+    if geometry.patch_size[0] != 1 or future_frames <= 0:
+        raise ValueError("future_delta requires spatial patches and future latent frames")
+    delta_patch_width = geometry.latent_channels * prod(geometry.patch_size)
 
     # The first two heads predict flow; the other two support delta/semantic.
     # Supervision weights are read from ``LossSpec`` only; non-default
@@ -354,7 +258,8 @@ def _internw0_delta(config: Any = None, *,
         # 48 x prod(patch) = 192, which does not go
         # into output_width.
         HeadSpec(name="video_flow",
-                 impl=Spec(InternW0VideoFlowHead),
+                 impl=Spec(build_flow_head, {"form": "patch_flow", "token_range": (0, geometry.video_seq_len),
+                                             "norm_cls": norm_cls}),
                  source=HiddenStateRef(stream="video"),
                  output_width=geometry.latent_channels,
                  needs_timestep_embedding=True),
@@ -365,21 +270,12 @@ def _internw0_delta(config: Any = None, *,
                  impl=Spec(build_flow_head, {"form": "linear"}),
                  source=HiddenStateRef(stream="action"),
                  output_width=geometry.action_dim),
-        # future_delta: ``Sequential(LayerNorm(3072), Linear(3072, 384))``
-        # (the legacy future-delta projection) reshaped to
-        # ``(2, 192)``, where ``patch_dim = 48 x 1 x 2 x 2 = 192``
-        # (the legacy action-model projection) and ``future_delta_num_frames =
-        # (33-1)//4//4 = 2``, so output_width is **192** (the
-        # per-frame width); the frame count 2 is a separate axis and does not
-        # go into this field. No modulation, so needs_timestep_embedding=False.
-        #
-        # FutureDeltaHead selects the trailing query map and preserves the
-        # future-frame axis.
+        # Each query predicts one spatial patch per future latent frame.
         HeadSpec(name="future_delta",
-                 impl=Spec(FutureDeltaHead),
+                 impl=Spec(build_flow_head, {"form": "norm_linear", "output_groups": future_frames,
+                                             "token_range": (delta_tokens.start, delta_tokens.stop)}),
                  source=HiddenStateRef(stream="video"),
-                 output_width=geometry.latent_channels
-                              * geometry.patch_size[1] * geometry.patch_size[2]),
+                 output_width=delta_patch_width),
         # semantic_future: **no projection layer**, ``1 - cos`` computed
         # directly on the raw 3072-dim hidden states.
         # student = the delta segment ``[480:576]`` of **layer 8**,
@@ -422,8 +318,8 @@ def _internw0_delta(config: Any = None, *,
         heads=heads,
         losses=losses,
         conditions=conditions,
-        visibility=_internw0_delta_visibility(),
-        token_labels=phase_labels(condition_frames=condition_frames),
+        visibility=internw0_delta_visibility(),
+        token_labels=phase_labels(condition_frames=condition_frames, anchor_frames=1),
         # The only member of the family that uses flex:
         # ``mot_attention_backend: flex`` at ``wam.yaml:9``.
         # Block size **128**: ``wam.yaml:10`` says 64, but

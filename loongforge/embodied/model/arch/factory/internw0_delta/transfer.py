@@ -24,7 +24,7 @@ _FUTURE_DELTA_RULES: RenameRules = (
     # The second cross-layer move in this family. The future-delta head is
     # ``Sequential(LayerNorm, Linear)`` grown **inside the video expert**
     # (``wan_video_dit.py:557-563``), while in the new architecture it is the
-    # standalone L4 head ``future_delta``, a ``FutureDeltaHead`` whose two
+    # standalone L4 head ``future_delta``, a normalized linear head whose two
     # submodules are ``norm`` and ``head``. Index 0 is the LayerNorm and index
     # 1 the Linear, so the two Sequential indices split into two rules rather
     # than one prefix swap.
@@ -51,18 +51,11 @@ INTERNW0_DELTA_REJECTED: dict[str, str] = {
         "(track_bridge.py:84-93). The base four-objective recipe does not "
         "construct track parameters; a separate distillation recipe is required",
 }
-"""Top-level sibling payload keys this function refuses, and why.
-
-Each is written by ``wam/training/checkpoint.py:17-24`` under its own config
-gate. Refusing is not a gap in the remapping: for every one of them the new
-architecture has no module at all, so the alternative is a ``strict=True``
-failure one step later with a key list instead of a reason. Strip the entry
-from the payload to say "load the rest without it".
-"""
+"""Unsupported top-level parameters that would be skipped when mapping the MoT subtree."""
 
 
 def _validate_action_condition(spec: WorldModelSpec, state_dict: Mapping[str, Any], *, action_vlm: bool) -> None:
-    """Check the action conditioning slot and input width before copying weights."""
+    """Check recipe-level action conditioning before copying weights."""
     action = spec.stream("action")
     expects_vlm = "vlm" in action.cross_kv_slots
     vlm_width = spec.condition("vlm").width if expects_vlm else None
@@ -77,14 +70,16 @@ def _validate_action_condition(spec: WorldModelSpec, state_dict: Mapping[str, An
     else:
         slot, width, field = "text", action.residual_width, "model.streams.action.residual_width"
 
-    kv_weights = (f".cross_attn.kv.{slot}.k.weight", f".cross_attn.kv.{slot}.v.weight")
-    for key, tensor in state_dict.items():
-        if key == "condition_encoders.action_proprio.weight":
-            axis = 0
-        elif key.startswith("blocks.action.blocks.") and key.endswith(kv_weights):
-            axis = 1
-        else:
+    # The first block carries the configured K/V width. Strict load checks every layer.
+    prefix = f"blocks.action.blocks.0.cross_attn.kv.{slot}"
+    for key, axis in (
+        (f"{prefix}.k.weight", 1),
+        (f"{prefix}.v.weight", 1),
+        ("condition_encoders.action_proprio.weight", 0),
+    ):
+        if key not in state_dict:
             continue
+        tensor = state_dict[key]
         if not isinstance(tensor, Tensor) or tensor.ndim != 2 or tensor.shape[axis] != width:
             raise ValueError(
                 f"InternW0-Delta checkpoint action condition width mismatch at {key!r}: "

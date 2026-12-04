@@ -8,9 +8,10 @@ MODEL_SCHEMA is the single place that binds a model name to:
   - the two typed config classes that the YAML sections are merged into.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Type
+from typing import Any, Type
 
 from loongforge.embodied.model.pi05.model_configuration_pi05 import Pi05ModelConfig
 from loongforge.embodied.model.vlda.model_configuration_vlda import VLDAModelConfig
@@ -60,6 +61,7 @@ from loongforge.embodied.model.arch.factory import (
     InternW0DeltaConfig,
     Vpp2Config,
 )
+from loongforge.embodied.model.arch.factory.internw0_delta.config import validate_internw0_training_data
 
 _CONFIGS_DIR = (
     Path(__file__).resolve().parent.parent.parent.parent
@@ -74,6 +76,7 @@ class ModelSchema:
     yaml_file: str
     model_config_cls: Type
     data_config_cls: Type
+    validate_training_data: Callable[[Any, Any], None] | None = None
 
 
 MODEL_SCHEMA = {
@@ -122,7 +125,8 @@ MODEL_SCHEMA = {
     # produces its stream inputs and condition caches.
     "vpp2": ModelSchema("arch/vpp2.yaml", Vpp2Config, VPP2DataConfig),
     "internw0_delta": ModelSchema(
-        "arch/internw0_delta.yaml", InternW0DeltaConfig, InternW0DataConfig
+        "arch/internw0_delta.yaml", InternW0DeltaConfig, InternW0DataConfig,
+        validate_training_data=validate_internw0_training_data,
     ),
 }
 

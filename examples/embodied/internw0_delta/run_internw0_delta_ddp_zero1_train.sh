@@ -27,9 +27,6 @@ OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/internw0_delta/$RECIPE"}
 MODEL_CONFIG_ARGS=(--model-name internw0_delta)
 OVERRIDES=("model.vae_weight_path=$VAE_WEIGHT_PATH" "model.action_vlm_encoder.model_path=$VLM_MODEL_PATH"
            model.action_vlm_encoder.precompute_metadata=false data.require_vlm_cache=false)
-if [[ -n "${VLM_SOURCE_ROOT:-}" ]]; then
-    OVERRIDES+=("model.action_vlm_encoder.source_root=$VLM_SOURCE_ROOT")
-fi
 
 case "$RECIPE" in
     pretrain)
@@ -88,7 +85,7 @@ TRAINING_ARGS=(--train-iters "$TRAIN_ITERS" --per-device-batch-size "${PER_DEVIC
                --gradient-accumulation-steps "${GRADIENT_ACCUMULATION_STEPS:-$DEFAULT_ACCUM}"
                --lr-base "$LR_BASE" --min-lr "$MIN_LR" --lr-decay-iters "$LR_DECAY_ITERS"
                --lr-warmup-iters "$LR_WARMUP_ITERS" --lr-decay-style linear_warmup_cosine_annealing
-               --weight-decay 0.01 --clip-grad 1 --seed "${SEED:-42}"
+               --weight-decay 0.01 --clip-grad 1 --grad-clip-in-fp32 --seed "${SEED:-42}"
                --pretrained-checkpoint "$PRETRAINED_CHECKPOINT" --output-dir "$OUTPUT_DIR"
                --save-interval "${SAVE_INTERVAL:-0}" --log-interval "${LOG_INTERVAL:-1}")
 if [[ "${SET_SEED_BY_RANK:-1}" == 1 ]]; then TRAINING_ARGS+=(--set-seed-by-rank); fi

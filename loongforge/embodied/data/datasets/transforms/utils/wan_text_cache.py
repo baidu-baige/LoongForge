@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import re
 from pathlib import Path
@@ -32,14 +31,21 @@ def resolve_dtype(dtype: str):
     raise ValueError(f"Unsupported dtype: {dtype}")
 
 
-def load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype):
+def load_text_encoder(
+    *,
+    model_id: str,
+    tokenizer_model_id: str,
+    context_len: int,
+    device: str,
+    dtype: torch.dtype,
+):
     """Load the Wan T5 text encoder and tokenizer from the configured model paths."""
     from loongforge.embodied.model.fastwam.wan.loader import _load_registered_model, _resolve_configs
     from loongforge.embodied.model.fastwam.wan.text_encoder import HuggingfaceTokenizer
 
     _, text_config, _, tokenizer_config = _resolve_configs(
-        model_id=args.model_id,
-        tokenizer_model_id=args.tokenizer_model_id,
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
         redirect_common_files=True,
     )
     text_config.download_if_necessary()
@@ -53,7 +59,7 @@ def load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype)
     ).eval()
     tokenizer = HuggingfaceTokenizer(
         name=tokenizer_config.path,
-        seq_len=args.context_len,
+        seq_len=context_len,
         clean="whitespace",
     )
     return text_encoder, tokenizer
