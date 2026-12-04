@@ -1,0 +1,274 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Lean tests for RoboDojo pose math, bimanual toolset, XPolicyLab bridge and leaderboard CLI."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import numpy as np
+
+from loongforge.embodied.agent import benchmark_robodojo
+from loongforge.embodied.agent.core.recorder import Recorder
+from loongforge.embodied.agent.core.types import ArmState, ArmTarget, CameraFrame, EpisodeSpec, MoveResult, Obs
+from loongforge.embodied.agent.embodiments.robodojo import pose as rd_pose
+from loongforge.embodied.agent.embodiments.robodojo.leaderboard import aggregate_run, build_comparison_report, load_episodes
+from loongforge.embodied.agent.embodiments.robodojo.xpolicylab import eval_one_episode, install_xpolicylab_policy
+from loongforge.embodied.agent.planners.llm import parse_responses_reply, to_responses_input, to_responses_tools
+from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
+from loongforge.embodied.agent.unit_tests.fakes import CAM2WORLD, K, ScriptedLLM
+
+
+class FakeBimanualEmbodiment:
+    """Minimal dual-arm fake matching RoboDojo's interface."""
+
+    name = "robodojo"
+    arms = ("left", "right")
+    cameras = ("cam_head", "cam_left_wrist", "cam_right_wrist")
+    environment_notes = "Fake dual ARX X5."
+
+    def __init__(self, *, enable_depth: bool = False) -> None:
+        self.depth_enabled = enable_depth
+        self.moves: List[Dict[str, ArmTarget]] = []
+
+    def reset(self, spec: EpisodeSpec) -> Obs:
+        self.poses = {
+            "left": np.array([-0.20, 0.0, 0.90]),
+            "right": np.array([0.20, 0.0, 0.90]),
+        }
+        self.quats = {
+            "left": np.array(rd_pose.TOP_DOWN_QUAT_XYZW, dtype=np.float64),
+            "right": np.array(rd_pose.TOP_DOWN_QUAT_XYZW, dtype=np.float64),
+        }
+        self.grippers = {"left": 1.0, "right": 1.0}
+        self.steps = 0
+        self.step_limit = 200
+        self.success = False
+        self.score = 0.0
+        return self.observe(depth=self.depth_enabled)
+
+    def observe(self, *, depth: bool = False) -> Obs:
+        rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+        frame = (
+            CameraFrame(rgb, np.ones((32, 32), dtype=np.float32), K, CAM2WORLD)
+            if (depth and self.depth_enabled)
+            else CameraFrame(rgb)
+        )
+        arms = {
+            arm: ArmState(
+                eef_pos=self.poses[arm].copy(),
+                eef_quat=self.quats[arm].copy(),
+                gripper_gap=self.grippers[arm],
+                gripper_open=self.grippers[arm],
+                joint_pos=np.zeros(6, dtype=np.float64),
+            )
+            for arm in self.arms
+        }
+        return Obs(
+            instruction="stack the bowls",
+            detailed_instruction="Detailed: pick the red bowl and stack it on the blue bowl.",
+            cameras={c: frame for c in self.cameras},
+            eef_pos=arms["left"].eef_pos,
+            eef_quat=arms["left"].eef_quat,
+            gripper_gap=arms["left"].gripper_gap,
+            success=self.success,
+            score=self.score,
+            steps=self.steps,
+            step_limit=self.step_limit,
+            arms=arms,
+        )
+
+    def move_arms(self, targets: Dict[str, ArmTarget], max_steps=None) -> MoveResult:
+        del max_steps
+        self.moves.append(targets)
+        for arm, tgt in targets.items():
+            if tgt.pos is not None:
+                self.poses[arm] = np.array(tgt.pos, dtype=np.float64)
+            if tgt.quat is not None:
+                self.quats[arm] = np.array(tgt.quat, dtype=np.float64)
+            if tgt.gripper is not None:
+                self.grippers[arm] = float(tgt.gripper)
+        self.steps += 10
+        if self.poses["left"][2] <= 0.80 and self.grippers["left"] == 0.0:
+            self.success = True
+            self.score = 1.0
+            return MoveResult("success", 10)
+        return MoveResult("reached", 10)
+
+    def base_pose(self):
+        return np.array([0.0, -0.45, 0.765]), np.eye(3)
+
+    def close(self) -> None:
+        pass
+
+
+def test_robodojo_pose_roundtrip_and_grasp_offset() -> None:
+    q = rd_pose.angles_to_quat_xyzw(0.0, 0.0, 0.0)
+    assert np.allclose(rd_pose.tool_axis_from_xyzw(q), [0.0, 0.0, -1.0], atol=1e-6)
+    assert np.allclose(rd_pose.quat_xyzw_to_angles(q), [0.0, 0.0, 0.0], atol=1e-6)
+    for angles in [(15.0, -20.0, 45.0), (-30.0, 10.0, -120.0)]:
+        q_a = rd_pose.angles_to_quat_xyzw(*angles)
+        assert np.allclose(rd_pose.quat_xyzw_to_angles(q_a), angles, atol=1e-5)
+        flange = np.array([0.1, 0.2, 1.0])
+        grasp = rd_pose.flange_to_grasp_xyzw(flange, q_a)
+        assert np.allclose(rd_pose.grasp_to_flange_xyzw(grasp, q_a), flange, atol=1e-9)
+
+
+def test_bimanual_planner_rgb_only_and_optional_depth(tmp_path) -> None:
+    def call(name: str, **kwargs: Any) -> Dict[str, Any]:
+        return {"id": f"c_{name}", "name": name, "arguments": json.dumps(kwargs)}
+
+    llm = ScriptedLLM(
+        [
+            {"tool_calls": [call("move_eef", targets={"left_z": 0.78, "left_gripper": 0.0}, note="grasp")]},
+        ]
+    )
+    robot = FakeBimanualEmbodiment(enable_depth=False)
+    res = ToolCallPlanner(llm).run(robot, EpisodeSpec("robodojo", "stack_bowls", 0), Recorder(tmp_path / "rgb"))
+    assert (res.success, res.score, res.end_reason) == (True, 1.0, "success")
+    sys_prompt = llm.sent[0][0]["content"]
+    assert "Detailed: pick the red bowl" in sys_prompt
+    assert "## TASK RECIPE" in sys_prompt and "Stack Bowls" in sys_prompt
+
+    # With depth=True, pixel_to_world is exposed and works; give_up ends the episode.
+    llm_d = ScriptedLLM(
+        [
+            {"tool_calls": [call("pixel_to_world", camera="cam_head", pixels=[[16, 16]])]},
+            {"tool_calls": [call("give_up", reason="unrecoverable", hindsight="test")]},
+        ]
+    )
+    res_d = ToolCallPlanner(llm_d).run(
+        FakeBimanualEmbodiment(enable_depth=True), EpisodeSpec("robodojo", "stack_bowls", 0), Recorder(tmp_path / "d")
+    )
+    assert res_d.end_reason == "finish"
+    assert "points" in json.loads(llm_d.sent[1][-1]["content"])
+    assert "left_x=" in llm_d.sent[0][1]["content"][0]["text"]
+
+    # Parallel disjoint move_eef calls merge into one synchronized bimanual motion.
+    llm_par = ScriptedLLM(
+        [
+            {
+                "tool_calls": [
+                    call("move_eef", targets={"left_z": 0.78, "left_gripper": 0.0}, note="left grasp"),
+                    call("move_eef", targets={"right_z": 0.85}, note="right steady"),
+                ]
+            },
+        ]
+    )
+    robot_par = FakeBimanualEmbodiment(enable_depth=False)
+    res_par = ToolCallPlanner(llm_par).run(robot_par, EpisodeSpec("robodojo", "stack_bowls", 0), Recorder(tmp_path / "par"))
+    assert res_par.success and len(robot_par.moves) == 1 and set(robot_par.moves[0]) == {"left", "right"}
+
+
+def test_responses_api_translation() -> None:
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true}'},
+    ]
+    instr, items = to_responses_input(msgs)
+    assert instr == "sys"
+    assert [it.get("type", it.get("role")) for it in items] == ["user", "function_call", "function_call_output"]
+    tools = to_responses_tools([{"type": "function", "function": {"name": "f", "description": "d", "parameters": {}}}])
+    assert tools[0]["name"] == "f"
+    fake_resp = SimpleNamespace(
+        output=[SimpleNamespace(type="function_call", call_id="c2", name="move_eef", arguments='{"targets":{}}')],
+        usage=SimpleNamespace(input_tokens=12, output_tokens=5),
+    )
+    reply, in_tok, out_tok = parse_responses_reply(fake_resp)
+    assert reply["tool_calls"][0]["name"] == "move_eef" and (in_tok, out_tok) == (12, 5)
+
+
+def test_xpolicylab_bridge_and_leaderboard_comparison(tmp_path) -> None:
+    # Minimal mock RoboDojo TASK_ENV for eval_one_episode + scaffold check.
+    class MockTaskEnv:
+        task_name = "align_blocks"
+        env_seeds = [0]
+        step_lim = 100
+        take_action_cnt = [0]
+        end_flag = [False]
+        success = [True]
+
+        def get_obs(self):
+            rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+            return {
+                "instruction": "align blocks",
+                "extra_info": {"detailed_instruction": "align the blocks neatly"},
+                "vision": {"cam_head": {"color": rgb}, "cam_left_wrist": {"color": rgb}, "cam_right_wrist": {"color": rgb}},
+                "state": {
+                    "left_ee_pose": [-0.2, 0.0, 1.0, 0.5, -0.5, 0.5, 0.5],
+                    "right_ee_pose": [0.2, 0.0, 1.0, 0.5, -0.5, 0.5, 0.5],
+                    "left_ee_joint_state": [1.0],
+                    "right_ee_joint_state": [1.0],
+                    "left_arm_joint_state": [0.0] * 6,
+                    "right_arm_joint_state": [0.0] * 6,
+                },
+            }
+
+    llm = ScriptedLLM([{"tool_calls": [{"id": "c1", "name": "give_up", "arguments": '{"reason":"checked"}'}]}])
+    out_dir = tmp_path / "run_out"
+    res = eval_one_episode(MockTaskEnv(), llm=llm, out_dir=out_dir)
+    assert res.end_reason == "finish" and (out_dir / "results.jsonl").is_file()
+
+    # Verify resample skips origin (t=0) and gripper latching preserves closed command.
+    from loongforge.embodied.agent.embodiments.robodojo.controller import RoboDojoController, _resample_path
+
+    poly = np.array([[0.0] * 6, [1.0] * 6], dtype=np.float64)
+    sampled = _resample_path(poly, 4)
+    assert sampled.shape == (4, 6)
+    assert np.allclose(sampled[0], 0.25) and np.allclose(sampled[-1], 1.0)
+
+    recorded_actions: List[Dict[str, Any]] = []
+
+    class _FakePlanner:
+        def plan_path(self, cur_q, target_pose, real_robot_pose=None):
+            del target_pose, real_robot_pose
+            return {"status": "Success", "position": np.stack([cur_q, np.asarray(cur_q) + 0.05], axis=0)}
+
+    class _FakeManager:
+        planner = {"left_robot": _FakePlanner(), "right_robot": _FakePlanner()}
+
+        def get_robot_by_arm_name(self, name):
+            return SimpleNamespace(robot_name=name.replace("_arm", "_robot"), entity_origin_pose=[0, 0, 0, 1, 0, 0, 0])
+
+    class _LatchEnv:
+        robot_manager = _FakeManager()
+        end_flag = [False]
+        success = [True]
+
+        def take_action(self, action):
+            recorded_actions.append(action)
+
+    ctrl = RoboDojoController()
+    poses = {
+        "left": (np.array([-0.2, 0.0, 0.9]), np.array(rd_pose.TOP_DOWN_QUAT_XYZW)),
+        "right": (np.array([0.2, 0.0, 0.9]), np.array(rd_pose.TOP_DOWN_QUAT_XYZW)),
+    }
+    joints = {"left": np.zeros(6), "right": np.zeros(6)}
+    # Measured gripper is 0.45 (held open by object), latched goal is 0.0 (squeeze).
+    res_move = ctrl.plan_and_execute(
+        _LatchEnv(),
+        {"right": ArmTarget(pos=np.array([0.2, 0.0, 0.95]))},
+        poses,
+        joints,
+        {"left": 1.0, "right": 0.45},
+        budget=50,
+        held_grippers={"left": 1.0, "right": 0.0},
+    )
+    assert res_move.outcome == "reached" and recorded_actions
+    assert all(a["right_ee_joint_state"] == [0.0] for a in recorded_actions)
+
+    # Compare against leaderboard snapshot.
+    samples = load_episodes(out_dir)
+    report = build_comparison_report([aggregate_run("Ours (Test)", samples)], include_starred=True)
+    assert "GPT-6 Astra" in report and "DeepSeek V4.1 Flash" in report and "align_blocks" in report
+
+    # Verify XPolicyLab policy scaffold + benchmark_robodojo CLI.
+    policy_dir = install_xpolicylab_policy(tmp_path / "XPolicyLab", policy_name="LoongForge_Agent")
+    assert (policy_dir / "deploy.py").is_file() and (policy_dir / "deploy.yml").is_file()
+    assert benchmark_robodojo.main(["leaderboard"]) == 0
+    assert benchmark_robodojo.main(["compare", "--run", f"Test={out_dir}", "--include-starred"]) == 0
