@@ -22,6 +22,10 @@ provider declares.
 # every state_dict key with its shape, plus the geometry and the tables
 PYTHONPATH=. python -m tools.embodied.arch_probe keys vpp2
 
+# show the action VLM and proprio keys selected by the training recipe
+PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \
+    --config-file configs/models/embodied/arch/internw0_delta.yaml
+
 # the shapes the entry stage produces, per stream and per context slot
 PYTHONPATH=. python -m tools.embodied.arch_probe entry fastwam
 
@@ -32,26 +36,20 @@ PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam
 Pick a subcommand by the question you have:
 
 - **`keys`** — reach for this first when `load_state_dict(strict=True)` reports
-  a missing or unexpected key. It prints what the new side *wants* to be given,
-  which is the other half of the comparison the error message gives you.
+  a missing or unexpected key. Pass `--config-file` to inspect the keys from an
+  architecture training recipe. The probe keeps the recipe's conditions,
+  heads and layer counts and uses smaller stream widths and spatial dimensions.
 - **`entry`** — hidden, modulation, timestep embedding, RoPE table, and the
   projected cross-attention keys. Use it when a parity harness disagrees at the
   entry rather than inside the stack.
 - **`timestep`** — the per-token tensor a stream expands a `[B]` draw into.
-  Both legacy formulas are reproduced inline, so this runs without either
-  legacy checkout on the path.
+  It shows the first and last real video frames and the delta query rows when
+  present. Both reference formulas run directly from the spec.
 
-Not every declared head has an implementation yet. `internw0_delta`'s
-`track_align` raises `NotImplementedError` at build time on purpose, so the two
-probes that assemble a model have to be told to leave it out:
-
-```bash
-PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \
-    --drop-head track_align
-```
-
-`--drop-head` is repeatable and removes the head together with the loss terms
-that name it, because spec validation requires every `LossSpec.head` to exist.
+The base `internw0_delta` provider contains only its four buildable objectives.
+`--drop-head` remains repeatable for inspecting an opt-in recipe with selected
+heads removed. It removes each head together with the loss terms that name it,
+because spec validation requires every `LossSpec.head` to exist.
 
 ## `code_checks` — three rules no installed linter enforces
 
@@ -75,10 +73,8 @@ number of findings, capped at 125, so the module works as a shell gate.
 
 Two details worth knowing before you trust the output:
 
-- The line limit is an argument, not a constant. `pyproject.toml:282` sets
-  `line-length = 120` for the repository; the architecture package and its
-  tests are additionally held to 79 columns by
-  `tests/embodied/unit/test_arch_style.py`.
+- `tests/embodied/unit/test_arch_style.py` uses the repository's 120-column
+  limit. Pass `--limit` when checking a subtree with a different convention.
 - The blank-line rule is computed from the AST, not from a regex over the
   previous line. A definition behind a multi-line decorator sits directly under
   that decorator's closing bracket, which every textual form of the rule

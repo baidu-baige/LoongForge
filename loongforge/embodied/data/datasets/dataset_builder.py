@@ -105,6 +105,14 @@ def _giga_brain07_strategy_builder() -> Callable:
     return build_giga_brain07_dataset
 
 
+def _internw0_delta_strategy_builder() -> Callable:
+    from loongforge.embodied.data.datasets.internw0_delta import (
+        build_internw0_delta_dataset,
+    )
+
+    return build_internw0_delta_dataset
+
+
 # name -> lazy loader (imports deferred so lerobot / motus deps only load when used)
 _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
     "default": _default_strategy_builder,
@@ -119,15 +127,22 @@ _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
     "wall_oss_0_5": _wall_oss_0_5_strategy_builder,
     "lingbot_vla_v2": _lingbot_vla_v2_strategy_builder,
     "giga_brain07": _giga_brain07_strategy_builder,
+    "internw0_delta": _internw0_delta_strategy_builder,
 }
 
 
 def build_dataset_by_strategy(model_cfg, data_cfg, training_args):
     """Build a lerobot dataset via the strategy named by ``training_args.dataset_strategy``.
 
-    Falls back to ``"default"`` when the field is absent, empty, or names a
-    dataset that has no dedicated strategy.
+    A model config can declare its default strategy. Models without a
+    declared strategy retain the generic fallback.
     """
-    name = training_args.dataset_strategy or "default"
+    model_default = getattr(model_cfg, "default_dataset_strategy", None)
+    name = training_args.dataset_strategy or model_default or "default"
+    if model_default is not None and name not in _DATASET_STRATEGY_LOADERS:
+        available = ", ".join(sorted(_DATASET_STRATEGY_LOADERS))
+        raise ValueError(
+            f"Unknown dataset strategy {name!r}. Available: {available}"
+        )
     loader = _DATASET_STRATEGY_LOADERS.get(name, _default_strategy_builder)
     return loader()(model_cfg, data_cfg, training_args)

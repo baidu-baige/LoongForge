@@ -10,7 +10,7 @@ Flow:
   4. Merge YAML model:/data: sections into structured schemas.
   5. Apply Shell dotlist overrides (model.* / data.*) — still DictConfig stage.
   6. Validate on DictConfig (missing-key / interpolation checks).
-  7. to_object() → frozen TrainingArgs / ModelConfig / DataConfig instances.
+  7. Instantiate typed configs and run model-specific data validation.
   8. Store in global singletons; return the triple.
 
 Usage:
@@ -88,10 +88,12 @@ def parse_train_args():
     # ── 5. Validate (DictConfig stage) ──
     validate(training_dc, model_dc, data_dc)
 
-    # ── 6. Instantiate frozen dataclasses ──
+    # ── 6. Instantiate and validate the model/data contract ──
     training_args = OmegaConf.to_object(training_dc)
     model_cfg = OmegaConf.to_object(model_dc)
     data_cfg = OmegaConf.to_object(data_dc)
+    if schema.validate_training_data is not None:
+        schema.validate_training_data(model_cfg, data_cfg)
 
     # ── 7. Store globally + return ──
     set_training_args(training_args)

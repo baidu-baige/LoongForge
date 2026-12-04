@@ -22,6 +22,7 @@ import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
 from loongforge.embodied.model.arch.spec.core import Spec
+from loongforge.embodied.model.arch.streams import engine as engine_module
 from loongforge.embodied.model.arch.streams.conditions import ConditionBus
 from loongforge.embodied.model.arch.streams.engine import (
     AttentionGroup, EngineOutput, JointAttentionEngine, assert_shape_signature,
@@ -175,6 +176,31 @@ def test_call_order_is_not_reorderable():
                           ("action", "pre_attn", layer),
                           ("video", "post_attn", layer),
                           ("action", "post_attn", layer)]
+
+
+@pytest.mark.parametrize(("joint", "streams", "expected"), [
+    (False, (), []),
+    (True, (), ["joint"]),
+    (False, ("action",), ["action"]),
+    (True, ("video",), ["joint", "video"]),
+])
+def test_attention_checkpointing_selects_joint_and_individual_streams(monkeypatch, joint, streams, expected):
+    group, layout, modules, inputs, _ = two_streams(num_layers=1)
+    engine = JointAttentionEngine(checkpoint_joint_attention=joint, checkpoint_post_attn_streams=streams)
+    calls = []
+
+    def record_checkpoint(operation, first, *args, use_reentrant, **kwargs):
+        assert use_reentrant is False
+        calls.append(first.stream if isinstance(first, StreamState) else "joint")
+        return operation(first, *args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "checkpoint", record_checkpoint)
+    run(engine, group, layout, modules, inputs)
+    assert calls == expected
+    calls.clear()
+    with torch.no_grad():
+        run(engine, group, layout, modules, inputs)
+    assert calls == []
 
 
 def test_output_shapes_and_stream_set():
@@ -629,3 +655,19 @@ def test_override_must_return_every_active_stream():
     with pytest.raises(ValueError, match="LayerAttentionOverride returned stream set"):
         run(JointAttentionEngine(), group, layout, modules, states, plan=plan,
             override=_ZeroOverride(1, drop="action"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for fused SDPA")
+def test_cuda_bf16_sdpa_accepts_fp32_planner_bias():
+    from loongforge.embodied.model.arch.streams.engine import _joint_attention
+
+    shape = (1, 16, 2, 16)
+    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    packed = QKV(q=q, k=k, v=v)
+    plan = AttentionPlan(structural=torch.ones((16, 16), dtype=torch.bool, device="cuda").tril())
+    engine = JointAttentionEngine(backend="sdpa")
+    bias = engine._materialize_attention_mask(plan, query_dtype=q.dtype)
+    assert bias.dtype == q.dtype
+    expected = _joint_attention(packed, plan.dense_bool(), backend="dense")
+    actual = engine._joint_attention(packed, bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -9,9 +9,11 @@ which fails silently rather than loudly when it breaks:
 
 1. ``MODEL_SCHEMA`` rows resolve to YAML files that exist and merge cleanly into
    the typed config classes.
-2. ``geometry.num_frames`` equals ``data.num_video_frames``. The VAE sees the
-   frames the dataset sampled, so these two numbers are one fact written twice;
-   a disagreement only surfaces as a latent-grid shape error deep in a forward.
+2. the data-side video count and the geometry-side frame count agree according
+   to the family contract. Most Wan families pass the sampled frame count
+   directly to the VAE; InternW0-Delta encodes a nine-frame window separately
+   and uses the equivalent seventeen-frame geometry to represent the
+   anchor/recent/window latent sequence.
 3. The model registry maps both arch names onto the one shell, and does *not*
    steal ``fastwam`` from ``FastWAMPolicy``.
 4. The shell really converts a pixel batch into ``(loss, metrics)`` — with stub
@@ -45,7 +47,13 @@ from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.arch.towers import build_wan_clip, build_wan_vae
 from loongforge.embodied.model.registry import MODEL_REGISTRY
-from loongforge.embodied.train.config_map import get_config_path, get_model_schema
+from loongforge.embodied.train.config_map import (
+    get_config_path,
+    get_model_schema,
+)
+from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+    InternW0DataConfig,
+)
 from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 
 from test_arch_blocks import BATCH, CONTEXT_LEN, tiny_spec
@@ -108,18 +116,27 @@ def test_model_identity_is_not_written_in_the_yaml(model_name):
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
 def test_geometry_frame_count_matches_the_dataloader(model_name):
-    """``geometry.num_frames`` is the pixel frame count handed to the VAE.
+    """Check each family's explicit data-to-geometry frame contract.
 
-    The dataset samples ``num_video_frames`` frames out of
-    ``(T - 1) * action_video_freq_ratio + 1`` raw ones, so the tensor that
-    reaches ``vae.encode`` has exactly ``data.num_video_frames`` frames. If the
-    geometry says otherwise, the latent grid check in ``encode_video`` fires on
-    the first batch of a real run — long after the config was written.
+    InternW0-Delta's data adapter encodes the nine-frame window and separately
+    supplies one anchor and one recent latent frame. Its static geometry must
+    therefore describe five latent frames, equivalent to the window's RGB
+    frame count plus two VAE temporal strides.
     """
     yaml_cfg = OmegaConf.load(get_config_path(model_name))
-    assert yaml_cfg.model.geometry.num_frames == yaml_cfg.data.num_video_frames
-    assert (yaml_cfg.model.geometry.action_video_freq_ratio
-            == yaml_cfg.data.action_video_freq_ratio)
+    if model_name == "internw0_delta":
+        geometry = load_config(model_name).build_spec().geometry
+        assert "action_video_freq_ratio" not in yaml_cfg.data
+        assert (
+            (yaml_cfg.data.num_video_frames - 1) * geometry.action_video_freq_ratio
+            == geometry.action_horizon
+        )
+        assert geometry.num_frames == (
+            yaml_cfg.data.num_video_frames + 2 * geometry.vae_temporal_stride)
+    else:
+        assert (yaml_cfg.model.geometry.action_video_freq_ratio
+                == yaml_cfg.data.action_video_freq_ratio)
+        assert yaml_cfg.model.geometry.num_frames == yaml_cfg.data.num_video_frames
 
 
 # ---- 3. the registries ----
@@ -165,28 +182,90 @@ def test_gate_does_not_take_over_fastwam():
 
 
 def test_arch_models_take_their_data_packages_preprocessor():
-    """Preprocessor lookup is by ``model_type``; this pins whose each model gets.
-
-    internw0_delta consumes FastWAM's pixel-space batch and reads the same four
-    config attributes, so a separate collator would be a copy of FastWAM's.
-    vpp2 runs master's data package since #371, collator included.
-    """
+    """Preprocessor lookup is by ``model_type``; each model owns its contract."""
     import loongforge.embodied.data.datasets.fastwam.transforms  # noqa: F401
+    import loongforge.embodied.data.datasets.internw0_delta.transforms  # noqa: F401
     import loongforge.embodied.data.datasets.vpp2.transforms  # noqa: F401
     from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_collator \
         import FastWAMPreprocessor
     from loongforge.embodied.data.datasets.transforms.collator import (
         _PREPROCESSOR_REGISTRY)
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator \
+        import InternW0DeltaPreprocessor
     from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
         import VPP2Preprocessor
 
-    assert _PREPROCESSOR_REGISTRY["internw0_delta"] is FastWAMPreprocessor
+    assert _PREPROCESSOR_REGISTRY["fastwam"] is FastWAMPreprocessor
+    assert _PREPROCESSOR_REGISTRY["internw0_delta"] is InternW0DeltaPreprocessor
     assert _PREPROCESSOR_REGISTRY["vpp2"] is VPP2Preprocessor
+    assert get_model_schema("internw0_delta").data_config_cls is InternW0DataConfig
+
+
+def test_internw0_uses_a_registered_native_dataset_strategy():
+    """Resolve the native reader through the lazy strategy registry."""
+    from loongforge.embodied.data.datasets.dataset_builder import (
+        _DATASET_STRATEGY_LOADERS,
+        _internw0_delta_strategy_builder,
+    )
+
+    assert _DATASET_STRATEGY_LOADERS["internw0_delta"] is _internw0_delta_strategy_builder
+    assert _internw0_delta_strategy_builder().__name__ == "build_internw0_delta_dataset"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "strategy", "expected"),
+    [
+        ("internw0_delta", None, "internw0_delta"),
+        ("vpp2", None, "default"),
+        ("vpp2", "unregistered", "default"),
+        ("internw0_delta", "default", "default"),
+        ("internw0_delta", "fastwam", "fastwam"),
+    ],
+)
+def test_dataset_strategy_uses_cli_default_or_explicit_value(monkeypatch, model_name, strategy, expected):
+    from loongforge.embodied.data.datasets import dataset_builder
+    from loongforge.embodied.data.datasets.dataset_builder import (
+        _DATASET_STRATEGY_LOADERS,
+        build_dataset_by_strategy,
+    )
+    from loongforge.embodied.train.training_args import TrainingArgs, build_arg_parser
+
+    cli = ["--model-name", model_name]
+    if strategy is not None:
+        cli.extend(("--dataset-strategy", strategy))
+    parsed = vars(build_arg_parser().parse_args(cli))
+    parsed.pop("overrides")
+    args = TrainingArgs(**parsed)
+
+    for name in ("internw0_delta", "default", "fastwam"):
+        monkeypatch.setitem(_DATASET_STRATEGY_LOADERS, name, lambda name=name: lambda *_: name)
+    monkeypatch.setattr(dataset_builder, "_default_strategy_builder", _DATASET_STRATEGY_LOADERS["default"])
+
+    assert build_dataset_by_strategy(load_config(args.model_name), None, args) == expected
+
+
+def test_internw0_rejects_an_unregistered_dataset_strategy():
+    from loongforge.embodied.data.datasets.dataset_builder import build_dataset_by_strategy
+
+    args = SimpleNamespace(dataset_strategy="unregistered")
+    with pytest.raises(ValueError, match="Unknown dataset strategy 'unregistered'"):
+        build_dataset_by_strategy(load_config("internw0_delta"), None, args)
+
+
+def test_internw0_real_yaml_declares_the_frozen_action_vlm_contract():
+    """The production YAML selects VLM K/V input and the published width."""
+    spec = load_config("internw0_delta").build_spec()
+
+    assert spec.stream("action").cross_kv_slots == ("vlm",)
+    assert spec.stream("video").cross_kv_slots == ("text",)
+    assert spec.condition("vlm").width == 2048
+    assert spec.condition("action_proprio").width == 2048
+    assert spec.condition("action_proprio").source_width == 80
 
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
 def test_config_exposes_what_the_collator_reads(model_name):
-    """The four attributes ``FastWAMPreprocessor`` reads off ``model_cfg``.
+    """The shared model-derived fields remain available to each data adapter.
 
     Two of them are properties read back off the built spec rather than fields:
     restating the action horizon or the text width in YAML would let the data

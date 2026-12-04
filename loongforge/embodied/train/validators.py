@@ -130,6 +130,11 @@ def validate(training_args, model_cfg, data_cfg):
         logger.warning(
             f"--lr-warmup-iters ({training_args.lr_warmup_iters}) >= scheduler steps ({lr_schedule_steps})"
         )
+    if training_args.lr_warmup_start_factor is not None and (
+        training_args.lr_decay_style != "linear_warmup_cosine_annealing"
+        or not 0 < training_args.lr_warmup_start_factor <= 1
+    ):
+        raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing and a value in (0, 1]")
     if training_args.manual_gc_interval < 0:
         raise ValueError(
             f"--manual-gc-interval must be >= 0, got {training_args.manual_gc_interval}"

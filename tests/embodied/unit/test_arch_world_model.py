@@ -44,9 +44,8 @@ from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 
 from test_arch_blocks import BATCH, CONTEXT_LEN, tiny_spec
 
-# internw0_delta is absent here: its ``track_align`` head raises
-# NotImplementedError at build time (see the last case in this file), so a
-# whole-model forward is unreachable.
+# InternW0's four-term forward uses its own core and needs static delta queries;
+# its training semantics are covered by test_arch_internw0_delta_training.py.
 BUILDABLE = ("vpp2", "fastwam")
 
 
@@ -400,16 +399,9 @@ def test_loss_target_error_lists_both_candidate_keys():
     assert head.source_stream in message
 
 
-def test_internw0_delta_track_head_raises_at_build_time():
-    """``track_align`` is not a flow head, so the build raises rather than
-    constructing a head of the wrong shape.
-
-    This test is also the reason ``internw0_delta`` is absent from
-    ``BUILDABLE``: the whole-model forward is unreachable, so it does not join
-    the parametrize set above.
-    """
-    with pytest.raises(NotImplementedError, match="track_align"):
-        world(tiny_spec("internw0_delta"))
+def test_internw0_delta_base_heads_build_without_track():
+    model = world(tiny_spec("internw0_delta"))
+    assert set(model.heads) == {"video_flow", "action_flow", "future_delta", "semantic_future"}
 
 
 # ---- step 1: one draw, in the declared order ----
@@ -654,4 +646,3 @@ def test_loss_mask_on_an_unknown_stream_is_rejected():
     base = tiny_spec("vpp2")
     with pytest.raises(ValueError, match="loss_masks names unknown streams"):
         replace(base, loss_masks={"text": LossMaskSpec("context_mask")})
-

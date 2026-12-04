@@ -248,12 +248,10 @@ class RMSNorm(nn.Module):
 
 
 class FP32LayerNorm(nn.LayerNorm):
-    """LayerNorm computed in float32; the caller chooses affine or not.
+    """Apply the VPP2 LayerNorm precision policy.
 
-    In bf16 the LayerNorm variance swallows small activations, so the
-    existing code uniformly upcasts. Keeping the same behaviour matters:
-    otherwise the numeric gap against the existing weights accumulates to
-    several percent.
+    Compute in float32 with float32 affine parameters when provided, then
+    cast the result back to the input dtype.
     """
 
     def __init__(self, width: int, *, eps: float = 1e-6,
@@ -363,19 +361,19 @@ class _CrossKV(nn.Module):
     i2v ``k_img`` simply becomes "the slot named clip_image".
     """
 
-    def __init__(self, *, residual_width: int, attn_width: int,
+    def __init__(self, *, context_width: int, attn_width: int,
                  eps: float, qk_norm: bool) -> None:
         """Build the k/v projections and the optional key norm.
 
         Args:
-            residual_width: Width of the condition context tensor.
+            context_width: Width of the condition context tensor.
             attn_width: num_heads * head_dim.
             eps: Epsilon for ``norm_k``.
             qk_norm: When False, ``norm_k`` is Identity.
         """
         super().__init__()
-        self.k = nn.Linear(residual_width, attn_width)
-        self.v = nn.Linear(residual_width, attn_width)
+        self.k = nn.Linear(context_width, attn_width)
+        self.v = nn.Linear(context_width, attn_width)
         self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
 
 
@@ -403,7 +401,8 @@ class SlottedCrossAttention(nn.Module):
 
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
                  slots: Sequence[str], eps: float = 1e-6,
-                 qk_norm: bool = True) -> None:
+                 qk_norm: bool = True,
+                 context_widths: Mapping[str, int] | None = None) -> None:
         """Build the query side and one KV group per slot.
 
         Args:
@@ -413,6 +412,7 @@ class SlottedCrossAttention(nn.Module):
             slots: Slot names; must be non-empty.
             eps: Epsilon for the RMSNorms.
             qk_norm: When False, the q/k norms are Identity.
+            context_widths: Per-slot input widths, defaulting to residual_width.
 
         Raises:
             ValueError: If ``slots`` is empty. A stream with no
@@ -428,6 +428,12 @@ class SlottedCrossAttention(nn.Module):
                 "build this module"
             )
         self.slots = tuple(slots)
+        widths = dict(context_widths or {})
+        unknown = set(widths) - set(self.slots)
+        if unknown:
+            raise ValueError(f"cross-attention input widths refer to undeclared slots {sorted(unknown)}")
+        if any(width <= 0 for width in widths.values()):
+            raise ValueError(f"cross-attention input widths must be positive, got {widths}")
         self.num_heads = num_heads
         self.head_dim = head_dim
         attn_width = num_heads * head_dim
@@ -435,7 +441,7 @@ class SlottedCrossAttention(nn.Module):
         self.o = nn.Linear(attn_width, residual_width)
         self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
         self.kv = nn.ModuleDict({
-            slot: _CrossKV(residual_width=residual_width,
+            slot: _CrossKV(context_width=widths.get(slot, residual_width),
                            attn_width=attn_width, eps=eps, qk_norm=qk_norm)
             for slot in self.slots
         })
@@ -495,11 +501,15 @@ class SlottedCrossAttention(nn.Module):
             ctx = context[slot]
             k = kv.norm_k(kv.k(ctx)).unflatten(-1, shape).transpose(1, 2)
             v = kv.v(ctx).unflatten(-1, shape).transpose(1, 2)
-            out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=self._slot_mask(slot, masks.get(slot), ctx))
+            mask = self._slot_mask(slot, masks.get(slot), ctx)
+            out = self._attend(q, k, v, mask)
             total = out if total is None else total + out
         assert total is not None            # slots non-empty per __init__
         return self.o(total.transpose(1, 2).flatten(2))
+
+    def _attend(self, q: Tensor, k: Tensor, v: Tensor,
+                mask: Tensor | None) -> Tensor:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
 
     @staticmethod
     def _slot_mask(slot: str, mask: Tensor | None,
@@ -549,19 +559,22 @@ class WanDiTBlock(nn.Module):
                  ffn_width: int, num_modulation_slots: int,
                  cross_kv_slots: Sequence[str] = (),
                  eps: float = 1e-6, qk_norm: bool = True,
-                 cross_attn_norm: bool = True) -> None:
+                 cross_attn_norm: bool = True, cross_kv_widths: Mapping[str, int] | None = None,
+                 norm_cls: type[nn.LayerNorm] | None = None,
+                 cross_attn_cls: type[SlottedCrossAttention] = SlottedCrossAttention) -> None:
         super().__init__()
+        norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
         self.self_attn = SelfAttentionIO(
             residual_width=residual_width, num_heads=num_heads,
             head_dim=head_dim, eps=eps, qk_norm=qk_norm)
-        self.norm1 = FP32LayerNorm(residual_width, eps=eps)
-        self.norm2 = FP32LayerNorm(residual_width, eps=eps)
+        self.norm1 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
+        self.norm2 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
-            self.cross_attn = SlottedCrossAttention(
+            self.cross_attn = cross_attn_cls(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
-                qk_norm=qk_norm)
-            self.norm3 = FP32LayerNorm(
+                qk_norm=qk_norm, context_widths=cross_kv_widths)
+            self.norm3 = norm_cls(
                 residual_width, eps=eps, elementwise_affine=cross_attn_norm)
         else:
             self.cross_attn = None

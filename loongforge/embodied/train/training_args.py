@@ -527,6 +527,10 @@ class _LearningRateArgs:
                     "its peak."
         },
     )
+    lr_warmup_start_factor: Optional[float] = field(
+        default=None,
+        metadata={"help": "Initial peak-LR fraction for linear_warmup_cosine_annealing; defaults to 1 / warmup steps."},
+    )
     lr_decay_iters: Optional[int] = field(
         default=None,
         metadata={
@@ -633,6 +637,13 @@ class _OptimizerArgs:
         default=1.0,
         metadata={
             "help": "Max global gradient norm for clipping; <=0 disables clipping."
+        },
+    )
+    grad_clip_in_fp32: bool = field(
+        default=False,
+        metadata={
+            "help": "Accumulate the clipping norm in FP32 for replicated gradients "
+                    "handled by FinetuneTrainer."
         },
     )
     weight_decay: float = field(
@@ -777,12 +788,10 @@ class _DataArgs:
         metadata={"help": "Filesystem path or repo id of the dataset to train on."},
     )
     dataset_strategy: Optional[str] = field(
-        default="default",
+        default=None,
         metadata={
-            "help": "Under --dataset-format lerobot_datasets: the model-specific "
-                    "dataset build strategy ('default', 'fastwam', "
-                    "'cosmos3_droid', or 'dreamzero'); unknown values fall back "
-                    "to 'default'."
+            "help": "LeRobot dataset build strategy. If omitted, use the model's "
+                    "declared strategy or the generic 'default' strategy."
         },
     )
     split: str = field(

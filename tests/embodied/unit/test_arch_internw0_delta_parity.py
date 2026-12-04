@@ -62,9 +62,8 @@ from loongforge.embodied.model.arch.streams.engine import EngineOutput
 from loongforge.embodied.model.arch.factory import (PROPRIO_PAYLOAD_KEY,
                                                     internw0_delta_to_arch)
 
-from arch_parity import (assert_close, assert_identical, assert_same_mask,
-                         condition_frames, deviation, drop_heads,
-                         structural_mask)
+from arch_parity import (assert_identical, assert_same_mask,
+                         condition_frames, deviation, structural_mask)
 from test_arch_blocks import BATCH, tiny_spec
 from test_arch_world_model import world
 
@@ -177,6 +176,10 @@ def build_legacy(spec: WorldModelSpec) -> Legacy:
         has_image_input=False,
         seperated_timestep=True,
         fuse_vae_embedding_in_latents=True).eval()
+    video.configure_future_delta_queries(
+        num_tokens=geo.tokens_per_frame,
+        patch_dim=geo.latent_channels * math.prod(geo.patch_size),
+        num_future_delta_frames=geo.patch_grid[0] - video_stream.token_timestep.clean_prefix)
     action = _action_dit.ActionDiT(
         hidden_dim=action_stream.residual_width,
         action_dim=geo.action_dim,
@@ -198,15 +201,8 @@ def build_legacy(spec: WorldModelSpec) -> Legacy:
 
 
 def parity_spec() -> WorldModelSpec:
-    """Return the provider spec with the three distillation heads removed.
-
-    ``test_the_distillation_heads_are_out_of_scope`` records why each one has
-    no numerical counterpart. ``semantic_future`` stays, because it is a plain
-    projection on this side and the layer-by-layer comparison already covers
-    the hidden state it reads.
-    """
-    return drop_heads(tiny_spec("internw0_delta"),
-                      ("track_align", "future_delta"))
+    """Use the full video stream including future-delta queries."""
+    return tiny_spec("internw0_delta")
 
 
 @dataclass(frozen=True)
@@ -388,12 +384,7 @@ def _frame_timestep(sides: Sides) -> torch.Tensor:
 
 
 def _run_legacy(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
-    """Run the source: both ``pre_dit``s, the joint driver, both heads.
-
-    The joint driver takes the visibility matrix this architecture planned
-    (``model.plans[0].structural``) rather than building its own, so a
-    difference in the comparison is a difference in the layers and not in
-    which tokens may see which.
+    """Run the source entry, delta queries, joint driver and projections.
 
     ``capture_layers`` turns the return into a 2-tuple
     (``mixture_of_transformers.py:730-739``); both streams are asked for, so
@@ -407,6 +398,8 @@ def _run_legacy(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
         x=sides.batch[video_stream.batch_key],
         timestep=_frame_timestep(sides), context=context, context_mask=mask,
         fuse_vae_embedding_in_latents=True)
+    legacy.video.append_future_delta_queries(
+        video_pre, current_frame_index=video_stream.token_timestep.clean_prefix - 1)
     action_pre = legacy.action.pre_dit(
         action_tokens=sides.batch[action_stream.batch_key],
         timestep=sides.timesteps["action"], context=context,
@@ -415,17 +408,16 @@ def _run_legacy(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
     layers = set(range(group.num_layers))
     tokens, captured = legacy.mot(
         {name: pre[name]["tokens"] for name in pre},
-        sides.model.plans[0].structural,
+        legacy_structural(spec),
         {name: pre[name]["freqs"] for name in pre},
         {name: {"context": pre[name]["context"],
                 "mask": pre[name]["context_mask"]} for name in pre},
         {name: pre[name]["t_mod"] for name in pre},
         capture_layers={name: layers for name in pre})
     heads = {
-        "video_flow": legacy.video.unpatchify(
-            legacy.video.head(tokens["video"], video_pre["t"]),
-            spec.geometry.patch_grid),
+        "video_flow": legacy.video.post_dit(tokens["video"], video_pre),
         "action_flow": legacy.action.head(tokens["action"]),
+        "future_delta": legacy.video.predict_future_delta(tokens["video"], video_pre),
     }
     return tokens, captured, heads, pre
 
@@ -647,7 +639,7 @@ def test_the_two_flow_heads_match(run, sides):
     the 2-D one VPP2 uses, and the unflatten is the one step whose failure
     keeps the shape right while stirring the time axis into the spatial axes.
     """
-    for name in ("video_flow", "action_flow"):
+    for name in ("video_flow", "action_flow", "future_delta"):
         assert_identical(run.heads[name], run.legacy_heads[name],
                          f"head {name}")
     geometry = sides.spec.geometry
@@ -685,13 +677,8 @@ def test_an_all_valid_text_mask_also_matches_and_gives_a_different_answer(
 def legacy_structural(spec: WorldModelSpec) -> torch.Tensor:
     """Build the ``[S, S]`` matrix the source itself would attend under.
 
-    ``build_frame_memory_attention_mask`` is a free function, so unlike the
-    VPP2 side there is no stand-in to assemble. Two of its arguments are left
-    at their defaults and both are the same open item: with
-    ``num_future_delta_tokens=0`` the delta rectangles are not written at all,
-    which also makes ``num_anchor_condition_frames`` dead. Delta tokens have
-    no declared position in ``GeometrySpec`` yet (ruling 2 of the design
-    doc's §2.2.2), and ``Phase.DELTA`` is reserved against the day they do.
+    The video length includes the one-frame query bank. Its anchor count is
+    one, so delta rows see recent/current and delta.
 
     Args:
         spec: The spec under comparison. It supplies both sequence lengths,
@@ -701,79 +688,41 @@ def legacy_structural(spec: WorldModelSpec) -> torch.Tensor:
     Returns:
         The legacy mask, ``[total, total]`` bool on CPU.
     """
-    layout = spec.build_layout()
+    geo = spec.geometry
     return _frame_attention.build_frame_memory_attention_mask(
-        video_seq_len=layout.range_of("video").length,
-        action_seq_len=layout.range_of("action").length,
-        video_tokens_per_frame=spec.geometry.tokens_per_frame,
+        video_seq_len=geo.video_seq_len + geo.tokens_per_frame,
+        action_seq_len=geo.action_horizon,
+        video_tokens_per_frame=geo.tokens_per_frame,
         num_condition_frames=condition_frames(spec),
+        num_future_delta_tokens=geo.tokens_per_frame,
+        num_anchor_condition_frames=1,
         device=torch.device("cpu"))
 
 
-@pytest.mark.parametrize("frames", (1, 2, 3))
-def test_the_visibility_matrix_matches_the_legacy_builder(frames):
-    """Cell for cell against ``build_frame_memory_attention_mask``.
-
-    Nothing above this line implies it. ``_run_legacy`` hands the source's
-    ``MoT`` **this** side's ``plan.structural`` (:417), so the layer-by-layer
-    comparison holds just as well under a mask both sides got equally wrong.
-    The first version of ``_internw0_delta_visibility`` was 48 of 784 cells
-    too strict in the video rows and no numerical case moved.
-
-    This model is the reason the query side needed a selector at all: the
-    condition rows are causal among themselves while the noisy-future rows are
-    bidirectional over all real video, which is two intra-stream rules inside
-    one stream. Three configurations, because the declaration contains no
-    token count -- the frame count enters only through the phase label.
-    """
-    spec = tiny_spec("internw0_delta", condition_frames=frames)
-    assert condition_frames(spec) == frames
+def test_the_visibility_matrix_matches_the_legacy_builder():
+    """Compare the three-frame memory layout with the community mask."""
+    spec = tiny_spec("internw0_delta")
+    assert condition_frames(spec) == 3
     assert_same_mask(structural_mask(spec), legacy_structural(spec),
-                     f"visibility at condition_frames={frames}")
+                     "visibility for anchor, recent and current")
 
 
 def test_the_matrix_fed_to_mot_is_the_one_compared_above(sides):
-    """``model.plans[0]`` is what the case above speaks for.
-
-    That case compiles the declaration directly, which is what makes one spec
-    per configuration affordable; this one closes the gap to the object the
-    harness really hands ``MoT.forward``. It also records the one shape
-    conversion this harness has to get right: ``MoT.forward`` validates a 2-D
-    square mask, while ``plan.materialize("dense")`` returns ``[1, 1, S, S]``.
-
-    The two all/any assertions stay because they fail differently: a matrix of
-    all True would leave every comparison above saying nothing about
-    visibility, while the equality below would still pass if the legacy
-    builder were handed a wrong frame count.
-    """
+    """Check that the stored plan has the same mask as the source builder."""
     structural = sides.model.plans[0].structural
     total = sides.model.layout.total
     assert tuple(structural.shape) == (total, total)
     assert structural.dtype is torch.bool
     assert not structural.all()
     assert structural.any()
-    assert_same_mask(structural, structural_mask(sides.spec),
-                     "plans[0] against the compiled declaration")
+    assert_same_mask(structural, legacy_structural(sides.spec),
+                     "plans[0] against the source")
 
 # ---- the two things the transfer does that are not a rename ----
 
 
-def test_the_proprio_type_embedding_is_folded_into_the_bias():
-    """The source's third parameter has no counterpart, and need not have one.
-
-    ``ProprioContextEncoder.forward`` is ``super().forward(input) +
-    type_embedding`` with nothing non-linear in between
-    (``proprio_encoder.py:16-17``), so the extra vector is a second bias and
-    ``_attach_proprio`` adds it into the first. The shipped initializer is
-    ``zeros``, which is why every comparison above is exact; this case is the
-    only one that gives it a value, and it is also the only one that cannot be
-    exact -- ``W x + (b + e)`` and ``(W x + b) + e`` reassociate one addition.
-
-    Both halves matter. Agreement to float32 rounding says the fold is the
-    right arithmetic; the inequality against the unfolded run says the vector
-    reaches the output at all, without which the first half would hold for a
-    parameter that was being dropped.
-    """
+def test_the_proprio_type_embedding_matches_through_an_optimizer_step():
+    """The two affine parameters each receive a gradient and an AdamW update."""
     sides = build_sides()
     mask = padded_text_mask(TEXT_LEN - 2)
     before = run_both(sides, mask)
@@ -786,34 +735,33 @@ def test_the_proprio_type_embedding_is_folded_into_the_bias():
     assert not report.missing_keys and not report.unexpected_keys
     after = run_both(sides, mask)
     for stream in sides.spec.streams:
-        assert_close(after.engine.states[stream.name].hidden,
-                     after.tokens[stream.name],
-                     f"{stream.name} exit, type embedding folded",
-                     atol=1e-5)
+        assert_identical(after.engine.states[stream.name].hidden,
+                         after.tokens[stream.name],
+                         f"{stream.name} exit, nonzero type embedding")
         assert not torch.equal(after.tokens[stream.name],
                                before.tokens[stream.name])
 
+    new = sides.model.condition_encoders["proprio"]
+    source = sides.legacy.proprio
+    state = sides.batch[sides.spec.condition("proprio").source_key]
+    new_token, source_token = new(state), source(state[:, None])
+    assert_identical(new_token, source_token, "proprio token")
+    readout = torch.randn_like(source_token)
+    (new_token * readout).sum().backward()
+    (source_token * readout).sum().backward()
+    for name in ("weight", "bias", "type_embedding"):
+        expected = source.get_parameter(name).grad
+        assert expected is not None and expected.any()
+        assert_identical(new.get_parameter(name).grad, expected, f"{name} gradient")
+    for encoder in (new, source):
+        torch.optim.AdamW(encoder.parameters(), lr=1e-3, foreach=False).step()
+    for name, expected in source.named_parameters():
+        assert_identical(new.get_parameter(name), expected, f"{name} updated")
+    assert_identical(new(state), source(state[:, None]), "updated proprio token")
 
-def test_the_distillation_heads_have_no_numerical_counterpart():
-    """Why the other three heads are out of scope, with the numbers measured.
 
-    ``future_delta`` is the one with a real disagreement: this side declares
-    the **per-frame** width, while the source flattens the frame axis into the
-    projection, so the two differ by the frame count and a strict load would
-    fail on shape rather than on a name. ``HeadSpec.output_width`` has no
-    frame axis to hold the difference, and the delta tokens themselves have no
-    declared position in ``GeometrySpec``, so the head cannot be compared
-    until Lane A adds both.
-
-    ``semantic_future`` has no source module at all -- the term is a cosine
-    computed directly on two captured hidden states
-    (``losses.py:58-71``), and both of those states are already compared layer
-    by layer above, so there is nothing left for a head comparison to add.
-
-    ``track_align`` cannot be built on this side: its ``track_query_head``
-    raises ``NotImplementedError``, which is also why ``drop_heads`` has to
-    remove it before the model is constructed.
-    """
+def test_future_delta_projection_matches_the_source():
+    """Compare the real projection on a replayed query map, outside the engine."""
     spec = tiny_spec("internw0_delta")
     geometry = spec.geometry
     patch_dim = geometry.latent_channels * math.prod(geometry.patch_size)
@@ -821,16 +769,18 @@ def test_the_distillation_heads_have_no_numerical_counterpart():
     assert spec.head("semantic_future").output_width \
         == spec.stream("video").residual_width
 
-    frames = 2
+    frames = geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
     video = build_legacy(spec).video
     video.configure_future_delta_queries(
         num_tokens=geometry.patch_grid[1] * geometry.patch_grid[2],
         patch_dim=patch_dim, num_future_delta_frames=frames)
-    legacy_width = video.future_delta_head[1].out_features
-    assert legacy_width == patch_dim * frames
-
-    pytest.skip(
-        f"future_delta exits at {patch_dim} per frame here against "
-        f"{legacy_width} flattened there and HeadSpec has no frame axis; "
-        "semantic_future has no source module, only a cosine on two captured "
-        "hidden states; track_align cannot be built")
+    head = world(spec).heads["future_delta"]
+    head.norm.load_state_dict(video.future_delta_head[0].state_dict(), strict=True)
+    head.head.load_state_dict(video.future_delta_head[1].state_dict(), strict=True)
+    assert head.head.out_features == patch_dim * frames
+    hidden = torch.randn(BATCH, geometry.video_seq_len + geometry.tokens_per_frame,
+                         spec.stream("video").residual_width)
+    pre_state = {"meta": {"real_video_seq_len": geometry.video_seq_len,
+                           "num_future_delta_tokens": geometry.tokens_per_frame}}
+    assert_identical(head(hidden), video.predict_future_delta(hidden, pre_state),
+                     "future_delta")
