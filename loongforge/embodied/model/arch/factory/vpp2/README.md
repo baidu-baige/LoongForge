@@ -27,10 +27,11 @@ Arch 与 master 的训练逻辑、数据和 checkpoint 已经基本对齐，但�
 DEV 在 DataLoader iterator 创建后、首次训练前执行：
 
 ```python
-set_seed(args.seed + ctx.rank)
+set_seed(args.seed, by_rank=True)
 ```
 
-位置：`Vpp2ArchModel.on_after_data_iterators_initialized()`。
+位置：`BaseTrainer._reset_training_rng_once()`，由 `--set_seed_by_rank` 开启，
+不是模型包的一部分。
 
 master 只有在 `model.initialization_seed` 非空时，才会在对应阶段执行
 `initialization_seed + rank` 的 reset。master 默认 `initialization_seed=None`，

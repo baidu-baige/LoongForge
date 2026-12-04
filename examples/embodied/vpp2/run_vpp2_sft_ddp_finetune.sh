@@ -73,6 +73,7 @@ TRAINING_ARGS=(
     --per-device-batch-size 1
     --gradient-accumulation-steps 1
     --seed 42
+    --set_seed_by_rank
     --output-dir "$OUTPUT_DIR"
     # Learning rate
     --lr-base 1.0e-4

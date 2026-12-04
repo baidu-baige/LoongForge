@@ -39,52 +39,68 @@ def test_runtime_fields_are_not_provider_arguments():
     assert cfg.build_spec().geometry.latent_channels == 16
 
 
-@pytest.mark.parametrize("seed", [42, 137])
+def _rng_trainer(seed, set_seed_by_rank, resume):
+    """A ``FinetuneTrainer`` carrying only the fields ``_reset_training_rng_once`` reads."""
+    from loongforge.embodied.train.trainers.supervised.finetune_trainer import (
+        FinetuneTrainer)
+
+    trainer = FinetuneTrainer.__new__(FinetuneTrainer)
+    trainer.training_args = SimpleNamespace(
+        seed=seed, set_seed_by_rank=set_seed_by_rank, resume=resume)
+    trainer._training_rng_initialized = False
+    return trainer
+
+
 @pytest.mark.parametrize("rank", [0, 3])
-def test_training_rng_uses_trainer_seed_and_rank_once(seed, rank):
-    from loongforge.embodied.train.utils.utils import set_seed
-    from test_arch_gate import make_shell
+def test_training_rng_uses_trainer_seed_and_rank_once(rank, monkeypatch):
+    import torch.distributed as dist
+
+    from loongforge.embodied.train.utils import utils
 
     def draw():
         return random.random(), np.random.rand(), torch.rand(8)
 
-    model = make_shell(tiny_spec("vpp2"))
-    args = SimpleNamespace(seed=seed, resume=False)
-    ctx = SimpleNamespace(rank=rank)
-    set_seed(seed + rank)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True, raising=False)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank, raising=False)
+    seed = 42
+    trainer = _rng_trainer(seed, set_seed_by_rank=True, resume=False)
+    utils.set_seed(seed + rank)
     expected_first, expected_next = draw(), draw()
-    # Simulate RNG consumed by model/loader construction before the hook.
-    set_seed(999)
+    # Simulate RNG consumed by model/loader construction before the reset.
+    utils.set_seed(999)
     draw()
-    model.on_after_data_iterators_initialized(args=args, ctx=ctx)
+    trainer._reset_training_rng_once()
     first = draw()
-    # A repeated hook must continue the stream, even with different args.
-    model.on_after_data_iterators_initialized(
-        args=SimpleNamespace(seed=seed + 1, resume=False), ctx=ctx)
+    # A repeated call must continue the stream, even with a different seed.
+    trainer.training_args.seed = seed + 1
+    trainer._reset_training_rng_once()
     next_ = draw()
     for actual, expected in ((first, expected_first), (next_, expected_next)):
         assert actual[:2] == expected[:2]
         assert torch.equal(actual[2], expected[2])
 
 
-def test_training_rng_preserves_resume_state_and_marks_hook_done(monkeypatch):
+def test_training_rng_reset_needs_the_flag_and_preserves_resume_state(monkeypatch):
     from loongforge.embodied.train.utils import utils
-    from test_arch_gate import make_shell
 
-    model = make_shell(tiny_spec("vpp2"))
     utils.set_seed(987)
     python_state = random.getstate()
     numpy_state = np.random.get_state()
     torch_state = torch.get_rng_state().clone()
     calls = []
-    monkeypatch.setattr(utils, "set_seed", lambda seed: calls.append(seed))
-    args = SimpleNamespace(seed=137, resume=True)
-    ctx = SimpleNamespace(rank=3)
-    model.on_after_data_iterators_initialized(args=args, ctx=ctx)
-    args.resume = False
-    model.on_after_data_iterators_initialized(args=args, ctx=ctx)
+    monkeypatch.setattr(utils, "set_seed", lambda *a: calls.append(a))
+
+    # Without --set_seed_by_rank the reset never runs.
+    off = _rng_trainer(137, set_seed_by_rank=False, resume=False)
+    off._reset_training_rng_once()
     assert not calls
-    assert model._training_rng_initialized
+    assert not off._training_rng_initialized
+
+    # Resume must not overwrite the restored RNG state.
+    resumed = _rng_trainer(137, set_seed_by_rank=True, resume=True)
+    resumed._reset_training_rng_once()
+    assert not calls
+    assert resumed._training_rng_initialized
     assert random.getstate() == python_state
     actual_numpy = np.random.get_state()
     assert actual_numpy[0] == numpy_state[0]

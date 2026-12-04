@@ -94,12 +94,33 @@ class Vpp2ArchModel(DualStreamWanBase):
         _validate_vpp2_action_spec(self.spec)
         if getattr(self.config, "gradient_checkpointing", False):
             raise NotImplementedError("VPP2 action gradient checkpointing is unsupported")
-        self._training_rng_initialized = False
         self.freeze_modules()
 
     @torch.no_grad()
     def _video_latents(self, sample, video):
-        """Encode VPP2 conditioning frames and optional zeroed target latents."""
+        """Encode VPP2 conditioning frames and optional zeroed target latents.
+
+        VPP2 differs from ``DualStreamWanBase.encode_batch`` on three points:
+
+        ========================  ==============================  ==============================
+        point                     family default                   VPP2
+        ========================  ==============================  ==============================
+        target ``video_latents``  VAE-encode the whole video      all-zero under the fast path
+        i2v condition frames      ``latents[:, :, :cond_frames]``  encoded from ``condition_pixels``
+        CLIP input                ``video[:, :, :1]``              ``condition_pixels``
+        ========================  ==============================  ==============================
+
+        The target is zeroed because Stage 3 freezes the video stream at
+        ``sigma = 1.0``: the frames are overwritten by noise, so their VAE
+        encoding is discarded. Slicing the condition frames off that zero
+        tensor would return zeros and silently drop the visual conditioning.
+
+        ``condition_pixels`` is the target's first frame, unless the dataset
+        carries an independent history clip (``condition_video``); a single
+        frame ``condition_observation_video`` may extend it to two frames.
+
+        Returns ``(video_latents, condition_latents, condition_pixels)``.
+        """
         geo = self.spec.geometry
         logical = sample.get("video_num_frames", geo.num_frames)
         if isinstance(logical, torch.Tensor):
@@ -204,68 +225,85 @@ class Vpp2ArchModel(DualStreamWanBase):
         for path in ("blocks.video", "heads.video_flow"):
             self.core.get_submodule(path).requires_grad_(False).eval()
 
-    def to_empty(self, *, device, recurse=True):
-        """Initialize projections when explicitly allocating a meta shell."""
-        was_meta = any(p.is_meta for p in self.core.parameters())
-        result = super().to_empty(device=device, recurse=recurse)
-        if was_meta and recurse and not any(p.is_meta for p in self.core.parameters()):
-            for prefix in VPP2_PROJECTION_MODULE_PATHS:
-                self.core.get_submodule(prefix).reset_parameters()
-        return result
-
     def materialize(self, device, dtype):
         """The family has no deferred frozen-tower loading lifecycle."""
         raise NotImplementedError(
-            "VPP2 --init-on-meta training is unsupported; use eager construction. "
-            "Explicit to_empty() resets projections but requires reloading all "
-            "backbone and frozen towers.")
+            "VPP2 --init-on-meta training is unsupported; use eager construction.")
 
     @classmethod
     def from_pretrained(cls, cfg):
         model = super().from_pretrained(cfg)
         if (cfg.video_checkpoint_path or cfg.action_dit_pretrained_path
                 or cfg.projection_init_checkpoint):
-            model._load_initializers(cfg.video_checkpoint_path,
-                                     cfg.action_dit_pretrained_path)
+            model.load_pretrained()
         return model
 
-    def _load_initializers(self, video_path, action_path):
-        if not video_path or not action_path:
-            raise ValueError("Split initialization requires both video and action paths")
-        video = torch.load(video_path, map_location="cpu", weights_only=True)
-        action = torch.load(action_path, map_location="cpu", weights_only=True)
-        state = vpp2_split_to_arch(video["dit"],
-                                   action["backbone_state_dict"])
-        if self.config.projection_init_checkpoint:
-            projection = torch.load(
-                self.config.projection_init_checkpoint,
-                map_location="cpu",
-                weights_only=True,
-            )
-            if isinstance(projection, dict) and "state_dict" in projection:
-                projection = projection["state_dict"]
-            state.update(projection)
-        else:
-            state.update({
-                key: value
-                for key, value in self.core.state_dict().items()
-                if any(key.startswith(f"{prefix}.")
-                       for prefix in VPP2_PROJECTION_MODULE_PATHS)
-            })
-        self.core.load_state_dict(state, strict=True)
-        logger.info("[vpp2] loaded split initialization: video=%d action=%d",
-                    len(video["dit"]), len(action["backbone_state_dict"]))
-        return None
+    def load_pretrained(self, path=None, device=None):
+        """Load VPP2's split video/action weights, or one full checkpoint.
 
-    def load_pretrained(self, path, device=None):
-        payload = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
-        if isinstance(payload, dict) and ("dit" in payload or
-                                         "backbone_state_dict" in payload):
-            is_video = "dit" in payload
-            del payload
-            self._load_initializers(
-                path if is_video else self.config.video_checkpoint_path,
-                self.config.action_dit_pretrained_path if is_video else path)
+        ``ArchModelBase.load_pretrained`` takes one path and runs it through
+        ``transfer``. VPP2's legacy weights are two files, so one path cannot
+        name the pair.
+
+        ================  ==========================  ===========================
+        ``path``          source of the other half     loads
+        ================  ==========================  ===========================
+        ``None``          ``config`` (both halves)     split pair
+        video half        ``config.action_...``        split pair
+        action half       ``config.video_...``         split pair
+        full checkpoint   --                           ``transfer(payload)``
+        ================  ==========================  ===========================
+
+        The split branch also decides where the 6 projection tensors come from:
+
+        ============================  =========================================
+        ``projection_init_checkpoint``  projection weights
+        ============================  =========================================
+        set                            loaded from that file
+        unset                          the values the constructor produced
+        ============================  =========================================
+
+        Overriding rather than extending the base signature keeps the trainer's
+        ``load_pretrained(path, device)`` call unchanged.
+        """
+        payload = None if path is None else torch.load(
+            path, map_location="cpu", mmap=True, weights_only=True)
+        split = isinstance(payload, dict) and ("dit" in payload
+                                               or "backbone_state_dict" in payload)
+        if path is None or split:
+            video_path = self.config.video_checkpoint_path
+            action_path = self.config.action_dit_pretrained_path
+            if split:
+                if "dit" in payload:
+                    video_path = path
+                else:
+                    action_path = path
+            if not video_path or not action_path:
+                raise ValueError(
+                    "Split initialization requires both video and action paths")
+            video = torch.load(video_path, map_location="cpu", weights_only=True)
+            action = torch.load(action_path, map_location="cpu", weights_only=True)
+            state = vpp2_split_to_arch(video["dit"],
+                                       action["backbone_state_dict"])
+            if self.config.projection_init_checkpoint:
+                projection = torch.load(
+                    self.config.projection_init_checkpoint,
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                if isinstance(projection, dict) and "state_dict" in projection:
+                    projection = projection["state_dict"]
+                state.update(projection)
+            else:
+                state.update({
+                    key: value
+                    for key, value in self.core.state_dict().items()
+                    if any(key.startswith(f"{prefix}.")
+                           for prefix in VPP2_PROJECTION_MODULE_PATHS)
+                })
+            self.core.load_state_dict(state, strict=True)
+            logger.info("[vpp2] loaded split initialization: video=%d action=%d",
+                        len(video["dit"]), len(action["backbone_state_dict"]))
             # Source pretraining progress is not optimizer resume progress.
             step = None
         else:
@@ -274,17 +312,3 @@ class Vpp2ArchModel(DualStreamWanBase):
         if device is not None:
             self.to(device)
         return step if type(step) is int else None
-
-    def on_after_data_iterators_initialized(self, *, args, ctx, **kwargs):
-        """Reset training RNG once after loader creation using args.seed + rank.
-
-        Resume preserves restored RNG. Projections were initialized at model
-        construction or overridden by an optional alignment bundle.
-        """
-        if self._training_rng_initialized:
-            return
-        if not getattr(args, "resume", False):
-            from loongforge.embodied.train.utils.utils import set_seed
-
-            set_seed(args.seed + ctx.rank)
-        self._training_rng_initialized = True
