@@ -1,5 +1,8 @@
 // Papers renderer — bilingual. Powers papers.html from assets/data/papers.json.
 // Adding a paper? Prepend an entry to papers.json (newest first); nothing else changes.
+// Optional per-paper fields: `topic` (a string, or {en, zh}) renders as a chip;
+// `accepted: true` adds a green "Accepted" chip; `title_prefix` (e.g. "AAAI 2027")
+// is shown as a green "AAAI 2027 Accepted" badge before the title and replaces the amber venue chip.
 // When a preprint goes live: set links.paper, status to "preprint", add venue, update bibtex.
 (function () {
   'use strict';
@@ -9,12 +12,13 @@
   const TEXT = {
     en: {
       paper: 'Paper', blog: 'Blog', project: 'Project', code: 'Code', bibtex: 'BibTeX',
-      soon: 'Paper coming soon', preprint: 'Preprint', empty: 'No papers yet.',
+      soon: 'Paper coming soon', accepted: 'Accepted',
+      empty: 'No papers yet.',
       loadFail: 'Failed to load papers: '
     },
     zh: {
       paper: '论文', blog: '博客', project: '项目', code: '代码', bibtex: 'BibTeX',
-      soon: '论文即将发布', preprint: '预印本', empty: '暂无论文。',
+      soon: '论文即将发布', accepted: '已录用', empty: '暂无论文。',
       loadFail: '论文加载失败：'
     }
   };
@@ -61,9 +65,23 @@
     if (l.project) links.push(linkHtml(t.project, safeUrl(l.project)));
     if (l.code) links.push(linkHtml(t.code, safeUrl(l.code)));
 
-    const status = p.status === 'soon'
-      ? `<span class="chip">${esc(t.soon)}</span>`
-      : `<span class="chip accent">${esc(p.venue || t.preprint)}</span>`;
+    // A paper with `title_prefix` (e.g. "AAAI 2027") shows the venue as a green
+    // badge above the title, which also marks it as accepted; the amber venue chip
+    // is then skipped so the venue is not repeated.
+    // No venue and no title_prefix => no chip at all.
+    const status = p.title_prefix
+      ? ''
+      : p.status === 'soon'
+        ? `<span class="chip">${esc(t.soon)}</span>`
+        : p.venue ? `<span class="chip accent">${esc(p.venue)}</span>` : '';
+    const topic = typeof p.topic === 'string' ? p.topic : (p.topic && (p.topic[lang] || p.topic.en)) || '';
+    const topicChip = topic ? `<span class="chip">${esc(topic)}</span>` : '';
+    const acceptedChip = p.accepted && !p.title_prefix
+      ? `<span class="chip good">${esc(t.accepted)}</span>`
+      : '';
+    const venueBadge = p.title_prefix
+      ? `<span class="chip good">${esc(p.title_prefix)} ${esc(t.accepted)}</span>`
+      : '';
     const title = l.paper
       ? `<a href="${esc(safeUrl(l.paper))}" target="_blank" rel="noopener" class="hover:text-indigo-600 dark:hover:text-indigo-300">${esc(loc.title)}</a>`
       : esc(loc.title);
@@ -72,10 +90,10 @@
       <article id="${esc(p.id)}" class="paper-row">
         <div class="paper-date">${esc(p.date)}</div>
         <div class="paper-body">
-          <h2 class="paper-title">${title}</h2>
+          <h2 class="paper-title">${venueBadge}${title}</h2>
           <p class="paper-authors">${esc(p.authors || '')}</p>
           <p class="paper-summary">${esc(loc.summary || '')}</p>
-          <div class="paper-meta">${status}${links.join('')}</div>
+          <div class="paper-meta">${acceptedChip}${status}${topicChip}${links.join('')}</div>
           <details class="paper-bib">
             <summary>${esc(t.bibtex)}</summary>
             <pre class="cite-pre"><code class="language-bash">${esc(p.bibtex || '')}</code></pre>

@@ -1464,6 +1464,27 @@ pre.cite-pre>code[class*="language-"] {
   border-color: rgba(245, 158, 11, .3);
 }
 
+/* Accepted-at-a-venue chip (papers page) */
+.chip.good {
+  background: #ECFDF5;
+  color: #047857;
+  border-color: #A7F3D0;
+}
+
+.chip.good::before {
+  content: "";
+  width: .4rem;
+  height: .4rem;
+  border-radius: 9999px;
+  background: #10B981;
+}
+
+.dark .chip.good {
+  background: rgba(16, 185, 129, .15);
+  color: #6EE7B7;
+  border-color: rgba(16, 185, 129, .3);
+}
+
 /* Sticky TOC */
 .toc-link {
   display: block;

@@ -18,7 +18,8 @@
 }
 .dark .paper-date { color: #9CA3AF; }
 
-.paper-title { font-size: 1.25rem; font-weight: 700; line-height: 1.35; margin: 0 0 .4rem; }
+.paper-title { font-size: 1.4rem; font-weight: 700; line-height: 1.45; letter-spacing: -.005em; margin: 0 0 .45rem; }
+.paper-title .chip { vertical-align: middle; margin-right: .55rem; font-size: .85rem; padding: .3rem .7rem; }
 .paper-authors { font-size: .875rem; color: #6B7280; margin: 0 0 .6rem; }
 .dark .paper-authors { color: #9CA3AF; }
 .paper-summary { font-size: .95rem; color: #4B5563; margin: 0 0 .9rem; }
