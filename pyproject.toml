@@ -242,7 +242,7 @@ xpu = [
 Homepage = "https://github.com/baidu-baige/LoongForge"
 Repository = "https://github.com/baidu-baige/LoongForge"
 Documentation = "https://baidu-baige.github.io/LoongForge/"
-Changelog = "CHANGELOG.md"
+Changelog = "https://github.com/baidu-baige/LoongForge/releases"
 
 [project.scripts]
 LoongForge = "loongforge.train:main"

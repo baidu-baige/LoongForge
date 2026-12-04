@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from typing import Optional, Union, Tuple, List
 
 import yaml
-import torch
 from datasets import Dataset, IterableDataset, DatasetDict, load_dataset
 
 from megatron.core.utils import log_single_rank
@@ -296,19 +295,7 @@ class SFTDataset(HuggingFaceDataset):
         """
         self.dataset_format = self._get_format_config()
 
-        path_to_cache = self.config.path_to_cache
-        if path_to_cache is None or not torch.distributed.is_initialized():
-            return self._build_low_level_dataset(path_to_cache=path_to_cache)
-
-        rank = torch.distributed.get_rank()
-        # First, build on rank 0
-        if rank == 0:
-            self._build_low_level_dataset(path_to_cache=path_to_cache)
-
-        torch.distributed.barrier()
-
-        if rank != 0:
-            self._build_low_level_dataset(path_to_cache=path_to_cache)
+        return self._build_low_level_dataset(path_to_cache=self.config.path_to_cache)
 
     def _build_from_tokenized_data(self):
         """

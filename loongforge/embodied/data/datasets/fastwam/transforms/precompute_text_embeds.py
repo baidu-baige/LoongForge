@@ -167,6 +167,7 @@ def _load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype
     return text_encoder, tokenizer
 
 
+@torch.no_grad()
 def _encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
     """Encode a batch of prompts and zero-pad positions beyond each sequence's true length."""
     ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
