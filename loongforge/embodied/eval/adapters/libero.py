@@ -62,6 +62,25 @@ def binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
     return np.asarray([1.0 - 2.0 * (value > 0.5)], dtype=np.float32)
 
 
+def resize_with_pad_pil(image: np.ndarray, size: int) -> np.ndarray:
+    """Client-side uint8 resize matching openpi_client.image_tools.resize_with_pad."""
+    from PIL import Image
+
+    if image.dtype != np.uint8:
+        raise ValueError("PIL client resize expects uint8 images")
+    if image.shape[:2] == (size, size):
+        return image
+    height, width = image.shape[:2]
+    ratio = max(width / size, height / size)
+    resized_width, resized_height = int(width / ratio), int(height / ratio)
+    resized = Image.fromarray(image).resize(
+        (resized_width, resized_height), resample=Image.Resampling.BILINEAR
+    )
+    padded = Image.new(resized.mode, (size, size), 0)
+    padded.paste(resized, (int((size - resized_width) / 2), int((size - resized_height) / 2)))
+    return np.array(padded)  # writable, like openpi's np.stack output
+
+
 class LiberoAdapter(BaseBenchmarkAdapter):
     """LIBERO obs/action adapter.
 
@@ -87,6 +106,8 @@ class LiberoAdapter(BaseBenchmarkAdapter):
         resolution: int = LIBERO_ENV_RESOLUTION,
         continuous_gripper: bool = False,
         prefer_controller_ee: bool = True,
+        client_image_resize: str = "none",
+        client_image_size: int = 224,
     ) -> None:
         """Initialize the LIBERO adapter."""
         if base_suite_name(suite_name) not in SUITE_MAX_STEPS:
@@ -98,11 +119,20 @@ class LiberoAdapter(BaseBenchmarkAdapter):
         self.resolution = resolution
         self.continuous_gripper = continuous_gripper
         self.prefer_controller_ee = bool(prefer_controller_ee)
+        if client_image_resize not in ("none", "pil"):
+            raise ValueError(f"Unknown client_image_resize: {client_image_resize!r}")
+        if client_image_size <= 0:
+            raise ValueError("client_image_size must be positive")
+        self.client_image_resize = client_image_resize
+        self.client_image_size = int(client_image_size)
 
     def obs_to_canonical(self, env_obs: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         """Convert a LIBERO obs into a benchmark-neutral canonical dict."""
         primary = np.ascontiguousarray(env_obs["agentview_image"][::-1, ::-1])
         wrist = np.ascontiguousarray(env_obs["robot0_eye_in_hand_image"][::-1, ::-1])
+        if self.client_image_resize == "pil":
+            primary = resize_with_pad_pil(primary, self.client_image_size)
+            wrist = resize_with_pad_pil(wrist, self.client_image_size)
 
         eef_pos = np.asarray(env_obs.get("robot0_eef_pos"), dtype=np.float32).reshape(-1)[:3]
         eef_quat = np.asarray(env_obs.get("robot0_eef_quat"), dtype=np.float32).reshape(-1)[:4]

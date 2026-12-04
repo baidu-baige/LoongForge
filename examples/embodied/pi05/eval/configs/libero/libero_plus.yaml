@@ -9,8 +9,8 @@
 # Parallel mode: one inference service per GPU (`servers[].gpus`), N CPU-sim
 # workers per GPU (`pools.cpu_sim.n_sims_per_server`), and a global queue that
 # feeds all suites. The coordinator pins each worker's EGL renderer to its slot
-# GPU and groups `benchmark.tasks_per_unit` tasks per process, which matters a
-# lot here because the official protocol is one episode per task.
+# GPU. With per_task seeding and no snapshots, each task runs in a separate
+# process; tasks_per_unit does not enable grouping in this configuration.
 #
 # Fill /path/to/... below, then:
 #   BENCHMARK_PYTHON=/path/to/libero_plus/bin/python \
@@ -21,7 +21,7 @@
 # benchmark.variant=plus, also writes libero_plus_summary.csv with the official
 # breakdown (7 perturbation categories + Total).
 #
-# Reference run (8 GPUs, 10,030 episodes): N=16, batching=8, tasks_per_unit=5
+# Official-aligned LF rerun: 8 servers x 16 CPU sims = 128, batching disabled
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 #       --config <this file> --n 8,16,24 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
 
@@ -32,13 +32,20 @@ benchmark:
   suites: [libero_spatial, libero_object, libero_goal, libero_10]  # 2402 / 2518 / 2591 / 2519 tasks
   max_tasks: 0             # 0 = every task in each suite
   episodes_per_task: 1     # LIBERO-Plus protocol: one initial state per task
-  episodes_per_chunk: 1    # ~one episode per unit; grouped by tasks_per_unit below
-  tasks_per_unit: 5        # several tasks share one process -> amortise torch/robosuite import
+  libero_protocol: legacy
+  env_seed_mode: per_task
+  episodes_per_chunk: 1
+  tasks_per_unit: 5        # retained setting; per_task/no snapshots forces singleton units
   plan_order: lpt
   max_steps: -1            # <=0 uses the suite default (220 / 280 / 300 / 520)
   num_steps_wait: 10
   continuous_gripper: true
-  prefer_controller_ee: false  # required by state_encoding: libero_ee8
+  prefer_controller_ee: false
+  controller_force_update: false
+  client_image_resize: pil     # openpi_client PIL bilinear resize_with_pad
+  client_image_size: 224       # uint8 on the wire; no model-side second resize
+  return_action_chunk: false
+  skip_intra_chunk_obs: false
   # task_classification_path: /path/to/LIBERO-plus/libero/libero/benchmark/task_classification.json
   # task_ids: [0, 1, 2]    # optional 0-based subset, e.g. one perturbation category
 
@@ -57,15 +64,16 @@ model:
   #   state/actions -> QUANTILES (q01 -> -1, q99 -> +1)
   eval_image_normalize_mode: siglip
   eval_normalization_mode: q99
-  state_encoding: libero_ee8
+  state_encoding: ""          # official pi05 discrete_state_input=False
+  prompt_format: openpi      # raw instruction, case preserved, newline tokenized separately
   empty_cameras: 1
 
 server:
   host: 127.0.0.1
   # The coordinator assigns each service `LOONGFORGE_COORD_PORT_BASE + stride*i`
   # and overrides these; kept here for standalone `loongforge_server` runs.
-  port: 12093
-  health_port: 12094
+  port: 19100
+  health_port: 19101
   python: /path/to/loongforge/bin/python
   log: /path/to/LoongForge/outputs/eval/libero_plus/policy_server.log
   start_timeout_sec: 1800
@@ -78,12 +86,11 @@ server:
   loongforge_root: /path/to/LoongForge
   tokenizer_path: /path/to/paligemma-3b-pt-224
   use_bf16: false
-  chunk_execute_steps: 10
-  # Server-side batching used by the reference runs. Set enabled: false (or drop
-  # this block) for per-request latency isolation instead of throughput.
+  chunk_execute_steps: 5     # official replan_steps
   batching:
-    max_batch_size: 8
-    max_wait_ms: 5
+    enabled: false
+    max_batch_size: 1
+    max_wait_ms: 0
 
 # One inference service per GPU. Shorten the list to use fewer cards.
 servers:
@@ -92,7 +99,6 @@ servers:
 # LIBERO is a CPU-sim family: use pools.cpu_sim (gpu_sim is ignored).
 pools:
   cpu_sim:
-    # reference machine plateaued around N~48
     n_sims_per_server: 16
 
 env:
@@ -111,9 +117,11 @@ run:
   timestamped_output: false
   worker_local_files: true
   resume: true
+  restart: false
+  min_episodes_per_task: 1
   unit_timeout_sec: 7200
 
 timeouts:
   policy_call_ms: 600000
   per_step_sec: 600
-  per_episode_sec: 900
+  per_episode_sec: 1800

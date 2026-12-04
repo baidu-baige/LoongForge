@@ -752,6 +752,8 @@ def run_batch(args: argparse.Namespace) -> Dict[str, Any]:
         continuous_gripper=getattr(args, "continuous_gripper", False),
         resolution=_render_resolution(args),
         prefer_controller_ee=getattr(args, "prefer_controller_ee", True),
+        client_image_resize=getattr(args, "client_image_resize", "none"),
+        client_image_size=getattr(args, "client_image_size", 224),
     )
     payload_builder, action_decoder_key, action_decoder = _common.build_policy_stack(args, adapter)
     logging.info(

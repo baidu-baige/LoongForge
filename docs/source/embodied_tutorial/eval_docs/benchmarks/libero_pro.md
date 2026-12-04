@@ -12,7 +12,7 @@
 
 That is **20 suites × 10 tasks**, evaluated with **50 episodes per task** (each `.pruned_init` holds 50 initial states). LIBERO-Pro ships as a drop-in replacement of the `libero` package, so the LoongForge LIBERO runner is reused unchanged. The shipped template runs in **parallel mode**: one inference service per GPU, N CPU-sim workers per GPU, and a single global queue over all 20 suites.
 
-pi05 is verified on all five dimensions (see [Verification](#verification)).
+pi05 is verified on all five dimensions against a **fixed official re-run** (see [Verification](#verification)).
 
 ## ⚠️ Differences vs standard LIBERO
 
@@ -21,7 +21,7 @@ If you already have a working standard-LIBERO evaluation, only the following nee
 | Item | Standard LIBERO | LIBERO-Pro |
 |---|---|---|
 | `benchmark.name` | `libero` | `libero` — keep it; do **not** write `libero_pro` (the name is used as the suite name) |
-| `benchmark.variant` | omitted → defaults to `standard` | **`pro`** — required to read the instruction from the BDDL; with the default, `_lan` / `_task` fall back to the filename-derived instruction |
+| `benchmark.variant` | omitted → defaults to `standard` | **`pro`** — required to read the instruction from the BDDL; with the default, `_lan` / `_task` / `_env` fall back to the filename-derived instruction |
 | `benchmark.suites` | `libero_spatial` / `object` / `goal` / `10` | derived names `libero_<base>_{object,swap,lan,task,env}` — **20 suites** |
 | `benchmark.episodes_per_task` | typically 10–50 | **50** (official protocol) |
 | `benchmark.max_tasks` | usually a subset or 10 | **0** (all 10 tasks per suite) |
@@ -29,7 +29,9 @@ If you already have a working standard-LIBERO evaluation, only the following nee
 | Data | 4 stock suites | HF dataset (~10 MB) for Obj/Pos/Sem/Task **plus locally generated `_env` suites** (`GEN_ENV=1`) |
 | `LIBERO_CONFIG_PATH` | stock LIBERO config | must point at the LIBERO-Pro `config.yaml` |
 | `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD` | usually unset | **required** for `.pruned_init` under torch ≥ 2.6 (the runner sets it for you) |
-| Instruction source | task filename | **BDDL `(:language ...)`** for `_lan` / `_task` (hence `variant: pro`) |
+| Instruction source | task filename | **BDDL `(:language ...)`** for `_lan` / `_task` / `_env` (hence `variant: pro`); the official client must be fixed to read `env.language_instruction` |
+| Proprio state | model consumes 8D state | official `pi05_libero` **ignores** state (`discrete_state_input=False`); set `model.state_encoding: ""` |
+| Prompt format | `Task: ...; Action: ` | `<instruction>\n` (`model.prompt_format: raw`) |
 | Outputs | `results.jsonl` / `summary.csv` / `suite_summary.csv` | the same, written per unit under `run.output_dir/worker_<i>/` and merged by the coordinator |
 
 Everything else — model settings (`action_horizon`, `q99`, `empty_cameras`, norm stats), the runner, the payload builder and the policy server — is identical to standard LIBERO.
@@ -169,11 +171,14 @@ Environment variables:
 
 Key config fields (`configs/libero/libero_pro.yaml`):
 
-- `benchmark.variant: pro` — read the instruction from the BDDL `(:language ...)` block instead of the filename. The default is `standard`, so it **must be set explicitly**; otherwise `_lan` / `_task` fall back to the filename-derived instruction.
+- `benchmark.variant: pro` — read the instruction from the BDDL `(:language ...)` block instead of the filename. The default is `standard`, so it **must be set explicitly**; otherwise `_lan` / `_task` / `_env` fall back to the filename-derived instruction.
+- `benchmark.env_seed_mode: per_task` — the official client calls `env.seed()` once per task and reuses the env for all 50 trials.
 - `benchmark.suites` — the full 20-suite matrix (trim the list to run a single row, e.g. the five `libero_spatial_*` cells)
 - `benchmark.episodes_per_task: 50` — official protocol; `max_tasks: 0` means all 10 tasks
 - `benchmark.tasks_per_unit: 5`, `benchmark.episodes_per_chunk: 2` — group tasks per worker process and chunk episodes so slots stay busy (reference: 2,500 episodes over 8×16 slots)
 - `benchmark.plan_order: lpt` — longest-processing-time-first scheduling
+- `benchmark.client_image_resize: none` / `client_image_size: 224` — `none` keeps the 256×256 render and lets the model resize with torch; `pil` performs openpi's client-side PIL `resize_with_pad` in the adapter
+- `benchmark.skip_intra_chunk_obs: true` — render only the step whose observation feeds the next policy call (policy input is bit-identical)
 - `servers: [{gpus: [0, ..., 7]}]` — one inference service per GPU (shorten the list for fewer cards)
 - `pools.cpu_sim.n_sims_per_server: 16` — sim workers per GPU; LIBERO is CPU-sim, so `gpu_sim` is ignored
 - `server.batching: {max_batch_size: 8, max_wait_ms: 5}` — server-side batching used by the reference runs
@@ -182,25 +187,44 @@ Key config fields (`configs/libero/libero_pro.yaml`):
 - `benchmark.continuous_gripper: true`, `prefer_controller_ee: false` — pi05 LIBERO conventions
 - `model.action_horizon: 10` — **must match** the checkpoint (openpi `pi05_libero` uses 10)
 - `model.eval_image_normalize_mode: siglip`, `model.eval_normalization_mode: q99` — openpi `LiberoInputs` pipeline
-- `model.state_encoding: libero_ee8` — 8D proprio (pos + axis-angle + gripper qpos)
+- `model.state_encoding: ""` — official `pi05_libero` uses `discrete_state_input=False` and the pi05 `embed_suffix` skips `state_proj`; proprio state is not consumed. Use a non-empty encoding only for state-conditioned variants.
+- `model.prompt_format: raw` — tokenize `<instruction>\n` (openpi pi0 format); `task_action` is the legacy `Task: ...; Action: ` wrapper
 - `model.empty_cameras: 1` — the official checkpoint expects 3 visual slots (base + wrist + 1 masked pad); use `0` for a 2-camera checkpoint
-- `server.chunk_execute_steps: 10` — execute 10 of the predicted chunk before replanning
+- `server.chunk_execute_steps: 5` — official `replan_steps = 5`
 - `server.dataset_statistics_path` — the checkpoint's norm stats from Step 0 (not a dataset-derived stats file)
 - `run.unit_timeout_sec: 5400` — per-unit wall-clock budget; timed-out units are retried
 
 ## Verification
 
-pi05 (`lerobot/pi05_libero`), 50 episodes/task, seed 7, **10,000 episodes, 0 infrastructure failures**.
-Each cell is **LoongForge / official π0.5** success rate (%), reference values from the
-[LIBERO-Pro leaderboard](https://github.com/Zxy-MLlab/LIBERO-PRO#-libero-pro-model-leaderboard):
+pi05 (`lerobot/pi05_libero`), official-equivalent settings, 50 episodes/task, seed 7:
+
+- `model.state_encoding: ""`, `model.prompt_format: raw`;
+- `benchmark.env_seed_mode: per_task`, `server.chunk_execute_steps: 5`;
+- `benchmark.client_image_resize: none`, `client_image_size: 224`;
+- 500 episodes per cell for all 20 cells (10,000 episodes total, 0 duplicate / 0 infra failures in the merged results).
+
+Each cell is **LoongForge / official re-run** success rate (%). The official reference is
+produced by running the **official openpi PyTorch policy + `examples/libero/main.py` after
+fixing its prompt handling**:
+
+- prompt = BDDL `(:language ...)` via `env.language_instruction` (the fix merged as
+  [allenai/vla-evaluation-harness PR #235](https://github.com/allenai/vla-evaluation-harness/pull/235);
+  the client exposes the same switch as `--use-bddl-language`);
+- the official `pi05_libero` policy does not consume proprio state
+  (`discrete_state_input=False`; the pi05 `embed_suffix` skips `state_proj`), so both stacks
+  run with `state_encoding: ""`;
+- same data realization as LoongForge (shipped HF `_swap` / `_object` / `_lan` / `_task`
+  data, locally generated `_env`);
+- episode budget: Obj / Pos / Sem = 10 eps/task (100 eps/cell; BDDL and filename are
+  semantically equivalent there), Env / Task = 50 eps/task (500 eps/cell, both with BDDL
+  prompts).
 
 | suite | Obj | Pos | Sem | Task | Env | avg |
 |---|---|---|---|---|---|---|
-| Spatial | **97.4** / 97 | **50.4** / 20 | **95.6** / 97 | **45.8** / 1 | **53.6** / 46 | **68.6** / 52.2 |
-| Object | **94.2** / 98 | **26.6** / 17 | **99.4** / 96 | **10.2** / 1 | **75.2** / 73 | **61.1** / 57.0 |
-| Goal | **74.8** / 97 | **27.6** / 38 | **95.0** / 97 | **21.2** / 0 | **31.2** / 46 | **50.0** / 55.6 |
-| Long (10) | **65.2** / 92 | **10.0** / 8 | **93.8** / 93 | **17.6** / 1 | **65.8** / 46 | **50.5** / 48.0 |
-| **Overall** | | | | | | **57.5** / **53.2** |
-
-> The official per-suite `avg` is the arithmetic mean of its five columns; the published
-> leaderboard `Total` is **0.53**, consistent with 53.2% here.
+| Spatial | 97.6 / 98.0 | 51.6 / 49.0 | 98.2 / 97.0 | 54.8 / 56.0 | 37.4 / 38.8 | 67.9 / 67.8 |
+| Object | 94.4 / 91.0 | 18.2 / 21.0 | 99.4 / 97.0 | 11.2 / 11.6 | 71.8 / 72.4 | 59.0 / 58.6 |
+| Goal | 87.6 / 89.0 | 32.8 / 35.0 | 97.6 / 96.0 | 21.2 / 21.0 | 27.4 / 29.6 | 53.3 / 54.1 |
+| Long (10) | 66.6 / 67.0 | 8.6 / 12.0 | 93.8 / 94.0 | 18.6 / 15.8 | 67.8 / 68.2 | 51.1 / 51.4 |
+| **Overall** | | | | | | **57.8 / 58.0** |
+- Every official number above is from the **fixed** official code (BDDL prompt, stateless
+  pi05 policy), re-run on the same data realizations as LoongForge.

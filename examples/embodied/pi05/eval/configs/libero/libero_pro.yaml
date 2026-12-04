@@ -49,12 +49,17 @@ benchmark:
     - libero_10_env
   max_tasks: 0              # 0 = all 10 tasks in each suite
   episodes_per_task: 50     # official protocol
+  env_seed_mode: per_task
   episodes_per_chunk: 2     # floor(E / slots) for the reference 2,500-episode run
   tasks_per_unit: 5         # several tasks share one process -> amortise the import cost
   plan_order: lpt
   max_steps: -1             # <=0 = base-suite default (spatial 220 / object 280 / goal 300 / 10 520)
   num_steps_wait: 10
   continuous_gripper: true
+  client_image_resize: none
+  client_image_size: 224
+  # Performance only: render only the step whose obs feeds the next policy call.
+  skip_intra_chunk_obs: true
 
 model:
   backend: loongforge
@@ -71,7 +76,16 @@ model:
   #   state/actions -> QUANTILES (q01 -> -1, q99 -> +1)
   eval_image_normalize_mode: siglip
   eval_normalization_mode: q99
-  state_encoding: libero_ee8
+  # Official `pi05_libero` does NOT consume proprio state: the config sets
+  # `discrete_state_input=False` (state is not written into the prompt) and the
+  # pi05 branch of `embed_suffix` skips `state_proj`. Feeding a discretized 8D
+  # state (libero_ee8) shifts actions by 4-8 sigma and moves Spatial/Goal by
+  # 10-20 pp. Leave empty to match the official client.
+  state_encoding: ""
+  # Prompt format for the state-free path:
+  #   "raw"         -> "<instruction>\n" (official openpi pi0 format)
+  #   "task_action" -> "Task: <instruction>;\nAction: " (LoongForge legacy)
+  prompt_format: raw
   # Number of extra (masked) camera slots; MUST match how the checkpoint was
   # trained. Default is 1 here because the official `lerobot/pi05_libero`
   # checkpoint declares `empty_cameras: 1` — 2 real cameras (base + wrist) plus
@@ -93,7 +107,7 @@ server:
   loongforge_root: /path/to/LoongForge
   tokenizer_path: /path/to/paligemma-3b-pt-224
   use_bf16: false
-  chunk_execute_steps: 10
+  chunk_execute_steps: 5    # official client: replan_steps = 5
   # Server-side batching used by the reference runs.
   batching:
     max_batch_size: 8
