@@ -52,7 +52,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -450,8 +450,11 @@ class ArchModelBase(nn.Module, ABC):
     """
 
     engine_cls: Optional[type] = None
+    core_cls: type = WorldModel
     config_cls: type = ArchModelConfig
     transfer: Optional[Callable[..., Dict[str, Any]]] = None
+    frozen_streams: Optional[Sequence[str]] = None
+    active_streams: Optional[Sequence[str]] = None
 
     def __init__(self, config: ArchModelConfig, core: WorldModel) -> None:
         """Wire a built core into one module.
@@ -527,6 +530,17 @@ class ArchModelBase(nn.Module, ABC):
                               block_size=spec.attention_block_size)
 
     @classmethod
+    def build_core(cls, spec: WorldModelSpec) -> WorldModel:
+        """Assemble the ``WorldModel`` core for one validated spec."""
+        kwargs: Dict[str, Any] = {}
+        if cls.frozen_streams is not None:
+            kwargs["frozen_streams"] = cls.frozen_streams
+        if cls.active_streams is not None:
+            kwargs["active_streams"] = cls.active_streams
+        return cls.core_cls(spec, engine=cls.build_engine(spec),
+                            layout=spec.build_layout(), **kwargs)
+
+    @classmethod
     def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> Dict[str, Any]:
         """Build the frozen towers this family's ``__init__`` takes.
 
@@ -576,8 +590,7 @@ class ArchModelBase(nn.Module, ABC):
                 f"{type(cfg).__name__}")
         spec = cfg.build_spec()
         cls.validate_spec(spec)
-        core = WorldModel(spec, engine=cls.build_engine(spec),
-                          layout=spec.build_layout())
+        core = cls.build_core(spec)
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
         return model.to(dtype=resolve_dtype(cfg.dtype))
 
@@ -662,6 +675,9 @@ class ArchModelBase(nn.Module, ABC):
                 keys.extend(loss.loss_mask.batch_keys)
             if loss.gate is not None:
                 keys.extend(loss.gate.batch_keys)
+        for cond in self.spec.conditions:
+            if cond.enabled and cond.mask_key is not None:
+                keys.append(cond.mask_key)
         return tuple(dict.fromkeys(keys))
 
     def _target_keys(self) -> tuple[str, ...]:

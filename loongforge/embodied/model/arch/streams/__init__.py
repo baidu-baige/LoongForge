@@ -10,7 +10,8 @@ from .conditions import (
     Condition, ConditionBus, ConditionSpec, InjectionKind,
 )
 from .engine import (
-    AttentionGroup, EngineOutput, StreamEngine, assert_shape_signature,
+    AttentionGroup, EngineOutput, FrozenStreamAdapter, FrozenStreamExecution,
+    SplitStreamAttention, StreamEngine, assert_shape_signature,
 )
 from .registry import (
     STREAMS, StreamAdapter, StreamRegistry, plan_from_legacy_mask,
@@ -32,7 +33,9 @@ __all__ = [
     # routing
     "KVRoute",
     # engine
-    "AttentionGroup", "EngineOutput", "StreamEngine", "assert_shape_signature",
+    "AttentionGroup", "EngineOutput", "FrozenStreamAdapter",
+    "FrozenStreamExecution", "SplitStreamAttention", "StreamEngine",
+    "assert_shape_signature",
     # cache
     "CacheSignature", "CacheScope",
     # registry

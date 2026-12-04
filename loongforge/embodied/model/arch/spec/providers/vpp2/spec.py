@@ -439,7 +439,7 @@ def _vpp2(config: Any = None, *,
         # Width 4096 = ``video_dit_config.text_dim`` (``vpp2.py:386``).
         ConditionSpec(name="text", kind=InjectionKind.CROSS_ATTENTION,
                       targets=("video", "action"), width=4096,
-                      source_key="context"),
+                      source_key="context", mask_key="context_mask"),
         # The 20 channel-concatenated channels. ``pre_dit:482-484``
         # concatenates unconditionally when x has 16 channels, and ``:485``
         # then asserts the result equals ``in_dim=36``:

@@ -11,7 +11,9 @@ from typing import Any, Mapping
 from ..base import (CATCH_ALL, HEAD_RULES, TEXT_RULES, RenameRules,
                     attach_proprio, remap_state_dict)
 
-__all__ = ["VPP2_RENAME_RULES", "VPP2_VIDEO_TOKEN_PREFIXES", "vpp2_to_arch"]
+__all__ = ["VPP2_PROJECTION_MODULE_PATHS", "VPP2_RENAME_RULES",
+           "VPP2_VIDEO_TOKEN_PREFIXES", "vpp2_split_to_arch",
+           "vpp2_to_arch"]
 
 
 _CLIP_IMAGE_RULES: RenameRules = (
@@ -55,6 +57,13 @@ VPP2_VIDEO_TOKEN_PREFIXES = (
     "mixtures.action.video_k_norms.",
 )
 
+VPP2_PROJECTION_MODULE_PATHS = (
+    "blocks.action.action_encoder",
+    "heads.action_flow.head",
+    "condition_encoders.proprio",
+)
+"""Projection modules whose constructor values are optionally overridden."""
+
 
 def vpp2_to_arch(payload: Mapping[str, Any], *,
                  drop: Iterable[str] = ()) -> dict[str, Any]:
@@ -82,4 +91,24 @@ def vpp2_to_arch(payload: Mapping[str, Any], *,
     tree = payload["mot"] if "mot" in payload else payload
     out = remap_state_dict(tree, VPP2_RENAME_RULES, drop=drop)
     attach_proprio(out, payload)
+    return out
+
+
+def vpp2_split_to_arch(video_state: Mapping[str, Any],
+                       action_state: Mapping[str, Any]) -> dict[str, Any]:
+    """Map the two split backbone state dicts onto architecture keys."""
+    payloads = {
+        "video": video_state,
+        "action": action_state,
+    }
+    out = {}
+    for stream, state in payloads.items():
+        mapped = remap_state_dict(
+            {f"mixtures.{stream}.{key}": value for key, value in state.items()},
+            VPP2_RENAME_RULES,
+        )
+        overlap = out.keys() & mapped.keys()
+        if overlap:
+            raise ValueError(f"Duplicate split checkpoint keys: {sorted(overlap)}")
+        out.update(mapped)
     return out

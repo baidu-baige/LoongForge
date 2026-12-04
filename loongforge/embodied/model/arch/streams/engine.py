@@ -20,8 +20,8 @@ Two hard conventions carry the properties of all of L2:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import torch
@@ -36,8 +36,9 @@ from .spec import StreamSpec
 from .state import QKV, StreamState
 
 __all__ = [
-    "AttentionGroup", "EngineOutput", "StreamEngine", "JointAttentionEngine",
-    "assert_shape_signature",
+    "AttentionGroup", "EngineOutput", "FrozenStreamAdapter",
+    "FrozenStreamExecution", "JointAttentionEngine", "SplitStreamAttention",
+    "StreamEngine", "assert_shape_signature",
 ]
 
 
@@ -253,7 +254,8 @@ class StreamEngine(Protocol):
             conditions: ConditionBus,
             timesteps: Mapping[str, Tensor | None],
             captures: Mapping[str, Sequence[int]] | None = None,
-            override: LayerAttentionOverride | None = None) -> EngineOutput:
+            override: LayerAttentionOverride | None = None,
+            frozen_streams: Collection[str] = ()) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         Args:
@@ -272,6 +274,8 @@ class StreamEngine(Protocol):
             override: When not None, the layers it takes over skip the
                 concat-plus-single-attention path, which also makes them
                 ineligible for CUDA graph capture.
+            frozen_streams: Streams executed without autograd whose attention
+                queries are isolated from trainable streams.
 
         Returns:
             An ``EngineOutput`` with the final states and the captures.
@@ -442,6 +446,147 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str) -> Tensor:
     return out.transpose(1, 2)
 
 
+class FrozenStreamAdapter:
+    """Run an existing stream without grad, optionally transforming its state.
+
+    Never subclasses ``nn.Module`` or registers submodules, so parameter
+    identities and checkpoint namespaces remain untouched.
+    """
+
+    def __init__(self, module: Any,
+                 transform: Callable[[StreamState], StreamState] | None = None
+                 ) -> None:
+        self.module = module
+        self.transform = transform
+
+    @torch.no_grad()
+    def prepare(self, *args: Any, **kwargs: Any) -> StreamState:
+        state = self.module.prepare(*args, **kwargs)
+        return state if self.transform is None else self.transform(state)
+
+    @torch.no_grad()
+    def pre_attn(self, *args: Any, **kwargs: Any) -> QKV:
+        return self.module.pre_attn(*args, **kwargs)
+
+    @torch.no_grad()
+    def post_attn(self, *args: Any, **kwargs: Any) -> StreamState:
+        return self.module.post_attn(*args, **kwargs)
+
+    @torch.no_grad()
+    def finalize(self, *args: Any, **kwargs: Any) -> StreamState:
+        return self.module.finalize(*args, **kwargs)
+
+
+class SplitStreamAttention:
+    """Separate query calls so frozen streams have no attention backward graph.
+
+    Each instance belongs to one engine run. Masks are reused across layers;
+    changing the plan or layout invalidates the cache.
+    """
+
+    def __init__(self, frozen: Collection[str] = ("video",)) -> None:
+        self.frozen = tuple(frozen)
+        self._plan: AttentionPlan | None = None
+        self._layout: TokenLayout | None = None
+        self._masks: dict[tuple[tuple[str, ...], torch.device],
+                          tuple[TokenLayout, Tensor]] = {}
+
+    def handles_layer(self, layer_id: int) -> bool:
+        del layer_id
+        return True
+
+    def _prepare_mask(self, active: tuple[str, ...], plan: AttentionPlan,
+                      layout: TokenLayout, device: torch.device
+                      ) -> tuple[TokenLayout, Tensor]:
+        if plan is not self._plan or layout is not self._layout:
+            self._masks.clear()
+            self._plan, self._layout = plan, layout
+        key = (active, device)
+        if key not in self._masks:
+            sub_layout, sub_plan = restrict_to_streams(layout, plan, active)
+            structural = sub_plan.structural
+            # Padding must not hide an illegal frozen-to-trainable edge.
+            cpu = None if structural is None else structural.to("cpu")
+            for name in active:
+                if name not in self.frozen:
+                    continue
+                segment = sub_layout.range_of(name)
+                if cpu is None:
+                    outside = segment.length != sub_layout.total
+                else:
+                    rows = cpu[segment.start:segment.stop]
+                    outside = bool(rows[:, :segment.start].any()
+                                   or rows[:, segment.stop:].any())
+                if outside:
+                    raise ValueError(
+                        f"frozen stream {name!r} must not attend other streams")
+            device_plan = replace(
+                sub_plan,
+                structural=None if structural is None else structural.to(device),
+                key_valid=None if sub_plan.key_valid is None
+                else sub_plan.key_valid.to(device))
+            self._masks[key] = (sub_layout, device_plan.dense_bool().to(device))
+        return self._masks[key]
+
+    def run_attention(self, layer_id: int, qkvs: Mapping[str, QKV],
+                      plan: AttentionPlan, layout: TokenLayout
+                      ) -> dict[str, Tensor]:
+        del layer_id
+        active = tuple(n for n in layout.stream_names if n in qkvs)
+        first = qkvs[active[0]].q
+        if len({b.q.shape[2] for b in qkvs.values()}) != 1:
+            raise ValueError("split attention requires matching head counts")
+        sub_layout, mask = self._prepare_mask(
+            active, plan, layout, first.device)
+        outputs: dict[str, Tensor] = {}
+        for name in active:
+            segment = sub_layout.range_of(name)
+            rows = mask[..., segment.start:segment.stop, :]
+            bundle = qkvs[name]
+            if name in self.frozen:
+                k, v = bundle.k, bundle.v
+                rows = rows[..., segment.start:segment.stop]
+            else:
+                k = torch.cat([qkvs[n].k for n in active], dim=1)
+                v = torch.cat([qkvs[n].v for n in active], dim=1)
+            with torch.set_grad_enabled(
+                    torch.is_grad_enabled() and name not in self.frozen):
+                out = F.scaled_dot_product_attention(
+                    bundle.q.transpose(1, 2), k.transpose(1, 2),
+                    v.transpose(1, 2), attn_mask=rows)
+                outputs[name] = out.transpose(1, 2).contiguous()
+        return outputs
+
+
+@dataclass(frozen=True)
+class FrozenStreamExecution:
+    """Compose stream adapters and split attention without owning parameters."""
+
+    streams: tuple[str, ...]
+    transforms: Mapping[str, Callable[[StreamState], StreamState]] | None = None
+
+    def modules(self, blocks: Mapping[str, Any],
+                names: Sequence[str]) -> dict[str, Any]:
+        transforms = self.transforms or {}
+        return {
+            name: (FrozenStreamAdapter(blocks[name], transforms.get(name))
+                   if name in self.streams
+                   and not isinstance(blocks[name], FrozenStreamAdapter)
+                   else blocks[name])
+            for name in names
+        }
+
+    def set_eval(self, blocks: Mapping[str, Any]) -> None:
+        """Restore frozen stream eval mode after a model-wide train call."""
+        for name in self.streams:
+            if name in blocks:
+                blocks[name].eval()
+
+    def attention_override(self) -> SplitStreamAttention:
+        """Use one mask cache for the layers of this engine invocation."""
+        return SplitStreamAttention(self.streams)
+
+
 class JointAttentionEngine:
     """``StreamEngine`` implementation: concat, one joint attention, split.
 
@@ -508,7 +653,8 @@ class JointAttentionEngine:
             conditions: ConditionBus,
             timesteps: Mapping[str, Tensor | None],
             captures: Mapping[str, Sequence[int]] | None = None,
-            override: LayerAttentionOverride | None = None) -> EngineOutput:
+            override: LayerAttentionOverride | None = None,
+            frozen_streams: Collection[str] = ()) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         See ``StreamEngine.run`` for the argument contract and the fixed
@@ -525,15 +671,18 @@ class JointAttentionEngine:
             timesteps: Stream name to timestep, or None per stream.
             captures: Stream name to the joint layers to capture.
             override: Optional per-layer attention override.
+            frozen_streams: Streams executed without autograd whose attention
+                queries are isolated from trainable streams.
 
         Returns:
             An ``EngineOutput`` with the finalized states and the captures.
 
         Raises:
             ValueError: If the input or module stream sets differ from the
-                group streams, if the layout segment order differs, if a
-                joint layer has no participating stream, or if an override
-                returns the wrong stream set.
+                group streams, if ``frozen_streams`` names an unknown stream,
+                if the layout segment order differs, if a joint layer has no
+                participating stream, or if an override returns the wrong
+                stream set.
         """
 
         names = group.stream_names
@@ -549,6 +698,18 @@ class JointAttentionEngine:
                 f"{list(layout.stream_names)} != group member order "
                 f"{list(names)} (C8)"
             )
+        frozen = tuple(frozen_streams)
+        if frozen:
+            unknown = sorted(set(frozen) - set(names))
+            if unknown:
+                raise ValueError(
+                    f"JointAttentionEngine.run: frozen_streams {unknown} "
+                    f"not in group streams {list(names)}"
+                )
+            execution = FrozenStreamExecution(frozen)
+            modules = execution.modules(modules, names)
+            if override is None:
+                override = execution.attention_override()
         index_maps = group.layer_index_maps()
         wanted = _resolve_captures(captures, index_maps)
 

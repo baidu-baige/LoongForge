@@ -25,6 +25,7 @@ numbers:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -47,7 +48,25 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
     from ...spec.world import WorldModelSpec
 
 __all__ = ["ActionStream", "WanDiTStream", "WanVideoStream",
-           "build_context_projector"]
+           "build_context_projector", "pack_cross_kv"]
+
+
+def pack_cross_kv(state: StreamState) -> StreamState:
+    """Pack ``state.extras['cross_kv']`` slots into shared storage."""
+    context = state.extras["cross_kv"]
+    names = tuple(context)
+    if len(names) <= 1:
+        return state
+    packed = torch.cat([context[name] for name in names], dim=1)
+    sliced: dict[str, Tensor] = {}
+    offset = 0
+    for name in names:
+        length = context[name].shape[1]
+        sliced[name] = packed[:, offset:offset + length]
+        offset += length
+    extras = dict(state.extras)
+    extras["cross_kv"] = {**context, **sliced}
+    return replace(state, extras=extras)
 
 
 class _MLPProj(nn.Module):
@@ -306,6 +325,11 @@ class WanDiTStream(nn.Module):
             )
         context, context_key_valid = self._embed_context(conditions)
         extras: dict[str, Any] = {"cross_kv": context}
+        # Keep the complex128 source out of Module.to(dtype=...), and move
+        # only this forward's positions once for all layers and both Q/K.
+        extras["freqs"] = (
+            None if self._freqs is None else
+            self._freqs[:tokens.shape[1]].to(device=tokens.device))
         if context_key_valid:
             extras["cross_kv_mask"] = context_key_valid
         modulation: Tensor | None = None
@@ -337,8 +361,8 @@ class WanDiTStream(nn.Module):
             extras["t_embed"] = t_embed
             modulation = self.time_projection(t_embed).unflatten(
                 -1, (self.spec.modulation_slots.width, self.spec.residual_width))
-        return StreamState(stream=self.spec.name, hidden=tokens,
-                           modulation=modulation, extras=extras)
+        return pack_cross_kv(StreamState(stream=self.spec.name, hidden=tokens,
+                                         modulation=modulation, extras=extras))
 
     def pre_attn(self, state: StreamState, *, local_layer_id: int) -> QKV:
         block = self.blocks[local_layer_id]
@@ -346,7 +370,7 @@ class WanDiTStream(nn.Module):
         return block.attention_io(state.hidden,
                                   shift_msa=slots["shift_msa"],
                                   scale_msa=slots["scale_msa"],
-                                  freqs=self._freqs)
+                                  freqs=state.extras["freqs"])
 
     def post_attn(self, state: StreamState, attn_out: Tensor, *,
                   local_layer_id: int) -> StreamState:
@@ -603,10 +627,13 @@ class WanVideoStream(WanDiTStream):
         self.patch_embedding = nn.Conv3d(
             in_channels, spec.residual_width,
             kernel_size=geometry.patch_size, stride=geometry.patch_size)
-        self._freqs = _pad_freqs(
-            assemble_freqs_3d(rope_freqs_3d(spec.head_dim, rope_end),
-                              geometry.patch_grid),
-            geometry.padded_seq_len)
+        # Derived, non-buffer data must remain real even during meta builds:
+        # to_empty/load_state_dict only materialize parameters and buffers.
+        with torch.device("cpu"):
+            self._freqs = _pad_freqs(
+                assemble_freqs_3d(rope_freqs_3d(spec.head_dim, rope_end),
+                                  geometry.patch_grid),
+                geometry.padded_seq_len)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Concatenate channel conditions, patchify, flatten, and pad.
@@ -756,7 +783,8 @@ class ActionStream(WanDiTStream):
             )
         self.action_encoder = nn.Linear(geometry.action_dim,
                                         spec.residual_width)
-        self._freqs = rope_freqs_1d(spec.head_dim, rope_end).unsqueeze(1)
+        with torch.device("cpu"):
+            self._freqs = rope_freqs_1d(spec.head_dim, rope_end).unsqueeze(1)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Project packed actions to the residual width.

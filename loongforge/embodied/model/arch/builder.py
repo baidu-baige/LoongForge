@@ -20,8 +20,8 @@ lanes, not at a missing algorithm.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -121,7 +121,12 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
                     "condition_encoders by step 1 of WorldModel.__init__"
                 )
             value = available[spec.name](value)
-        bus.add(spec.materialize(value))
+        mask: Tensor | None = None
+        if spec.mask_key is not None:
+            raw_mask = batch.get(spec.mask_key)
+            if raw_mask is not None:
+                mask = raw_mask.to(device=value.device, dtype=torch.bool)
+        bus.add(spec.materialize(value, key_valid=mask))
     return bus
 
 
@@ -280,13 +285,19 @@ class WorldModel(nn.Module):
     construction of an [L, L] tensor into the training loop.
     """
 
+    frozen_streams: tuple[str, ...] = ()
+
     def __init__(self, spec: WorldModelSpec, *,
                  engine: StreamEngine,
-                 layout: TokenLayout) -> None:
+                 layout: TokenLayout,
+                 frozen_streams: Collection[str] | None = None,
+                 active_streams: Collection[str] | None = None) -> None:
         super().__init__()
         self.spec = spec
         self.engine = engine
         self.layout = layout
+        if frozen_streams is not None:
+            self.frozen_streams = tuple(frozen_streams)
         # OrderedDict, not dict: RemovableHandle keeps a weak reference to it.
         self._step_hooks: OrderedDict[int, StepHook] = OrderedDict()
 
@@ -329,20 +340,42 @@ class WorldModel(nn.Module):
             for index, group in enumerate(spec.attention_groups)
         }
 
-        # 3. Build the heads and derive the capture requests. The requests come
-        #    from the head table so they are not written out in two places.
+        # 3. Build the heads and derive the capture requests. Every declared
+        #    head is registered so checkpoint namespaces stay complete; when
+        #    ``active_streams`` restricts supervision to a subset of streams,
+        #    inactive heads stay un-dispatched and in eval mode.
         self.heads = nn.ModuleDict({
             head.name: build(head.impl, spec=head, geometry=spec.geometry,
                              world=spec)
             for head in spec.heads
         })
-        self.captures: dict[str, tuple[int, ...]] = spec.captures()
+        if active_streams is not None:
+            allowed = set(active_streams)
+            active_heads = tuple(
+                head for head in spec.heads if head.source_stream in allowed)
+            active_names = {head.name for head in active_heads}
+            active_losses = tuple(
+                loss for loss in spec.losses if loss.head in active_names)
+            self.spec = replace(spec, heads=active_heads, losses=active_losses)
+        self.captures: dict[str, tuple[int, ...]] = self.spec.captures()
 
         # 4. Layer index maps. Resolved once at construction, looked up during
         #    forward.
         self.layer_index_maps: dict[str, dict[int, int]] = {}
         for group in spec.attention_groups:
             self.layer_index_maps.update(group.layer_index_maps())
+
+    def train(self, mode: bool = True) -> WorldModel:
+        """Keep ``frozen_streams`` and inactive heads in eval mode."""
+        super().train(mode)
+        for name in self.frozen_streams:
+            if name in self.blocks:
+                self.blocks[name].eval()
+        active = {head.name for head in self.spec.heads}
+        for name, head in self.heads.items():
+            if name not in active:
+                head.eval()
+        return self
 
     def _group_visibility(self, group: AttentionGroup) -> Visibility | None:
         """Joint visibility of one group. None when nobody declared any.
@@ -736,13 +769,18 @@ class WorldModel(nn.Module):
         index = self.spec.attention_groups.index(group)
         captures = {name: layers for name, layers in self.captures.items()
                     if name in group.stream_names}
+        frozen = tuple(name for name in self.frozen_streams
+                       if name in group.stream_names)
+        kwargs: dict[str, Any] = {"captures": captures}
+        if frozen:
+            kwargs["frozen_streams"] = frozen
         return self.engine.run(
             group, {name: inputs[name] for name in group.stream_names},
             {name: self.blocks[name] for name in group.stream_names},
             self.plans[index], self.layout, conditions=conditions,
             timesteps={name: runtime.model_timesteps.get(name)
                        for name in group.stream_names},
-            captures=captures)
+            **kwargs)
 
     def _run_heads(self, output: EngineOutput) -> dict[str, Tensor]:
         """Step 6. **Deliberately not an extension point**: §4.5.4's six do not

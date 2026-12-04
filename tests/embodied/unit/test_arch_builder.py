@@ -119,3 +119,18 @@ def test_dropout_is_an_open_ruling_only_while_training():
         materialize_conditions([spec], batch(), training=True)
     # No dropout at eval time, so the same declaration materialises as usual
     assert len(materialize_conditions([spec], batch(), training=False)) == 1
+
+
+def test_condition_mask_key_materializes_key_valid_when_present():
+    """A ``ConditionSpec`` with ``mask_key`` attaches ``batch[mask_key]`` as
+    ``key_valid``, and stays maskless when the batch omits the key."""
+    spec = text(mask_key="context_mask")
+    unmasked = materialize_conditions([spec], batch(), training=True)
+    assert unmasked.require("text").key_valid is None
+    mask = torch.ones((2, 7), dtype=torch.uint8)
+    mask[:, -1] = 0
+    masked = materialize_conditions(
+        [spec], batch(context_mask=mask), training=True)
+    got = masked.require("text").key_valid
+    assert got is not None and got.dtype is torch.bool
+    assert torch.equal(got, mask.bool())

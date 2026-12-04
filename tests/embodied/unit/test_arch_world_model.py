@@ -654,4 +654,3 @@ def test_loss_mask_on_an_unknown_stream_is_rejected():
     base = tiny_spec("vpp2")
     with pytest.raises(ValueError, match="loss_masks names unknown streams"):
         replace(base, loss_masks={"text": LossMaskSpec("context_mask")})
-

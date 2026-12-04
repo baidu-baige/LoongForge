@@ -7,7 +7,7 @@ Division of labour inside this directory: ``spec.py`` / ``state.py`` define
 shapes and protocols, ``engine.py`` defines the call order, and this package
 defines how a single layer is actually computed.
 
-Classes here are ``nn.Module`` subclasses and own all parameters
+Stream implementations here are ``nn.Module`` subclasses and own all parameters
 (INV-3: the engine holds no parameters). This is a subpackage rather than a
 single file because the WAN family and later non-WAN topologies share the
 ``StreamModule`` protocol but not the operators; keeping both operator sets
@@ -29,16 +29,20 @@ from .wan_dit import (
     rope_freqs_3d,
     sinusoidal_embedding,
 )
+from .wan_clip import WanClipEncoderComponent, bind_wan_clip_contract
 from .wan_streams import (
     ActionStream,
     WanDiTStream,
     WanVideoStream,
     build_context_projector,
+    pack_cross_kv,
 )
 
 __all__ = [
     "ActionStream", "FP32LayerNorm", "RMSNorm", "SelfAttentionIO",
-    "SlottedCrossAttention", "WanDiTBlock", "WanDiTStream", "WanVideoStream",
-    "assemble_freqs_3d", "build_context_projector", "modulate", "rope_apply",
-    "rope_freqs_1d", "rope_freqs_3d", "sinusoidal_embedding",
+    "SlottedCrossAttention", "WanClipEncoderComponent", "WanDiTBlock",
+    "WanDiTStream", "WanVideoStream", "assemble_freqs_3d",
+    "bind_wan_clip_contract", "build_context_projector", "modulate",
+    "pack_cross_kv", "rope_apply", "rope_freqs_1d", "rope_freqs_3d",
+    "sinusoidal_embedding",
 ]
