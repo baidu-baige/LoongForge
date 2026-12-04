@@ -124,6 +124,8 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="PhysX CPU worker threads (needs the physx_threads sim patch; 0: Isaac default)")
     parser.add_argument("--sim-patches", type=json.loads, default=None,
                         help="patch names applied inside the sim process (eval/sim_patches), e.g. [\"joint_state_nocopy\"]")
+    parser.add_argument("--accept-physx-abandoned", action="store_true",
+                        help="explicitly classify official PhysX-abandoned layouts as physx_abandoned instead of failing coverage")
     parser.add_argument("--kit-units", type=json.loads, default=None,
                         help="units one sim process runs back to back (benchmark.kit_units from the plan); "
                              "None/one entry keeps the one-unit-per-process path")
@@ -159,6 +161,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "episode_offset", "episode_offset"),
         (benchmark, "kit_units", "kit_units"),
+        (benchmark, "accept_physx_abandoned", "accept_physx_abandoned"),
         (server, "ckpt_path", "policy_ckpt_path"),
         (server, "host", "host"),
         (server, "port", "port"),
@@ -644,6 +647,23 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
     return manifest
 
 
+def _authoritative_physx_abandoned(args: argparse.Namespace, result: Dict[str, Any]) -> List[int]:
+    """Planned layouts explicitly abandoned by official PhysX on a completed unit."""
+    if not bool(getattr(args, "accept_physx_abandoned", False)):
+        return []
+    if result.get("_official_completed") is not True:
+        return []
+    wanted = set(int(i) for i in (getattr(args, "layout_ids", None) or []))
+    if not wanted:
+        return []
+    done = {int(item["layout_id"]) for item in (result.get("details") or {}).values()}
+    missing = wanted - done
+    if not missing:
+        return []
+    abandoned = {int(i) for i in (result.get("abandoned_layout_ids") or [])}
+    return sorted(missing & abandoned)
+
+
 def result_complete(args: argparse.Namespace, result: Dict[str, Any]) -> bool:
     """Coverage requires distinct results or authoritative official unstable counts.
 
@@ -664,15 +684,18 @@ def result_complete(args: argparse.Namespace, result: Dict[str, Any]) -> bool:
             missing = wanted - set(layouts)
             if not missing:
                 return True
+            abandoned = set(_authoritative_physx_abandoned(args, result))
+            remaining_for_unstable = missing - abandoned
             return result.get("_official_completed") is True and (
-                int(result.get("unstable_nums") or 0) == len(missing))
+                int(result.get("unstable_nums") or 0) == len(remaining_for_unstable))
         return bool(details) and len(layouts) >= max(1, count)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
 
 
 def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: int, wall_sec: float,
-                  *, approved_skipped_layout_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+                  *, approved_skipped_layout_ids: Optional[List[int]] = None,
+                  approved_physx_abandoned_layout_ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """One record per evaluated episode from the official ``_result.json``.
 
     ``score`` is RoboDojo's per-episode progress in [0, 1] (1.0 on success); the
@@ -703,9 +726,11 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
         # Authorization is supplied by the normal evidence seam or validated resident
         # transaction, never by arbitrary fields in an input result JSON.
         approved = set(approved_skipped_layout_ids or [])
+        approved_abandoned = set(approved_physx_abandoned_layout_ids or [])
         done = {int(detail.get("layout_id")) for _, detail in items}
         for position, layout in enumerate(wanted):
-            if layout not in done and layout in approved:
+            if layout not in done and (layout in approved_abandoned or layout in approved):
+                reason = "physx_abandoned" if layout in approved_abandoned else "unstable_layout"
                 records.append({
                     **common,
                     "episode_idx": offset + position,
@@ -714,7 +739,8 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
                     "success": 0,
                     "score": None,
                     "skipped": True,
-                    "failure_reason": "unstable_layout",
+                    "skip_category": reason,
+                    "failure_reason": reason,
                 })
     for index, detail in items:
         success = int(bool(detail.get("success")))
@@ -1543,11 +1569,9 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
     result = _resident_result(args)
     # If every reset was unstable, official main completes without run_eval()
     # and therefore without _result.json. Only its persisted completion counts.
-    all_unstable = bool(args.layout_ids) and not result.get("details") and (
-        result.get("_official_completed") is True
-        and int(result.get("unstable_nums") or 0) == len(set(args.layout_ids)))
+    all_skipped = bool(args.layout_ids) and not result.get("details") and result_complete(args, result)
     completed = kit_reuse_driver.read_marker(entry) is not None and (
-        ((result_dir(args) / "_result.json").is_file() or all_unstable)
+        ((result_dir(args) / "_result.json").is_file() or all_skipped)
         and _resident_artifacts_valid(args)
         and result_complete(args, result))
     if not completed:
@@ -1557,10 +1581,12 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
         session.close()
     # Partial results are real episodes, never synthetic skipped rows. Their stable
     # layout ids survive migration and get refreshed with the final unit's result.
-    approved = sorted(set(args.layout_ids or []) - {
-        int(d["layout_id"]) for d in result.get("details", {}).values()}) if completed else []
+    done_ids = {int(d["layout_id"]) for d in result.get("details", {}).values()}
+    abandoned = _authoritative_physx_abandoned(args, result) if completed else []
+    approved = sorted(set(args.layout_ids or []) - done_ids - set(abandoned)) if completed else []
     records = build_records(args, result, rc, time.monotonic() - start,
-                            approved_skipped_layout_ids=approved)
+                            approved_skipped_layout_ids=approved,
+                            approved_physx_abandoned_layout_ids=abandoned)
     for record in records:
         layout = int(record["layout_id"])
         record["episode_id"] = f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}"

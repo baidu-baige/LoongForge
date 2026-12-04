@@ -775,3 +775,53 @@ def test_resident_retry_respects_alternative_gpu_stagger(monkeypatch, tmp_path):
     )
     assert launched == [("partial", 0, 0.0), ("fast", 1, 10.0), ("partial", 0, 12.0)]
     assert rc == {0: 0, 1: 0} and not failed
+
+
+def test_accept_physx_abandoned_explicit_classification_and_strict_default(checkout, tmp_path):
+    """Opt-in accept_physx_abandoned classifies official abandoned layouts without conflating unstable."""
+    args_strict = resident_args(checkout, tmp_path / "strict", "partial")
+    args_optin = resident_args(checkout, tmp_path / "optin", "partial")
+    args_optin.accept_physx_abandoned = True
+
+    abandoned_result = {
+        "_official_completed": True,
+        "unstable_nums": 0,
+        "abandoned_layout_ids": [0, 1, 5],
+        "details": {"0": {"layout_id": 4, "success": True, "score": 1.0}},
+    }
+    assert not runner.result_complete(args_strict, abandoned_result)
+    assert runner.result_complete(args_optin, abandoned_result)
+
+    # Without official completion hook, abandoned layouts are still rejected.
+    uncompleted = dict(abandoned_result, _official_completed=False)
+    assert not runner.result_complete(args_optin, uncompleted)
+
+    # Arbitrary missing layout not in abandoned_layout_ids and unstable_nums=0 is still rejected.
+    unlisted = dict(abandoned_result, abandoned_layout_ids=[0, 1])
+    assert not runner.result_complete(args_optin, unlisted)
+
+    # Mixed unstable + physx_abandoned preserves distinct skip_category and failure_reason.
+    args_mixed = resident_args(checkout, tmp_path / "mixed", "partial")
+    args_mixed.layout_ids = [4, 5, 6]
+    args_mixed.eval_num = 3
+    args_mixed.accept_physx_abandoned = True
+    mixed_result = {
+        "_official_completed": True,
+        "unstable_nums": 1,
+        "abandoned_layout_ids": [5],
+        "details": {"0": {"layout_id": 4, "success": True, "score": 1.0}},
+    }
+    assert runner.result_complete(args_mixed, mixed_result)
+    abandoned = runner._authoritative_physx_abandoned(args_mixed, mixed_result)
+    assert abandoned == [5]
+    records = runner.build_records(
+        args_mixed, mixed_result, 0, 10.0,
+        approved_skipped_layout_ids=[6],
+        approved_physx_abandoned_layout_ids=abandoned,
+    )
+    by_layout = {int(r["layout_id"]): r for r in records}
+    assert by_layout[4]["success"] == 1 and not by_layout[4].get("skipped")
+    assert by_layout[5]["skipped"] is True and by_layout[5]["skip_category"] == "physx_abandoned"
+    assert by_layout[5]["failure_reason"] == "physx_abandoned"
+    assert by_layout[6]["skipped"] is True and by_layout[6]["skip_category"] == "unstable_layout"
+    assert by_layout[6]["failure_reason"] == "unstable_layout"
