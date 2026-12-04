@@ -217,9 +217,30 @@ def resize_with_pad_torch(
 
 def tokenize_prompts(
     prompts: list, tokenizer, max_length: int = 200,
-    padding: str = "max_length", padding_side: str = "right"
+    padding: str = "max_length", padding_side: str = "right",
+    prompt_format: str = "legacy",
 ) -> dict:
     """Tokenize a list of prompts with specified padding."""
+    if prompt_format == "openpi":
+        # Official PaligemmaTokenizer: explicit BOS, no EOS, separately encoded
+        # answer separator, zero padding. Do not change legacy HF tokenization.
+        if max_length <= 0:
+            raise ValueError("max_length must be positive")
+        if tokenizer.bos_token_id is None:
+            raise ValueError("openpi prompt format requires a BOS token")
+        newline = tokenizer.encode("\n", add_special_tokens=False)
+        rows, masks = [], []
+        for prompt in prompts:
+            cleaned = prompt.strip().replace("_", " ").replace("\n", " ")
+            ids = [tokenizer.bos_token_id] + tokenizer.encode(cleaned, add_special_tokens=False) + newline
+            ids = ids[:max_length]
+            length = len(ids)
+            rows.append(ids + [0] * (max_length - length))
+            masks.append([True] * length + [False] * (max_length - length))
+        return {
+            "input_ids": torch.tensor(rows, dtype=torch.long).reshape(len(prompts), max_length),
+            "attention_mask": torch.tensor(masks, dtype=torch.bool).reshape(len(prompts), max_length),
+        }
     original_padding_side = tokenizer.padding_side
     tokenizer.padding_side = padding_side
     try:
@@ -1049,7 +1070,7 @@ class PI05Policy(nn.Module):
     def predict_action(
         self, images, instructions, state=None, dataset_stats=None, *,
         image_normalize_mode="identity", normalization_mode="q99",
-        seeds: Optional[Sequence[int]] = None,
+        seeds: Optional[Sequence[int]] = None, image_mask=None,
     ) -> np.ndarray:
         """Inference: Euler ODE denoising, returns ndarray (B, action_horizon, max_action_dim)."""
         from loongforge.embodied.data.datasets.pi05.transforms.pi05_transform import StateDiscretizationTransform
@@ -1064,16 +1085,22 @@ class PI05Policy(nn.Module):
         image_transform = ImageTransform(apply_to=[], image_size=self._image_size, normalize_mode=image_normalize_mode)
         # Use the number of views provided by the eval client so LIBERO (2) and
         # RoboTwin (3) both work without hard-coding a single camera count.
+        # ``image_mask`` may request more slots than provided: the official
+        # pi05_libero checkpoint expects 3 slots (base + wrist + 1 masked pad),
+        # and openpi pads the extra slot with a zero image whose mask is False.
         num_images = max(len(images[0]), 1)
+        if image_mask is not None:
+            num_images = max(num_images, len(image_mask))
 
         images_list, img_masks = [], []
         for v in range(num_images):
+            valid = True if not image_mask or v >= len(image_mask) else bool(image_mask[v])
             view = []
             mask_vals = []
             for im_list in images:
                 if v < len(im_list):
                     view.append(im_list[v])
-                    mask_vals.append(True)
+                    mask_vals.append(valid)
                 else:
                     view.append(torch.zeros(3, self._image_size, self._image_size))
                     mask_vals.append(False)
@@ -1095,9 +1122,21 @@ class PI05Policy(nn.Module):
             prompts = [state_transform.apply({"observation.state": state[i], "task": instructions[i]})["prompt"]
                        for i in range(B)]
         else:
-            prompts = [f"Task: {t.strip()};\nAction: " for t in instructions]
+            if self.config.prompt_format == "raw":
+                # openpi pi0 format: "<instruction>\n". LIBERO's
+                # ``env.language_instruction`` returns the parsed BDDL text lower-cased.
+                prompts = [f"{t.strip().lower()}\n" if t.strip() else "" for t in instructions]
+            elif self.config.prompt_format == "task_action":
+                prompts = [f"Task: {t.strip()};\nAction: " for t in instructions]
+            elif self.config.prompt_format == "openpi":
+                prompts = list(instructions)
+            else:  # validated by Pi05ModelConfig.__post_init__
+                raise ValueError(f"Unknown prompt_format: {self.config.prompt_format!r}")
 
-        tok = tokenize_prompts(prompts, self.tokenizer, max_length=200)
+        tok = tokenize_prompts(
+            prompts, self.tokenizer, max_length=200,
+            prompt_format="openpi" if state is None and self.config.prompt_format == "openpi" else "legacy",
+        )
         tokens = tok["input_ids"].to(device)
         masks = tok["attention_mask"].bool().to(device)
 
