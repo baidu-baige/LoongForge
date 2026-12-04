@@ -11,7 +11,14 @@ Example (PEAR-style incremental pose on a local vLLM)::
 
 Each episode writes ``<out>/<suite>/task<k>/init<i>/`` (result.json, trace.jsonl,
 transcript.jsonl, frames/); ``<out>/results.jsonl`` collects one line per
-episode, and episodes that already have result.json are skipped.
+episode. Episodes that already have result.json are skipped, except those that
+ended in an infrastructure failure (``error`` / ``llm_error``), which are rerun.
+
+Offline task program instead of an LLM (see ``toolsets/code.py``)::
+
+    python -m loongforge.embodied.agent.run --mode program --program stack_bowls.py \\
+        --embodiment robodojo --suite robodojo --tasks stack_bowls --episodes 0-4 \\
+        --env-seed 0 --depth --out runs/program
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import List
 
@@ -30,6 +38,9 @@ from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLM
 from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
 
 PLANNERS = {"pose_delta": JsonBlockPlanner, "pose": ToolCallPlanner}
+PROGRAM_MODE = "program"
+# Endings that say nothing about the policy; such episodes are rerun instead of skipped.
+INFRA_END_REASONS = ("error", "llm_error")
 logger = logging.getLogger("loongforge.embodied.agent")
 
 
@@ -88,6 +99,9 @@ def resolve_llm_config(args: argparse.Namespace) -> LLMConfig:
         max_tokens=args.max_tokens,
         max_image_messages=max_image_messages,
         extra_body=extra_body,
+        stream=args.stream,
+        require_served_model=not args.allow_model_substitution,
+        substitution_wait_s=args.substitution_wait,
     )
 
 
@@ -103,10 +117,40 @@ def resolve_specs(args: argparse.Namespace) -> List[EpisodeSpec]:
     return [EpisodeSpec(args.suite, task_id, init_idx) for task_id in parse_range(args.tasks) for init_idx in episodes]
 
 
+def _already_done(episode_dir: Path) -> bool:
+    """Whether an episode has a usable result; one that ended in an infrastructure failure is cleared for a rerun."""
+    result_file = episode_dir / "result.json"
+    if not result_file.exists():
+        return False
+    try:
+        end_reason = json.loads(result_file.read_text()).get("end_reason")
+    except (OSError, ValueError):
+        end_reason = "error"
+    if end_reason not in INFRA_END_REASONS:
+        return True
+    logger.info("rerun %s (previous run ended with %s)", episode_dir, end_reason)
+    shutil.rmtree(episode_dir)
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     """CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mode", choices=sorted(PLANNERS), default="pose")
+    parser.add_argument("--mode", choices=sorted([*PLANNERS, PROGRAM_MODE]), default="pose")
+    parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
+    parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
+    parser.add_argument(
+        "--max-asks",
+        type=int,
+        default=0,
+        help="program mode: questions per episode the program may put to the model (api.ask); 0 disables",
+    )
+    parser.add_argument(
+        "--max-help",
+        type=int,
+        default=0,
+        help="program mode: model calls per episode shared by api.ask and api.assist (hand-overs); 0 disables api.assist",
+    )
     parser.add_argument("--embodiment", choices=("libero", "robodojo"), default="libero")
     parser.add_argument("--suite", default="libero_spatial", help="LIBERO suite or RoboDojo dimension/suite")
     parser.add_argument("--tasks", default="0", help="LIBERO task ids (e.g. 0-9) or RoboDojo task names / 'all'")
@@ -127,6 +171,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--reasoning-effort", default=None, help="sent as reasoning.effort or extra_body.reasoning_effort")
+    parser.add_argument(
+        "--stream", action="store_true", help="stream chat completions (for gateways that drop slow idle requests)"
+    )
+    parser.add_argument(
+        "--allow-model-substitution",
+        action="store_true",
+        help="accept replies whose `model` field names another model than the one requested (default: refuse them)",
+    )
+    parser.add_argument(
+        "--substitution-wait",
+        type=float,
+        default=0.0,
+        help="seconds to keep re-asking when the endpoint answers with another model, before giving the call up",
+    )
     parser.add_argument("--resolution", type=int, default=512)
     parser.add_argument("--env-seed", type=int, default=7)
     parser.add_argument("--robodojo-root", default=None, help="path to RoboDojo checkout (or $ROBODOJO_ROOT)")
@@ -143,24 +201,41 @@ def main(argv=None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    llm_cfg = resolve_llm_config(args)
+    program_planner = None
+    if args.mode == PROGRAM_MODE:
+        if not args.program:
+            raise SystemExit("error: --mode program requires --program <file>")
+        from loongforge.embodied.agent.planners.program import ProgramPlanner
+
+        ask_config = None
+        if args.max_asks > 0 or args.max_help > 0:
+            # the model the program calls at run time (questions and hand-overs), streamed
+            ask_config = resolve_llm_config(args)
+            ask_config.stream = True
+            # a hand-over lost to a busy gateway costs the whole episode a rerun: outlast overload bursts
+            ask_config.max_retries = max(ask_config.max_retries, 12)
+        program_planner = ProgramPlanner(
+            args.program, timeout_s=args.program_timeout, ask_config=ask_config, max_asks=args.max_asks,
+            max_help=args.max_help,
+        )  # fmt: skip
+    llm_cfg = None if program_planner else resolve_llm_config(args)
     specs = resolve_specs(args)
     embodiment = build_embodiment(args)
     try:
         for spec in specs:
             episode_dir = out / spec.tag
-            if (episode_dir / "result.json").exists():
+            if _already_done(episode_dir):
                 logger.info("skip %s (done)", spec.tag)
                 continue
             recorder = Recorder(episode_dir)
-            llm = LLMClient(llm_cfg)
-            planner = PLANNERS[args.mode](llm, max_turns=args.max_turns)
+            llm = None if program_planner else LLMClient(llm_cfg)
+            planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns)
             try:
                 result = planner.run(embodiment, spec, recorder)
             except Exception as exc:  # keep the batch going; the episode records the failure
                 logger.exception("episode %s failed", spec.tag)
                 result = EpisodeResult(
-                    spec, False, "error", 0, llm.usage.calls, error=f"{type(exc).__name__}: {exc}"
+                    spec, False, "error", 0, llm.usage.calls if llm else 0, error=f"{type(exc).__name__}: {exc}"
                 )
             record = result.to_dict()
             recorder.result(record)

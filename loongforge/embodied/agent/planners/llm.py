@@ -10,6 +10,7 @@ import copy
 import io
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -58,19 +59,38 @@ def _image_data_url(rgb: np.ndarray) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
-def to_openai(messages: List[Dict[str, Any]], max_image_messages: int = 0) -> List[Dict[str, Any]]:
+def image_limit_in(error: str) -> int:
+    """The per-request image limit an endpoint states when it refuses a request for carrying too many, else 0."""
+    found = re.search(r"maximum number of images \((\d+)\)", error)
+    return int(found.group(1)) if found else 0
+
+
+def to_openai(
+    messages: List[Dict[str, Any]], max_image_messages: int = 0, max_images: int = 0
+) -> List[Dict[str, Any]]:
     """Convert internal messages for the API.
 
     Only the images of the last ``max_image_messages`` image-bearing messages are
     sent (0 sends all); older ones become a short text placeholder so the
-    request size stays bounded on long episodes.
+    request size stays bounded on long episodes. ``max_images`` (0: no limit) caps
+    the number of images in the request the same way: the newest messages keep theirs.
     """
     bearing = [
         i
         for i, m in enumerate(messages)
         if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
     ]
-    keep = set(bearing if max_image_messages <= 0 else bearing[-max_image_messages:])
+    if max_image_messages > 0:
+        bearing = bearing[-max_image_messages:]
+    if max_images > 0:
+        newest, total = [], 0
+        for i in reversed(bearing):
+            total += sum(p.get("type") == "image" for p in messages[i]["content"])
+            if total > max_images:
+                break
+            newest.append(i)
+        bearing = newest
+    keep = set(bearing)
     out = []
     for index, message in enumerate(messages):
         content = message.get("content")
@@ -90,10 +110,10 @@ def to_openai(messages: List[Dict[str, Any]], max_image_messages: int = 0) -> Li
 
 
 def to_responses_input(
-    messages: List[Dict[str, Any]], max_image_messages: int = 0
+    messages: List[Dict[str, Any]], max_image_messages: int = 0, max_images: int = 0
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Convert internal messages to OpenAI Responses API ``(instructions, input)``."""
-    openai_messages = to_openai(messages, max_image_messages)
+    openai_messages = to_openai(messages, max_image_messages, max_images)
     system_parts: List[str] = []
     items: List[Dict[str, Any]] = []
     for message in openai_messages:
@@ -232,14 +252,30 @@ class LLMConfig:
     max_retries: int = 3
     max_image_messages: int = 0
     extra_body: Dict[str, Any] = field(default_factory=dict)
+    # Stream chat completions and assemble the reply locally. Needed for long generations
+    # behind gateways that drop a connection with no bytes for ~90 s.
+    stream: bool = False
+    # Refuse replies produced by another model than the one asked for. Gateways sometimes route a
+    # model name to a different model (fallback under load, remapping); the reply's ``model`` field
+    # tells. The served name must start with the requested one (so dated variants pass).
+    require_served_model: bool = False
+    # How long to keep waiting (re-asking every ``substitution_poll_s``) for the right model to come back.
+    substitution_wait_s: float = 0.0
+    substitution_poll_s: float = 120.0
 
 
 class LLMError(RuntimeError):
     """The endpoint failed after all retries."""
 
 
+class ModelSubstituted(LLMError):
+    """The endpoint answered with another model than the one requested."""
+
+
 class LLMClient:
     """Thin wrapper around ``openai.OpenAI()`` supporting chat-completions and responses APIs."""
+
+    max_images = 0  # images per request this endpoint takes, once it has said so (0: not known to be limited)
 
     def __init__(self, config: LLMConfig) -> None:
         from openai import OpenAI
@@ -248,6 +284,7 @@ class LLMClient:
             raise ValueError(f"unsupported api_style {config.api_style!r}; expected 'chat' or 'responses'")
         self.config = config
         self.usage = Usage()
+        self.served_model: Optional[str] = None  # the ``model`` field of the latest reply: who really answered
         self._client = OpenAI(
             base_url=config.base_url or os.environ.get("OPENAI_BASE_URL"),
             api_key=config.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY",
@@ -257,19 +294,53 @@ class LLMClient:
 
     def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """One completion; returns ``{"content", "reasoning", "tool_calls"}``."""
-        if self.config.api_style == "responses":
-            return self._chat_responses(messages, tools)
-        return self._chat_completions(messages, tools)
+        send = self._chat_responses if self.config.api_style == "responses" else self._chat_completions
+        try:
+            return send(messages, tools)
+        except LLMError as exc:
+            # Some models take only so many images per request and say how many when they refuse one.
+            # Long conversations (three camera views per move) get there; the oldest views are then
+            # replaced by a placeholder, here and in the later calls of this client.
+            limit = image_limit_in(str(exc))
+            if not limit or limit == self.max_images:
+                raise
+            logger.warning("the endpoint takes at most %d images per request; older images are left out", limit)
+            self.max_images = limit
+            return send(messages, tools)
+
+    def _check_served(self, served: Optional[str]) -> None:
+        """Raise :class:`ModelSubstituted` when the reply names another model than the requested one."""
+        if not served:
+            return
+        self.served_model = served
+        if self.config.require_served_model and not str(served).lower().startswith(self.config.model.lower()):
+            raise ModelSubstituted(f"asked for model {self.config.model!r} but the endpoint answered with {served!r}")
 
     def _call_with_retry(self, fn, request: Dict[str, Any]) -> Any:
         last: Optional[Exception] = None
-        for attempt in range(self.config.max_retries + 1):
+        attempt = 0
+        waited = 0.0
+        while attempt <= self.config.max_retries:
             try:
-                return fn(**request)
+                reply = fn(**request)
+                if not isinstance(reply, dict):  # raw SDK response; streamed replies are checked while assembled
+                    self._check_served(getattr(reply, "model", None))
+                return reply
+            except ModelSubstituted as exc:
+                # Not an outage: the reply is discarded (never used, never counted) and the same request
+                # is repeated until the right model answers or the waiting time is used up.
+                if waited >= self.config.substitution_wait_s:
+                    raise
+                logger.warning("%s; asking again in %.0f s", exc, self.config.substitution_poll_s)
+                time.sleep(self.config.substitution_poll_s)
+                waited += self.config.substitution_poll_s
             except Exception as exc:  # network, 5xx, rate limits: retry with backoff
+                if image_limit_in(str(exc)):  # the same request would be refused again; chat() trims it
+                    raise LLMError(str(exc)) from exc
                 last = exc
                 logger.warning("LLM call failed (attempt %d): %s", attempt + 1, exc)
                 time.sleep(min(30.0, 2.0 * 2**attempt))
+                attempt += 1
         raise LLMError(str(last)) from last
 
     def _chat_completions(
@@ -277,7 +348,7 @@ class LLMClient:
     ) -> Dict[str, Any]:
         request: Dict[str, Any] = {
             "model": self.config.model,
-            "messages": to_openai(messages, self.config.max_image_messages),
+            "messages": to_openai(messages, self.config.max_image_messages, self.max_images),
         }
         if tools:
             request["tools"] = tools
@@ -290,6 +361,8 @@ class LLMClient:
             extra_body["reasoning_effort"] = self.config.reasoning_effort
         if extra_body:
             request["extra_body"] = extra_body
+        if self.config.stream:
+            return self._call_with_retry(self._stream_chat_completion, request)
         response = self._call_with_retry(self._client.chat.completions.create, request)
         self.usage.calls += 1
         if response.usage is not None:
@@ -306,10 +379,46 @@ class LLMClient:
             "tool_calls": calls,
         }
 
+    def _stream_chat_completion(self, **request: Any) -> Dict[str, Any]:
+        """One streamed chat completion, assembled into the same reply dict as the non-streamed path."""
+        stream = self._client.chat.completions.create(
+            **request, stream=True, stream_options={"include_usage": True}
+        )
+        content: List[str] = []
+        reasoning: List[str] = []
+        calls: Dict[int, Dict[str, str]] = {}
+        usage = None
+        for chunk in stream:
+            self._check_served(getattr(chunk, "model", None))
+            usage = chunk.usage or usage
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.content:
+                content.append(delta.content)
+            thought = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if isinstance(thought, str):
+                reasoning.append(thought)
+            for call in delta.tool_calls or []:
+                slot = calls.setdefault(call.index, {"id": "", "name": "", "arguments": ""})
+                slot["id"] = call.id or slot["id"]
+                if call.function is not None:
+                    slot["name"] = call.function.name or slot["name"]
+                    slot["arguments"] += call.function.arguments or ""
+        self.usage.calls += 1
+        if usage is not None:
+            self.usage.prompt_tokens += usage.prompt_tokens or 0
+            self.usage.completion_tokens += usage.completion_tokens or 0
+        return {
+            "content": "".join(content),
+            "reasoning": "".join(reasoning) or None,
+            "tool_calls": [calls[index] for index in sorted(calls)],
+        }
+
     def _chat_responses(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
-        instructions, input_items = to_responses_input(messages, self.config.max_image_messages)
+        instructions, input_items = to_responses_input(messages, self.config.max_image_messages, self.max_images)
         request: Dict[str, Any] = {"model": self.config.model, "input": input_items}
         if instructions:
             request["instructions"] = instructions
