@@ -3,6 +3,7 @@
 
 """Frozen VAE loading must be concrete and auditable for training recipes."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -64,21 +65,20 @@ def test_vae_rejects_incompatible_temporal_stride_before_initializing(channels, 
 
 
 @pytest.mark.parametrize("format", ["pth", "safetensors"])
-def test_strict_vae_loads_actual_weights_once_with_receipt(tmp_path, fake_factory, format):
+def test_strict_vae_loads_actual_weights_once_and_logs_key_counts(tmp_path, fake_factory, format, caplog):
     state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
     path = tmp_path / f"Wan2.2_VAE.{format}"
     if format == "pth":
         torch.save(state, path)
     else:
         save_file(state, str(path))
-    vae = _build_vae(_spec(), path=str(tmp_path), require_weights=True)
+    with caplog.at_level(logging.INFO, logger=towers.__name__):
+        vae = _build_vae(_spec(), path=str(tmp_path), require_weights=True)
     for name, value in vae.model.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
     assert fake_factory == [(48, str(path))]
     assert not vae.training and not any(p.requires_grad for p in vae.parameters())
-    receipt = vae._arch_weight_receipt
-    assert receipt["loaded"] and receipt["strict"] and receipt["tensor_keys"] == 2
-    assert receipt["missing_keys"] == receipt["unexpected_keys"] == []
+    assert f"VAE loaded from {path}; strict=True tensors=2 missing=0 unexpected=0" in caplog.text
 
 
 def test_wrong_vae_keys_are_rejected_in_training_mode(tmp_path, fake_factory):
@@ -88,13 +88,13 @@ def test_wrong_vae_keys_are_rejected_in_training_mode(tmp_path, fake_factory):
         _build_vae(_spec(), path=str(path), require_weights=True)
 
 
-def test_shared_vae_default_retains_non_strict_loading(tmp_path, fake_factory):
+def test_shared_vae_default_retains_non_strict_loading(tmp_path, fake_factory, caplog):
     path = tmp_path / "Wan2.2_VAE.pth"
     torch.save({"model_state": {"weight": torch.full((2, 2), 3.0)}}, path)
-    vae = towers.build_wan_vae(spec=_spec(), path=str(tmp_path))
+    with caplog.at_level(logging.INFO, logger=towers.__name__):
+        vae = towers.build_wan_vae(spec=_spec(), path=str(tmp_path))
     torch.testing.assert_close(vae.model.weight, torch.full((2, 2), 3.0), rtol=0, atol=0)
-    assert not vae._arch_weight_receipt["strict"]
-    assert vae._arch_weight_receipt["missing_keys"] == ["bias"]
+    assert "strict=False tensors=1 missing=1 unexpected=0" in caplog.text
     assert fake_factory == [(48, str(path))]
 
 
@@ -103,14 +103,15 @@ def test_shared_vae_supports_direct_safetensors(tmp_path, fake_factory):
     state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
     save_file(state, str(path))
     vae = towers.build_wan_vae(spec=_spec(), path=str(path), require_weights=True, strict=True)
-    assert vae._arch_weight_receipt["path"] == str(path)
+    assert fake_factory == [(48, str(path))]
     for name, value in vae.model.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
 
 
 def test_explicit_test_mode_can_still_initialize_without_weights(fake_factory):
     vae = _build_vae(_spec())
-    assert not vae._arch_weight_receipt["loaded"]
+    assert fake_factory == [(48, None)]
+    assert not vae.training and not any(p.requires_grad for p in vae.parameters())
 
 
 def test_shell_vae_options_are_not_structural_provider_arguments():

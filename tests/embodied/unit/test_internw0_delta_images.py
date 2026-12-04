@@ -108,10 +108,11 @@ def test_vlm_preserves_camera_names_raw_pixels_and_each_camera_current_padding()
             seen.append((view_names, view_valid_mask.clone()))
             return torch.ones(1, 2, 4), torch.ones(1, 2, dtype=torch.bool)
 
-    materialize_vlm_batch(batch, encoder=Encoder(), width=4, device=torch.device("cpu"), dtype=torch.float32)
+    sample = batch.to_sample()
+    materialize_vlm_batch(sample, encoder=Encoder(), width=4, device=torch.device("cpu"), dtype=torch.float32)
     assert seen[0][0] == ["image|wrist_image"]
     assert seen[0][1].tolist() == [[[False, True]]]
-    assert batch.vlm_miss_view_names is None
+    assert "vlm_miss_view_names" not in sample
 
 
 def test_dark_uint8_rgb_keeps_its_byte_scale_in_video_and_vlm():

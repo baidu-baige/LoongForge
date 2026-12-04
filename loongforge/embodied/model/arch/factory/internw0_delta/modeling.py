@@ -416,11 +416,10 @@ class InternW0DeltaArchModel(DualStreamWanBase):
             return None
         return partial(RynnBrainEncoder, config=cfg.action_vlm_encoder)
 
-    def on_after_data_iterators_initialized(self, *, data_cfg: Any, ctx: Any, **_: Any) -> None:
+    def on_after_data_iterators_initialized(self, *, data_cfg: Any, **_: Any) -> None:
         """Bind the configured source pools to the training data-parallel group."""
         if data_cfg is not None:
-            group = getattr(ctx, "data_parallel_group", self.core.loss_process_group)
-            self.core._configure_action_loss(data_cfg.action_loss_pool_order, group)
+            self.core._configure_action_loss(data_cfg.action_loss_pool_order, self.core.loss_process_group)
 
     def close_training_towers(self) -> None:
         """Release the rank-local online VLM when training exits."""

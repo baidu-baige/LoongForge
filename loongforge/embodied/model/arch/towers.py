@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
 from torch import nn
@@ -76,12 +76,12 @@ def _optional_file(root: str, filename: str) -> Optional[str]:
 
 
 def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
-               strict: bool = False) -> dict[str, Any]:
+               strict: bool = False) -> None:
     """Load a plain state dict into a frozen tower, logging the key counts.
 
     Non-strict loading remains the default for the existing Wan family.
     Recipes requiring a complete trunk checkpoint explicitly request strict
-    loading. The returned receipt records the actual file and key counts.
+    loading. The log records the actual file and key counts.
 
     Args:
         module: Destination module (the wrapper's inner trunk).
@@ -89,11 +89,9 @@ def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
         what: Component name used in the log line.
         strict: Require every trunk key to match.
 
-    Returns:
-        Weight-loading receipt, including any missing or unexpected keys.
     """
     if weights is None:
-        return {"loaded": False, "strict": strict}
+        return
     if Path(weights).suffix == ".safetensors":
         from safetensors.torch import load_file
 
@@ -104,12 +102,8 @@ def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
         if isinstance(state, dict) and key in state:
             state = state[key]
     missing, unexpected = module.load_state_dict(state, strict=strict)
-    logger.info("[arch] %s loaded from %s; missing=%d unexpected=%d",
-                what, weights, len(missing), len(unexpected))
-    return {
-        "loaded": True, "path": str(Path(weights).resolve()), "strict": strict,
-        "tensor_keys": len(state), "missing_keys": list(missing), "unexpected_keys": list(unexpected),
-    }
+    logger.info("[arch] %s loaded from %s; strict=%s tensors=%d missing=%d unexpected=%d",
+                what, weights, strict, len(state), len(missing), len(unexpected))
 
 
 def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
@@ -158,7 +152,7 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool
         raise FileNotFoundError(f"Required Wan VAE weights {filename} were not found under {path!r}")
     factory = WanVideoVAE if channels == 16 else WanVideoVAE38
     vae = factory(z_dim=channels, vae_pretrained_path=weights)
-    vae._arch_weight_receipt = _load_into(getattr(vae, "model", vae), weights, "VAE", strict=strict)
+    _load_into(getattr(vae, "model", vae), weights, "VAE", strict=strict)
     return vae.eval().requires_grad_(False)
 
 

@@ -258,11 +258,12 @@ def test_other_model_hooks_keep_original_training_args():
     assert seen == [(trainer.training_args, 7, None, trainer.ctx), (trainer.training_args, 7, 2, "batch")]
 
 
-def test_internw0_binds_loss_group_and_pool_schema_without_online_vlm():
+@pytest.mark.parametrize("custom_group", (False, True))
+def test_internw0_respects_core_loss_group_and_pool_schema_without_online_vlm(custom_group):
     model = _model(InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4))
     trainer = _trainer(model)
-    group = object()
-    trainer.ctx.data_parallel_group = group
+    group = object() if custom_group else None
+    model.core.loss_process_group = group
     trainer.data_cfg = InternW0DataConfig(action_loss_pool_families=("family_b", "family_a"))
     trainer._on_after_data_iterators_initialized()
     assert model.core.loss_process_group is group

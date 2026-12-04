@@ -5,13 +5,11 @@
 
 from __future__ import annotations
 
-import inspect
 from collections import defaultdict
-from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 _MISS_FIELDS = (
     "vlm_miss_indices",
@@ -22,55 +20,22 @@ _MISS_FIELDS = (
 )
 
 
-def _get(batch: Any, key: str) -> Any:
-    return batch.get(key) if isinstance(batch, Mapping) else getattr(batch, key, None)
-
-
-def _set(batch: Any, key: str, value: Any) -> None:
-    if isinstance(batch, MutableMapping):
-        if value is None:
-            batch.pop(key, None)
-        else:
-            batch[key] = value
-    else:
-        setattr(batch, key, value)
-
-
-def _encoder_output(value: Any, *, count: int, width: int) -> tuple[Tensor, Tensor]:
-    if isinstance(value, Mapping):
-        context = next(
-            (value[key] for key in ("vlm_context", "vlm_context_cache", "context") if value.get(key) is not None), None
-        )
-        mask = next((value[key] for key in ("vlm_mask", "vlm_mask_cache", "mask") if value.get(key) is not None), None)
-    elif isinstance(value, (tuple, list)) and len(value) == 2:
-        context, mask = value
-    else:
-        raise TypeError("InternW0 VLM encoder must return context/mask mapping or pair")
-    if context is None or mask is None:
-        raise ValueError("InternW0 VLM encoder must return both context and mask")
-    context, mask = torch.as_tensor(context), torch.as_tensor(mask, dtype=torch.bool)
-    if context.ndim != 3 or context.shape[0] != count or context.shape[-1] != width:
-        raise ValueError(f"InternW0 online VLM context must have shape [{count},L,{width}]")
-    if mask.shape != context.shape[:2]:
-        raise ValueError("InternW0 online VLM mask must have shape [K,L] matching context")
-    return context.detach(), mask
-
-
 @torch.no_grad()
 def materialize_vlm_batch(
-    batch: Any,
+    batch: dict[str, Any],
     *,
-    encoder: Any,
+    encoder: nn.Module | None,
     width: int | None,
     device: torch.device,
     dtype: torch.dtype,
 ) -> None:
     """Encode compact CPU misses by RGB shape, then scatter into full rows.
 
-    ``encoder`` belongs to the caller's training rank. Online rows with
-    context and mask already present are complete, regardless of their hit flag.
+    The model shell passes a sample dictionary and a rank-local native RynnBrain
+    encoder returning ``(context, mask)``. Already encoded rows are complete,
+    regardless of their cache-hit flag.
     """
-    indices = _get(batch, "vlm_miss_indices")
+    indices = batch.get("vlm_miss_indices")
     if indices is None:
         return
     if width is None:
@@ -79,16 +44,16 @@ def materialize_vlm_batch(
         raise RuntimeError("InternW0 VLM cache misses require model.action_vlm_encoder.model_path")
     if not isinstance(indices, Tensor) or indices.ndim != 1 or indices.dtype != torch.long:
         raise ValueError("InternW0 vlm_miss_indices must be a 1D int64 tensor")
-    images, views, prompts = (_get(batch, key) for key in _MISS_FIELDS[1:4])
+    images, views, prompts = (batch.get(key) for key in _MISS_FIELDS[1:4])
     count = indices.numel()
-    names = _get(batch, "vlm_miss_view_names")
+    names = batch.get("vlm_miss_view_names")
     if names is None:
         names = [""] * count
     if len(names) != count or any(not isinstance(name, str) for name in names):
         raise ValueError("InternW0 VLM miss camera names must match the compact row count")
     if count == 0 or any(value is None or len(value) != count for value in (images, views, prompts)):
         raise ValueError("InternW0 VLM miss indices/images/masks/prompts must have matching nonzero lengths")
-    context, mask = _get(batch, "vlm_context_cache"), _get(batch, "vlm_mask_cache")
+    context, mask = batch.get("vlm_context_cache"), batch.get("vlm_mask_cache")
     if not isinstance(context, Tensor) or context.ndim != 3 or context.shape[-1] != width:
         raise ValueError("InternW0 VLM cache placeholders must have shape [B,L,D]")
     if not isinstance(mask, Tensor) or mask.shape != context.shape[:2]:
@@ -105,14 +70,7 @@ def materialize_vlm_batch(
             raise ValueError("InternW0 VLM miss view masks/prompts must match their images")
         groups[tuple(image.shape[1:])].append(compact_index)
 
-    encode = getattr(encoder, "encode", None)
-    if not callable(encode):
-        encode = encoder
-    if not callable(encode):
-        raise TypeError("InternW0 rank-local VLM encoder must be callable")
-    evaluate = getattr(encoder, "eval", None)
-    if callable(evaluate):
-        evaluate()
+    encoder.eval()
 
     encoded_rows = []
     max_length = context.shape[1]
@@ -124,21 +82,19 @@ def materialize_vlm_batch(
             nviews = images[i].shape[0]
             frames[row, 0, :nviews] = images[i].detach().cpu()
             view_mask[row, 0, :nviews] = views[i].detach().cpu()
-        kwargs = dict(
+        value, valid = encoder(
             frames=frames.to(device=device, non_blocking=True),
             prompts=[prompts[i] for i in members],
             view_valid_mask=view_mask.to(device=device, non_blocking=True),
+            view_names=[names[i] for i in members],
         )
-        if any(names[i] for i in members):
-            signature = inspect.signature(encoder.forward if isinstance(encoder, torch.nn.Module) else encode)
-            if "view_names" not in signature.parameters and not any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()
-            ):
-                raise TypeError("InternW0 named-camera VLM encoding requires an encoder accepting view_names")
-            kwargs["view_names"] = [names[i] for i in members]
-        encoded = encode(**kwargs)
-        value, valid = _encoder_output(encoded, count=len(members), width=width)
-        value, valid = value.to(device=device, dtype=dtype), valid.to(device=device)
+        if not isinstance(value, Tensor) or not isinstance(valid, Tensor) or valid.dtype != torch.bool:
+            raise TypeError("InternW0 online VLM must return a Tensor context and boolean Tensor mask")
+        if value.ndim != 3 or value.shape[0] != len(members) or value.shape[-1] != width:
+            raise ValueError(f"InternW0 online VLM context must have shape [{len(members)},L,{width}]")
+        if valid.shape != value.shape[:2]:
+            raise ValueError("InternW0 online VLM mask must have shape [K,L] matching context")
+        value, valid = value.detach().to(device=device, dtype=dtype), valid.to(device=device)
         max_length = max(max_length, value.shape[1])
         encoded_rows.append((members, value, valid))
 
@@ -155,7 +111,7 @@ def materialize_vlm_batch(
             combined[original, : value.shape[1]] = value[row]
             combined_mask[original, : valid.shape[1]] = valid[row]
     combined.masked_fill_(~combined_mask.unsqueeze(-1), 0.0)
-    _set(batch, "vlm_context_cache", combined)
-    _set(batch, "vlm_mask_cache", combined_mask)
+    batch["vlm_context_cache"] = combined
+    batch["vlm_mask_cache"] = combined_mask
     for key in _MISS_FIELDS:
-        _set(batch, key, None)
+        batch.pop(key, None)

@@ -53,11 +53,6 @@ class DistributedContext:
         """Whether distributed training is active."""
         return self._initialized
 
-    @property
-    def data_parallel_group(self) -> dist.ProcessGroup | None:
-        """Group over which the embodied trainer averages data-parallel gradients."""
-        return dist.group.WORLD if self._initialized else None
-
     def barrier(self):
         """Synchronize all processes."""
         if self._initialized:

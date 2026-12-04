@@ -45,7 +45,7 @@ class _Encoder(nn.Module):
     def __getstate__(self):
         raise AssertionError("The runtime encoder must not be sent to workers")
 
-    def forward(self, *, frames, prompts, view_valid_mask):
+    def forward(self, *, frames, prompts, view_valid_mask, view_names=None):
         assert not self.training and not torch.is_grad_enabled()
         self.calls.append((frames.detach().cpu().clone(), list(prompts), view_valid_mask.cpu().clone()))
         ids = [int(prompt.rsplit(" ", 1)[-1]) for prompt in prompts]
@@ -55,7 +55,7 @@ class _Encoder(nn.Module):
         for row, (index, length) in enumerate(zip(ids, lengths, strict=True)):
             context[row] *= index + 1
             mask[row, : length - 1] = True
-        return {"vlm_context": context, "vlm_mask": mask}
+        return context, mask
 
 
 def _hit(index, length=3, *, hit=True):
@@ -84,18 +84,17 @@ def _materialize(batch, encoder):
 
 
 def test_all_hits_and_materialized_false_hits_do_not_call_encoder():
-    batch = _collate([_hit(0, 2), _hit(1, 5, hit=False)])
-    expected = batch.vlm_context_cache.clone()
+    batch = _collate([_hit(0, 2), _hit(1, 5, hit=False)]).to_sample()
+    expected = batch["vlm_context_cache"].clone()
     encoder = _Encoder()
     _materialize(batch, encoder)
     assert not encoder.calls
-    assert batch.vlm_cache_hit_mask.tolist() == [True, False]
-    torch.testing.assert_close(batch.vlm_context_cache, expected)
+    assert batch["vlm_cache_hit_mask"].tolist() == [True, False]
+    torch.testing.assert_close(batch["vlm_context_cache"], expected)
 
 
-@pytest.mark.parametrize("as_dict", [False, True])
 @pytest.mark.parametrize("all_miss", [False, True])
-def test_full_batch_scatter_ragged_context_and_release_raw_inputs(as_dict, all_miss):
+def test_full_batch_scatter_ragged_context_and_release_raw_inputs(all_miss):
     examples = [_miss(0), _miss(1, views=2), _miss(2, shape=(6, 8)), _miss(3)]
     if not all_miss:
         examples[0], examples[2] = _hit(0, 6), _hit(2, 1, hit=False)
@@ -103,11 +102,9 @@ def test_full_batch_scatter_ragged_context_and_release_raw_inputs(as_dict, all_m
     assert batch.vlm_miss_indices.tolist() == ([0, 1, 2, 3] if all_miss else [1, 3])
     if all_miss:
         assert batch.vlm_context_cache.shape == (4, 0, 4)
-    if as_dict:
-        batch = batch.to_sample()
+    sample = batch.to_sample()
     encoder = _Encoder()
-    _materialize(batch, encoder)
-    sample = batch if as_dict else batch.to_sample()
+    _materialize(sample, encoder)
     context, mask = sample["vlm_context_cache"], sample["vlm_mask_cache"]
     assert context.shape == (4, 5 if all_miss else 6, 4)
     expected_lengths = [1, 2, 3, 4] if all_miss else [5, 2, 0, 4]
@@ -124,15 +121,54 @@ def test_full_batch_scatter_ragged_context_and_release_raw_inputs(as_dict, all_m
     # A padded second view stays zero and cannot become valid.
     assert not valid[-1, 0, 1] and first_frames[-1, 0, 1].count_nonzero() == 0
     assert sample["vlm_cache_hit_mask"].tolist() == ([False] * 4 if all_miss else [True, False, False, False])
-    _materialize(batch, encoder)
+    _materialize(sample, encoder)
     assert len(encoder.calls) == (2 if all_miss else 1)
 
 
 def test_missing_runtime_encoder_keeps_misses_for_diagnosis():
-    batch = _collate([_miss(1)])
+    batch = _collate([_miss(1)]).to_sample()
     with pytest.raises(RuntimeError, match=r"model\.action_vlm_encoder\.model_path"):
         _materialize(batch, None)
-    assert batch.vlm_miss_indices.tolist() == [0]
+    assert batch["vlm_miss_indices"].tolist() == [0]
+
+
+@pytest.mark.parametrize("invalid", ("context_width", "mask_shape", "mask_dtype"))
+def test_invalid_encoder_output_does_not_commit_partially_encoded_groups(invalid):
+    batch = _collate([_miss(0), _miss(1, shape=(6, 8))]).to_sample()
+    before_context, before_mask = batch["vlm_context_cache"], batch["vlm_mask_cache"]
+
+    class InvalidEncoder(_Encoder):
+        def forward(self, **kwargs):
+            context, mask = super().forward(**kwargs)
+            if kwargs["frames"].shape[-2:] == (6, 8):
+                if invalid == "context_width":
+                    context = context[..., :3]
+                elif invalid == "mask_shape":
+                    mask = mask[:, :-1]
+                else:
+                    mask = mask.long()
+            return context, mask
+
+    encoder = InvalidEncoder()
+    with pytest.raises((TypeError, ValueError), match="InternW0 online VLM"):
+        _materialize(batch, encoder)
+    assert len(encoder.calls) == 2
+    assert batch["vlm_context_cache"] is before_context and batch["vlm_mask_cache"] is before_mask
+    assert batch["vlm_miss_indices"].tolist() == [0, 1]
+
+
+@pytest.mark.parametrize("invalid", ("duplicate", "outside", "dtype"))
+def test_invalid_miss_indices_fail_before_encoding(invalid):
+    batch = _collate([_miss(0), _miss(1)]).to_sample()
+    batch["vlm_miss_indices"] = {
+        "duplicate": torch.tensor([0, 0]),
+        "outside": torch.tensor([-1, 1]),
+        "dtype": torch.tensor([0.0, 1.0]),
+    }[invalid]
+    encoder = _Encoder()
+    with pytest.raises(ValueError, match="InternW0 .*indices"):
+        _materialize(batch, encoder)
+    assert not encoder.calls
 
 
 @pytest.mark.parametrize("invalid", ["context_only", "missing_row", "view_mask", "false_hit"])
@@ -208,7 +244,8 @@ def test_spawn_workers_never_hold_runtime_encoder_and_emit_compact_misses():
     assert batch.vlm_miss_indices.tolist() == [0, 2]
     assert len(batch.vlm_miss_images) == 2
     assert torch.all(batch.vlm_miss_images[0] == 127.5)
-    _materialize(batch, encoder)
-    assert batch.vlm_context_cache.shape == (3, 4, 4)
+    sample = batch.to_sample()
+    _materialize(sample, encoder)
+    assert sample["vlm_context_cache"].shape == (3, 4, 4)
     assert len(encoder.calls) == 1
-    assert batch.vlm_cache_hit_mask.tolist() == [False, True, False]
+    assert sample["vlm_cache_hit_mask"].tolist() == [False, True, False]
