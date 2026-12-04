@@ -209,7 +209,6 @@ class FinetuneTrainer(BaseTrainer):
                 optimizer=self.optimizer,
                 ctx=self.ctx,
             )
-        self._reset_training_rng_once()
 
     def _on_after_train_batch_fetch(self, batch, micro_step: int) -> None:
         raw = unwrap_model(self.model)

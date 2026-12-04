@@ -3,10 +3,8 @@
 """Regression checks for the VPP2 factory-local action training strategy."""
 
 from dataclasses import replace
-import random
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
@@ -37,76 +35,6 @@ def test_runtime_fields_are_not_provider_arguments():
                      projection_init_checkpoint="vpp2_projection_init_seed42.pt")
     assert cfg.provider_kwargs() == {"video_prefix_frames": 3}
     assert cfg.build_spec().geometry.latent_channels == 16
-
-
-def _rng_trainer(seed, set_seed_by_rank, resume):
-    """A ``FinetuneTrainer`` carrying only the fields ``_reset_training_rng_once`` reads."""
-    from loongforge.embodied.train.trainers.supervised.finetune_trainer import (
-        FinetuneTrainer)
-
-    trainer = FinetuneTrainer.__new__(FinetuneTrainer)
-    trainer.training_args = SimpleNamespace(
-        seed=seed, set_seed_by_rank=set_seed_by_rank, resume=resume)
-    trainer._training_rng_initialized = False
-    return trainer
-
-
-@pytest.mark.parametrize("rank", [0, 3])
-def test_training_rng_uses_trainer_seed_and_rank_once(rank, monkeypatch):
-    import torch.distributed as dist
-
-    from loongforge.embodied.train.utils import utils
-
-    def draw():
-        return random.random(), np.random.rand(), torch.rand(8)
-
-    monkeypatch.setattr(dist, "is_initialized", lambda: True, raising=False)
-    monkeypatch.setattr(dist, "get_rank", lambda: rank, raising=False)
-    seed = 42
-    trainer = _rng_trainer(seed, set_seed_by_rank=True, resume=False)
-    utils.set_seed(seed + rank)
-    expected_first, expected_next = draw(), draw()
-    # Simulate RNG consumed by model/loader construction before the reset.
-    utils.set_seed(999)
-    draw()
-    trainer._reset_training_rng_once()
-    first = draw()
-    # A repeated call must continue the stream, even with a different seed.
-    trainer.training_args.seed = seed + 1
-    trainer._reset_training_rng_once()
-    next_ = draw()
-    for actual, expected in ((first, expected_first), (next_, expected_next)):
-        assert actual[:2] == expected[:2]
-        assert torch.equal(actual[2], expected[2])
-
-
-def test_training_rng_reset_needs_the_flag_and_preserves_resume_state(monkeypatch):
-    from loongforge.embodied.train.utils import utils
-
-    utils.set_seed(987)
-    python_state = random.getstate()
-    numpy_state = np.random.get_state()
-    torch_state = torch.get_rng_state().clone()
-    calls = []
-    monkeypatch.setattr(utils, "set_seed", lambda *a: calls.append(a))
-
-    # Without --set_seed_by_rank the reset never runs.
-    off = _rng_trainer(137, set_seed_by_rank=False, resume=False)
-    off._reset_training_rng_once()
-    assert not calls
-    assert not off._training_rng_initialized
-
-    # Resume must not overwrite the restored RNG state.
-    resumed = _rng_trainer(137, set_seed_by_rank=True, resume=True)
-    resumed._reset_training_rng_once()
-    assert not calls
-    assert resumed._training_rng_initialized
-    assert random.getstate() == python_state
-    actual_numpy = np.random.get_state()
-    assert actual_numpy[0] == numpy_state[0]
-    assert np.array_equal(actual_numpy[1], numpy_state[1])
-    assert actual_numpy[2:] == numpy_state[2:]
-    assert torch.equal(torch.get_rng_state(), torch_state)
 
 
 @pytest.mark.parametrize("freeze_str", ["", "core.blocks.video,core.heads.video_flow"])

@@ -100,7 +100,6 @@ class BaseTrainer(ABC):
         self._resume_dataloader_state: Dict[str, Dict[str, Any]] = {}
         self._resume_rng_per_rank = None
         self._lora_resume_adapter_path: Optional[str] = None
-        self._training_rng_initialized: bool = False
 
         # The primary loader "vla" mirrors self.current_epoch for checkpoint/log display.
         self._epochs: Dict[str, int] = {}
@@ -716,23 +715,6 @@ class BaseTrainer(ABC):
     def _on_after_data_iterators_initialized(self):
         """Hook after dataloader iterators are initialized."""
         pass
-
-    def _reset_training_rng_once(self):
-        """Re-seed after loader creation so the training RNG start does not
-        depend on how many random numbers model/loader construction consumed.
-
-        Only under ``--set_seed_by_rank``: the flag already means "seed per
-        rank", and this reset is what makes two implementations of the same
-        model consume the same noise/timestep sequence under one seed. Skipped
-        on resume so the restored RNG state is not overwritten.
-        """
-        if not self.training_args.set_seed_by_rank:
-            return
-        if self._training_rng_initialized:
-            return
-        if not self.training_args.resume:
-            set_seed(self.training_args.seed, True)
-        self._training_rng_initialized = True
 
     def _on_train_begin(self):
         """Hook before training loop starts."""

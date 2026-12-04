@@ -24,19 +24,30 @@ Arch 与 master 的训练逻辑、数据和 checkpoint 已经基本对齐，但�
 训练中的 diffusion noise、action timestep 以及其他使用全局 RNG 的操作依赖
 训练开始时的 Python、NumPy、PyTorch CPU 和 CUDA RNG 状态。
 
-DEV 在 DataLoader iterator 创建后、首次训练前执行：
+**当前 DEV 侧不做任何训练前的 RNG 重置。** 模型构造和 DataLoader 初始化都会消耗
+全局随机数，等第一个 step 时 RNG 状态已经漂移，漂移量取决于「构造过程用了多少
+随机数」——Arch 与 master 的模块树和参数注册顺序不同，消耗量就不同。
+
+master 侧由 `model.initialization_seed` 控制，默认 `None`（不重置）：
+
+| master 配置 | master 行为 | 与 DEV 首步 loss 的关系 |
+| --- | --- | --- |
+| `initialization_seed=None`（默认） | 构造后不重置 | 两侧都从「构造消耗后」的状态开始，但消耗量不同，首步 loss 差异可达 50% 以上（实测 `0.3049` vs `0.8518`） |
+| `initialization_seed=42` | 构造前 + loader 后各重置一次 | master 从 `42 + rank` 开始；DEV 不重置，两侧起点仍不同 |
+
+**因此，仅靠 `--seed 42` 无法让两侧首步对齐。** 需要三者同时满足：
+
+1. 两侧加载同一份 `projection_init_checkpoint`（固定 checkpoint 未覆盖的 6 个 projection tensor）；
+2. master 设 `model.initialization_seed=42`；
+3. DEV 侧在 loader 建好后执行一次 `set_seed(42 + rank)`。
+
+第 3 条当前不在模型包里。如果要做逐步对齐验证，可在验证脚本里临时补上，例如：
 
 ```python
-set_seed(args.seed, by_rank=True)
+# 验证脚本中，loader 建好后、训练开始前
+from loongforge.embodied.train.utils.utils import set_seed
+set_seed(args.seed + rank)
 ```
-
-位置：`BaseTrainer._reset_training_rng_once()`，由 `--set_seed_by_rank` 开启，
-不是模型包的一部分。
-
-master 只有在 `model.initialization_seed` 非空时，才会在对应阶段执行
-`initialization_seed + rank` 的 reset。master 默认 `initialization_seed=None`，
-因此即使两侧都使用 `--seed 42`，模型构造和 DataLoader 初始化消耗的随机数也可能
-使正式训练的 RNG 起点不同。
 
 这不是 sampler 顺序差异：VPP2 sampler 使用独立的、由 trainer seed 构造的
 generator。问题主要发生在训练开始后由全局 RNG 产生的噪声和 timestep。
