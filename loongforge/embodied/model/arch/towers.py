@@ -1,15 +1,13 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Builders and lifecycle management for frozen towers outside the core.
+"""Builders for frozen towers outside the core.
 
 A tower turns a raw modality into the tensor a stream or a condition reads:
 the Wan video VAE produces the video stream's latents, the Wan CLIP image
 encoder produces the ``clip_image`` condition's source. None of them is
 trained, and none holds a parameter the core's state dict knows about.
-Wan builders are selected by the spec rather than by a YAML string. Shells
-also bind optional lazy tower factories to ``FrozenTower``, which manages
-rank-local construction and cleanup without registering the lazy module.
+Wan builders are selected by the spec rather than by a YAML string.
 
 Why a module of its own rather than private helpers in ``factory/``: the spec
 layer declares *which* tower feeds *which* key (``StreamSpec.source_encoder``
@@ -26,7 +24,6 @@ importing a spec module must not pull a VAE implementation into the process.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
@@ -38,58 +35,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["FrozenTower", "build_wan_clip", "build_wan_vae"]
-
-
-class FrozenTower:
-    """Manage an eager module or a rank-local lazily loaded frozen tower.
-
-    This is a plain object so a lazy module does not join the model's module
-    tree, optimizer, or checkpoint. Eager modules remain registered by the
-    family shell, which owns their device moves and checkpoint namespace.
-    """
-
-    def __init__(self, *, module: nn.Module | None = None,
-                 factory: Callable[..., nn.Module] | None = None) -> None:
-        if (module is None) == (factory is None):
-            raise ValueError("FrozenTower requires exactly one module or factory")
-        self._factory = factory
-        self._module = None if module is None else module.eval().requires_grad_(False)
-        self._key: tuple[torch.device, torch.dtype] | None = None
-
-    @property
-    def module(self) -> nn.Module | None:
-        """The materialized module; lazy towers return None until loaded."""
-        return self._module
-
-    def get(self, *, device: torch.device, dtype: torch.dtype) -> nn.Module:
-        """Get a frozen module at the requested device and precision.
-
-        Lazy construction preserves the CPU and target CUDA RNG states. A
-        device or dtype change releases the previous instance before loading
-        its replacement, and a failed load leaves no cached module.
-        """
-        device = torch.device(device)
-        if device.type == "cuda" and device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        key = (device, dtype)
-        if self._factory is not None and (self._module is None or self._key != key):
-            self.close()
-            devices = [device] if device.type == "cuda" else []
-            with torch.random.fork_rng(devices=devices):
-                module = self._factory(device=device, dtype=dtype)
-                module = module.to(device=device, dtype=dtype).eval().requires_grad_(False)
-            self._module, self._key = module, key
-        assert self._module is not None
-        if self._factory is None:
-            self._module.to(device=device, dtype=dtype).eval().requires_grad_(False)
-        return self._module
-
-    def close(self) -> None:
-        """Release lazy resources; the shell retains ownership of eager modules."""
-        if self._factory is not None:
-            self._module = None
-            self._key = None
+__all__ = ["build_wan_clip", "build_wan_vae"]
 
 
 # The VAE generation is selected by latent width rather than by a YAML string.

@@ -9,7 +9,7 @@ The core consumes encoded [anchor, recent, window] video and action.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
@@ -33,7 +33,6 @@ from ...streams.blocks.wan_internw0_delta import InternW0DeltaConditions
 from ...streams.conditions import ConditionBus
 from ...streams.engine import EngineOutput, JointAttentionEngine, StreamEngine, _joint_attention
 from ...streams.state import QKV
-from ...towers import FrozenTower
 from ...visibility.mask import AttentionPlan
 from ..base import resolve_dtype
 from ..families import DualStreamWanBase
@@ -370,11 +369,11 @@ class InternW0DeltaArchModel(DualStreamWanBase):
     transfer = staticmethod(internw0_delta_to_arch)
 
     def __init__(self, config: InternW0DeltaConfig, core: InternW0DeltaWorldModel, *, vae: nn.Module,
-                 image_encoder: nn.Module | None, vlm_tower: FrozenTower | None = None) -> None:
+                 image_encoder: nn.Module | None, vlm_factory: Callable[..., nn.Module] | None = None) -> None:
         super().__init__(config, core, vae=vae, image_encoder=image_encoder)
-        vlm_tower = vlm_tower if vlm_tower is not None else self._build_vlm_tower(config)
-        if vlm_tower is not None:
-            self.towers["vlm"] = vlm_tower
+        self._vlm_factory = vlm_factory if vlm_factory is not None else self._build_vlm_factory(config)
+        # Keep the rank-local frozen VLM outside the registered module tree.
+        self._vlm_cache: tuple[torch.device, torch.dtype, nn.Module] | None = None
 
     @classmethod
     def from_pretrained(cls, cfg: InternW0DeltaConfig) -> InternW0DeltaArchModel:
@@ -409,13 +408,13 @@ class InternW0DeltaArchModel(DualStreamWanBase):
         vae.mean = vae.mean.to(dtype=dtype)
         vae.std = vae.std.to(dtype=dtype)
         vae.scale = [vae.mean, 1.0 / vae.std]
-        return {"vae": vae, "image_encoder": None, "vlm_tower": cls._build_vlm_tower(cfg)}
+        return {"vae": vae, "image_encoder": None, "vlm_factory": cls._build_vlm_factory(cfg)}
 
     @staticmethod
-    def _build_vlm_tower(cfg: InternW0DeltaConfig) -> FrozenTower | None:
+    def _build_vlm_factory(cfg: InternW0DeltaConfig) -> Callable[..., nn.Module] | None:
         if not cfg.has_online_vlm:
             return None
-        return FrozenTower(factory=partial(RynnBrainEncoder, config=cfg.action_vlm_encoder))
+        return partial(RynnBrainEncoder, config=cfg.action_vlm_encoder)
 
     def on_after_data_iterators_initialized(self, *, data_cfg: Any, ctx: Any, **_: Any) -> None:
         """Bind the configured source pools to the training data-parallel group."""
@@ -423,13 +422,28 @@ class InternW0DeltaArchModel(DualStreamWanBase):
             group = getattr(ctx, "data_parallel_group", self.core.loss_process_group)
             self.core._configure_action_loss(data_cfg.action_loss_pool_order, group)
 
+    def close_training_towers(self) -> None:
+        """Release the rank-local online VLM when training exits."""
+        self._vlm_cache = None
+
     def _get_vlm_encoder(self, *, width: int | None, device: torch.device) -> nn.Module | None:
-        tower = self.towers.get("vlm")
-        if width is None or tower is None:
+        if width is None or self._vlm_factory is None:
             return None
-        encoder = tower.get(device=device, dtype=self._dtype)
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        key = (device, self._dtype)
+        if self._vlm_cache is None or self._vlm_cache[:2] != key:
+            self._vlm_cache = None
+            devices = [device] if device.type == "cuda" else []
+            # Pretrained loading must not advance the diffusion RNG.
+            with torch.random.fork_rng(devices=devices):
+                encoder = self._vlm_factory(device=device, dtype=self._dtype)
+                encoder = encoder.to(device=device, dtype=self._dtype).eval().requires_grad_(False)
+            self._vlm_cache = (*key, encoder)
+        encoder = self._vlm_cache[-1]
         if int(encoder.context_dim) != width:
-            tower.close()
+            self.close_training_towers()
             raise ValueError(f"InternW0 VLM hidden width {encoder.context_dim} does not match action width {width}")
         return encoder
 
@@ -451,7 +465,7 @@ class InternW0DeltaArchModel(DualStreamWanBase):
             geometry.latent_grid[1],
             geometry.latent_grid[2],
         )
-        vae = self.towers["vae"].get(device=video.device, dtype=self._dtype)
+        vae = self.vae.eval()
         latents = vae.encode(video.to(dtype=self._dtype), tiled=False).to(
             dtype=self._dtype
         )

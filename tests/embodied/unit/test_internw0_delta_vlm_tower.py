@@ -110,13 +110,13 @@ def test_model_owns_lazy_frozen_tower_outside_checkpoint(loader):
     checkpoint_names = set(model.state_dict())
     trainer._on_after_data_iterators_initialized()
     _encode_batch(model, _collate([_hit(0)]))
-    assert model.towers["vlm"].module is None and not loader
+    assert model._vlm_cache is None and not loader
 
     rng = torch.random.get_rng_state().clone()
     encoded = _encode_batch(model, _collate([_hit(0), _miss(1, views=2)]))
     assert torch.equal(rng, torch.random.get_rng_state())
     assert len(loader) == 1
-    encoder = model.towers["vlm"].module
+    encoder = model._vlm_cache[-1]
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
     assert set(dict(model.named_parameters())) == parameter_names
     assert set(model.state_dict()) == checkpoint_names
@@ -127,7 +127,7 @@ def test_model_owns_lazy_frozen_tower_outside_checkpoint(loader):
     _encode_batch(model, _collate([_miss(2)]))
     assert len(loader) == 1
     trainer._close_training_towers()
-    assert model.towers["vlm"].module is None
+    assert model._vlm_cache is None
 
 
 def test_tower_is_closed_on_training_error(monkeypatch, loader):
@@ -136,7 +136,7 @@ def test_tower_is_closed_on_training_error(monkeypatch, loader):
 
     def setup(instance):
         _encode_batch(instance.model, _collate([_miss(1)]))
-        assert instance.model.towers["vlm"].module is not None
+        assert instance.model._vlm_cache is not None
 
     def fail(instance):
         raise RuntimeError("training failed")
@@ -145,24 +145,87 @@ def test_tower_is_closed_on_training_error(monkeypatch, loader):
     monkeypatch.setattr(BaseTrainer, "_training_loop", fail)
     with pytest.raises(RuntimeError, match="training failed"):
         trainer.train()
-    assert model.towers["vlm"].module is None
+    assert model._vlm_cache is None
 
 
-def test_vlm_width_mismatch_releases_the_loaded_tower(loader):
+@pytest.mark.parametrize("cached", (False, True))
+def test_vlm_width_mismatch_releases_the_loaded_tower(loader, cached):
     model = _model()
+    if cached:
+        model._get_vlm_encoder(width=4, device=torch.device("cpu"))
     with pytest.raises(ValueError, match="hidden width 4 does not match action width 5"):
         model._get_vlm_encoder(width=5, device=torch.device("cpu"))
-    assert model.towers["vlm"].module is None
+    assert model._vlm_cache is None
     assert model._get_vlm_encoder(width=4, device=torch.device("cpu")) is not None
     assert len(loader) == 2
+
+
+def test_model_reuses_vlm_and_reloads_after_precision_change(loader):
+    model = _model()
+    device = torch.device("cpu")
+    rng = torch.random.get_rng_state().clone()
+    first = model._get_vlm_encoder(width=4, device=device)
+    assert model._get_vlm_encoder(width=4, device=device) is first
+    model._dtype = torch.bfloat16
+    second = model._get_vlm_encoder(width=4, device=device)
+    assert second is not first and second.weight.dtype == torch.bfloat16
+    assert len(loader) == 2 and torch.equal(rng, torch.random.get_rng_state())
+    model.close_training_towers()
+    model.close_training_towers()
+    assert model._vlm_cache is None
+    assert model._get_vlm_encoder(width=4, device=device) is not second
+    assert len(loader) == 3
+
+
+def test_failed_vlm_reload_releases_old_cache_and_preserves_rng(monkeypatch):
+    def factory(*, config, device, dtype):
+        torch.rand(7)
+        if dtype == torch.bfloat16:
+            raise RuntimeError("failed to load weights")
+        encoder = _Encoder().to(device=device, dtype=dtype)
+        encoder.context_dim = 4
+        return encoder
+
+    monkeypatch.setattr(model_module, "RynnBrainEncoder", factory)
+    model = _model()
+    model._get_vlm_encoder(width=4, device=torch.device("cpu"))
+    model._dtype = torch.bfloat16
+    rng = torch.random.get_rng_state().clone()
+    with pytest.raises(RuntimeError, match="failed to load weights"):
+        model._get_vlm_encoder(width=4, device=torch.device("cpu"))
+    assert model._vlm_cache is None and torch.equal(rng, torch.random.get_rng_state())
+    model._dtype = torch.float32
+    assert model._get_vlm_encoder(width=4, device=torch.device("cpu")) is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RNG requires a GPU")
+def test_model_vlm_device_change_preserves_cpu_and_cuda_rng(monkeypatch):
+    def factory(*, config, device, dtype):
+        torch.rand(7)
+        torch.rand(7, device=device)
+        encoder = _Encoder().to(device=device, dtype=dtype)
+        encoder.context_dim = 4
+        return encoder
+
+    monkeypatch.setattr(model_module, "RynnBrainEncoder", factory)
+    model = _model()
+    cpu = model._get_vlm_encoder(width=4, device=torch.device("cpu"))
+    device = torch.device("cuda", torch.cuda.current_device())
+    cpu_rng = torch.random.get_rng_state().clone()
+    cuda_rng = torch.cuda.get_rng_state(device).clone()
+    gpu = model._get_vlm_encoder(width=4, device=device)
+    assert gpu is not cpu and gpu.weight.device == device
+    assert torch.equal(cpu_rng, torch.random.get_rng_state())
+    assert torch.equal(cuda_rng, torch.cuda.get_rng_state(device))
+    assert model._get_vlm_encoder(width=4, device=torch.device("cuda")) is gpu
 
 
 def test_tower_closes_before_generic_finalizer(monkeypatch, loader):
     model = _model()
     trainer = _trainer(model)
     _encode_batch(model, _collate([_miss(1)]))
-    assert model.towers["vlm"].module is not None
-    monkeypatch.setattr(BaseTrainer, "_finalize", lambda instance: instance.model.towers["vlm"].module is None)
+    assert model._vlm_cache is not None
+    monkeypatch.setattr(BaseTrainer, "_finalize", lambda instance: instance.model._vlm_cache is None)
     assert trainer._finalize() is True
 
 
@@ -204,7 +267,7 @@ def test_internw0_binds_loss_group_and_pool_schema_without_online_vlm():
     trainer._on_after_data_iterators_initialized()
     assert model.core.loss_process_group is group
     assert model.core.action_loss_pool_count == 2
-    assert "vlm" not in model.towers
+    assert model._vlm_factory is None and model._vlm_cache is None
 
 
 def test_online_config_dotlist_and_worker_builder_do_not_load_tower(loader):
@@ -389,6 +452,6 @@ def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
     assert "Task: pick object" in processors[0].texts[0]
     assert view_labels in processors[0].texts[0]
     torch.testing.assert_close(processors[0].images[0], torch.full((3, 8, 12), first_pixel), rtol=0, atol=0)
-    encoder = model.towers["vlm"].module
+    encoder = model._vlm_cache[-1]
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
     model.close_training_towers()

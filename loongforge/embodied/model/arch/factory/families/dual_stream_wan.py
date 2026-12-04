@@ -33,7 +33,6 @@ from ...spec.core import build
 from ...spec.world import WorldModelSpec
 from ...streams.conditions import InjectionKind
 from ...streams.engine import JointAttentionEngine
-from ...towers import FrozenTower
 from ..base import ArchModelBase, ArchModelConfig
 
 __all__ = ["DualStreamWanBase", "DualStreamWanConfig"]
@@ -79,9 +78,6 @@ class DualStreamWanBase(ArchModelBase):
         super().__init__(config, core)
         self.vae = vae
         self.image_encoder = image_encoder
-        self.towers["vae"] = FrozenTower(module=vae)
-        if image_encoder is not None:
-            self.towers["image_encoder"] = FrozenTower(module=image_encoder)
 
     @classmethod
     def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> Dict[str, Any]:

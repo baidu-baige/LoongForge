@@ -59,7 +59,6 @@ from torch import Tensor, nn
 
 from ..builder import WorldModel
 from ..spec.world import WorldModelSpec, build_world_model_spec
-from ..towers import FrozenTower
 
 logger = logging.getLogger(__name__)
 
@@ -460,12 +459,6 @@ class ArchModelBase(nn.Module, ABC):
         self.config = config
         self.core = core
         self._dtype = resolve_dtype(config.dtype)
-        self.towers: Dict[str, FrozenTower] = {}
-
-    def close_training_towers(self) -> None:
-        """Release rank-local lazy towers through the common training hook."""
-        for tower in self.towers.values():
-            tower.close()
 
     @property
     def spec(self) -> WorldModelSpec:
