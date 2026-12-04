@@ -468,3 +468,121 @@ def test_usd_ui_listeners_off_revokes_live_listeners_and_silences_new_ones(monke
     monkeypatch.setattr(sim_patches, "fingerprint", lambda obj: "0" * 16)
     with pytest.raises(RuntimeError, match="fingerprint"):
         usd_ui_listeners.apply(types.ModuleType(usd_ui_listeners.MODULE))
+
+
+def test_usd_extra_listeners_off_revokes_ui_and_fastguards_watcher(monkeypatch):
+    """usd_extra_listeners_off silences UI/scripting listeners and skips empty UsdWatcher copies."""
+    import types
+    from loongforge.embodied.eval.sim_patches import usd_extra_listeners as mod
+
+    revoked = []
+
+    class FakeListener:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def Revoke(self):
+            revoked.append(self.tag)
+
+    registered = []
+
+    class FakeNotice:
+        ObjectsChanged = object()
+
+        @staticmethod
+        def Register(evt, fn, stage):
+            registered.append((evt, fn, stage))
+            return FakeListener("rebound_watcher")
+
+    fake_tf = types.SimpleNamespace(Notice=FakeNotice)
+    fake_usd = types.SimpleNamespace(Notice=FakeNotice)
+
+    class ScriptManager:
+        def _on_usd_objects_changed(self, objects_changed, stage):
+            raise AssertionError("should be silenced")
+
+    class ViewportWidgetsManager:
+        def _on_objects_changed(self, notice, stage):
+            raise AssertionError("should be silenced")
+
+    class _CameraList:
+        def __on_usd_changed(self, notice, stage):
+            raise AssertionError("should be silenced")
+
+    class _USDWatch:
+        def _on_usd_changed(self, notice, stage):
+            raise AssertionError("should be silenced")
+
+    class FakeDispatcher:
+        def __init__(self, cbs):
+            self._path_to_callbacks = cbs
+            self.seen = []
+
+        def on_changes(self, paths):
+            self.seen.append(list(paths))
+
+    class UsdWatcher:
+        def _on_prim_change(self, notice, stage):
+            raise AssertionError("should be replaced")
+
+    sm = ScriptManager()
+    sm._usd_listener = FakeListener("sm")
+    vw = ViewportWidgetsManager()
+    vw._stage_changed_subscription = FakeListener("vw")
+    cl = _CameraList()
+    cl._CameraList__listener = FakeListener("cl")
+    uw_bar = _USDWatch()
+    uw_bar._USDWatch__listener = FakeListener("uw_bar")
+
+    watcher = UsdWatcher()
+    watcher._stage = "fake_stage"
+    watcher._objects_changed = FakeListener("watcher_old")
+    watcher._resync_dispatcher = FakeDispatcher({})
+    watcher._change_info_only_dispatcher = FakeDispatcher({})
+
+    fake_mods = {
+        mod.SCRIPT_MANAGER_MODULE: types.SimpleNamespace(ScriptManager=ScriptManager),
+        mod.VIEWPORT_WIDGETS_MODULE: types.SimpleNamespace(ViewportWidgetsManager=ViewportWidgetsManager),
+        mod.CAMERA_MENU_MODULE: types.SimpleNamespace(_CameraList=_CameraList),
+        mod.MENUBAR_WATCH_MODULE: types.SimpleNamespace(_USDWatch=_USDWatch),
+        mod.USD_WATCHER_MODULE: types.SimpleNamespace(UsdWatcher=UsdWatcher, Tf=fake_tf, Usd=fake_usd),
+    }
+    for name, m in fake_mods.items():
+        monkeypatch.setitem(sys.modules, name, m)
+    monkeypatch.setattr(mod, "check_fingerprints", lambda m, fps: None)
+
+    mod.apply(None)
+
+    assert set(revoked) == {"sm", "vw", "cl", "uw_bar", "watcher_old"}
+    assert sm._usd_listener is None
+    assert vw._stage_changed_subscription is None
+    assert cl._CameraList__listener is None
+    assert uw_bar._USDWatch__listener is None
+    assert len(registered) == 1 and registered[0][2] == "fake_stage"
+
+    # Silenced methods are no-ops
+    sm._on_usd_objects_changed(None, None)
+    vw._on_objects_changed(None, None)
+    cl._CameraList__on_usd_changed(None, None)
+    uw_bar._on_usd_changed(None, None)
+
+    # UsdWatcher fast-path skips notice.Get*Paths() when no callbacks exist
+    calls = []
+
+    class ProbeNotice:
+        def GetResyncedPaths(self):
+            calls.append("resync")
+            return ["/a"]
+
+        def GetChangedInfoOnlyPaths(self):
+            calls.append("info")
+            return ["/b"]
+
+    watcher._on_prim_change(ProbeNotice(), "fake_stage")
+    assert calls == []
+
+    # When a subscriber exists, UsdWatcher still dispatches faithfully
+    watcher._change_info_only_dispatcher._path_to_callbacks["/b"] = {lambda p: None}
+    watcher._on_prim_change(ProbeNotice(), "fake_stage")
+    assert calls == ["info"]
+    assert watcher._change_info_only_dispatcher.seen == [["/b"]]
