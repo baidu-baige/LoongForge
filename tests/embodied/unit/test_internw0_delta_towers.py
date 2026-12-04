@@ -13,7 +13,6 @@ from safetensors.torch import save_file
 from loongforge.embodied.model.arch import towers
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
-from loongforge.embodied.model.arch.spec.core import Spec
 
 
 @pytest.fixture
@@ -47,9 +46,7 @@ def _spec(*, latent_channels=48, spatial_stride=16, temporal_stride=4):
 
 
 def _build_vae(spec, path="", require_weights=False):
-    return InternW0DeltaArchModel._build_video_vae(
-        Spec(towers.build_wan_vae), spec=spec, path=path, require_weights=require_weights,
-    )
+    return towers.build_wan_vae(spec=spec, path=path, require_weights=require_weights, strict=require_weights)
 
 
 def test_missing_required_vae_fails_before_initializing_a_tower(tmp_path, fake_factory):
@@ -77,7 +74,7 @@ def test_strict_vae_loads_actual_weights_once_with_receipt(tmp_path, fake_factor
     vae = _build_vae(_spec(), path=str(tmp_path), require_weights=True)
     for name, value in vae.model.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
-    assert fake_factory == [(48, None)]
+    assert fake_factory == [(48, str(path))]
     assert not vae.training and not any(p.requires_grad for p in vae.parameters())
     receipt = vae._arch_weight_receipt
     assert receipt["loaded"] and receipt["strict"] and receipt["tensor_keys"] == 2
@@ -89,6 +86,26 @@ def test_wrong_vae_keys_are_rejected_in_training_mode(tmp_path, fake_factory):
     torch.save({"wrong.weight": torch.ones(2, 2)}, path)
     with pytest.raises(RuntimeError, match="Missing key"):
         _build_vae(_spec(), path=str(path), require_weights=True)
+
+
+def test_shared_vae_default_retains_non_strict_loading(tmp_path, fake_factory):
+    path = tmp_path / "Wan2.2_VAE.pth"
+    torch.save({"model_state": {"weight": torch.full((2, 2), 3.0)}}, path)
+    vae = towers.build_wan_vae(spec=_spec(), path=str(tmp_path))
+    torch.testing.assert_close(vae.model.weight, torch.full((2, 2), 3.0), rtol=0, atol=0)
+    assert not vae._arch_weight_receipt["strict"]
+    assert vae._arch_weight_receipt["missing_keys"] == ["bias"]
+    assert fake_factory == [(48, str(path))]
+
+
+def test_shared_vae_supports_direct_safetensors(tmp_path, fake_factory):
+    path = tmp_path / "Wan2.2_VAE.safetensors"
+    state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
+    save_file(state, str(path))
+    vae = towers.build_wan_vae(spec=_spec(), path=str(path), require_weights=True, strict=True)
+    assert vae._arch_weight_receipt["path"] == str(path)
+    for name, value in vae.model.state_dict().items():
+        torch.testing.assert_close(value, state[name], rtol=0, atol=0)
 
 
 def test_explicit_test_mode_can_still_initialize_without_weights(fake_factory):

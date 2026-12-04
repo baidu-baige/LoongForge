@@ -27,7 +27,11 @@ from ....heads.hidden_ref import HiddenStateRef
 from ....heads.spec import HeadSpec
 from ....layout import TokenLayout
 from ....losses import CosineDistance, DistributedMaskedMean, LossSpec
+from ....streams.blocks.wan_internw0_delta import (
+    InternW0ActionStream, InternW0CrossAttention, InternW0DeltaVideoStream,
+)
 from ....streams.conditions import ConditionSpec, InjectionKind
+from ....streams.encoders import TypedTokenEncoder, linear_token_encoder
 from ....streams.engine import AttentionGroup
 from ....streams.spec import TokenTimestep
 from ....visibility.phases import phase_labels
@@ -37,7 +41,6 @@ from ...overrides import (StreamShift, reject_config, resolve_diffusion,
 from ...world import WorldModelSpec
 from ..dual_stream_wan import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
 from .losses import InternW0ActionLossReducer, SemanticFutureGate
-from .streams import InternW0ActionStream, InternW0CrossAttention, InternW0DeltaVideoStream, InternW0ProprioEncoder
 from .visibility import (
     build_internw0_delta_layout,
     internw0_delta_visibility,
@@ -296,7 +299,8 @@ def _internw0_delta(config: Any = None, *,
                       targets=text_targets, width=4096, source_key="context"),
         ConditionSpec(name="proprio", kind=InjectionKind.APPEND_TO_SLOT,
                       targets=text_targets, width=4096, append_to="text",
-                      source_width=proprio_dim, encoder=Spec(InternW0ProprioEncoder),
+                      source_width=proprio_dim,
+                      encoder=Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}),
                       source_key="proprio"),
     )
     if use_vlm:
@@ -307,7 +311,7 @@ def _internw0_delta(config: Any = None, *,
             ConditionSpec(name="action_proprio", kind=InjectionKind.APPEND_TO_SLOT,
                           targets=("action",), width=action_vlm_context_width,
                           append_to="vlm", source_width=proprio_dim,
-                          encoder=Spec(InternW0ProprioEncoder), source_key="proprio"),
+                          encoder=Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}), source_key="proprio"),
         )
 
     return _InternW0DeltaSpec(

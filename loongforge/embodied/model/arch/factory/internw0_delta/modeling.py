@@ -9,11 +9,9 @@ The core consumes encoded [anchor, recent, window] video and action.
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -26,25 +24,25 @@ from loongforge.embodied.model.registry import register_model
 from ...builder import DiffusionDraw, DiffusionRuntime, WorldModel
 from ...layout import TokenLayout
 from ...losses import LossSpec
-from ...spec.core import Spec, build
+from ...spec.core import build
 from ...spec.providers.internw0_delta.masks import action_valid_mask, read_batch_mask
 from ...spec.providers.internw0_delta.spec import INTERNW0_CONDITION_FRAMES, SEMANTIC_TEACHER_LAYER
-from ...spec.providers.internw0_delta.streams import InternW0DeltaConditions
 from ...spec.providers.internw0_delta.visibility import delta_token_slice
 from ...spec.world import WorldModelSpec
+from ...streams.blocks.wan_internw0_delta import InternW0DeltaConditions
 from ...streams.conditions import ConditionBus
 from ...streams.engine import EngineOutput, JointAttentionEngine, StreamEngine, _joint_attention
 from ...streams.state import QKV
+from ...towers import FrozenTower
 from ...visibility.mask import AttentionPlan
 from ..base import resolve_dtype
 from ..families import DualStreamWanBase
 from .config import InternW0DeltaConfig
-from .transfer import internw0_delta_to_arch
 from .rynnbrain import RynnBrainEncoder
+from .transfer import internw0_delta_to_arch
 from .vlm import materialize_vlm_batch
 
 __all__ = ["InternW0DeltaArchModel", "InternW0DeltaWorldModel"]
-logger = logging.getLogger(__name__)
 
 
 class _InternW0JointAttentionEngine(JointAttentionEngine):
@@ -372,11 +370,11 @@ class InternW0DeltaArchModel(DualStreamWanBase):
     transfer = staticmethod(internw0_delta_to_arch)
 
     def __init__(self, config: InternW0DeltaConfig, core: InternW0DeltaWorldModel, *, vae: nn.Module,
-                 image_encoder: nn.Module | None, vlm_factory: Callable[..., nn.Module] | None = None) -> None:
+                 image_encoder: nn.Module | None, vlm_tower: FrozenTower | None = None) -> None:
         super().__init__(config, core, vae=vae, image_encoder=image_encoder)
-        self._vlm_factory = vlm_factory if vlm_factory is not None else self._build_vlm_factory(config)
-        # Cache the frozen tower outside the registered modules and training checkpoints.
-        self._vlm_cache: tuple[torch.device, nn.Module] | None = None
+        vlm_tower = vlm_tower if vlm_tower is not None else self._build_vlm_tower(config)
+        if vlm_tower is not None:
+            self.towers["vlm"] = vlm_tower
 
     @classmethod
     def from_pretrained(cls, cfg: InternW0DeltaConfig) -> InternW0DeltaArchModel:
@@ -404,59 +402,20 @@ class InternW0DeltaArchModel(DualStreamWanBase):
         video = spec.stream("video")
         if video.source_encoder is None:
             raise ValueError("InternW0 video stream requires a VAE source encoder")
-        vae = cls._build_video_vae(video.source_encoder, spec=spec, path=cfg.vae_weight_path or cfg.model_id or "",
-                                   require_weights=cfg.require_vae_weights)
+        vae = build(video.source_encoder, spec=spec, path=cfg.vae_weight_path or cfg.model_id or "",
+                    require_weights=cfg.require_vae_weights, strict=cfg.require_vae_weights)
         dtype = resolve_dtype(cfg.dtype)
         # The community casts the scaling statistics before taking the reciprocal.
         vae.mean = vae.mean.to(dtype=dtype)
         vae.std = vae.std.to(dtype=dtype)
         vae.scale = [vae.mean, 1.0 / vae.std]
-        return {"vae": vae, "image_encoder": None, "vlm_factory": cls._build_vlm_factory(cfg)}
+        return {"vae": vae, "image_encoder": None, "vlm_tower": cls._build_vlm_tower(cfg)}
 
     @staticmethod
-    def _build_video_vae(source_encoder: Spec, *, spec: WorldModelSpec, path: str, require_weights: bool) -> nn.Module:
-        """Initialize the shared Wan VAE and apply the InternW0 weight policy."""
-        geometry = spec.geometry
-        stem = {16: "Wan2.1_VAE", 48: "Wan2.2_VAE"}.get(geometry.latent_channels)
-        if stem is None:
-            raise ValueError(f"geometry.latent_channels={geometry.latent_channels} matches no Wan VAE")
-        if geometry.vae_temporal_stride != 4:
-            raise ValueError(f"geometry.vae_temporal_stride={geometry.vae_temporal_stride}, "
-                             f"but {stem} requires temporal stride 4.")
-        weights = None
-        if path:
-            root = Path(path).expanduser()
-            candidates = (root / f"{stem}.pth", root / f"{stem}.safetensors") if root.is_dir() else (root,)
-            weights = next((candidate for candidate in candidates if candidate.is_file()), None)
-        if weights is None and require_weights:
-            raise FileNotFoundError(f"Required Wan VAE weights {stem}.pth were not found under {path!r}")
-
-        vae = build(source_encoder, spec=spec)
-        if weights is None:
-            vae._arch_weight_receipt = {"loaded": False, "strict": require_weights}
-            return vae
-        if weights.suffix == ".safetensors":
-            from safetensors.torch import load_file
-
-            state = load_file(str(weights), device="cpu")
-        else:
-            state = torch.load(weights, map_location="cpu", weights_only=True)
-        for key in ("state_dict", "model_state"):
-            if isinstance(state, dict) and key in state:
-                state = state[key]
-        missing, unexpected = getattr(vae, "model", vae).load_state_dict(state, strict=require_weights)
-        vae._arch_weight_receipt = {
-            "loaded": True, "path": str(weights.resolve()), "strict": require_weights, "tensor_keys": len(state),
-            "missing_keys": list(missing), "unexpected_keys": list(unexpected),
-        }
-        logger.info("[arch] VAE loaded from %s; missing=%d unexpected=%d", weights, len(missing), len(unexpected))
-        return vae
-
-    @staticmethod
-    def _build_vlm_factory(cfg: InternW0DeltaConfig) -> Callable[..., nn.Module] | None:
+    def _build_vlm_tower(cfg: InternW0DeltaConfig) -> FrozenTower | None:
         if not cfg.has_online_vlm:
             return None
-        return partial(RynnBrainEncoder, config=cfg.action_vlm_encoder)
+        return FrozenTower(factory=partial(RynnBrainEncoder, config=cfg.action_vlm_encoder))
 
     def on_after_data_iterators_initialized(self, *, data_cfg: Any, ctx: Any, **_: Any) -> None:
         """Bind the configured source pools to the training data-parallel group."""
@@ -464,23 +423,15 @@ class InternW0DeltaArchModel(DualStreamWanBase):
             group = getattr(ctx, "data_parallel_group", self.core.loss_process_group)
             self.core._configure_action_loss(data_cfg.action_loss_pool_order, group)
 
-    def close_training_towers(self) -> None:
-        """Release the online tower when training exits."""
-        self._vlm_cache = None
-
     def _get_vlm_encoder(self, *, width: int | None, device: torch.device) -> nn.Module | None:
-        if width is None or self._vlm_factory is None:
+        tower = self.towers.get("vlm")
+        if width is None or tower is None:
             return None
-        if self._vlm_cache is None or self._vlm_cache[0] != device:
-            self._vlm_cache = None
-            # Loading the tower must not advance the diffusion RNG.
-            devices = [device] if device.type == "cuda" else []
-            with torch.random.fork_rng(devices=devices):
-                encoder = self._vlm_factory(device=device, dtype=self._dtype)
-            if int(encoder.context_dim) != width:
-                raise ValueError(f"InternW0 VLM hidden width {encoder.context_dim} does not match action width {width}")
-            self._vlm_cache = (device, encoder)
-        return self._vlm_cache[1]
+        encoder = tower.get(device=device, dtype=self._dtype)
+        if int(encoder.context_dim) != width:
+            tower.close()
+            raise ValueError(f"InternW0 VLM hidden width {encoder.context_dim} does not match action width {width}")
+        return encoder
 
     @torch.no_grad()
     def _encode_raw_video(
@@ -500,7 +451,8 @@ class InternW0DeltaArchModel(DualStreamWanBase):
             geometry.latent_grid[1],
             geometry.latent_grid[2],
         )
-        latents = self.vae.encode(video.to(dtype=self._dtype), tiled=False).to(
+        vae = self.towers["vae"].get(device=video.device, dtype=self._dtype)
+        latents = vae.encode(video.to(dtype=self._dtype), tiled=False).to(
             dtype=self._dtype
         )
         if tuple(latents.shape[1:]) != expected:

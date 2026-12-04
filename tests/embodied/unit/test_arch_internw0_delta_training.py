@@ -1242,6 +1242,7 @@ def test_model_encodes_vlm_misses_before_core_forward(as_dict):
         InternW0DeltaPreprocessor,
     )
     from test_internw0_delta_vlm import _Encoder, _hit, _miss
+    from loongforge.embodied.model.arch.towers import FrozenTower
 
     spec = _tiny_spec(action_vlm_context_width=4)
     core = InternW0DeltaArchModel.build_core(spec)
@@ -1249,7 +1250,7 @@ def test_model_encodes_vlm_misses_before_core_forward(as_dict):
     encoder.context_dim = 4
     model = InternW0DeltaArchModel(
         InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4), core, vae=nn.Identity(), image_encoder=None,
-        vlm_factory=lambda **_: encoder.requires_grad_(False).eval(),
+        vlm_tower=FrozenTower(factory=lambda **_: encoder),
     )
     sample = _batch(core, torch.float32)
     video = sample.pop("video")

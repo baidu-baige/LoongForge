@@ -36,7 +36,7 @@ from loongforge.embodied.model.arch.streams.blocks.wan_dit import (
 from loongforge.embodied.model.arch.streams.conditions import (
     Condition, ConditionSpec, InjectionKind)
 from loongforge.embodied.model.arch.streams.encoders import (
-    TokenEncoder, linear_token_encoder)
+    TokenEncoder, TypedTokenEncoder, linear_token_encoder)
 
 import loongforge.embodied.model.arch.spec.providers  # noqa: F401  registers on import
 
@@ -123,6 +123,27 @@ def test_encoder_widths_come_from_the_declaration_and_the_host_slot():
     # The existing weights are keyed exactly {weight, bias}, so TokenEncoder
     # subclasses Linear instead of wrapping one
     assert set(encoder.state_dict()) == {"weight", "bias"}
+
+
+@pytest.mark.parametrize("shape", [(2, 3), (2, 4, 3)])
+def test_typed_encoder_preserves_separate_bias_and_type_embedding(shape):
+    """Type embeddings follow the projection and retain their own parameters."""
+    cond = appendee(source_width=3, width=4)
+    world = SimpleNamespace(condition=lambda _: SimpleNamespace(width=4))
+    encoder = build(Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}),
+                    spec=cond, geometry=None, world=world).to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        encoder.bias.fill_(0.375)
+        encoder.type_embedding.fill_(0.125)
+    value = torch.randn(shape, dtype=torch.bfloat16)
+    output = encoder(value)
+    tokens = value.unsqueeze(1) if value.ndim == 2 else value
+    expected = torch.nn.functional.linear(tokens, encoder.weight, encoder.bias) + encoder.type_embedding
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    output.float().square().mean().backward()
+    assert set(encoder.state_dict()) == {"weight", "bias", "type_embedding"}
+    assert encoder.bias is not encoder.type_embedding
+    assert encoder.bias.grad is not None and encoder.type_embedding.grad is not None
 
 
 def test_encoder_for_a_non_appended_condition_raises():

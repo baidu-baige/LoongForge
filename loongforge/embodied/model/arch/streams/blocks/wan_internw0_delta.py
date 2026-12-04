@@ -11,16 +11,15 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor, nn
 
-from ....geometry import GeometrySpec
-from ....streams.blocks.wan_dit import SlottedCrossAttention, sinusoidal_embedding
-from ....streams.blocks.wan_streams import ActionStream, WanVideoStream, build_context_projector
-from ....streams.conditions import ConditionBus, ConditionSpec
-from ....streams.encoders import TokenEncoder
-from ....streams.spec import StreamSpec
-from ....streams.state import StreamState
+from ...geometry import GeometrySpec
+from ..conditions import ConditionBus
+from ..spec import StreamSpec
+from ..state import StreamState
+from .wan_dit import SlottedCrossAttention, sinusoidal_embedding
+from .wan_streams import ActionStream, WanVideoStream, build_context_projector
 
 if TYPE_CHECKING:
-    from ...world import WorldModelSpec
+    from ...spec.world import WorldModelSpec
 
 
 class InternW0CrossAttention(SlottedCrossAttention):
@@ -30,21 +29,6 @@ class InternW0CrossAttention(SlottedCrossAttention):
         if mask is not None:
             mask = mask.expand(-1, -1, q.shape[-2], -1).contiguous()
         return super()._attend(q, k, v, mask)
-
-
-class InternW0ProprioEncoder(TokenEncoder):
-    """Keep the Linear bias and the token type embedding separately trainable."""
-
-    def __init__(self, *, spec: ConditionSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
-        del geometry, world
-        if spec.source_width is None or spec.width is None:
-            raise ValueError(f"condition {spec.name!r} needs both proprio widths")
-        super().__init__(spec.source_width, spec.width)
-        self.type_embedding = nn.Parameter(self.bias.new_zeros(spec.width))
-
-    def forward(self, x: Tensor) -> Tensor:
-        return super().forward(x) + self.type_embedding
 
 
 class InternW0ActionStream(ActionStream):
