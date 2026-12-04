@@ -153,10 +153,11 @@ def test_libero_recipe_schema_and_reader_constraints(tmp_path, monkeypatch):
     model_cfg = InternW0DeltaConfig(**OmegaConf.to_container(recipe.model))
     assert -cfg.memory_recent_offset == model_cfg.action_horizon == 32
     assert cfg.normalization_mode == "min/max" and cfg.require_libero_state_fields
-    path = REPO / cfg.norm_stats_path
-    assert path.is_file()
+    assert cfg.norm_stats_path is None
+    path = tmp_path / "libero_stats.json"
+    path.write_text(json.dumps(_field_stats()))
     monkeypatch.chdir(tmp_path)
-    transform = _transform(norm_stats_path=cfg.norm_stats_path, require_libero_state_fields=True)
+    transform = _transform(norm_stats_path=str(path), require_libero_state_fields=True)
     assert set(transform.field_normalizers) == {"action.default", "state.joint", "state.ee", "state.gripper"}
     args = SimpleNamespace(dataset_path="/tmp/unused", streaming=False, lerobotdataset_version="v1.0")
     with pytest.raises(ValueError, match="Unsupported lerobotdataset_version"):

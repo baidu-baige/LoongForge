@@ -80,6 +80,8 @@ The EBench and mixed pretraining defaults reduce the per-device batch while
 preserving the reference effective global batch on eight GPUs. Adjust the
 microbatch and accumulation to available memory. For RoboTwin data that has
 already been filtered to clean episodes, set `ROBOTWIN_CLEAN_EPISODES=0`.
-Posttraining statistics are supplied through `NORM_STATS_PATH`; LIBERO has a
-packaged statistics file. To resume a long run with a matching learning-rate
+Posttraining statistics are supplied through `NORM_STATS_PATH`. The LIBERO
+launcher defaults to `$LOCAL_VLA_ARTIFACTS_ROOT/internw0_delta/datasets/libero/norm_stats.json`.
+Place the official statistics with the downloaded datasets or set `NORM_STATS_PATH`
+to their local path. To resume a long run with a matching learning-rate
 curve, keep `LR_DECAY_ITERS` and `LR_WARMUP_ITERS` equal to the original recipe.

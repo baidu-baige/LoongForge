@@ -90,8 +90,6 @@ class InternW0DataConfig:
         for name, value in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
-        if libero and self.norm_stats_path is None:
-            object.__setattr__(self, "norm_stats_path", "configs/norm_stats/internw0_delta_libero_813b1d2.json")
         if self.native_pretrain and (self.libero_augmentation or self.require_libero_state_fields):
             raise ValueError("InternW0 native pretraining uses canonical fields and no LIBERO augmentation")
         if self.native_pretrain and (self.require_vae_cache or self.vae_cache_dir or self.vlm_cache_dir):

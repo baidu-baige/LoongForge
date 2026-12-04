@@ -39,8 +39,8 @@ case "$RECIPE" in
         DATASET_PATH=${DATASET_PATH:?Set DATASET_PATH to the LIBERO LeRobot root(s)}
         DEFAULT_BATCH=16
         DEFAULT_ACCUM=1
-        OVERRIDES+=(data.native_posttrain_recipe=libero)
-        if [[ -n "${NORM_STATS_PATH:-}" ]]; then OVERRIDES+=("data.norm_stats_path=$NORM_STATS_PATH"); fi
+        NORM_STATS_PATH=${NORM_STATS_PATH:-"$ARTIFACT_ROOT/datasets/libero/norm_stats.json"}
+        OVERRIDES+=(data.native_posttrain_recipe=libero "data.norm_stats_path=$NORM_STATS_PATH")
         ;;
     robotwin|robodojo|ebench|ebench_joint_ee)
         DATASET_PATH=${DATASET_PATH:?Set DATASET_PATH to the posttraining LeRobot root(s)}

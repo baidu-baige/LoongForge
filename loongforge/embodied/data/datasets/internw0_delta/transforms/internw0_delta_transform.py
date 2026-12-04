@@ -461,11 +461,6 @@ class InternW0KeyMappingTransform(BaseTransform):
         self.norm_stats = {} if self.data_cfg.uses_bimanual_fields else dict(self.dataset_stats)
         if self.data_cfg.norm_stats_path and not self.data_cfg.uses_bimanual_fields:
             stats_path = Path(self.data_cfg.norm_stats_path).expanduser()
-            if stats_path.parts[:2] == ("configs", "norm_stats"):
-                # Repository recipes refer to their bundled stats under configs/.
-                bundled_path = Path(__file__).resolve().parents[6] / stats_path
-                if bundled_path.is_file():
-                    stats_path = bundled_path
             with stats_path.open(encoding="utf-8") as handle:
                 self.norm_stats.update(json.load(handle))
         self.field_normalizers = self._build_field_normalizers()
