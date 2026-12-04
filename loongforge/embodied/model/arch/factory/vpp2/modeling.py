@@ -87,22 +87,11 @@ class Vpp2ArchModel(DualStreamWanBase):
     passthrough_keys = ("action_is_pad", "action_loss_is_pad",
                         "action_terminal_mask", "context_mask")
 
-    @classmethod
-    def validate_spec(cls, spec):
-        super().validate_spec(spec)
-        _validate_vpp2_action_spec(spec)
-
-    @classmethod
-    def build_core(cls, spec):
-        _validate_vpp2_action_spec(spec)
-        return super().build_core(spec)
-
-    def bind_image_encoder(self, encoder):
-        """Apply VPP2's Wan CLIP encoding contract."""
-        return bind_wan_clip_contract(encoder)
+    bind_image_encoder = staticmethod(bind_wan_clip_contract)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        _validate_vpp2_action_spec(self.spec)
         if getattr(self.config, "gradient_checkpointing", False):
             raise NotImplementedError("VPP2 action gradient checkpointing is unsupported")
         self._training_rng_initialized = False
