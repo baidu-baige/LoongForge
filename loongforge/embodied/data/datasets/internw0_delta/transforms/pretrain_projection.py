@@ -197,7 +197,11 @@ class PretrainProjection:
                         or component.get(f"{kind}_raw_slice")
                         or component.get("raw_slice")
                     )
-                    valid = self._feature(sample, key, rows, raw_slice).bool()
+                    use_next_row = kind == "action" and (
+                        component.get("action_from_next_state") or component.get("action_from_next_action")
+                    )
+                    validity_rows = next_rows if use_next_row else rows
+                    valid = self._feature(sample, key, validity_rows, raw_slice).bool()
                     validity[:, start:end] = valid
                 else:
                     validity[:, start:end] = True

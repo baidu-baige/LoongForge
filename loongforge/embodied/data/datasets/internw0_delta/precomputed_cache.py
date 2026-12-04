@@ -63,7 +63,7 @@ class InternW0FeatureCache:
     ) -> TensorShardArtifactReader | None:
         if not root:
             return None
-        if not (Path(root) / "catalog.json").is_file():
+        if not (Path(root).expanduser() / "catalog.json").is_file():
             if data_cfg.cache_dataset_fingerprint is not None:
                 raise ValueError("InternW0 cache_dataset_fingerprint requires a community cache catalog.json")
             if build_id is not None:
@@ -78,7 +78,7 @@ class InternW0FeatureCache:
         )
 
     def _load_sample(self, root: str, index: int) -> dict[str, Any]:
-        directory = Path(root)
+        directory = Path(root).expanduser()
         prefix = self._sample_prefix
         candidates = (
             directory / f"{prefix}:{index}.pt",

@@ -298,7 +298,13 @@ def test_required_vlm_cache_does_not_need_community_source(monkeypatch):
     )
 
 
-def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(monkeypatch):
+@pytest.mark.parametrize(("view_validity", "view_names", "view_labels", "first_pixel"), [
+    ([True, True], "image|wrist_image", "main camera, wrist camera", 0.2),
+    ([False, True], "wrist_image", "wrist camera", 0.6),
+])
+def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
+    monkeypatch, view_validity, view_names, view_labels, first_pixel,
+):
     import transformers
 
     root = Path(os.environ.get("INTERNW0_DELTA_SOURCE_ROOT", "/tmp/internw0_delta_prereq_20261130/src"))
@@ -354,7 +360,7 @@ def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
     model = _model(InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4, action_vlm_encoder=config))
     raw = _miss(1, views=2)
     raw["vlm_current_images"] = torch.stack((torch.full((3, 8, 12), 51.0), torch.full((3, 8, 12), 153.0)))
-    raw["vlm_current_view_valid_mask"] = torch.ones(2, dtype=torch.bool)
+    raw["vlm_current_view_valid_mask"] = torch.tensor(view_validity, dtype=torch.bool)
     raw["vlm_current_view_names"] = "image|wrist_image"
     raw["vlm_prompt"] = "A video recorded from a robot's point of view executing the following instruction: pick object"
     batch = _collate([_hit(0), raw])
@@ -366,14 +372,14 @@ def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
     expected = oracle(
         frames=raw["vlm_current_images"][None, None].clone(),
         prompts=[raw["vlm_prompt"]],
-        view_valid_mask=torch.ones(1, 1, 2, dtype=torch.bool),
-        view_names=["image|wrist_image"],
+        view_valid_mask=torch.tensor(view_validity, dtype=torch.bool).reshape(1, 1, 2),
+        view_names=[view_names],
     )
     torch.testing.assert_close(encoded["vlm_context_cache"][1], expected["vlm_context"][0], rtol=0, atol=0)
     assert torch.equal(encoded["vlm_mask_cache"][1], expected["vlm_mask"][0])
     assert "Task: pick object" in processors[0].texts[0]
-    assert "main camera, wrist camera" in processors[0].texts[0]
-    torch.testing.assert_close(processors[0].images[0], torch.full((3, 8, 12), 0.2), rtol=0, atol=0)
+    assert view_labels in processors[0].texts[0]
+    torch.testing.assert_close(processors[0].images[0], torch.full((3, 8, 12), first_pixel), rtol=0, atol=0)
     _, encoder = model._vlm_cache
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
     model.close_training_towers()

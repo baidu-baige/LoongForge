@@ -92,6 +92,8 @@ def load_pretrain_manifest(path: str | Path) -> tuple[dict, list[PretrainSourceC
                 },
             )
         )
+    if len({source.name for source in configs}) != len(configs):
+        raise ValueError("InternW0 source names must be unique")
     return manifest, configs
 
 

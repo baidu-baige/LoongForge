@@ -134,10 +134,11 @@ class RynnBrainEncoder(nn.Module):
         start = prompt.lower().find(marker)
         if start >= 0:
             prompt = prompt[start + len(marker):].strip().rstrip(".")
-        names = [name for name in view_names.split("|") if name]
-        views = [_camera_label(name) for name in names[:image_count]]
-        if not views:
-            views = [f"camera view {index + 1}" for index in range(image_count)]
+        names = view_names.split("|") if view_names else []
+        views = [
+            _camera_label(names[index]) if index < len(names) and names[index] else f"camera view {index + 1}"
+            for index in range(image_count)
+        ]
         instruction = (
             f"Task: {prompt}\n"
             "Observations:\n"
@@ -248,8 +249,15 @@ class RynnBrainEncoder(nn.Module):
                  for sample, row in zip(frames.unbind(0), valid, strict=True)]
         if any(not row for row in views):
             raise ValueError("Each RynnBrain input must contain at least one valid camera view")
-        texts = [self._format_prompt(prompt, len(images), name)
-                 for prompt, images, name in zip(prompts, views, names, strict=True)]
+        texts = []
+        for prompt, images, name, camera_validity in zip(prompts, views, names, valid, strict=True):
+            camera_names = name.split("|") if name else []
+            visible_names = [
+                camera_names[index] if index < len(camera_names) else ""
+                for index, enabled in enumerate(camera_validity)
+                if enabled
+            ]
+            texts.append(self._format_prompt(prompt, len(images), "|".join(visible_names)))
         microbatch = self.vlm_batch_size or batch_size
         if microbatch >= batch_size:
             return self._encode(texts, views)

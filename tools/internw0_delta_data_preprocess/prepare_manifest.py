@@ -127,8 +127,6 @@ def main():
         )
         for source in sources
     ]
-    if len({source.name for source in sources}) != len(sources):
-        raise ValueError("InternW0 source names must be unique")
     capacities = np.asarray(
         [
             _validate_source(
@@ -157,10 +155,10 @@ def main():
     if not args.check_only:
         output = Path(args.output_manifest).expanduser()
         output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, suffix=".tmp", delete=False) as handle:
+        with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as handle:
             temporary = Path(handle.name)
-            handle.write(yaml.safe_dump(manifest, sort_keys=False))
         try:
+            temporary.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
             temporary.replace(output)
         finally:
             temporary.unlink(missing_ok=True)

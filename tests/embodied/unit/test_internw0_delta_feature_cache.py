@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +233,51 @@ def test_reader_checks_expected_build_id(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="build_id mismatch"):
         reader.get("vae_latent.current", 0)
+
+
+def test_feature_cache_expands_home_paths_for_catalogs_and_sample_files(tmp_path):
+    _make_cache(tmp_path)
+    cache_path = "~/" + os.path.relpath(tmp_path, Path.home())
+    config = InternW0DataConfig(vlm_cache_dir=cache_path, vlm_cache_build_id="build-a")
+    cached = InternW0FeatureCache(config).load_vlm(1)
+    assert cached["vlm_context_cache"].shape == (1, 4)
+
+    samples = tmp_path / "samples"
+    samples.mkdir()
+    torch.save({"context": torch.ones(1, 4), "mask": torch.ones(1, dtype=torch.bool)}, samples / "sample:0.pt")
+    config = InternW0DataConfig(vlm_cache_dir="~/" + os.path.relpath(samples, Path.home()))
+    assert InternW0FeatureCache(config).load_vlm(0)["context"].shape == (1, 4)
+
+
+def test_cache_manifest_requires_boolean_completion(tmp_path):
+    _make_cache(tmp_path)
+    manifest = tmp_path / "artifacts/vae_latent.current/builds/build-a/manifest.json"
+    payload = json.loads(manifest.read_text())
+    payload["complete"] = "false"
+    manifest.write_text(json.dumps(payload))
+    _write_catalog(tmp_path, ("vae_latent.current", "vlm.current"))
+    with pytest.raises(ValueError, match="manifest is incomplete"):
+        TensorShardArtifactReader(tmp_path).get("vae_latent.current", 0)
+
+
+def test_reader_accepts_uppercase_sha256_values(tmp_path):
+    _make_cache(tmp_path)
+    ids = ("vae_latent.current", "vlm.current")
+    for artifact_id in ids:
+        manifest = tmp_path / "artifacts" / artifact_id / "builds/build-a/manifest.json"
+        payload = json.loads(manifest.read_text())
+        payload["index_sha256"] = payload["index_sha256"].upper()
+        for shard in payload["shards"]:
+            shard["sha256"] = shard["sha256"].upper()
+        manifest.write_text(json.dumps(payload))
+    _write_catalog(tmp_path, ids)
+    catalog = tmp_path / "catalog.json"
+    payload = json.loads(catalog.read_text())
+    for artifact in payload["artifacts"].values():
+        artifact["manifest_sha256"] = artifact["manifest_sha256"].upper()
+    catalog.write_text(json.dumps(payload))
+    latent = TensorShardArtifactReader(tmp_path).get("vae_latent.current", 0)
+    torch.testing.assert_close(latent["latent"], torch.arange(4, dtype=torch.float32).reshape(1, 2, 2))
 
 
 @pytest.fixture

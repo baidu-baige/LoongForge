@@ -5,17 +5,23 @@
 
 from types import SimpleNamespace
 import json
+import sys
 
+import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 from loongforge.embodied.data.datasets.internw0_delta.samplers import InternW0RankBatchSampler
+from loongforge.embodied.data.datasets.internw0_delta.pretrain_dataset import (
+    PretrainSourceConfig, load_pretrain_manifest,
+)
 from loongforge.embodied.data.datasets.internw0_delta.pretrain_sampler import (
     PretrainMixtureConfig,
     PretrainStratifiedSchedule,
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.pretrain_fields import (
     CanonicalPretrainFields,
+    ProjectedPretrainFields,
     RetimedPretrainFields,
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
@@ -134,6 +140,41 @@ def _canonical_stats(tmp_path):
     return str(path)
 
 
+def _source_config(tmp_path):
+    return PretrainSourceConfig(
+        name="source", root=str(tmp_path), version="v2.1", camera_keys=("image",), video_concat="single",
+        normalization_stats=_canonical_stats(tmp_path), stats_group="test", text_embedding_cache_dir=str(tmp_path),
+    )
+
+
+def test_manifest_loader_rejects_duplicate_source_names(tmp_path):
+    from dataclasses import asdict
+
+    source = asdict(_source_config(tmp_path))
+    path = tmp_path / "manifest.yaml"
+    path.write_text(json.dumps({"sources": [source, {**source, "root": str(tmp_path / "other")}]}))
+    with pytest.raises(ValueError, match="source names must be unique"):
+        load_pretrain_manifest(path)
+
+
+def test_manifest_writer_cleans_temporary_file_on_serialization_error(tmp_path, monkeypatch):
+    from tools.internw0_delta_data_preprocess import prepare_manifest
+
+    source = _source_config(tmp_path)
+    output = tmp_path / "output" / "manifest.yaml"
+    monkeypatch.setattr(sys, "argv", ["prepare", "--input-manifest", str(tmp_path), "--output-manifest", str(output)])
+    monkeypatch.setattr(prepare_manifest, "load_pretrain_manifest", lambda path: ({}, [source]))
+    monkeypatch.setattr(prepare_manifest, "_validate_source", lambda *args: 64)
+
+    def fail_serialization(*args, **kwargs):
+        raise RuntimeError("serialization failed")
+
+    monkeypatch.setattr(prepare_manifest.yaml, "safe_dump", fail_serialization)
+    with pytest.raises(RuntimeError, match="serialization failed"):
+        prepare_manifest.main()
+    assert list(output.parent.iterdir()) == []
+
+
 def test_canonical_pretrain_fields_keep_validity_and_next_frame_padding(tmp_path):
     fields = CanonicalPretrainFields(_canonical_stats(tmp_path), "test", {}, {})
     sample = {
@@ -152,6 +193,26 @@ def test_canonical_pretrain_fields_keep_validity_and_next_frame_padding(tmp_path
     assert result["action"][0, 7].item() == 0
     assert not result["action"][1].any()
     assert result["action_dim_is_pad"][13:16].all()
+
+
+@pytest.mark.parametrize("next_value", ("action_from_next_state", "action_from_next_action"))
+def test_next_frame_action_uses_matching_validity_rows(tmp_path, next_value):
+    projection = {
+        "slots": {"right": {"joint": {
+            "state_key": "state", "action_key": "action", "target_slice": [0, 2],
+            "validity_key": "valid", next_value: True,
+        }}}
+    }
+    fields = ProjectedPretrainFields(_canonical_stats(tmp_path), "test", {}, {}, projection)
+    sample = {
+        "state": torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+        "action": torch.tensor([[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]]),
+        "valid": torch.tensor([[True, False], [False, True], [True, True]]),
+        "action_is_pad": torch.zeros(3, dtype=torch.bool),
+    }
+    result = fields(sample, 2)
+    assert torch.equal(result["action_mask"][:, :2], sample["valid"][1:])
+    assert result["action"][0, 0] == 0
 
 
 def test_retimed_pretrain_reconstructs_eef_delta(tmp_path):

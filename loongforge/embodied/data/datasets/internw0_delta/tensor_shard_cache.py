@@ -228,7 +228,7 @@ class TensorShardArtifactReader:
         )
         if manifest_path.name != "manifest.json":
             raise ValueError(f"{artifact_id} manifest must be named manifest.json")
-        manifest_checksum = str(entry.get("manifest_sha256", ""))
+        manifest_checksum = str(entry.get("manifest_sha256", "")).lower()
         if not _is_sha256(manifest_checksum):
             raise ValueError(f"{artifact_id} manifest checksum is invalid")
         if self.require_checksums and _sha256_file(manifest_path) != manifest_checksum:
@@ -254,7 +254,7 @@ class TensorShardArtifactReader:
             raise ValueError(f"{artifact_id} manifest schema mismatch")
         if str(manifest["cache_type"]) != ARTIFACT_TYPE:
             raise ValueError(f"{artifact_id} manifest type mismatch")
-        if not bool(manifest["complete"]):
+        if manifest["complete"] is not True:
             raise ValueError(f"{artifact_id} manifest is incomplete")
         if str(manifest["artifact_id"]) != artifact_id:
             raise ValueError(f"{artifact_id} manifest artifact id mismatch")
@@ -277,7 +277,7 @@ class TensorShardArtifactReader:
         )
         if index_path.parent != manifest_path.parent:
             raise ValueError(f"{artifact_id} index must be beside manifest.json")
-        index_checksum = str(manifest.get("index_sha256", ""))
+        index_checksum = str(manifest.get("index_sha256", "")).lower()
         if not _is_sha256(index_checksum):
             raise ValueError(f"{artifact_id} index checksum is invalid")
         if self.require_checksums and _sha256_file(index_path) != index_checksum:
@@ -311,7 +311,7 @@ class TensorShardArtifactReader:
             checksum = str(raw_shard.get("sha256", ""))
             if rows <= 0 or bytes_count <= 0 or not _is_sha256(checksum):
                 raise ValueError(f"{artifact_id} shard metadata is invalid: {raw_shard}")
-            shards[name] = dict(raw_shard)
+            shards[name] = {**raw_shard, "sha256": checksum.lower()}
             total_rows += rows
         if total_rows != int(contract["sample_count"]):
             raise ValueError(f"{artifact_id} shard rows do not match contract")
