@@ -1,10 +1,52 @@
 [
   {
+    "date": "2026-12",
+    "icon": "🎉",
+    "url": "papers.html",
+    "en": { "text": "Two LoongForge papers accepted at **AAAI 2027** — **LoongForge-VLDA** on learning compact representations of visual changes for robotic manipulation, and **TAOT** on balancing expert workloads in large-scale MoE training." },
+    "zh": { "text": "两篇 LoongForge 论文被 **AAAI 2027** 录用：**LoongForge-VLDA**，用紧凑的视觉变化表征做机器人操作；**TAOT**，解决大规模 MoE 训练中的专家负载不均衡。" }
+  },
+  {
+    "date": "2026-11",
+    "icon": "✨",
+    "url": "https://github.com/baidu-baige/LoongForge/tree/master/examples/deepseek_v4.1",
+    "en": { "text": "Added training support for **DeepSeek-V4.1-Flash**." },
+    "zh": { "text": "新增 **DeepSeek-V4.1-Flash** 训练支持。" }
+  },
+  {
+    "date": "2026-11",
+    "icon": "📄",
+    "url": "https://arxiv.org/abs/2611.25460",
+    "en": { "text": "Released the **LoongForge-Embodied** technical report — a unified framework for training heterogeneous embodied models." },
+    "zh": { "text": "发布 **LoongForge-Embodied** 技术报告：训练异构具身模型的统一框架。" }
+  },
+  {
+    "date": "2026-11",
+    "icon": "✨",
+    "url": "https://github.com/baidu-baige/LoongForge/tree/master/examples/ernie5.5",
+    "en": { "text": "Added BF16 pretraining and SFT support for **ERNIE-5.5-Flash-Base** and **ERNIE-5.5-Flash-Preview**." },
+    "zh": { "text": "新增 **ERNIE-5.5-Flash-Base** 与 **ERNIE-5.5-Flash-Preview** 的 BF16 预训练与 SFT 支持。" }
+  },
+  {
+    "date": "2026-10",
+    "icon": "🤖",
+    "url": "https://github.com/baidu-baige/LoongForge/tree/master/examples/embodied/lingbot_vla_v2",
+    "en": { "text": "Added VLA training support for **LingBot-VLA-v2**, built on the new **tensor_wise** distributed optimizer with **Muon**; the Muon optimizer also runs under plain DDP for any model." },
+    "zh": { "text": "新增 **LingBot-VLA-v2** VLA 训练支持，基于全新的 **tensor_wise** 分布式优化器与 **Muon**；Muon 优化器在普通 DDP 下也可用于任意模型。" }
+  },
+  {
     "date": "2026-10",
     "icon": "🤖",
     "url": "projects/vlda.html",
     "en": { "text": "Introducing **LoongForge-VLDA**, a Vision-Language-Delta-Action model trained with LoongForge: 98.5% on LIBERO, 84.5% zero-shot on LIBERO-Plus, and +17–18 points over π0.5 on real robots." },
     "zh": { "text": "推出 **LoongForge-VLDA**：基于 LoongForge 训练的 Vision-Language-Delta-Action 模型，LIBERO 98.5%，LIBERO-Plus 零样本 84.5%，真机领先 π0.5 17–18 个点。" }
+  },
+  {
+    "date": "2026-10",
+    "icon": "🦾",
+    "url": "https://github.com/baidu-baige/LoongForge/tree/master/tools/ego2robot",
+    "en": { "text": "Open-sourced **ego2robot** — a pipeline that converts first-person videos of human manipulation into dual-arm robot training data, outputting **LeRobot v3.0** format across **16 robot morphologies**." },
+    "zh": { "text": "开源 **ego2robot**：把人类操作的第一人称视频转换成双臂机器人训练数据的流水线，支持 **16 种机器人形态**，输出 **LeRobot v3.0** 格式。" }
   },
   {
     "date": "2026-09",
@@ -39,10 +81,7 @@
     "icon": "📄",
     "url": "blog/2026-08-taot-topology-aware-expert-placement.html",
     "en": { "text": "Released the **TAOT paper** — topology-aware dynamic expert replica placement that tackles EP load imbalance in MoE training, cutting overhead by up to **74%** over industry solutions, with **1.43× speedup** on a real training case." },
-    "zh": {
-      "text": "发布 **TAOT 论文**：拓扑感知的动态专家副本放置，解决 MoE 训练中的 EP 负载不均衡，开销较业界方案最高降低 **74%**，在真实训练案例中实测 **1.43× 加速**。",
-      "url": "blog/2026-08-taot-topology-aware-expert-placement.zh.html"
-    }
+    "zh": { "text": "发布 **TAOT 论文**：拓扑感知的动态专家副本放置，解决 MoE 训练中的 EP 负载不均衡，开销较业界方案最高降低 **74%**，在真实训练案例中实测 **1.43× 加速**。", "url": "blog/2026-08-taot-topology-aware-expert-placement.zh.html" }
   },
   {
     "date": "2026-08",
@@ -75,9 +114,7 @@
     "date": "2026-07",
     "icon": "🤖",
     "en": { "text": "Released **LoongForge-Embodied**, a torch-native DDP/FSDP training subsystem for embodied models (Pi0.5, GR00T-N1.6/N1.7, xVLA, LingBot-VA, FastWAM, DreamZero, and Cosmos3), with up to **4.38× speedup**." },
-    "zh": {
-      "text": "发布 **LoongForge-Embodied**：面向具身模型的 torch-native DDP/FSDP 训练子系统，覆盖 Pi0.5、GR00T-N1.6/N1.7、xVLA、LingBot-VA、FastWAM、DreamZero 与 Cosmos3，最高 **4.38× 加速**。"
-    }
+    "zh": { "text": "发布 **LoongForge-Embodied**：面向具身模型的 torch-native DDP/FSDP 训练子系统，覆盖 Pi0.5、GR00T-N1.6/N1.7、xVLA、LingBot-VA、FastWAM、DreamZero 与 Cosmos3，最高 **4.38× 加速**。" }
   },
   {
     "date": "2026-07",
@@ -96,10 +133,7 @@
     "icon": "🤖",
     "url": "blog/2026-06-loongforge-groot-n16-acceleration.html",
     "en": { "text": "Expanded VLA coverage with **GR00T N1.6**; **2.3× speedup** on GR00T training." },
-    "zh": {
-      "text": "VLA 覆盖扩展至 **GR00T N1.6**，GR00T 训练 **2.3× 加速**。",
-      "url": "blog/2026-06-loongforge-groot-n16-acceleration.zh.html"
-    }
+    "zh": { "text": "VLA 覆盖扩展至 **GR00T N1.6**，GR00T 训练 **2.3× 加速**。", "url": "blog/2026-06-loongforge-groot-n16-acceleration.zh.html" }
   },
   {
     "date": "2026-05",
@@ -118,10 +152,7 @@
     "icon": "🎉",
     "url": "blog/2026-05-loongforge-v0.1.0-release.html",
     "en": { "text": "**v0.1.0** — the first official tagged release of LoongForge." },
-    "zh": {
-      "text": "**v0.1.0** —— LoongForge 首个正式发布版本。",
-      "url": "blog/2026-05-loongforge-v0.1.0-release.zh.html"
-    }
+    "zh": { "text": "**v0.1.0** —— LoongForge 首个正式发布版本。", "url": "blog/2026-05-loongforge-v0.1.0-release.zh.html" }
   },
   {
     "date": "2026-05",
@@ -141,19 +172,13 @@
     "icon": "🚀",
     "url": "blog/2026-04-announcing-loongforge.html",
     "en": { "text": "LoongForge source code is publicly available on GitHub." },
-    "zh": {
-      "text": "LoongForge 源码在 GitHub 正式开源。",
-      "url": "blog/2026-04-announcing-loongforge.zh.html"
-    }
+    "zh": { "text": "LoongForge 源码在 GitHub 正式开源。", "url": "blog/2026-04-announcing-loongforge.zh.html" }
   },
   {
     "date": "2025-10",
     "icon": "🌟",
     "url": "blog/2025-10-llava-onevision-case-study.html",
     "en": { "text": "Powered the training and public release of **LLaVA-OneVision-1.5** under AIAK-Training-LLM, the predecessor of LoongForge." },
-    "zh": {
-      "text": "在 LoongForge 的前身 AIAK-Training-LLM 上，支撑 **LLaVA-OneVision-1.5** 的训练与公开发布。",
-      "url": "blog/2025-10-llava-onevision-case-study.zh.html"
-    }
+    "zh": { "text": "在 LoongForge 的前身 AIAK-Training-LLM 上，支撑 **LLaVA-OneVision-1.5** 的训练与公开发布。", "url": "blog/2025-10-llava-onevision-case-study.zh.html" }
   }
 ]

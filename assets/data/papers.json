@@ -1,9 +1,37 @@
 [
   {
+    "id": "loongforge-embodied",
+    "date": "2026-11",
+    "status": "preprint",
+    "topic": {
+      "en": "Embodied",
+      "zh": "具身智能"
+    },
+    "authors": "LoongForge Team",
+    "links": {
+      "paper": "https://arxiv.org/abs/2611.25460"
+    },
+    "bibtex": "@misc{loongforgeteam2026loongforgeembodiedunifiedframeworktraining,\n  title={LoongForge-Embodied: A Unified Framework for Training Heterogeneous Embodied Models},\n  author={LoongForge Team},\n  year={2026},\n  eprint={2611.25460},\n  archivePrefix={arXiv},\n  primaryClass={cs.AI},\n  url={https://arxiv.org/abs/2611.25460},\n}",
+    "en": {
+      "title": "LoongForge-Embodied: A Unified Framework for Training Heterogeneous Embodied Models",
+      "summary": "A native-PyTorch framework that unifies training for VLA and WAM models. 1.47x-4.38x end-to-end training throughput over open-source baselines, and 4.1x-23.2x faster evaluation under identical protocols."
+    },
+    "zh": {
+      "title": "LoongForge-Embodied: A Unified Framework for Training Heterogeneous Embodied Models",
+      "summary": "统一的 VLA 与 WAM 模型训练框架，原生 PyTorch 实现。端到端训练吞吐相对开源基线提升 1.47-4.38 倍，相同评测协议下评测速度提升 4.1-23.2 倍。"
+    }
+  },
+  {
     "id": "vlda",
     "date": "2026-10",
+    "title_prefix": "AAAI 2027",
     "status": "preprint",
-    "venue": "arXiv:2610.25874",
+    "accepted": true,
+    "topic": {
+      "en": "VLA",
+      "zh": "VLA"
+    },
+    "venue": "AAAI 2027",
     "authors": "Lingsen Zhang, Wei Li, Jie He, Henghua Zhang, Kai Mo, Shiyong Li, Yanpeng Wang, Rui Shao",
     "links": {
       "paper": "https://arxiv.org/abs/2610.25874",
@@ -23,8 +51,14 @@
   {
     "id": "taot",
     "date": "2026-08",
+    "title_prefix": "AAAI 2027",
     "status": "preprint",
-    "venue": "arXiv:2608.03676",
+    "accepted": true,
+    "topic": {
+      "en": "MoE",
+      "zh": "MoE"
+    },
+    "venue": "AAAI 2027",
     "authors": "Lingyun Zhang, Henghua Zhang, Shilei Gu, Kai Mo, Shuai Han, Shiyong Li, Yanpeng Wang, Dou Shen",
     "links": {
       "paper": "https://arxiv.org/abs/2608.03676",

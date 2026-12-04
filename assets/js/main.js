@@ -5,7 +5,7 @@
   // ===== i18n =====
   const I18N = {
     en: {
-      'nav.home': 'Home', 'nav.docs': 'Docs', 'nav.projects': 'Projects', 'nav.blog': 'Blog', 'nav.about': 'About', 'nav.contact': 'Contact',
+      'nav.home': 'Home', 'nav.docs': 'Docs', 'nav.projects': 'Projects', 'nav.papers': 'Papers', 'nav.blog': 'Blog', 'nav.about': 'About',
       'footer.tagline': 'Modular, scalable training framework for LLM / VLM / VLA / Diffusion.',
       'footer.project': 'Project', 'footer.resources': 'Resources', 'footer.loong': 'Baige Loong Series',
       'footer.copyright': '© 2026 LoongForge Authors · Apache License 2.0 · Built with ♥ by the Baidu Baige Team',
@@ -170,7 +170,7 @@
 
     },
     zh: {
-      'nav.home': '首页', 'nav.docs': '文档', 'nav.projects': '项目', 'nav.blog': '博客', 'nav.about': '关于', 'nav.contact': '联系',
+      'nav.home': '首页', 'nav.docs': '文档', 'nav.projects': '项目', 'nav.papers': '论文', 'nav.blog': '博客', 'nav.about': '关于',
       'footer.tagline': '面向 LLM / VLM / VLA / Diffusion 的模块化、可扩展训练框架。',
       'footer.project': '项目', 'footer.resources': '资源', 'footer.loong': '百舸 Loong 系列',
       'footer.copyright': '© 2026 LoongForge Authors · Apache License 2.0 · 由百度百舸团队用 ♥ 构建',
@@ -416,9 +416,9 @@
         <a href="${base}index.html" class="${act('home')}" data-i18n="nav.home">Home</a>
         <a href="https://loongforge.readthedocs.io/en/latest/index.html" target="_blank" rel="noopener" data-docs-link class="ext ${act('docs')}" data-i18n="nav.docs">Docs</a>
         <a href="${base}projects.html" class="${act('projects')}" data-i18n="nav.projects">Projects</a>
+        <a href="${base}papers.html" class="${act('papers')}" data-i18n="nav.papers">Papers</a>
         <a href="${base}blog.html" class="${act('blog')}" data-i18n="nav.blog">Blog</a>
         <a href="${base}about.html" class="${act('about')}" data-i18n="nav.about">About</a>
-        <a href="${base}about.html#contact" class="${act('contact')}" data-i18n="nav.contact">Contact</a>
       </nav>
       <div class="flex items-center gap-3">
         <div class="lang-switch hidden sm:inline-flex" role="group" aria-label="Language">${langBtns}</div>
@@ -440,9 +440,9 @@
       <a href="${base}index.html" class="${actMob('home')}" data-i18n="nav.home">Home</a>
       <a href="https://loongforge.readthedocs.io/en/latest/index.html" target="_blank" rel="noopener" data-docs-link class="block py-1 ext" data-i18n="nav.docs">Docs</a>
       <a href="${base}projects.html" class="${actMob('projects')}" data-i18n="nav.projects">Projects</a>
+      <a href="${base}papers.html" class="${actMob('papers')}" data-i18n="nav.papers">Papers</a>
       <a href="${base}blog.html" class="${actMob('blog')}" data-i18n="nav.blog">Blog</a>
       <a href="${base}about.html" class="${actMob('about')}" data-i18n="nav.about">About</a>
-      <a href="${base}about.html#contact" class="${actMob('contact')}" data-i18n="nav.contact">Contact</a>
       <div class="lang-switch mt-2">${langBtns}</div>
     </div>`;
     });
