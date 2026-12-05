@@ -825,3 +825,17 @@ def test_accept_physx_abandoned_explicit_classification_and_strict_default(check
     assert by_layout[5]["failure_reason"] == "physx_abandoned"
     assert by_layout[6]["skipped"] is True and by_layout[6]["skip_category"] == "unstable_layout"
     assert by_layout[6]["failure_reason"] == "unstable_layout"
+
+
+def test_retry_resets_stale_unstable_nums_before_retrying_pending(checkout, tmp_path):
+    """Retrying pending_ids resets cumulative unstable_nums so passing layouts do not deadlock."""
+    args = resident_args(checkout, tmp_path, "partial")
+    with runner.ResidentKitSession(tmp_path / "session0") as session:
+        assert not runner.run_resident_unit(args, session)["completed"]
+    path = runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
+    state = json.loads(path.read_text())
+    state["unstable_nums"] = 4
+    path.write_text(json.dumps(state))
+    with runner.ResidentKitSession(tmp_path / "session1") as session:
+        result = runner.run_resident_unit(args, session)
+    assert result["completed"] and result["returncode"] == 0

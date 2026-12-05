@@ -1540,6 +1540,10 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
                 state["abandoned_layout_ids"] = [
                     int(i) for i in state.get("abandoned_layout_ids", [])
                     if int(i) not in pending_ids]
+                # Official unstable_nums is cumulative across attempts; reset before
+                # retrying pending_ids so a layout that passes on retry does not leave
+                # a stale unstable_nums > len(missing) mismatch.
+                state["unstable_nums"] = 0
                 kit_reuse_driver.atomic_json(manifest, state)
             deploy = block / "xpolicylab_deploy.yml"
             write_policy_deploy_config(args, deploy)
