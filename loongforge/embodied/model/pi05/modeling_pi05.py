@@ -1069,8 +1069,8 @@ class PI05Policy(nn.Module):
     @torch.no_grad()
     def predict_action(
         self, images, instructions, state=None, dataset_stats=None, *,
-        image_normalize_mode="identity", normalization_mode="q99",
-        seeds: Optional[Sequence[int]] = None, image_mask=None,
+        image_normalize_mode="identity", normalization_mode="q99", image_mask=None,
+        seeds: Optional[Sequence[int]] = None,
     ) -> np.ndarray:
         """Inference: Euler ODE denoising, returns ndarray (B, action_horizon, max_action_dim)."""
         from loongforge.embodied.data.datasets.pi05.transforms.pi05_transform import StateDiscretizationTransform
@@ -1086,8 +1086,8 @@ class PI05Policy(nn.Module):
         # Use the number of views provided by the eval client so LIBERO (2) and
         # RoboTwin (3) both work without hard-coding a single camera count.
         # ``image_mask`` may request more slots than provided: the official
-        # pi05_libero checkpoint expects 3 slots (base + wrist + 1 masked pad),
-        # and openpi pads the extra slot with a zero image whose mask is False.
+        # pi05_libero / pi05_droid checkpoints expect 3 slots (2 views + 1 masked
+        # pad), and openpi pads the extra slot with a zero image whose mask is False.
         num_images = max(len(images[0]), 1)
         if image_mask is not None:
             num_images = max(num_images, len(image_mask))
@@ -1171,6 +1171,13 @@ class PI05Policy(nn.Module):
             dim = min(actions.shape[-1], normalizer.statistics[stat_key].numel()) if stat_key else self.config.action_dim
             actions = actions.clone()
             actions[..., :dim] = normalizer.inverse(actions[..., :dim]).to(actions.dtype)
+        delta_dims = int(self.config.delta_action_dims)
+        if delta_dims > 0:
+            if state is None:
+                raise ValueError("delta_action_dims > 0 needs the raw state to anchor the deltas")
+            actions = actions.clone()
+            anchor = state[:, :delta_dims].to(device=actions.device, dtype=actions.dtype)  # [B,n]
+            actions[..., :delta_dims] += anchor.unsqueeze(1)
         return actions.cpu().numpy()
 
     @staticmethod
