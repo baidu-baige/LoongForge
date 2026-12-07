@@ -30,7 +30,7 @@ export MLSPACES_ASSETS_DIR=${MLSPACES_ASSETS_DIR:-/path/to/molmospaces/assets}
 # Install all benchmark assets once beforehand (python -m molmo_spaces.molmo_spaces_constants):
 # parallel workers must not race on the first download. The resource manager still fetches
 # small version manifests at import, so keep a working proxy; localhost must bypass it.
-#   export http_proxy=http://<proxy>:<port> https_proxy=http://<proxy>:<port>
+#   export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
 export no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1
 # NLTK wordnet is downloaded on first Open/Close run; point it at a prepared corpus to
 # avoid every worker fetching the index: export NLTK_DATA=<path>/nltk_data
