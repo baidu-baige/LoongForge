@@ -44,33 +44,65 @@ class HierBimanualToolset(BimanualPoseToolset):
         names = ", ".join(self._policies)
         return (
             super().system_prompt()
-            + f"\n\nUse `vla_act` to delegate a concrete visual manipulation instruction for a bounded number "
-            f"of native steps. Available policies are {names}. The default is {self._default_policy}. "
-            "Inspect the reported outcome and fresh frames before continuing. If the policy fails or stalls, "
-            "use `move_eef` to recover when appropriate."
+            + "\n\n## HIERARCHICAL VLA DELEGATION (`vla_act` vs `move_eef`)\n\n"
+            f"- Available VLA policies: {names} (default: {self._default_policy}).\n"
+            "- **Verbatim task pass-through**: By default, omit `instruction` (or pass the original task "
+            "instruction verbatim) when calling `vla_act` on standard manipulation tasks so the VLA "
+            "receives its exact in-distribution training prompt. Avoid long paraphrased essays. Only supply "
+            "a short, concrete custom `instruction` when visual reasoning, memory, or disambiguating a "
+            "specific target is required.\n"
+            "- **Keep delegating while progressing**: Multi-step manipulation tasks typically require "
+            "multiple consecutive `vla_act` chunks (e.g. `max_steps=120` to `200`). When `vla_act` returns "
+            "`chunk_budget` (ran without stalling) and the fresh frames show the robot moving toward the "
+            "right target or advancing the task, call `vla_act` again to continue rather than abandoning "
+            "the VLA for `move_eef`.\n"
+            "- **When to use `move_eef`**: Switch to `move_eef` when (1) the task requires explicit "
+            "reasoning, memory, or open-vocabulary object selection and `vla_act` moves toward the wrong "
+            "object, (2) `vla_act` returns `stalled` or `policy_error`, or (3) you need a brief arm "
+            "retraction / clearance adjustment before resuming `vla_act`."
         )
 
     @tool(advances=True)
-    def vla_act(self, instruction: str, max_steps: int = 80, policy: Optional[str] = None) -> ToolResult:
-        """Run a visual manipulation instruction using a named VLA policy and a native step budget.
+    def vla_act(
+        self,
+        instruction: Optional[str] = None,
+        max_steps: int = 120,
+        policy: Optional[str] = None,
+    ) -> ToolResult:
+        """Run a visual manipulation skill using a named VLA policy and a native step budget.
 
         Args:
-            instruction: Concrete visual manipulation goal for the policy.
-            max_steps: Maximum number of native environment steps to execute.
+            instruction: Optional visual manipulation instruction. Omit to pass the verbatim
+                episode task instruction to the VLA policy (recommended for standard tasks).
+            max_steps: Maximum number of native environment steps to execute (default 120).
             policy: Configured policy name. Omit to use the default policy.
         """
-        instruction = instruction.strip()
-        if not instruction or max_steps < 1:
+        resolved_instruction = (instruction or "").strip() or (self.obs.instruction or "").strip()
+        if not resolved_instruction or max_steps < 1:
             return ToolResult({"error": "Provide a nonempty instruction and positive max_steps"})
         name = self._default_policy if policy is None else policy
         try:
             if name not in self._policies:
                 raise VLAPolicyError(f"Unknown policy {name!r}. Available policies: {', '.join(self._policies)}")
             result, self.obs = self._executor.run(
-                self._policies[name], self.obs, instruction, max_steps,
+                self._policies[name], self.obs, resolved_instruction, max_steps,
                 episode_id=self._episode_id, policy=name, depth=self.enable_depth,
             )
         except VLAPolicyError as exc:
-            result = VLAResult.from_observations("policy_error", name, instruction, self.obs, self.obs, 0, str(exc))
-        self._pending_arrival_text = f"Previous vla_act outcome: {result.outcome}. {result.message}"
+            result = VLAResult.from_observations(
+                "policy_error", name, resolved_instruction, self.obs, self.obs, 0, str(exc),
+            )
+        if result.outcome == "chunk_budget":
+            self._pending_arrival_text = (
+                f"Previous vla_act outcome: chunk_budget (executed {result.executed_steps} steps without stalling). "
+                "Inspect the fresh frames: if the VLA is progressing toward the right target, call vla_act "
+                "again to continue; if it is targeting the wrong object or not progressing, switch to move_eef."
+            )
+        elif result.outcome == "stalled":
+            self._pending_arrival_text = (
+                f"Previous vla_act outcome: stalled after {result.executed_steps} steps. {result.message} "
+                "Use move_eef to recover/reposition or try a different instruction."
+            )
+        else:
+            self._pending_arrival_text = f"Previous vla_act outcome: {result.outcome}. {result.message}"
         return ToolResult(asdict(result))

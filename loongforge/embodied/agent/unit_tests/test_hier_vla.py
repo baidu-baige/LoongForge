@@ -281,3 +281,22 @@ def test_mock_server_rpc_round_trip():
         client.close()
         server.terminate()
         server.wait(timeout=5)
+
+
+def test_vla_act_passthrough_verbatim_instruction_and_chunk_budget_guidance():
+    robot = JointRobot()
+    obs = robot.reset(SPEC)
+    captured = []
+
+    def infer(**payload):
+        captured.append(payload)
+        return {"actions": chunk()}
+
+    tools = HierBimanualToolset(robot, obs, vla_policies={"pi05": VLAPolicyClient(infer=infer)})
+    res = tools.vla_act(max_steps=1)
+    assert res.data["outcome"] == "chunk_budget"
+    assert res.data["instruction"] == obs.instruction
+    assert "call vla_act again to continue" in (tools._pending_arrival_text or "")
+    res_ws = tools.vla_act(instruction="   ", max_steps=1)
+    assert res_ws.data["instruction"] == obs.instruction
+    assert len(captured) == 2
