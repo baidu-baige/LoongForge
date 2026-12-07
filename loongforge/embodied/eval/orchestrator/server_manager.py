@@ -146,11 +146,35 @@ def ensure_libero_config(args: argparse.Namespace) -> None:
     os.environ["LIBERO_CONFIG_PATH"] = str(config_dir)
 
 
+def _prepend_library_path(env: dict[str, str], path: str, prepend: bool = True) -> None:
+    """Insert ``path`` into LD_LIBRARY_PATH without leaving empty entries."""
+    if not path:
+        return
+    parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+    if path in parts:
+        parts.remove(path)
+    (parts.insert(0, path) if prepend else parts.append(path))
+    env["LD_LIBRARY_PATH"] = ":".join(parts)
+
+
+def _driver_stub_dir(path: str) -> bool:
+    """True when ``path`` contains a zero-byte libcuda.so.1 stub.
+
+    Some base images ship empty ``/usr/lib64/libcuda.so.1`` placeholders; putting
+    that directory first makes CUDA init fail and models silently fall back to
+    CPU. Never prioritise such a directory over the real driver path.
+    """
+    stub = Path(path) / "libcuda.so.1"
+    return stub.is_file() and stub.stat().st_size == 0
+
+
 def apply_runtime_env(args: argparse.Namespace, env: dict[str, str]) -> None:
     """Run apply_runtime_env."""
     if args.ld_library_path:
-        env["LD_LIBRARY_PATH"] = f"{args.ld_library_path}:{env.get('LD_LIBRARY_PATH', '')}"
-    env["LD_LIBRARY_PATH"] = f"/usr/lib64:{env.get('LD_LIBRARY_PATH', '')}"
+        _prepend_library_path(env, args.ld_library_path)
+    # Keep /usr/lib64 reachable, but do not shadow the real driver when this
+    # image only has empty libcuda stubs there (observed on a shared A800 image).
+    _prepend_library_path(env, "/usr/lib64", prepend=not _driver_stub_dir("/usr/lib64"))
     if args.mujoco_gl:
         env["MUJOCO_GL"] = args.mujoco_gl
     if args.pyopengl_platform:
