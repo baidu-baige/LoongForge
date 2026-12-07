@@ -73,6 +73,8 @@ def to_openai(messages: List[Dict[str, Any]], max_image_messages: int = 0) -> Li
     keep = set(bearing if max_image_messages <= 0 else bearing[-max_image_messages:])
     out = []
     for index, message in enumerate(messages):
+        if "reasoning_content" in message and not message["reasoning_content"]:
+            message = {key: value for key, value in message.items() if key != "reasoning_content"}
         content = message.get("content")
         if not isinstance(content, list):
             out.append(message)
@@ -256,7 +258,7 @@ class LLMClient:
         )
 
     def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-        """One completion; returns ``{"content", "reasoning", "tool_calls"}``."""
+        """One completion, with optional ``reasoning_content`` for Chat Completions replay."""
         if self.config.api_style == "responses":
             return self._chat_responses(messages, tools)
         return self._chat_completions(messages, tools)
@@ -290,6 +292,8 @@ class LLMClient:
             extra_body["reasoning_effort"] = self.config.reasoning_effort
         if extra_body:
             request["extra_body"] = extra_body
+        if os.environ.get("LOONGFORGE_LLM_STREAM") == "1":
+            return self._call_with_retry(self._stream_chat_completions, request)
         response = self._call_with_retry(self._client.chat.completions.create, request)
         self.usage.calls += 1
         if response.usage is not None:
@@ -300,11 +304,57 @@ class LLMClient:
             {"id": call.id, "name": call.function.name, "arguments": call.function.arguments}
             for call in (message.tool_calls or [])
         ]
-        return {
-            "content": message.content or "",
-            "reasoning": getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None),
-            "tool_calls": calls,
-        }
+        reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+        reply = {"content": message.content or "", "reasoning": reasoning, "tool_calls": calls}
+        if reasoning:
+            reply["reasoning_content"] = reasoning
+        return reply
+
+    def _stream_chat_completions(self, **request: Any) -> Dict[str, Any]:
+        req = dict(request)
+        req["stream"] = True
+        stream = self._client.chat.completions.create(**req)
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tc_map: Dict[int, Dict[str, str]] = {}
+        prompt_toks = 0
+        comp_toks = 0
+        for chunk in stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                prompt_toks = getattr(usage, "prompt_tokens", 0) or prompt_toks
+                comp_toks = getattr(usage, "completion_tokens", 0) or comp_toks
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            if getattr(delta, "content", None):
+                content_parts.append(delta.content)
+            rc = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if rc:
+                reasoning_parts.append(rc)
+            for tc in getattr(delta, "tool_calls", None) or []:
+                idx = tc.index if tc.index is not None else 0
+                entry = tc_map.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if getattr(tc, "id", None):
+                    entry["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        entry["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        entry["arguments"] += fn.arguments
+        self.usage.calls += 1
+        self.usage.prompt_tokens += prompt_toks
+        self.usage.completion_tokens += comp_toks
+        calls = [tc_map[k] for k in sorted(tc_map)]
+        reasoning = "".join(reasoning_parts) or None
+        reply: Dict[str, Any] = {"content": "".join(content_parts), "reasoning": reasoning, "tool_calls": calls}
+        if reasoning:
+            reply["reasoning_content"] = reasoning
+        return reply
 
     def _chat_responses(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
