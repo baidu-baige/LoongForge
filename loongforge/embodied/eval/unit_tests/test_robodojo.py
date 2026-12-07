@@ -2353,3 +2353,60 @@ def test_public_normal_coordinator_coverage_and_bounded_repair(
         assert result["validation"]["ok"] and result["failed_units"] == []
         assert result["repair_rounds"] == 0 and len(observed) == 1
         assert result["summary"]["n_episodes"] == (0 if mode == "allunstable" else 1)
+
+
+def test_gr00t_n1_7_factory_aliases_raw_dataset_stats_and_swallows_kwargs(monkeypatch, tmp_path):
+    """Factory wrapper reuses preconfigured processor on matching raw stats and aliases overrides."""
+    import types
+    import numpy as np
+    from loongforge.embodied.eval.factories import gr00t_n1_7_factory as fac
+
+    raw_stats = {"new_embodiment": {"state": {"x": [0.0]}, "action": {"y": [1.0]}}}
+    stats_file = tmp_path / "statistics.json"
+    stats_file.write_text(json.dumps(raw_stats))
+
+    calls = []
+
+    class _FakeGroot:
+        action_dim = 14
+        action_horizon = 16
+
+        def load_pretrained(self, *a, **kw):
+            pass
+
+        def configure_predict_action(self, **kw):
+            self.configured = kw
+
+        def to(self, *a, **kw):
+            return self
+
+        def eval(self):
+            return self
+
+        def predict_action(self, images, instructions, state=None, dataset_stats=None):
+            calls.append(dataset_stats)
+            return np.zeros((1, 16, 14), dtype=np.float32)
+
+    fake = _FakeGroot()
+    monkeypatch.setattr(fac, "build_model", lambda cfg: fake)
+    monkeypatch.setattr(fac, "GrootN1d7Config", lambda **kw: kw)
+    server_args = types.SimpleNamespace(
+        ckpt_path=str(tmp_path),
+        random_init=True,
+        device="cpu",
+        dataset_statistics_path=str(stats_file),
+        embodiment_tag="robodojo_arx_x5",
+        use_bf16=False,
+        chunk_execute_steps=0,
+        loongforge_root=str(tmp_path),
+    )
+    spec = fac.GrootN1d7ModelFactory().build({"model_name": "stub"}, server_args)
+    assert "robodojo_arx_x5" in fake.configured["checkpoint_statistics"]
+    # Passing matching raw stats from GenericPredictActionPolicy -> forwarded as None, extra kwargs swallowed
+    out = spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=raw_stats, seeds=[0])
+    assert out.shape == (1, 16, 14)
+    assert calls[-1] is None
+    # Passing distinct override stats -> aliased under robodojo_arx_x5
+    other = {"new_embodiment": {"state": {"x": [2.0]}, "action": {"y": [3.0]}}}
+    spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=other)
+    assert "robodojo_arx_x5" in calls[-1]

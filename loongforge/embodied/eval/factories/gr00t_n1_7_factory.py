@@ -172,24 +172,32 @@ class GrootN1d7ModelFactory:
         # client uses --n_action_steps 8). 0 -> no truncation (full chunk). The
         # generic policy then caches the truncated chunk and steps through it.
         _chunk_execute_steps = int(getattr(server_args, "chunk_execute_steps", 0) or 0)
-        if _chunk_execute_steps > 0:
-            _orig_predict_action = model.predict_action
+        _orig_predict_action = model.predict_action
 
-            def _predict_action_truncate(images, instructions, state=None, dataset_stats=None, **kwargs):
-                # Extra eval payload keys (cfg_scale, unnorm_key, ...) are swallowed
-                # here and NOT forwarded: GrootN1d7Policy.predict_action does not
-                # consume them.
-                result = _orig_predict_action(
-                    images, instructions, state=state, dataset_stats=dataset_stats
-                )
+        def _predict_action_eval(images, instructions, state=None, dataset_stats=None, **kwargs):
+            # GenericPredictActionPolicy reloads server.dataset_statistics_path raw (without
+            # _STATISTICS_TAG_ALIASES) and passes it on every call. When it matches the
+            # server's own statistics (or is None), pass None so GrootN1d7Policy reuses the
+            # pre-built _predict_action_default_processor; otherwise apply tag aliasing.
+            # Extra eval payload keys (seeds, cfg_scale, unnorm_key, ...) are swallowed here.
+            eff_stats = (
+                None
+                if (dataset_stats is None or dataset_stats == statistics)
+                else _statistics_for_tag(dataset_stats, embodiment_tag)
+            )
+            result = _orig_predict_action(
+                images, instructions, state=state, dataset_stats=eff_stats
+            )
+            if _chunk_execute_steps > 0:
                 arr = np.asarray(result)
                 if arr.ndim == 3 and arr.shape[1] > _chunk_execute_steps:
-                    arr = arr[:, :_chunk_execute_steps]
-                elif arr.ndim == 2 and arr.shape[0] > _chunk_execute_steps:
-                    arr = arr[:_chunk_execute_steps]
+                    return arr[:, :_chunk_execute_steps]
+                if arr.ndim == 2 and arr.shape[0] > _chunk_execute_steps:
+                    return arr[:_chunk_execute_steps]
                 return arr
+            return result
 
-            model.predict_action = _predict_action_truncate
+        model.predict_action = _predict_action_eval
 
         metadata: Dict[str, Any] = {
             "framework": "loongforge",
