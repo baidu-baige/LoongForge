@@ -8,6 +8,7 @@ Per-benchmark reproduction guides (env setup, run, verification):
 - [RoboTwin](robotwin.md)
 - [RoboDojo](robodojo.md)
 - [ManiSkill](maniskill.md)
+- [RoboLab](robolab.md)
 
 ```{toctree}
 :hidden:
@@ -18,4 +19,5 @@ simplerenv
 robotwin
 robodojo
 maniskill
+robolab
 ```
