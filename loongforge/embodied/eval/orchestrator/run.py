@@ -316,6 +316,27 @@ def _run_robodojo_once(config: Dict[str, Any], config_path: str = "") -> Dict[st
         server.stop()
 
 
+def _run_molmospaces_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
+    """Run one MolmoSpaces episode (the official evaluator runs in-process in the runner)."""
+    from loongforge.embodied.eval.orchestrator.runners import molmospaces_runner
+
+    args = molmospaces_runner.build_argparser().parse_args([])
+    args = molmospaces_runner._apply_config(args, config)
+    args.config = config_path
+    args.raw_config = config
+    if not args.task_name:
+        raise ValueError("task name must be set by benchmark.task_name in YAML")
+
+    server = ManagedServer(_server_args(config, config_path))
+    try:
+        server.start()
+        result = molmospaces_runner.run_evaluation(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return result
+    finally:
+        server.stop()
+
+
 def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run _run_once."""
     family = _benchmark_family(config)
@@ -333,6 +354,8 @@ def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         return _run_robolab_once(config, config_path)
     if family == "robodojo":
         return _run_robodojo_once(config, config_path)
+    if family == "molmospaces":
+        return _run_molmospaces_once(config, config_path)
     raise AssertionError(f"unreachable benchmark family: {family}")
 
 
