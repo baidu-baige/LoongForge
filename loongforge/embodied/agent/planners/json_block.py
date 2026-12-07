@@ -47,8 +47,11 @@ class JsonBlockPlanner:
                 end_reason, error = "llm_error", str(exc)
                 break
             turns += 1
-            messages.append({"role": "assistant", "content": reply["content"]})
-            recorder.transcript({"role": "assistant", "content": reply["content"], "reasoning": reply["reasoning"]})
+            assistant = {"role": "assistant", "content": reply["content"]}
+            if reply.get("reasoning_content"):
+                assistant["reasoning_content"] = reply["reasoning_content"]
+            messages.append(assistant)
+            recorder.transcript({**assistant, "reasoning": reply["reasoning"]})
             try:
                 action = parse_action(reply["content"])
             except InvalidAction as exc:

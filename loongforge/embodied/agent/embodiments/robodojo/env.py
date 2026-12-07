@@ -446,6 +446,7 @@ class RoboDojoEmbodiment:
                 self.end_flag = [False] * self.num_envs
                 self.take_action_cnt = [0] * self.num_envs
                 self.scene_manager.layout_manager.replay = True
+                self.eval_seed = int(self.eval_cfg.get("seed", 0))
                 self.seed_manager = seed_manager_cls(config.eval_cfg)
                 self.seed_manager.init_eval(completed_layout_ids=[], abandoned_layout_ids=[])
                 self.robot_action_dim_info = dim_info_fn(env_cfg=self.eval_cfg)
