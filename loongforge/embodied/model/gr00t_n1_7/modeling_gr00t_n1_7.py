@@ -444,6 +444,8 @@ class GrootN1d7Policy(nn.Module):
         self._predict_action_processor_cache: dict[str, StateActionProcessor] = {}
         self._predict_action_eval_image_transform = None
 
+    supports_fp8_weight = True
+
     @staticmethod
     def default_fp8_targets() -> Dict[str, Any]:
         """Convert the Qwen3-VL language backbone, the dominant GEMM cost."""
@@ -1130,11 +1132,18 @@ class GrootN1d7Policy(nn.Module):
         remember_path: bool = True,
     ) -> None:
         """Load GR00T-N1.7 safetensors checkpoint into native LoongForge model."""
-        state_dict = _load_groot_n1_7_state_dict(path, device=device)
+        from loongforge.embodied.distributed.checkpoint import load_verified_state_dict
+        from loongforge.embodied.distributed.fp8_checkpoint import (
+            read_checkpoint_state, insert_mapped_tensor,
+        )
+        state_dict, packed_names = read_checkpoint_state(path, device=device)
         model_sd = self.model.state_dict()
         filtered = {}
         skipped = []
+        packed_targets = set()
         for key, value in state_dict.items():
+            if key.endswith("._extra_state") and key not in model_sd:
+                continue
             candidate_keys = (
                 key.removeprefix("model."),
                 key,
@@ -1149,11 +1158,19 @@ class GrootN1d7Policy(nn.Module):
                 None,
             )
             if target_key is not None:
-                filtered[target_key] = value
+                insert_mapped_tensor(filtered, target_key, value, key)
+                if key in packed_names:
+                    packed_targets.add(target_key)
             else:
+                if key in packed_names:
+                    raise RuntimeError(f"GR00T-N1.7 FP8 weight was not mapped: {key}")
                 skipped.append(key)
 
-        missing, unexpected = self.model.load_state_dict(filtered, strict=False)
+        if packed_names and skipped:
+            raise RuntimeError(f"GR00T-N1.7 incomplete FP8 checkpoint: skipped={skipped}")
+        missing, unexpected = load_verified_state_dict(
+            self.model, filtered, packed_targets=packed_targets,
+        )
         logger.info(
             "Loaded GR00T-N1.7 checkpoint from %s: %d tensors, %d skipped, %d missing, %d unexpected",
             path,
@@ -1173,29 +1190,9 @@ def _load_groot_n1_7_state_dict(
     path: str,
     device: torch.device | None = None,
 ) -> Dict[str, torch.Tensor]:
-    """Load single-file or sharded safetensors/PT checkpoint."""
-    map_location = str(device) if device is not None else "cpu"
-    checkpoint = Path(path)
-    if checkpoint.is_dir():
-        index_path = checkpoint / "model.safetensors.index.json"
-        single_safetensors = checkpoint / "model.safetensors"
-        single_pt = checkpoint / "pytorch_model.pt"
-        if index_path.exists():
-            with index_path.open("r", encoding="utf-8") as file_obj:
-                index = json.load(file_obj)
-            merged: Dict[str, torch.Tensor] = {}
-            for shard_name in sorted(set(index["weight_map"].values())):
-                merged.update(load_file(str(checkpoint / shard_name), device=map_location))
-            return merged
-        if single_safetensors.exists():
-            return load_file(str(single_safetensors), device=map_location)
-        if single_pt.exists():
-            return torch.load(single_pt, map_location=map_location)
-        raise FileNotFoundError(f"No GR00T-N1.7 checkpoint weights found in {checkpoint}")
-
-    if str(checkpoint).endswith(".safetensors"):
-        return load_file(str(checkpoint), device=map_location)
-    return torch.load(checkpoint, map_location=map_location)
+    """Load single-file or sharded checkpoint, including packed FP8 weights."""
+    from loongforge.embodied.distributed.fp8_checkpoint import read_checkpoint_state
+    return read_checkpoint_state(path, device=device)[0]
 
 
 def _restore_trainable_params_fp32(module: nn.Module) -> None:

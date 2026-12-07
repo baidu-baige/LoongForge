@@ -483,6 +483,8 @@ class FastWAMPolicy(nn.Module):
             )
         return denorm  # [batch, horizon, action_dim]
 
+    supports_fp8_weight = True
+
     @staticmethod
     def default_fp8_targets() -> Dict[str, Any]:
         """Convert both MoT experts' transformer blocks.
@@ -575,7 +577,27 @@ class FastWAMPolicy(nn.Module):
 
     def load_pretrained(self, path: str, device=None):
         """Load a FastWAM checkpoint through the wrapped core module."""
-        del device
+        from pathlib import Path
+        from loongforge.embodied.distributed.checkpoint import load_verified_state_dict
+        from loongforge.embodied.distributed.fp8_checkpoint import (
+            read_checkpoint_state, insert_mapped_tensor,
+        )
+
+        source = Path(path)
+        single = source / "model.safetensors" if source.is_dir() else source
+        if single.is_file() and single.suffix in (".safetensors", ".pt"):
+            state, packed_names = read_checkpoint_state(single, device=device)
+            if packed_names or any(key.startswith("core.") for key in state):
+                stripped, packed_targets = {}, set()
+                for key, value in state.items():
+                    target = key.removeprefix("core.")
+                    insert_mapped_tensor(stripped, target, value, key)
+                    if key in packed_names:
+                        packed_targets.add(target)
+                load_verified_state_dict(
+                    self.core, stripped, strict=True, packed_targets=packed_targets,
+                )
+                return self
         return self.core.load_checkpoint(path)
 
     def save_checkpoint(self, *args, **kwargs):

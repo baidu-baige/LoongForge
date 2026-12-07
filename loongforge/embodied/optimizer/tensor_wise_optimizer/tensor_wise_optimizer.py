@@ -203,6 +203,8 @@ class TensorWiseOptimizer(Optimizer):
     step wrapper.
     """
 
+    _is_sharded_checkpoint_optimizer = True
+
     def __init__(
         self,
         module,
@@ -558,4 +560,3 @@ __all__ = [
     "CollectiveConfig",
     "TensorWiseOptimizer",
 ]
-

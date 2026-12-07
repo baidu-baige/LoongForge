@@ -12,6 +12,7 @@ import torch._dynamo
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from loongforge.embodied.fp8_config import fp8_weight_enabled
 from .activation_checkpointing import apply_activation_checkpointing
 from .context import DistributedContext
 
@@ -227,6 +228,22 @@ def _wrap_ddp(model: nn.Module, training_args, ctx: DistributedContext, dtype: t
         "batched_grad_copy": training_args.ddp_batched_grad_copy,
     }
 
+    if fp8_weight_enabled(training_args):
+        # TE blockwise weights cannot be viewed by DDP's constructor broadcast.
+        # Require the public opt-out instead of process-global monkeypatching.
+        supported_kwargs = filter_kwargs(DDP, ddp_kwargs)
+        if "init_sync" not in supported_kwargs:
+            raise RuntimeError(
+                "FP8 primary weights require a PyTorch DDP version supporting "
+                "init_sync=False. Upgrade PyTorch or use --fp8-param 0."
+            )
+        if training_args.ddp_init_sync:
+            logger.warning(
+                "FP8 primary weights automatically disable DDP init_sync. "
+                "All ranks must load identical weights and buffers with identical "
+                "parameter layouts; DDP will not verify or synchronize them."
+            )
+        ddp_kwargs["init_sync"] = False
     ddp_model = DDP(model, **filter_kwargs(DDP, ddp_kwargs))
     if training_args.ddp_comm_hook:
         if training_args.ddp_comm_hook == "fp8_a2a_allgather_hook":

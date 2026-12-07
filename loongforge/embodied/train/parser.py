@@ -32,7 +32,9 @@ from .validators import validate
 def parse_train_args():
     """Parse CLI + YAML into (TrainingArgs, ModelConfig, DataConfig) instances."""
     parser = build_arg_parser()
-    raw = parser.parse_args()
+    # Launchers can put dotlist defaults before trailing user CLI overrides.
+    # Preserve unknown-flag rejection while supporting interleaved positionals.
+    raw = parser.parse_intermixed_args()
     raw_dict = vars(raw)
     overrides = raw_dict.pop("overrides", [])
 

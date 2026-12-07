@@ -12,6 +12,7 @@ data_cfg (DataConfig).
 import logging
 import os
 
+from loongforge.embodied.fp8_config import fp8_recipe_name, fp8_weight_enabled
 from loongforge.embodied.optimizer.tensor_wise_optimizer.validation import validate_tensor_wise_args
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,30 @@ def validate_muon_args(training_args):
     # would be dropped without a word.
     if training_args.lr_group:
         raise ValueError("--lr-group is not supported with --optimizer=muon.")
+
+
+def _validate_fp8_weight(training_args):
+    """Reject unsupported primary storage independently of compute enablement."""
+    if not fp8_weight_enabled(training_args):
+        fp8_recipe_name(training_args)
+        return
+    if not training_args.fp8:
+        raise ValueError("--fp8-param 1 requires --fp8.")
+    if training_args.fp8_backend != "te":
+        raise ValueError("--fp8-param 1 requires --fp8-backend te.")
+    if fp8_recipe_name(training_args) != "blockwise":
+        raise ValueError("--fp8-param 1 supports only --fp8-recipe blockwise.")
+    if training_args.distributed_strategy != "ddp":
+        raise ValueError("--fp8-param 1 supports only --distributed-strategy ddp.")
+    if training_args.zero_optimizer:
+        raise ValueError("--fp8-param 1 does not support --zero-optimizer.")
+    if training_args.optimizer.lower() in ("muon", "dmuon"):
+        raise ValueError(
+            f"--fp8-param 1 does not support stock --optimizer {training_args.optimizer.lower()}: "
+            "this path has no shared master-weight guard."
+        )
+    if training_args.save_format != "safetensors":
+        raise ValueError("--fp8-param 1 supports only --save-format safetensors.")
 
 
 def _validate_fsdp_ignored_frozen_args(training_args):
@@ -362,12 +387,14 @@ def validate(training_args, model_cfg, data_cfg):
         if (
             training_args.fp8_backend == "te"
             and getattr(model_cfg, "compile_model", False)
+            and getattr(model_cfg, "compile_fullgraph", True)
         ):
             raise ValueError(
-                "--fp8 conflicts with model.compile_model=true: te.Linear.forward "
+                "--fp8 with TransformerEngine conflicts with model.compile_fullgraph=true: te.Linear.forward "
                 "carries torch.compiler.disable, so Dynamo raises "
                 "'Skip inlining torch.compiler.disable()d function' instead of "
-                "graph-breaking. Pass model.compile_model=false to run FP8."
+                "graph-breaking. Pass model.compile_fullgraph=false to allow "
+                "graph breaks at te.Linear, or model.compile_model=false."
             )
         if training_args.fp8_backend == "torchao":
             te_overrides = (
@@ -396,7 +423,7 @@ def validate(training_args, model_cfg, data_cfg):
                 )
             if (
                 training_args.fp8_torchao_fsdp_float8_all_gather
-                and training_args.fp8_torchao_recipe != "tensorwise"
+                and fp8_recipe_name(training_args) != "tensorwise"
             ):
                 raise ValueError(
                     "TorchAO FP8 FSDP all-gather currently supports only "
@@ -410,6 +437,8 @@ def validate(training_args, model_cfg, data_cfg):
             raise ValueError(
                 "TorchAO-specific FP8 options require --fp8-backend=torchao."
             )
+
+    _validate_fp8_weight(training_args)
 
     # ── Model config sanity ──
     if not model_cfg.model_type:

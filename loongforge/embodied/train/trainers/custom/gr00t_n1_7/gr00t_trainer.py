@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, is_dataclass, replace
+from dataclasses import dataclass, field
 from functools import partial
 
 import torch
@@ -25,6 +25,8 @@ from loongforge.embodied.train.trainers.custom.gr00t_n1_7.gr00t_optimizer import
 )
 from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 from loongforge.embodied.train.utils.utils import set_seed
+
+from loongforge.embodied.fp8_config import fp8_recipe_name, fp8_weight_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +155,11 @@ def _align_static_graph_buckets_after_warmup(model) -> bool:
 
 def _validate_fp8_cuda_graph_args(training_args) -> None:
     """Validate the FP8 graph contract owned by the GR00T-N1.7 trainer."""
+    if fp8_weight_enabled(training_args) and training_args.cuda_graph_impl != "none":
+        raise ValueError(
+            "GR00T FP8 primary weights require --cuda-graph-impl none; "
+            "the graph-owned optimizer does not support shared master weights."
+        )
     if not (training_args.fp8 and training_args.cuda_graph_impl == "local"):
         return
     if training_args.cuda_graph_scope != "full_iteration":
@@ -164,7 +171,7 @@ def _validate_fp8_cuda_graph_args(training_args) -> None:
         raise ValueError(
             "GR00T-N1.7 FP8 CUDA graph support requires --fp8-backend=te."
         )
-    if training_args.fp8_te_recipe != "blockwise":
+    if fp8_recipe_name(training_args) != "blockwise":
         raise ValueError(
             "GR00T-N1.7 FP8 CUDA graph support requires "
             "--fp8-te-recipe=blockwise."
@@ -187,33 +194,15 @@ def _validate_fp8_cuda_graph_args(training_args) -> None:
 
 
 def _build_groot_fp8_recipe(training_args):
-    """Build the run-owned TE recipe and align TE 2.9 blockwise QParams."""
+    """Use the same recipe policy for primary initialization and forward."""
     from loongforge.embodied.distributed.fp8_utils.te_fp8.recipe import (
         build_fp8_recipe,
     )
 
-    recipe = build_fp8_recipe(
-        training_args.fp8_te_recipe,
+    return build_fp8_recipe(
+        fp8_recipe_name(training_args),
         recipe_args=training_args,
     )
-    if training_args.fp8_te_recipe != "blockwise":
-        return recipe
-
-    use_f32_scales = bool(getattr(recipe, "use_f32_scales", False))
-    for name in (
-        "fp8_quant_fwd_inp",
-        "fp8_quant_fwd_weight",
-        "fp8_quant_bwd_grad",
-    ):
-        qparams = getattr(recipe, name, None)
-        if qparams is None or not hasattr(qparams, "power_2_scale"):
-            continue
-        if is_dataclass(qparams):
-            qparams = replace(qparams, power_2_scale=not use_f32_scales)
-        else:
-            qparams.power_2_scale = not use_f32_scales
-        setattr(recipe, name, qparams)
-    return recipe
 
 
 @contextmanager

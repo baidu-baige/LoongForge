@@ -925,19 +925,24 @@ class PI05Pytorch(nn.Module):
     def load_pretrained(self, pretrained_path: str, strict: bool = True, device=None):
         """Load pretrained weights from safetensors checkpoint."""
         from pathlib import Path
-        from safetensors.torch import load_file
-        from loongforge.embodied.distributed.checkpoint import canonical_state_dict
+        from loongforge.embodied.distributed.checkpoint import load_verified_state_dict
+        from loongforge.embodied.distributed.fp8_checkpoint import (
+            read_checkpoint_state, insert_mapped_tensor,
+        )
 
         path = Path(pretrained_path)
         safetensors_file = path / "model.safetensors" if path.is_dir() else path
-        load_kwargs = {"device": str(device)} if device is not None else {}
-        original_state_dict = load_file(str(safetensors_file), **load_kwargs)
+        original_state_dict, packed_names = read_checkpoint_state(safetensors_file, device=device)
 
         _PREFIXES = ("model.architecture.pi05_model.", "architecture.pi05_model.", "model.")
         fixed = {}
+        packed_targets = set()
         for key, value in original_state_dict.items():
             # Older policy checkpoints contain both model.* and its pi05.* alias.
             if key.startswith("pi05.") and "model." + key[len("pi05."):] in original_state_dict:
+                other = original_state_dict["model." + key[len("pi05."):]]
+                if key in packed_names or not torch.equal(value, other.to(device=value.device, dtype=value.dtype)):
+                    raise RuntimeError(f"Pi05 checkpoint alias collision: {key}")
                 continue
             new_key = key
             for prefix in _PREFIXES:
@@ -947,17 +952,23 @@ class PI05Pytorch(nn.Module):
             new_key = new_key.replace(
                 "action_time_mlp_in.", "time_mlp_in."
             ).replace("action_time_mlp_out.", "time_mlp_out.")
-            if new_key.startswith("state_proj."):
+            if new_key.startswith("pi05."):
+                new_key = new_key[len("pi05."):]
+            if new_key.startswith("state_proj.") or new_key.endswith("._extra_state"):
+                if key in packed_names:
+                    raise RuntimeError(f"Pi05 unmapped FP8 weight: {key}")
                 continue
-            if new_key in ("model.paligemma_with_expert.paligemma.lm_head.weight",
-                           "paligemma_with_expert.paligemma.lm_head.weight"):
-                fixed["paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"] = value.clone()
-            fixed[new_key] = value
+            insert_mapped_tensor(fixed, new_key, value, key)
+            if key in packed_names:
+                packed_targets.add(new_key)
 
-        with canonical_state_dict(self):
-            missing, unexpected = self.load_state_dict(fixed, strict=strict)
-        assert not missing, f"Missing keys: {missing[:5]}"
-        assert not unexpected, f"Unexpected keys: {unexpected[:5]}"
+        embedding_key = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+        head_key = "paligemma_with_expert.paligemma.lm_head.weight"
+        # A published head-only checkpoint supplies the embedding fallback.
+        # Never overwrite an explicitly supplied embedding with the head.
+        if embedding_key not in fixed and head_key in fixed:
+            fixed[embedding_key] = fixed[head_key].clone()
+        load_verified_state_dict(self, fixed, strict=strict, packed_targets=packed_targets)
         return self
 
 
@@ -1179,6 +1190,8 @@ class PI05Policy(nn.Module):
             anchor = state[:, :delta_dims].to(device=actions.device, dtype=actions.dtype)  # [B,n]
             actions[..., :delta_dims] += anchor.unsqueeze(1)
         return actions.cpu().numpy()
+
+    supports_fp8_weight = True
 
     @staticmethod
     def default_fp8_targets() -> Dict[str, Any]:

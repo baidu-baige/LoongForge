@@ -8,6 +8,7 @@ from contextlib import nullcontext
 
 import torch.nn as nn
 
+from loongforge.embodied.fp8_config import fp8_weight_enabled
 from .targets import resolve_fp8_targets
 
 
@@ -20,6 +21,14 @@ def apply_fp8_linear_conversion(model: nn.Module, training_args, device) -> int:
     """Apply and verify configured FP8 Linear replacements before wrapping."""
     if not getattr(training_args, "fp8", False):
         return 0
+    if fp8_weight_enabled(training_args) and not getattr(model, "supports_fp8_weight", False):
+        raise ValueError(
+            f"--fp8-weight 1 is not supported for {type(model).__name__}: the "
+            "model has not been validated with FP8 weight storage (it may "
+            "re-cast parameters, read .weight directly or use a custom "
+            "optimizer/wrapping path). Set `supports_fp8_weight = True` on the "
+            "model class only after verifying it."
+        )
 
     original_linear_count = sum(
         type(module) is nn.Linear for module in model.modules()
@@ -81,6 +90,9 @@ def convert_linear_for_fp8(
             skip_modules,
             training_args.fp8_min_dim,
             device,
+            fp8_weight_args=(
+                training_args if fp8_weight_enabled(training_args) else None
+            ),
         )
     if training_args.fp8_backend == "torchao":
         from .torchao_fp8 import convert_linear_to_torchao
