@@ -68,6 +68,7 @@ def _auto_import_factory_modules() -> None:
         "loongforge.evaluation.embodied.factories.lingbot_va_factory",
         "loongforge.evaluation.embodied.factories.dreamzero_factory",
         "loongforge.evaluation.embodied.factories.fastwam_factory",
+        "loongforge.evaluation.embodied.factories.vpp2_factory",
         "loongforge.evaluation.embodied.factories.giga_brain07_factory",
         "loongforge.evaluation.embodied.factories.cosmos3_factory",
         "loongforge.evaluation.embodied.factories.lingbot_vla_v2_factory",
