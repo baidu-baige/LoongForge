@@ -84,6 +84,9 @@ class LiberoAdapter(BaseBenchmarkAdapter):
 
         eef_pos = np.asarray(env_obs.get("robot0_eef_pos"), dtype=np.float32).reshape(-1)[:3]
         eef_quat = np.asarray(env_obs.get("robot0_eef_quat"), dtype=np.float32).reshape(-1)[:4]
+        # Native-precision copy is kept only when the obs provides the key;
+        # None preserves the legacy .get() tolerance for camera-only models.
+        native_quat = env_obs.get("robot0_eef_quat")
         gripper_qpos = np.asarray(env_obs.get("robot0_gripper_qpos"), dtype=np.float32).reshape(-1)
         gripper = float(gripper_qpos[0]) if gripper_qpos.size else None
 
@@ -98,6 +101,12 @@ class LiberoAdapter(BaseBenchmarkAdapter):
         state_raw = {
             "eef_pos": np.asarray(eef_pos, dtype=np.float32),
             "eef_quat": np.asarray(eef_quat, dtype=np.float32),
+            # Preserve precision for axis-angle conversion before the final cast.
+            # Existing consumers retain the float32 eef_quat contract.
+            "eef_quat_native": (
+                None if native_quat is None
+                else np.asarray(native_quat).reshape(-1)[:4].copy()
+            ),
             "gripper": gripper,
             # Full 2-DoF finger qpos (Panda: [+finger, -finger]); models needing
             # the native 2D gripper state (e.g. GR00T libero_panda) read this.
