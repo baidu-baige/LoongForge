@@ -660,9 +660,9 @@ class WorldModelSpec:
 
         **Whether an engine implements the named backend is not checked here.**
         That question belongs to the engine, and the engine is chosen by the
-        model family (``ArchModelBase.engine_cls``), which does not exist at
-        spec-construction time. ``ArchModelBase.validate_spec`` asks it, right
-        after ``build_spec()``. A name whitelist at this layer would be a
+        model family (``core_options["engine_cls"]`` on the family shell),
+        which does not exist at spec-construction time.
+        ``WorldModel.from_spec`` asks it, before any parameter is allocated. A name whitelist at this layer would be a
         second list that no engine consults, and the two drift: a backend in
         the list with no implementation passes here and raises in the engine
         constructor, while a backend an engine does implement is rejected

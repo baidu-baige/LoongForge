@@ -382,9 +382,17 @@ def test_shell_passes_the_declared_masks_through(shell):
     assert "action_terminal_mask" not in encoded
 
 
-@pytest.mark.parametrize("use_base_path", [True, False])
+@pytest.mark.parametrize("use_family_default", [True, False])
 def test_history_pixels_keep_model_rounding_before_vae(
-        shell, use_base_path):
+        shell, use_family_default):
+    """Every VAE input is rounded to the model dtype first, on both paths.
+
+    The family default encodes the whole target video and then its first
+    frame; VPP2's hooks encode only the history and observation clips.
+    """
+    if use_family_default:
+        shell.target_latents = None
+        shell.condition_clips = None
     shell._dtype = torch.bfloat16
     sample = pixel_batch(shell)
     history = sample["video"][:, :, :1].clone()
@@ -399,11 +407,9 @@ def test_history_pixels_keep_model_rounding_before_vae(
         return hook(video, **kwargs)
 
     shell.vae.encode = record
-    if use_base_path:
-        DualStreamWanBase.encode_batch(shell, sample)
-    else:
-        shell.encode_batch(sample)
-    originals = (sample["video"],) if use_base_path else (history, observed)
+    shell.encode_batch(sample)
+    originals = ((sample["video"], sample["video"][:, :, :1])
+                 if use_family_default else (history, observed))
     assert len(seen) == len(originals)
     for actual, original in zip(seen, originals):
         assert actual.dtype == torch.float32
@@ -417,7 +423,11 @@ def test_full_video_encoder_rejects_valid_short_condition_clip(shell):
         shell.encode_video(video)
 
 
-def test_base_encode_batch_slices_leading_condition_frames(shell):
+def test_family_default_conditions_on_the_first_pixel_frame(shell):
+    """Without hooks the target is the full VAE encoding and the i2v source is
+    the first pixel frame's latents; the core block then pads them."""
+    shell.target_latents = None
+    shell.condition_clips = None
     sample = pixel_batch(shell)
     expected = torch.randn(
         BATCH, shell.spec.geometry.latent_channels,
@@ -429,25 +439,26 @@ def test_base_encode_batch_slices_leading_condition_frames(shell):
         return expected
 
     shell.encode_video = encode
-    encoded = DualStreamWanBase.encode_batch(shell, sample)
+    encoded = shell.encode_batch(sample)
     cond = shell.spec.condition("cond_latent")
-    block = encoded[cond.source_key]
+    first = encoded[cond.source_key]
     assert len(calls) == 1
     assert encoded[shell.spec.stream("video").batch_key] is expected
+    assert torch.equal(first, shell._encode_pixels(sample["video"][:, :, :1]))
+    block = shell.core.condition_encoders[cond.name](first)
     assert torch.all(block[:, :4, :1] == 1.0)
     assert torch.all(block[:, :4, 1:] == 0.0)
-    assert torch.equal(block[:, 4:, :1], expected[:, :, :1])
+    assert torch.equal(block[:, 4:, :1], first)
     assert torch.all(block[:, 4:, 1:] == 0.0)
 
 
-def test_condition_frame_count_is_checked_before_slicing(shell):
-    from types import SimpleNamespace
-
-    shell.config = SimpleNamespace(condition_frames=100)
+def test_i2v_block_rejects_more_frames_than_the_latent_grid(shell):
     geo = shell.spec.geometry
-    latents = torch.zeros(BATCH, geo.latent_channels, *geo.latent_grid)
-    with pytest.raises(ValueError, match="condition_frames=100"):
-        shell._i2v_channels(shell.spec.condition("cond_latent"), latents)
+    frames = geo.latent_grid[0] + 1
+    latents = torch.zeros(BATCH, geo.latent_channels, frames,
+                          *geo.latent_grid[1:])
+    with pytest.raises(ValueError, match=f"{frames} conditioned frames exceed"):
+        shell.core.condition_encoders["cond_latent"](latents)
 
 
 def test_shell_checks_the_latent_grid_against_the_geometry(shell):
@@ -479,7 +490,7 @@ def test_i2v_block_is_four_mask_channels_plus_clean_leading_frames(shell):
     encoded = shell.encode_batch(sample)
     cond = shell.spec.condition("cond_latent")
     latents = encoded[shell.spec.stream("video").batch_key]
-    block = encoded[cond.source_key]
+    block = shell.core.condition_encoders[cond.name](encoded[cond.source_key])
     assert block.shape == (BATCH, cond.width, *shell.spec.geometry.latent_grid)
     assert cond.width == 4 + latents.shape[1]
     assert torch.all(block[:, :4, :1] == 1.0)
@@ -540,30 +551,30 @@ def test_removed_projection_seed_is_rejected_by_config_schema():
 # ---- 5. the family extension points ----
 
 
-def test_validate_spec_rejects_a_backend_the_engine_does_not_implement():
+def test_build_core_rejects_a_backend_the_engine_does_not_implement():
     """Backend capability is answered by the engine the family actually runs.
 
     ``flash`` used to sit in a whitelist next to the spec that no engine
     consulted, so a config naming it passed spec validation and then raised in
-    the engine constructor. The check now names the engine and its list.
+    the engine constructor. ``WorldModel.from_spec`` now names the engine and
+    its list before any parameter is allocated.
     """
     spec = dataclasses.replace(tiny_spec("vpp2"), attention_backend="flash")
     with pytest.raises(ValueError, match="JointAttentionEngine"):
-        Vpp2ArchModel.validate_spec(spec)
+        Vpp2ArchModel.build_core(spec)
 
 
-def test_validate_spec_needs_a_family_base_to_bind_an_engine():
-    """A model class that skipped the family layer has no engine to ask.
+def test_build_core_needs_a_family_base_to_bind_an_engine():
+    """A model class whose core options bind no engine has no topology yet.
 
     The abstract base deliberately binds none: which engine runs the streams
-    *is* the topology, so a model inheriting it directly has not said what it
-    is yet.
+    *is* the topology, and the family base supplies it via ``core_options``.
     """
     class Orphan(DualStreamWanBase):
-        engine_cls = None
+        core_options = {}
 
     with pytest.raises(NotImplementedError, match="engine_cls"):
-        Orphan.validate_spec(tiny_spec("vpp2"))
+        Orphan.build_core(tiny_spec("vpp2"))
 
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
@@ -653,7 +664,7 @@ def stub_towers(spec: WorldModelSpec, seen: dict) -> WorldModelSpec:
         seen["vae"] = path
         return StubVAE(spec)
 
-    def fake_clip(*, path):
+    def fake_clip(*, spec, path):
         seen["clip"] = path
         return StubImageEncoder(1280)
 

@@ -18,10 +18,14 @@ Three things live here, shared by construction rather than by convention:
   and the remapped warm start -- and leaves the batch path abstract, because
   "pixels in" is a statement about one family and not about the architecture.
 
-The per-family layer lives in ``factory/families/``. A family base binds the
-engine it is built on (``engine_cls``) and implements ``encode_batch`` /
-``forward``; a model package under ``factory/<model_name>/`` then adds only
-its registry key, its ``config_cls`` and its ``transfer`` table.
+The shell talks to its core only through ``ArchCore``; ``WorldModel`` is the
+default ``core_cls``, and a VLA family may bind another core class.
+
+The per-family layer lives in ``factory/families/``. A family base declares
+how its core is built (``core_options``, e.g. the engine), which frozen towers
+it has (``tower_sources``), and implements ``encode_batch`` / ``forward``; a
+model package under ``factory/<model_name>/`` then adds only its registry
+key, its ``config_cls`` and its ``transfer`` table.
 
 Three families are planned, one of which exists:
 
@@ -35,8 +39,9 @@ Three families are planned, one of which exists:
 * **VLM-as-a-tower** (unbuilt). The VLM is *outside* the core and frozen; the
   core holds the action stream alone and the VLM's output arrives through a
   condition slot (``pretrained: {vlm: ...}`` plus a ``CROSS_KV`` condition,
-  spec_config §5.6: ``groot_n1_6``, ``xvla``). Mechanically it is this file's
-  ``source_encoder`` path, not a new concept.
+  spec_config §5.6: ``groot_n1_6``, ``xvla``). Mechanically it is one more
+  ``tower_sources`` entry reading that condition's ``source_encoder``, not a
+  new concept.
 
 The two VLA families are described here rather than stubbed as empty modules:
 the boundary that matters is whether the VLM's parameters are inside the core,
@@ -52,19 +57,21 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
+                    Sequence, Tuple)
 
 import torch
 from torch import Tensor, nn
 
 from ..builder import WorldModel
+from ..spec.core import Spec, build
 from ..spec.world import WorldModelSpec, build_world_model_spec
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["ArchModelBase", "ArchModelConfig", "CATCH_ALL",
+__all__ = ["ArchCore", "ArchModelBase", "ArchModelConfig", "CATCH_ALL",
            "DUAL_STREAM_WAN_RENAME_RULES", "HEAD_RULES",
-           "PROPRIO_PAYLOAD_KEY", "RenameRules", "TEXT_RULES",
+           "PROPRIO_PAYLOAD_KEY", "RenameRules", "TEXT_RULES", "TowerSource",
            "attach_proprio", "remap_state_dict", "resolve_dtype"]
 
 
@@ -300,7 +307,7 @@ class ArchModelConfig:
             term that consumes the head after the provider has run.
         attention_backend: Backend name, or ``None`` to keep the provider's
             choice. Which names are accepted is answered by the family's
-            engine (``ArchModelBase.validate_spec``), not by a list here.
+            engine (``WorldModel.from_spec``), not by a list here.
         attention_block_size: Block size for ``flex``, which is the only backend
             that takes one.
         tokenizer_max_len: Length of the cached text embeddings, i.e. the token
@@ -413,11 +420,70 @@ def resolve_dtype(name: str) -> torch.dtype:
             f"{sorted(_DTYPES)}") from None
 
 
-class ArchModelBase(nn.Module, ABC):
-    """Abstract trainer-facing wrapper around one ``WorldModel``.
+class ArchCore(Protocol):
+    """What the shell needs from its core, and nothing more.
 
-    ``WorldModel`` is pure assembly: it takes a batch of *latents* and returns
-    ``(loss, metrics)``. The trainer hands the model whatever its data pipeline
+    ``WorldModel`` is the default implementation. A VLA family whose core is,
+    for example, a VLM backbone plus an action expert implements these four
+    members and needs no stream engine or token layout.
+    """
+
+    spec: Any
+
+    @classmethod
+    def from_spec(cls, spec: Any, **options: Any) -> "ArchCore":
+        """Build the core; ``options`` come from the shell's ``core_options``."""
+
+    def frozen_module_paths(self) -> Tuple[str, ...]:
+        """Submodule paths the shell freezes and keeps in ``eval``."""
+
+    def __call__(self, batch: Mapping[str, Any]
+                 ) -> Tuple[Tensor, Dict[str, Any]]:
+        """One training step on an encoded batch: ``(loss, metrics)``."""
+
+
+@dataclass(frozen=True)
+class TowerSource:
+    """Where one frozen tower is declared in the spec.
+
+    Exactly one of ``stream`` / ``condition`` names the spec entry whose
+    ``source_encoder`` builds the tower; ``path_field`` names the config field
+    holding its weights. A non-``required`` tower is ``None`` when the entry
+    is absent, disabled, or declares no ``source_encoder``.
+    """
+
+    stream: Optional[str] = None
+    condition: Optional[str] = None
+    required: bool = True
+    path_field: str = "model_id"
+
+    def __post_init__(self) -> None:
+        if (self.stream is None) == (self.condition is None):
+            raise ValueError(
+                "TowerSource names exactly one of stream= or condition=")
+
+    @property
+    def where(self) -> str:
+        """Human-readable name of the spec entry, for error messages."""
+        return (f"stream {self.stream!r}" if self.stream is not None
+                else f"condition {self.condition!r}")
+
+    def declared_in(self, spec: WorldModelSpec) -> Optional[Spec]:
+        """The ``source_encoder`` this tower reads, or ``None``."""
+        if self.stream is not None:
+            entry = next((s for s in spec.streams if s.name == self.stream),
+                         None)
+        else:
+            entry = next((c for c in spec.conditions
+                          if c.name == self.condition and c.enabled), None)
+        return None if entry is None else entry.source_encoder
+
+
+class ArchModelBase(nn.Module, ABC):
+    """Abstract trainer-facing wrapper around one core (``ArchCore``).
+
+    The core is pure assembly: it takes an encoded batch (latents, for
+    ``WorldModel``) and returns ``(loss, metrics)``. The trainer hands the model whatever its data pipeline
     produces -- pixels for a video family, image and text tokens for a VLM
     family. Translating one into the other is the shell's job, and it is the
     part this class leaves **abstract**: ``encode_batch`` and ``forward`` are
@@ -425,17 +491,20 @@ class ArchModelBase(nn.Module, ABC):
     anywhere below.
 
     What is concrete here is what holds for any arch model: the config type
-    check, spec construction, the engine-capability check, assembling the core
-    on the family's engine, dtype resolution, and the remapped warm start.
+    check, spec construction, assembling the core through
+    ``core_cls.from_spec``, building and pinning the frozen towers, freezing,
+    dtype resolution, and the remapped warm start.
 
     Attributes:
-        engine_cls: The ``StreamEngine`` implementation this family's topology
-            is built on, bound by the family base. It is a class attribute and
-            not a config field because the engine *is* the topology: joint
-            attention over equal-depth streams is a different model from
-            sequential attention, not a different setting of one. The backend
-            **kernel** stays a YAML knob (``attention_backend``), because that
-            one does not change what is computed.
+        core_cls: The ``ArchCore`` implementation; ``WorldModel`` by default.
+        core_options: Keyword arguments for ``core_cls.from_spec``, declared
+            by the family base. For ``WorldModel`` this carries
+            ``engine_cls``: a class attribute, not a config field, because the
+            engine *is* the topology. The backend **kernel** stays a YAML knob
+            (``attention_backend``), because that one does not change what is
+            computed.
+        tower_sources: ``tower name -> TowerSource``. Each tower becomes an
+            attribute of that name; ``build_towers`` builds them from the spec.
         config_cls: The ``ArchModelConfig`` subclass this model is built from.
             ``from_pretrained`` rejects anything else, so a YAML row bound to
             the wrong schema fails at construction instead of at the first
@@ -445,28 +514,150 @@ class ArchModelBase(nn.Module, ABC):
             ``load_pretrained`` then raises rather than loading nothing --
             which would look like "trained from scratch with a warm start".
         config: The typed config the model was built from.
-        core: The assembled ``WorldModel``. Every trainable parameter lives
-            here or in nothing at all; any tower a family adds is frozen.
+        core: The assembled core. Every trainable parameter lives here or in
+            nothing at all; any tower a family adds is frozen.
     """
 
-    engine_cls: Optional[type] = None
     core_cls: type = WorldModel
+    core_options: Mapping[str, Any] = {}
+    tower_sources: Mapping[str, TowerSource] = {}
+    tower_dtypes: Optional[Mapping[str, torch.dtype]] = None
+    """Per-tower dtype to pin, or ``None`` to let the model-wide cast decide.
+
+    A tower whose dtype is pinned is excluded from that cast rather than cast
+    and cast back: rounding FP32 VAE weights through BF16 and widening them
+    again is lossy, and the loss is invisible because the dtype afterwards
+    looks right. Pinned towers are also frozen and kept in ``eval``.
+    """
     config_cls: type = ArchModelConfig
     transfer: Optional[Callable[..., Dict[str, Any]]] = None
     frozen_streams: Optional[Sequence[str]] = None
     active_streams: Optional[Sequence[str]] = None
 
-    def __init__(self, config: ArchModelConfig, core: WorldModel) -> None:
-        """Wire a built core into one module.
+    # Opt-in declarations. Each defaults to "nothing", so a model that needs
+    # none of them states nothing.
+    spec_checks: Tuple[Callable[[WorldModelSpec], None], ...] = ()
+    """Model invariants on the built spec, run in ``__init__``."""
+    batch_checks: Tuple[Callable[[Mapping[str, Any]], Any], ...] = ()
+    """Checks on the encoded batch, run at the end of ``encode_batch``."""
+    unsupported_config_flags: Tuple[str, ...] = ()
+    """Config fields this model rejects when truthy, checked in ``__init__``."""
+    metric_aliases: Mapping[str, str] = {}
+    """``alias -> existing metric`` copies added after the core forward."""
+    zero_metrics: Tuple[str, ...] = ()
+    """Metric names published as a scalar zero, for dashboards that expect
+    a term this training stage does not compute."""
+
+    def __init__(self, config: ArchModelConfig, core: ArchCore,
+                 **towers: Optional[nn.Module]) -> None:
+        """Wire a built core and its frozen towers into one module.
+
+        Each ``tower_sources`` name becomes an attribute (``None`` when not
+        given); towers in ``tower_dtypes`` are cast, frozen and put in eval.
+        Then runs the opt-in ``spec_checks`` and ``unsupported_config_flags``
+        and freezes what the core reports (see ``freeze_modules``).
 
         Args:
             config: Typed config instance for this model.
-            core: Assembled ``WorldModel``.
+            core: Assembled core.
+            **towers: Frozen towers keyed by their ``tower_sources`` name.
+
+        Raises:
+            TypeError: A tower name is not in ``tower_sources``.
+            NotImplementedError: A flag in ``unsupported_config_flags`` is set.
         """
         super().__init__()
+        unknown = sorted(set(towers) - set(self.tower_sources))
+        if unknown:
+            raise TypeError(
+                f"{type(self).__name__} got towers {unknown} that are not in "
+                f"tower_sources {sorted(self.tower_sources)}")
         self.config = config
         self.core = core
         self._dtype = resolve_dtype(config.dtype)
+        for tower_name in self.tower_sources:
+            setattr(self, tower_name, towers.get(tower_name))
+        for tower_name, tower_dtype in (self.tower_dtypes or {}).items():
+            tower = getattr(self, tower_name, None)
+            if tower is not None:
+                tower.to(dtype=tower_dtype).requires_grad_(False).eval()
+        for check in self.spec_checks:
+            check(self.spec)
+        for flag in self.unsupported_config_flags:
+            if getattr(config, flag, False):
+                raise NotImplementedError(
+                    f"{type(self).__name__} does not support {flag}=True")
+        self.freeze_modules()
+
+    def freeze_modules(self) -> None:
+        """Freeze the submodules the core reports in ``frozen_module_paths``.
+
+        The set is read off the core rather than restated here, so the core's
+        own ``train()`` and this method cannot disagree. This is also the
+        trainer's default freeze hook (an empty ``freeze_modules`` argument),
+        so calling it twice is a no-op.
+        """
+        for path in self.core.frozen_module_paths():
+            self.core.get_submodule(path).requires_grad_(False).eval()
+
+    def _apply(self, fn, recurse=True):
+        """Cast the core, moving pinned towers without changing their dtype."""
+        if self.tower_dtypes is None:
+            return super()._apply(fn, recurse=recurse)
+        pinned_towers = {
+            tower_name: self._modules.pop(tower_name)
+            for tower_name in self.tower_dtypes if tower_name in self._modules
+        }
+        try:
+            super()._apply(fn, recurse=recurse)
+            self._dtype = next(self.core.parameters()).dtype
+            for tower_name, tower in pinned_towers.items():
+                if tower is None:
+                    continue
+                tower_dtype = self.tower_dtypes[tower_name]
+
+                def move(tensor, dtype=tower_dtype):
+                    target_device = fn(tensor.new_empty(0)).device
+                    return tensor.to(device=target_device, dtype=(
+                        dtype if tensor.is_floating_point() else tensor.dtype))
+
+                tower._apply(move, recurse=recurse)
+        finally:
+            self._modules.update(pinned_towers)
+        return self
+
+    def train(self, mode: bool = True) -> "ArchModelBase":
+        """Keep pinned towers in ``eval`` through the trainer's ``train()``."""
+        super().train(mode)
+        for tower_name in self.tower_dtypes or {}:
+            tower = getattr(self, tower_name, None)
+            if tower is not None:
+                tower.eval()
+        return self
+
+    def materialize(self, device: Any, dtype: Any) -> None:
+        """Deferred (``--init-on-meta``) construction; unsupported by default.
+
+        Raises:
+            NotImplementedError: Always, until a model implements it.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} --init-on-meta training is unsupported; "
+            "use eager construction.")
+
+    def _run_batch_checks(self, encoded_batch: Mapping[str, Any]) -> None:
+        """Run the opt-in ``batch_checks`` on one encoded batch."""
+        for check in self.batch_checks:
+            check(encoded_batch)
+
+    def _publish_metrics(self, total: Tensor,
+                         metrics: Dict[str, Any]) -> Dict[str, Any]:
+        """Add ``metric_aliases`` and ``zero_metrics`` to the core's metrics."""
+        for alias, source in self.metric_aliases.items():
+            metrics[alias] = metrics[source]
+        for name in self.zero_metrics:
+            metrics[name] = total.detach().new_zeros(())
+        return metrics
 
     @property
     def spec(self) -> WorldModelSpec:
@@ -474,80 +665,29 @@ class ArchModelBase(nn.Module, ABC):
         return self.core.spec
 
     @classmethod
-    def validate_spec(cls, spec: WorldModelSpec) -> None:
-        """Check the built spec against the engine this family actually runs.
+    def build_core(cls, spec: WorldModelSpec) -> ArchCore:
+        """Assemble the core for one built spec via ``core_cls.from_spec``.
 
-        This is the one place that answers "can this backend run here", and it
-        answers it by asking the engine. The spec layer deliberately does not
-        keep a backend whitelist: a second list that no engine consults drifts
-        from the implementations in both directions -- a name in the list with
-        no kernel passes validation and raises in the engine constructor, and
-        a kernel an engine does implement gets rejected before it is asked.
-
-        Called by ``from_pretrained`` right after ``build_spec()``, i.e. before
-        a single parameter is allocated.
-
-        Args:
-            spec: The spec just built from the config.
-
-        Raises:
-            NotImplementedError: This class binds no ``engine_cls``, which
-                means a family base was skipped.
-            ValueError: The spec names a backend this family's engine does not
-                implement.
+        ``core_options`` (declared by the family) and the model's
+        ``frozen_streams`` / ``active_streams`` (when set) are its options.
+        Any check of the spec against what the core can run happens inside
+        ``from_spec``, before a single parameter is allocated.
         """
-        if cls.engine_cls is None:
-            raise NotImplementedError(
-                f"{cls.__name__} binds no engine_cls; a model class must "
-                "inherit from a family base in factory/families/, which is "
-                "what decides the attention topology")
-        supported = tuple(getattr(cls.engine_cls, "SUPPORTED_BACKENDS", ()))
-        if spec.attention_backend not in supported:
-            raise ValueError(
-                f"model {spec.model_type!r}: attention_backend="
-                f"{spec.attention_backend!r} is not implemented by "
-                f"{cls.engine_cls.__name__}, the engine this family runs on; "
-                f"it supports {list(supported)}")
-
-    @classmethod
-    def build_engine(cls, spec: WorldModelSpec) -> Any:
-        """Instantiate the family's engine for one built spec.
-
-        The backend comes from the spec rather than from an argument because
-        ``WorldModelSpec`` already validated the backend/block-size pair;
-        re-deciding it here would allow a run whose engine and whose masks
-        disagree. Both fields are universal spec fields, so the default works
-        for any engine that names its constructor arguments the same way; a
-        family whose engine takes something else overrides this.
-
-        Args:
-            spec: The validated spec.
-
-        Returns:
-            A ``StreamEngine``.
-        """
-        return cls.engine_cls(backend=spec.attention_backend,
-                              block_size=spec.attention_block_size)
-
-    @classmethod
-    def build_core(cls, spec: WorldModelSpec) -> WorldModel:
-        """Assemble the ``WorldModel`` core for one validated spec."""
-        kwargs: Dict[str, Any] = {}
+        options: Dict[str, Any] = dict(cls.core_options)
         if cls.frozen_streams is not None:
-            kwargs["frozen_streams"] = cls.frozen_streams
+            options["frozen_streams"] = cls.frozen_streams
         if cls.active_streams is not None:
-            kwargs["active_streams"] = cls.active_streams
-        return cls.core_cls(spec, engine=cls.build_engine(spec),
-                            layout=spec.build_layout(), **kwargs)
+            options["active_streams"] = cls.active_streams
+        return cls.core_cls.from_spec(spec, **options)
 
     @classmethod
     def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> Dict[str, Any]:
-        """Build the frozen towers this family's ``__init__`` takes.
+        """Build the frozen towers ``tower_sources`` declares.
 
-        Returns the keyword arguments ``from_pretrained`` passes to ``cls``
-        beyond ``(cfg, core)``. The default is empty: a family with no frozen
-        tower -- the VLM-as-a-stream shape, where the VLM is a core stream --
-        needs nothing here.
+        Each tower is ``build(source_encoder, spec=spec, path=...)``: the spec
+        says *which* tower, the config field ``path_field`` says *where
+        from*. A family with no frozen tower -- the VLM-as-a-stream shape,
+        where the VLM is a core stream -- declares none and gets ``{}``.
 
         Towers are built here rather than inside ``__init__`` so that tests
         and any caller without CUDA can construct the model with stubs:
@@ -555,24 +695,37 @@ class ArchModelBase(nn.Module, ABC):
         straight onto ``cuda``.
 
         Args:
-            cfg: The typed config; it carries the weight path.
-            spec: The validated spec; it declares which towers exist, through
+            cfg: The typed config; it carries the weight paths.
+            spec: The built spec; it declares which towers exist, through
                 ``StreamSpec.source_encoder`` and
                 ``ConditionSpec.source_encoder``.
 
         Returns:
             Keyword arguments for ``cls(cfg, core, **kwargs)``.
+
+        Raises:
+            ValueError: A ``required`` tower's spec entry declares no
+                ``source_encoder``.
         """
-        return {}
+        towers: Dict[str, Any] = {}
+        for name, source in cls.tower_sources.items():
+            encoder = source.declared_in(spec)
+            if encoder is None and source.required:
+                raise ValueError(
+                    f"model {spec.model_type!r}: {cls.__name__} needs tower "
+                    f"{name!r} from {source.where}, which declares no "
+                    "source_encoder")
+            towers[name] = None if encoder is None else build(
+                encoder, spec=spec, path=getattr(cfg, source.path_field))
+        return towers
 
     @classmethod
     def from_pretrained(cls, cfg: Any) -> "ArchModelBase":
         """Build the model from a typed config (the ``build_model`` entry point).
 
-        Five steps, in order: reject a config of the wrong schema, build the
-        spec, check it against this family's engine, assemble the core, then
-        build the frozen towers the spec declares and cast to the configured
-        dtype.
+        Four steps, in order: reject a config of the wrong schema, build the
+        spec, assemble the core (which checks the spec first), then build the
+        frozen towers the spec declares and cast to the configured dtype.
 
         Args:
             cfg: An instance of this class's ``config_cls``.
@@ -589,7 +742,6 @@ class ArchModelBase(nn.Module, ABC):
                 f"{cls.config_cls.__name__} instance; got "
                 f"{type(cfg).__name__}")
         spec = cfg.build_spec()
-        cls.validate_spec(spec)
         core = cls.build_core(spec)
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
         return model.to(dtype=resolve_dtype(cfg.dtype))
@@ -610,7 +762,7 @@ class ArchModelBase(nn.Module, ABC):
                 pipeline produces.
 
         Returns:
-            The batch ``WorldModel.forward`` consumes.
+            The batch the core's forward consumes.
         """
 
     @abstractmethod

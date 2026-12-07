@@ -213,8 +213,9 @@ def build_sides() -> Sides:
             BATCH, CLIP_TOKENS, spec.condition("clip_image").width),
         spec.condition("text").source_key: torch.randn(
             BATCH, TEXT_LEN, spec.condition("text").width),
+        # Conditioning-frame latents only; the core's i2v block pads them
         spec.condition("cond_latent").source_key: torch.randn(
-            BATCH, spec.concat_channels(video_spec.name), frames, rows, cols),
+            BATCH, geometry.latent_channels, 1, rows, cols),
         spec.condition("proprio").source_key: torch.randn(
             BATCH, spec.condition("proprio").source_width),
     }
@@ -303,9 +304,9 @@ def _run_legacy(sides: Sides, text_valid: torch.Tensor,
 
     The video input arrives with the channel conditions already concatenated
     so that ``pre_dit`` skips ``_build_condition``. Deriving the 4-channel
-    mask and the 16-channel conditioning latent is data-pipeline work; the new
-    architecture declares the finished 20 channels as one ``CHANNEL_CONCAT``
-    condition and expects them in the batch.
+    mask and padding the conditioning latent is the new core's parameter-free
+    ``condition_encoders["cond_latent"]``, so the legacy side is fed that
+    block's output and only the DiT computation is compared.
     """
     spec, legacy = sides.spec, sides.legacy
     video_spec, action_spec = spec.streams
@@ -313,8 +314,9 @@ def _run_legacy(sides: Sides, text_valid: torch.Tensor,
     entry = {
         video_spec.name: legacy.video.pre_dit(
             x=torch.cat([sides.batch[video_spec.batch_key],
-                         sides.batch[
-                             spec.condition("cond_latent").source_key]],
+                         sides.model.condition_encoders["cond_latent"](
+                             sides.batch[
+                                 spec.condition("cond_latent").source_key])],
                         dim=1),
             timestep=sides.video_timestep, context=context,
             context_mask=context_mask,

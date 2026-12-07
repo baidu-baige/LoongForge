@@ -137,20 +137,23 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     return vae.eval().requires_grad_(False)
 
 
-def build_wan_clip(*, path: str = "") -> nn.Module:
+def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     """Build the frozen CLIP image encoder feeding the ``clip_image`` slot.
 
-    It takes no ``spec``: unlike the VAE, nothing about this tower varies with
-    the geometry, and the 1280-wide output is already declared by the
-    condition that reads it.
+    ``spec`` is unused: nothing about this tower varies with the geometry,
+    and the 1280-wide output is already declared by the condition that reads
+    it. The parameter exists so every tower builder has the signature
+    ``ArchModelBase.build_towers`` calls, ``(*, spec, path)``.
 
     Args:
+        spec: Unused.
         path: Directory (or file) holding the Wan encoder weights. Empty
             leaves the tower randomly initialised.
 
     Returns:
         A frozen, eval-mode ``WanImageEncoder``.
     """
+    del spec
     from loongforge.embodied.model.dreamzero.modules.wan_video_image_encoder \
         import WanImageEncoder
 

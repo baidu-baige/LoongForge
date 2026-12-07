@@ -25,13 +25,14 @@ from typing import TYPE_CHECKING
 from torch import Tensor, nn
 
 from ..geometry import GeometrySpec
-from .conditions import ConditionSpec
+from .conditions import ConditionSpec, InjectionKind
 
 if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
     from ..spec.world import WorldModelSpec
 
-__all__ = ["TokenEncoder", "linear_token_encoder"]
+__all__ = ["I2VChannelBlock", "TokenEncoder", "i2v_channel_block",
+           "linear_token_encoder"]
 
 
 class TokenEncoder(nn.Linear):
@@ -127,3 +128,64 @@ def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
             "width has nowhere to come from"
         )
     return TokenEncoder(spec.source_width, host.width)
+
+
+class I2VChannelBlock(nn.Module):
+    """Pad conditioning-frame latents into the Wan i2v channel-concat block.
+
+    Layout, matching the upstream Wan i2v input: four mask channels that are 1
+    on the conditioned leading latent frames, followed by the clean latents of
+    those frames, zeros after them. The mask is generated from the frame count
+    rather than carried in the batch, which is why this is one condition of
+    width ``4 + latent_channels`` and not two. The module owns no parameters,
+    so the checkpoint namespace is unchanged.
+    """
+
+    def __init__(self, name: str, width: int, latent_frames: int) -> None:
+        super().__init__()
+        self.name = name
+        self.width = width
+        self.latent_frames = latent_frames
+
+    def forward(self, condition_latents: Tensor) -> Tensor:
+        """Build ``[B, width, latent_frames, h, w]`` from ``[B, C, f, h, w]``.
+
+        Raises:
+            ValueError: The input is not 5-D, ``width != 4 + C``, or more
+                frames are conditioned than the geometry produces.
+        """
+        if condition_latents.ndim != 5:
+            raise ValueError(
+                f"condition {self.name!r} takes [B, C, f, h, w] latents, got "
+                f"{tuple(condition_latents.shape)}")
+        batch, channels, frames = condition_latents.shape[:3]
+        if self.width != 4 + channels:
+            raise ValueError(
+                f"condition {self.name!r} declares width={self.width}, but "
+                f"the i2v block is 4 mask channels + {channels} latent "
+                f"channels = {4 + channels}")
+        if frames > self.latent_frames:
+            raise ValueError(
+                f"{frames} conditioned frames exceed the "
+                f"{self.latent_frames} latent frames the geometry produces")
+        block = condition_latents.new_zeros(
+            (batch, self.width, self.latent_frames,
+             *condition_latents.shape[3:]))
+        block[:, :4, :frames] = 1.0
+        block[:, 4:, :frames] = condition_latents
+        return block
+
+
+def i2v_channel_block(*, spec: ConditionSpec, geometry: GeometrySpec,
+                      world: WorldModelSpec) -> nn.Module:
+    """Build the parameter-free i2v block encoder for a CHANNEL_CONCAT slot.
+
+    The target frame count is ``geometry.latent_grid[0]`` and the channel
+    count is ``spec.width``, so neither is restated anywhere.
+    """
+    del world
+    if spec.kind is not InjectionKind.CHANNEL_CONCAT:
+        raise NotImplementedError(
+            f"condition {spec.name!r}: i2v_channel_block only builds "
+            f"CHANNEL_CONCAT conditions, got kind={spec.kind.value!r}")
+    return I2VChannelBlock(spec.name, spec.width, geometry.latent_grid[0])
