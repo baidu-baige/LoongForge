@@ -34,7 +34,7 @@ def benchmark_family(config: Dict[str, Any]) -> str:
     name = str(benchmark.get("name") or "").lower()
     if name == "libero" or name.startswith("libero_"):
         return "libero"
-    if name in {"calvin", "simplerenv", "robotwin", "maniskill", "robolab", "robodojo"}:
+    if name in {"calvin", "simplerenv", "robotwin", "maniskill", "robolab", "robodojo", "molmospaces"}:
         return name
     raise ValueError(f"Unsupported benchmark.name: {benchmark.get('name')!r}")
 
@@ -453,6 +453,7 @@ PLANNERS: Dict[str, Planner] = {
     "simplerenv": plan_episode_indexed,
     "maniskill": plan_episode_indexed,
     "robolab": plan_robolab,
+    "molmospaces": plan_episode_indexed,
 }
 
 

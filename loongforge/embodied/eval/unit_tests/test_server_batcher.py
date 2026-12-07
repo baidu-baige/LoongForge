@@ -338,3 +338,27 @@ def test_batcher_drops_stale_write_back_past_reset() -> None:
 
     policy = _run(scenario())
     assert policy.has_cached_action({"episode_id": "episode-0"}) is False
+
+
+class _MaskModel(_BatchModel):
+    """Records the per-view mask (pi05 ``empty_cameras`` slot)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.masks: list = []
+
+    def predict_action(self, images, instructions, state=None, dataset_stats=None, seeds=None, image_mask=None):
+        self.masks.append(image_mask)
+        return super().predict_action(images, instructions, state, dataset_stats, seeds)
+
+
+def test_image_mask_reaches_the_model_on_both_paths() -> None:
+    """The masked third camera slot must survive the batched and the sequential path."""
+    mask = [True, True, False]
+    model = _MaskModel()
+    policy = _batch_policy(model)
+
+    policy.predict_action_batch([_policy_payload(i, image_mask=mask) for i in range(2)])
+    policy.predict_action(**_policy_payload(5, image_mask=mask))
+
+    assert model.masks == [mask, mask]

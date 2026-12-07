@@ -1,0 +1,65 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# pi05 (pi05_droid_jointpos) x MolmoSpaces Pick-v1 (1000 episodes, official horizon 450).
+# Same client settings as the official PiPolicyEvalConfig: 66 ms control period, binary
+# gripper (0.5), 8 of the 15 predicted actions executed per inference (chunk_size 8).
+# 8 policy servers (2 per GPU on GPU4-7, ~13 GB fp32 each) + 48 MuJoCo workers
+# (CPU physics, EGL rendering on the server's GPU). Replace the /path/to placeholders,
+# then run examples/embodied/pi05/eval/run_molmospaces_eval.sh.
+
+benchmark:
+  name: molmospaces
+  task_name: ms_pick_v1
+  benchmark_dir: /path/to/molmospaces/assets/benchmarks/molmospaces-bench-v1/procthor-10k/FrankaPickDroidMiniBench/FrankaPickDroidMiniBench_json_benchmark_20251231
+  episodes_per_task: 1000
+  episode_offset: 0
+  max_steps: 450
+  chunk_execute_steps: 8
+model:
+  backend: loongforge
+  model_type: pi05
+  name: pi05-droid-jointpos
+  action_dim: 8
+  state_dim: 8
+  action_horizon: 15
+  max_action_dim: 32
+  max_state_dim: 32
+  delta_action_dims: 7
+  state_encoding: passthrough
+  action_encoding: joint_pos
+  view_layout: droid
+  empty_cameras: 1
+  eval_image_normalize_mode: siglip
+  eval_normalization_mode: q99
+servers:
+  - gpus: [4, 5, 6, 7, 4, 5, 6, 7]
+pools:
+  cpu_sim:
+    n_sims_per_server: 6
+server:
+  port: 61700
+  health_port: 61701
+  start_timeout_sec: 600
+  python: /usr/bin/python3
+  ckpt_path: /path/to/ckpt/pi05_droid_jointpos_pytorch
+  tokenizer_path: /path/to/paligemma-3b-pt-224
+  dataset_statistics_path: /path/to/LoongForge/examples/embodied/pi05/eval/assets/pi05_droid_jointpos_dataset_stats.json
+  chunk_execute_steps: 8
+  use_bf16: false
+  loongforge_root: /path/to/LoongForge
+  log: /path/to/output/molmospaces_pi05_pick/policy_server.log
+timeouts:
+  policy_call_ms: 180000
+  per_step_sec: 300
+  per_episode_sec: 1800
+run:
+  seed: 0
+  output_dir: /path/to/output/molmospaces_pi05_pick
+  timestamped_output: false
+  max_retries: 2
+  unit_timeout_sec: 1800
+env:
+  ld_library_path: <site-packages>/torch/lib:<site-packages>/nvidia/cudnn/lib
+  eval_root: /path/to/LoongForge/loongforge/embodied/eval
+  loongforge_root: /path/to/LoongForge
