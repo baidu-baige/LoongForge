@@ -238,6 +238,10 @@ class Pi05PayloadBuilder(PayloadBuilder):
             "instructions": [str(canonical["instruction"])],
             "state": self._encode_state(canonical),
         }
+        # Ask the model to reserve extra image slots. The official
+        # lerobot/pi05_libero checkpoint expects 3 slots (base + wrist + 1 pad)
+        # and openpi masks the pad (image_mask=False), so we pass the mask rather
+        # than a real third view; predict_action fills the slot with zeros.
         empty_cameras = max(0, int(self.empty_cameras))
         if empty_cameras:
             kwargs["image_mask"] = [True] * len(images) + [False] * empty_cameras
