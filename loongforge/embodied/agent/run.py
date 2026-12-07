@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+from functools import partial
 from pathlib import Path
 from typing import List
 
@@ -37,7 +38,7 @@ from loongforge.embodied.agent.planners.json_block import JsonBlockPlanner
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
 from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
 
-PLANNERS = {"pose_delta": JsonBlockPlanner, "pose": ToolCallPlanner}
+PLANNERS = {"pose_delta": JsonBlockPlanner, "pose": ToolCallPlanner, "hier": ToolCallPlanner}
 PROGRAM_MODE = "program"
 # Endings that say nothing about the policy; such episodes are rerun instead of skipped.
 INFRA_END_REASONS = ("error", "llm_error")
@@ -133,10 +134,20 @@ def _already_done(episode_dir: Path) -> bool:
     return False
 
 
+def add_vla_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the shared hierarchical policy options."""
+    from loongforge.embodied.agent.vla.executor import DEFAULT_REPLAN_EVERY
+
+    parser.add_argument("--vla-endpoint", help="eval WebSocket endpoint (ws://host:port or host:port)")
+    parser.add_argument("--vla-type", default="pi05", help="joint-space eval policy model type")
+    parser.add_argument("--replan-every", type=int, default=DEFAULT_REPLAN_EVERY, help="native steps per VLA chunk")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=sorted([*PLANNERS, PROGRAM_MODE]), default="pose")
+    add_vla_arguments(parser)
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
     parser.add_argument(
@@ -197,7 +208,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> None:
     """Run every (task, episode) pair serially."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    policy = None
+    planner_options = {}
+    if args.mode == "hier":
+        from loongforge.embodied.agent.toolsets.hier import HierBimanualToolset
+        from loongforge.embodied.agent.vla import VLAPolicyClient
+
+        if args.embodiment != "robodojo":
+            parser.error("--mode hier requires --embodiment robodojo")
+        if not args.vla_endpoint or args.replan_every < 1:
+            parser.error("--mode hier requires --vla-endpoint and a positive --replan-every")
+        policy = VLAPolicyClient(args.vla_endpoint, args.vla_type)
+        planner_options = {
+            "vla_policies": policy,
+            "toolset_factory": partial(HierBimanualToolset, replan_every=args.replan_every),
+        }
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -229,7 +256,7 @@ def main(argv=None) -> None:
                 continue
             recorder = Recorder(episode_dir)
             llm = None if program_planner else LLMClient(llm_cfg)
-            planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns)
+            planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns, **planner_options)
             try:
                 result = planner.run(embodiment, spec, recorder)
             except Exception as exc:  # keep the batch going; the episode records the failure
@@ -251,7 +278,11 @@ def main(argv=None) -> None:
                 result.llm_turns,
             )
     finally:
-        embodiment.close()
+        try:
+            embodiment.close()
+        finally:
+            if policy is not None:
+                policy.close()
 
 
 if __name__ == "__main__":

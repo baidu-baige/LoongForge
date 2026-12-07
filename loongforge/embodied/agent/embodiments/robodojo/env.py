@@ -22,6 +22,7 @@ paths share one controller and observation contract.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -38,6 +39,8 @@ from loongforge.embodied.agent.embodiments.robodojo.pose import (
     flange_to_grasp_xyzw,
     wxyz_to_xyzw,
 )
+
+logger = logging.getLogger(__name__)
 
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 _USD_TO_OPENCV = np.diag([1.0, -1.0, -1.0, 1.0])
@@ -175,6 +178,22 @@ class RoboDojoTaskEnvAdapter:
             self._raw = self._task_env.get_obs()
         return self._build_obs(self._raw, include_depth=bool(depth and self.depth_enabled))
 
+    @property
+    def arm_step_rad(self) -> float:
+        """Nominal arm motion per native step, in radians."""
+        return self._controller.arm_step_rad
+
+    def step_joints(self, command: Dict[str, list[float]]) -> Obs:
+        """Execute one native joint action and retain its commanded gripper goals."""
+        obs = self.observe(depth=False)
+        if obs.done or obs.success or obs.remaining_steps == 0:
+            return obs
+        self._task_env.take_action(command)
+        for arm in self.arms:
+            self._gripper_goals[arm] = command[f"{arm}_ee_joint_state"][0]
+        self._raw = self._task_env.get_obs()
+        return self._build_obs(self._raw, include_depth=False)
+
     def move_arms(self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None) -> MoveResult:
         """Plan and execute a synchronized motion for one or both arms."""
         obs = self.observe(depth=False)
@@ -204,10 +223,7 @@ class RoboDojoTaskEnvAdapter:
             env_idx=self._env_idx,
             held_grippers=held_grippers,
         )
-        if result.outcome != "refused":
-            for arm, target in targets.items():
-                if target.gripper is not None:
-                    self._gripper_goals[arm] = float(np.clip(target.gripper, 0.0, 1.0))
+        self._gripper_goals.update(result.gripper_commands)
         if result.executed > 0:
             self._raw = self._task_env.get_obs()
         return result
@@ -268,6 +284,7 @@ class RoboDojoTaskEnvAdapter:
             steps=steps,
             step_limit=step_limit,
             arms=arms,
+            done=ended,
         )
 
 
@@ -325,6 +342,19 @@ class RoboDojoEmbodiment:
         if self._adapter is None:
             raise RuntimeError("call reset() before observe()")
         return self._adapter.observe(depth=depth)
+
+    @property
+    def arm_step_rad(self) -> float:
+        """Nominal arm motion per native step, in radians."""
+        if self._adapter is None:
+            raise RuntimeError("call reset() before reading arm_step_rad")
+        return self._adapter.arm_step_rad
+
+    def step_joints(self, command: Dict[str, list[float]]) -> Obs:
+        """Execute one native joint action and return the updated observation."""
+        if self._adapter is None:
+            raise RuntimeError("call reset() before step_joints()")
+        return self._adapter.step_joints(command)
 
     def move_arms(self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None) -> MoveResult:
         """Plan and execute a synchronized bimanual motion."""
@@ -464,19 +494,53 @@ class RoboDojoEmbodiment:
                     self.scene_manager.layout_manager.set_saved_layout(
                         idx, self.seed_manager.get_seed_scene_info(self.env_seeds[idx])
                     )
-                super().reset(seed=self.env_seeds, options=options)
-                self.obs_manager.reset()
-                self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
-                for _ in range(10):
-                    self.render()
-                for idx in range(200):
-                    self.sim_step()
-                    if idx % 5 == 0:
-                        self.obs_manager.render_for_capture()
-                        self.obs_manager.get_obs()
-                self.robot_manager.set_origin_endpose()
-                self.robot_manager.set_robot_init_state()
-                self.reward_manager.init_state()
+                manager = self.robot_manager
+                for attempt in range(3):
+                    # RoboDojo's soft reset sets drive targets but leaves the
+                    # previous episode's physical joint positions and velocities in place.
+                    if manager.robot_key:
+                        manager.set_robot_init_pose()
+                        for robot, articulation in zip(manager.robot_list, manager.robot_key):
+                            if robot.robot_type == "arm":
+                                articulation.write_joint_state_to_sim(
+                                    articulation.data.default_joint_pos, articulation.data.default_joint_vel
+                                )
+                    super().reset(seed=self.env_seeds, options=options)
+                    self.obs_manager.reset()
+                    self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
+                    for _ in range(10):
+                        self.render()
+                    for idx in range(200):
+                        self.sim_step()
+                        if idx % 5 == 0:
+                            self.obs_manager.render_for_capture()
+                            self.obs_manager.get_obs()
+
+                    manager.set_robot_init_state()
+                    invalid = {}
+                    max_abs_q = 0.0
+                    for robot in manager.robot_list:
+                        if robot.robot_type != "arm":
+                            continue
+                        for env_idx, joints in manager.get_joint(robot).items():
+                            if not np.isfinite(joints).all() or np.any(np.abs(joints) > 6.5):
+                                invalid[(env_idx, robot.arm_name)] = joints.tolist()
+                            else:
+                                max_abs_q = max(max_abs_q, float(np.max(np.abs(joints))))
+                    if not invalid:
+                        logger.info(
+                            "%s layout %s reset max absolute arm joint %.6f rad",
+                            self.task_name, self.env_seeds, max_abs_q,
+                        )
+                        manager.set_origin_endpose()
+                        self.reward_manager.init_state()
+                        return
+
+                    logger.warning(
+                        "%s layout %s reset attempt %d has invalid arm joints (rad): %s",
+                        self.task_name, self.env_seeds, attempt + 1, invalid,
+                    )
+                raise RuntimeError(f"{self.task_name} layout {self.env_seeds} has invalid arm joints after reset")
 
             def get_obs(self):
                 self.obs_manager.render_for_capture()

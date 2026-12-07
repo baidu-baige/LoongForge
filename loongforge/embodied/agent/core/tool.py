@@ -93,10 +93,12 @@ def build_tool(fn: Callable) -> Tool:
 
 
 def collect_tools(owner: Any) -> list[Tool]:
-    """Build every tool declared on ``owner``'s class, bound to ``owner``, in definition order."""
-    tools = []
-    for attr in type(owner).__dict__:
-        member = getattr(owner, attr, None)
-        if callable(member) and hasattr(member, "__agent_tool__"):
-            tools.append(build_tool(member))
-    return tools
+    """Build declared and inherited tools in definition order, honoring overrides."""
+    members: Dict[str, Any] = {}
+    for cls in reversed(type(owner).__mro__):
+        members.update(vars(cls))
+    return [
+        build_tool(getattr(owner, name))
+        for name, member in members.items()
+        if callable(member) and hasattr(member, "__agent_tool__")
+    ]

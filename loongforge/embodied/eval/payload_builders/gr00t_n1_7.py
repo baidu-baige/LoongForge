@@ -151,6 +151,7 @@ class GrootN1d7PayloadBuilder(PayloadBuilder):
     #                              [pos(3), euler(3), pad=0, gripper_openness]
     #   ``simpler_google``       — SimplerEnv Google/Fractal 8D raw state
     #                              [pos(3), quat_xyzw(4), gripper_closedness]
+    #   ``robotwin_joint14``     — dual six-joint arms, each followed by gripper opening
     #   ``""``                   — no state kwarg emitted
     state_encoding: str = "libero_ee_axis_angle"
     action_encoding: str = "axis_angle"  # x,y,z + axis-angle(3) + gripper
@@ -165,6 +166,10 @@ class GrootN1d7PayloadBuilder(PayloadBuilder):
         if not self.state_encoding:
             return None
         state_raw = canonical.get("state_raw") or {}
+        if self.state_encoding == "robotwin_joint14":
+            from loongforge.embodied.eval.payload_builders.fastwam import encode_robotwin_state_joint14
+
+            return encode_robotwin_state_joint14(state_raw)
         if self.state_encoding == "libero_ee_axis_angle":
             return _encode_libero_ee_axis_angle(state_raw)
         if self.state_encoding == "simpler_widowx":

@@ -96,7 +96,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     argv: List[str] = [
         "--mode",
-        "pose",
+        args.mode,
         "--embodiment",
         "robodojo",
         "--suite",
@@ -118,6 +118,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "--device-id",
         str(args.device_id),
     ]
+    if args.mode == "hier":
+        argv.extend(["--vla-type", args.vla_type, "--replan-every", str(args.replan_every)])
+        if args.vla_endpoint:
+            argv.extend(["--vla-endpoint", args.vla_endpoint])
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -198,6 +202,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.set_defaults(func=_cmd_compare)
 
     p_run = sub.add_parser("run", help="run RoboDojo benchmark episodes and write leaderboard comparison")
+    p_run.add_argument("--mode", choices=("pose", "hier"), default="pose")
+    agent_run.add_vla_arguments(p_run)
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)
     p_run.add_argument("--api-style", choices=("chat", "responses"), default=None)
