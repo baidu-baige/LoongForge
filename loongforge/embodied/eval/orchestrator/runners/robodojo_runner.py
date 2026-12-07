@@ -62,6 +62,9 @@ BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaa
 # Read by the generated plugin's deploy.py in the sim process (benchmark.chunk_start_obs_only):
 # it then takes an observation only at chunk start.
 CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
+CHUNK_OBS_RENDER_STRIDE_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE"
+CHUNK_OBS_TAIL_RENDERS_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS"
+CHUNK_OBS_FLUSH_PASSES_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES"
 # benchmark.sim_patches: opt-in patches applied inside the sim process (see eval/sim_patches).
 # The names go in an env var and the bootstrap directory on PYTHONPATH, so the RoboDojo
 # checkout and the official command line stay untouched.
@@ -156,6 +159,9 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "num_envs", "num_envs"),
         (benchmark, "batch_parallel", "batch_parallel"),
         (benchmark, "chunk_start_obs_only", "chunk_start_obs_only"),
+        (benchmark, "chunk_obs_render_stride", "chunk_obs_render_stride"),
+        (benchmark, "chunk_obs_tail_renders", "chunk_obs_tail_renders"),
+        (benchmark, "chunk_obs_flush_passes", "chunk_obs_flush_passes"),
         (benchmark, "sim_patches", "sim_patches"),
         (benchmark, "physx_threads", "physx_threads"),
         (benchmark, "layout_ids", "layout_ids"),
@@ -462,6 +468,14 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
         # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
         # has no access to the deploy config.
         env[CHUNK_START_OBS_ONLY_ENV] = "1"
+        for attr, key in (
+            ("chunk_obs_render_stride", CHUNK_OBS_RENDER_STRIDE_ENV),
+            ("chunk_obs_tail_renders", CHUNK_OBS_TAIL_RENDERS_ENV),
+            ("chunk_obs_flush_passes", CHUNK_OBS_FLUSH_PASSES_ENV),
+        ):
+            val = getattr(args, attr, None)
+            if val is not None:
+                env[key] = str(int(val))
     patches = [str(name) for name in (getattr(args, "sim_patches", None) or [])]
     threads = int(getattr(args, "physx_threads", 0) or 0)
     if threads and "physx_threads" not in patches:

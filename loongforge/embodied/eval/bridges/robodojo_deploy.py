@@ -39,10 +39,14 @@ Env vars the runner sets, all off by default:
   outside this failure boundary; setup before these functions is not timed. Abrupt process
   termination (e.g. SIGKILL) cannot run the exception handler or stage timer's ``finally``.
 - ``LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY=1`` (runner: ``benchmark.chunk_start_obs_only``)
-  drops the observation between the actions of one chunk in the batched loop. The policy reads
-  only the observation taken at chunk start, so the in-chunk ones fed just the episode videos
-  while costing a camera render, a deep copy, a video frame and an IPC round trip each. Episode
-  end is still checked after every action, and the videos keep one frame per chunk.
+  skips in-chunk ``get_obs_batch`` (GPU->CPU readback, video streaming, deep copy) and
+  ``update_obs_batch`` IPC between actions of one chunk in the batched loop. To keep Isaac Sim's
+  RTX temporal accumulation (DLAA/GI/reflections) synchronized and prevent stale-frame ghosting
+  at the next chunk start, intermediate steps still invoke ``obs_manager.render_for_capture()``
+  according to ``LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE`` (default ``1``, every step),
+  ``LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS`` (default ``0``), and
+  ``LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES`` (default ``0``). Episode end is still checked
+  after every action, and the videos keep one frame per chunk.
 """
 
 import json
@@ -51,6 +55,9 @@ import time
 
 _TIMING_PATH = os.environ.get("LOONGFORGE_ROBODOJO_STAGE_TIMING", "")
 _CHUNK_START_OBS_ONLY = os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "") == "1"
+_CHUNK_OBS_RENDER_STRIDE = max(0, int(os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", "1") or "0"))
+_CHUNK_OBS_TAIL_RENDERS = max(0, int(os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS", "0") or "0"))
+_CHUNK_OBS_FLUSH_PASSES = max(0, int(os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES", "0") or "0"))
 
 
 def _load_nvtx():
@@ -186,16 +193,33 @@ def eval_one_episode_batch(TASK_ENV, model_client):
             actions = timer.timed("get_action", model_client.call, func_name="get_action_batch", obs=env_idx_list)
 
             chunk_size = len(actions[0])
+            render_fn = (
+                getattr(getattr(TASK_ENV, "obs_manager", None), "render_for_capture", None)
+                if _CHUNK_START_OBS_ONLY
+                else None
+            )
             for action_idx in range(chunk_size):
                 current_action_list = [env_actions[action_idx] for env_actions in actions]
                 timer.timed("take_action", TASK_ENV.take_action_batch, current_action_list, env_idx_list)
-                if timer.timed("is_episode_end", TASK_ENV.is_episode_end) or action_idx + 1 == chunk_size:
+                ended = timer.timed("is_episode_end", TASK_ENV.is_episode_end)
+                if ended or action_idx + 1 == chunk_size:
+                    if _CHUNK_START_OBS_ONLY and not ended and render_fn is not None and _CHUNK_OBS_FLUSH_PASSES > 0:
+                        for _ in range(_CHUNK_OBS_FLUSH_PASSES):
+                            timer.timed("flush_render", render_fn)
                     break
                 running = set(TASK_ENV.get_running_env_idx_list())
                 active_batch_idx = [i for i, env_idx in enumerate(env_idx_list) if env_idx in running]
                 actions = [actions[i] for i in active_batch_idx]
                 env_idx_list = [env_idx_list[i] for i in active_batch_idx]
                 if _CHUNK_START_OBS_ONLY:
+                    if render_fn is not None:
+                        remaining = chunk_size - 1 - action_idx
+                        should_render = (
+                            (_CHUNK_OBS_RENDER_STRIDE > 0 and (action_idx + 1) % _CHUNK_OBS_RENDER_STRIDE == 0)
+                            or (_CHUNK_OBS_TAIL_RENDERS > 0 and remaining <= _CHUNK_OBS_TAIL_RENDERS)
+                        )
+                        if should_render:
+                            timer.timed("flush_render", render_fn)
                     continue
                 obs_list = timer.timed("get_obs", TASK_ENV.get_obs_batch, env_idx_list)
                 timer.timed("update_obs", model_client.call, func_name="update_obs_batch", obs=obs_list)

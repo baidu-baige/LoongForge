@@ -1639,6 +1639,59 @@ def test_runner_chunk_start_obs_only_switch(tmp_path):
         robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
 
 
+def test_batch_plugin_chunk_start_obs_only_render_sync_and_timing(monkeypatch, tmp_path):
+    """When obs_manager.render_for_capture exists, default stride=1 syncs every skipped step."""
+    timing_path = tmp_path / "stage_timing.jsonl"
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_STAGE_TIMING", str(timing_path))
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "1")
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", raising=False)
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS", raising=False)
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES", raising=False)
+    deploy = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_sync_stride1")
+
+    class _ObsManager:
+        def __init__(self):
+            self.renders = 0
+
+        def render_for_capture(self):
+            self.renders += 1
+
+    env = _FakeBatchEnv([10, 10])
+    env.obs_manager = _ObsManager()
+    deploy.eval_one_episode_batch(env, _BatchChunkClient(4))
+    # 10 steps with chunk_size=4 -> chunks of [4, 4, 2] -> skipped steps = 3 + 3 + 1 = 7
+    assert env.taken == [10, 10]
+    assert env.obs_manager.renders == 7
+    assert len([c for c in env.calls if c[0] == "obs"]) == 3
+    rec = json.loads(timing_path.read_text().splitlines()[0])
+    assert rec["chunk_start_obs_only"] is True
+    assert rec["stage_calls"]["get_obs"] == 3
+    assert rec["stage_calls"]["update_obs"] == 3
+    assert rec["stage_calls"]["flush_render"] == 7
+
+    # Verify custom stride=0 + tail=1 + flush_passes=2 and runner env propagation.
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", "0")
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS", "1")
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES", "2")
+    deploy_custom = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_sync_custom")
+    env2 = _FakeBatchEnv([10, 10])
+    env2.obs_manager = _ObsManager()
+    deploy_custom.eval_one_episode_batch(env2, _BatchChunkClient(4))
+    # chunk 1 (4 steps): tail(1) at idx=2 + flush(2) at idx=3 -> 3
+    # chunk 2 (4 steps): tail(1) at idx=2 + flush(2) at idx=3 -> 3
+    # chunk 3 (2 steps): idx=0 remaining=3 (not <=1), idx=1 ended=True (no flush) -> 0
+    assert env2.obs_manager.renders == 6
+
+    args = _runner_args(tmp_path)
+    args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, True
+    args.chunk_obs_render_stride, args.chunk_obs_tail_renders, args.chunk_obs_flush_passes = 1, 0, 0
+    sim_env = robodojo_runner.sim_client_env(args)
+    assert sim_env[robodojo_runner.CHUNK_OBS_RENDER_STRIDE_ENV] == "1"
+    assert sim_env[robodojo_runner.CHUNK_OBS_TAIL_RENDERS_ENV] == "0"
+    assert sim_env[robodojo_runner.CHUNK_OBS_FLUSH_PASSES_ENV] == "0"
+
+
+
 class _FakeChunkClient(_FakePolicyClient):
     """Returns a whole 24-action chunk, as the server does for ``return_action_chunk``."""
 
