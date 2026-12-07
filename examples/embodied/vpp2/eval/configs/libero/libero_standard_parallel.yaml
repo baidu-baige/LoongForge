@@ -1,0 +1,107 @@
+# VPP2 original2000 parallel baseline: one server/GPU, initially N=2 CPU sims.
+# Artifact paths are placeholders. Calibrate N only after protocol validation;
+# there are 40 indivisible task units, not 2000 independently reseeded episodes.
+# Run run_libero_eval_parallel.sh, which disables legacy partial-unit retry/repair.
+# Protocol identical to libero_standard.yaml; differences are N and output path.
+benchmark:
+  name: libero
+  suites: [libero_spatial, libero_object, libero_goal, libero_10]
+  task_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  max_tasks: 0
+  episodes_per_task: 50
+  episodes_per_chunk: 50
+  episode_offset: 0
+  env_seed_mode: per_task
+  scene_snapshot_dir: ""
+  num_steps_wait: 30
+  max_steps: 400
+  suite_overrides:
+    libero_spatial: {max_steps: 400}
+    libero_object: {max_steps: 400}
+    libero_goal: {max_steps: 400}
+    libero_10: {max_steps: 700}
+  render_resolution: 256
+  prefer_controller_ee: false
+  controller_force_update: false
+  control_mode: delta
+  continuous_gripper: true  # no second binary/invert after VPP2 wrapper
+  return_action_chunk: true
+  skip_intra_chunk_obs: true
+  sim_cpu_threads: 1  # launcher exports OMP/MKL/OpenBLAS/NUMEXPR thread limits
+  plan_order: task    # existing coordinator dynamically fills slots from global FIFO
+
+model:
+  # backend/name are LF routing metadata; remaining keys are typed infercfg fields.
+  backend: loongforge
+  model_type: vpp2
+  name: vpp2-libero-original2000
+  dtype: bfloat16  # official configs/libero/train_action.yaml: mixed_precision bf16
+  action_dim: 7
+  action_horizon: 32
+  proprio_dim: 8
+  # axis_angle identity is declared by payload; Action30k is server.ckpt_path only.
+  video_checkpoint_path: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/video_step010000.pt
+  model_id: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/Wan2.1-I2V-14B-480P
+  dataset_statistics_path: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/dataset_stats.json
+  tokenizer_model_id: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/Wan2.1-I2V-14B-480P/google/umt5-xxl
+  tokenizer_max_len: 128
+  load_text_encoder: true
+  load_clip_encoder: true
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+  redirect_common_files: false
+  seed: 42
+  num_inference_steps: 10
+  sigma_shift: 5.0
+  chunk_execute_steps: 10
+  video_seed: 43
+  num_video_frames: 17
+  protocol: original2000
+  # Exact camera preprocessing/binary-invert remain wrapper invariants, not YAML knobs.
+  text_cfg_scale: 1.0
+  negative_prompt: ""
+  rand_device: cpu
+  tiled: false
+  sampler: euler
+
+server:
+  host: 127.0.0.1
+  port: 63400
+  health_port: 63401
+  python: /absolute/path/to/vpp2_lf_eval/envs/vpp2/bin/python
+  log: /absolute/path/to/vpp2_lf_eval/runs/libero/eval/lf_bf16_original2000_n2_20261203/policy_server.log
+  start_timeout_sec: 1800
+  ckpt_path: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/action_step030000.pt
+  dataset_statistics_path: /absolute/path/to/vpp2_lf_eval/weights/official_vpp2_libero/dataset_stats.json
+  loongforge_root: /absolute/path/to/vpp2_lf_eval/code/LoongForge
+  use_bf16: true
+  chunk_execute_steps: 10  # runtime server -> metadata; must agree with typed model cfg
+  batching: {enabled: false}
+
+servers:
+  - gpus: [0]  # add physical GPUs here; do not remap CUDA_VISIBLE_DEVICES
+pools:
+  cpu_sim:
+    n_sims_per_server: 2  # starting point, NOT a measured throughput optimum
+
+env:
+  eval_root: /absolute/path/to/vpp2_lf_eval/code/LoongForge/loongforge/embodied/eval
+  libero_config_path: /absolute/path/to/vpp2_lf_eval/runs/libero/runtime/standard
+  mujoco_gl: egl
+  pyopengl_platform: egl
+
+run:
+  output_dir: /absolute/path/to/vpp2_lf_eval/runs/libero/eval/lf_bf16_original2000_n2_20261203
+  seed: 42
+  save_trace: false
+  save_replay: false
+  timestamped_output: false
+  resume: false
+  restart: false
+  max_retries: 0
+  min_episodes_per_task: 50
+
+timeouts:
+  policy_call_ms: 600000
+  per_step_sec: 600
+  per_episode_sec: 1800
