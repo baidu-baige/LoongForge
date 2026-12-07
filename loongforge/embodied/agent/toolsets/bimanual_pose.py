@@ -39,7 +39,7 @@ SYSTEM_PROMPT = """You control a dual-arm robot embodiment (`robodojo-arx-x5`) t
 - Positions are metres; orientation angles (`pitch_deg`, `roll_deg`, `yaw_deg`) are degrees relative to a straight-down grasp (all zeros = straight down). Gripper is 0.0 (closed) to 1.0 (open).
 - Naming dimensions for both arms moves them simultaneously along time-aligned paths. A gripper value named alongside a pose moves the jaw only after the arm arrives, so naming both in one call is a safe way to grasp or release at a pose.
 - {perception_note}
-- After each accepted motion you receive fresh camera frames, the updated state, remaining env steps, and an arrival check reporting how far each moved arm landed from what you asked for — check it before assuming a motion landed.
+- After each accepted motion you receive fresh camera frames, the updated state, remaining env steps, and a measured arrival check. A partial_arrival means a 50% midpoint fallback (gripper held unchanged) or a shortfall from the planned joint target consistent with physical contact (gripper command still runs).
 - Steps are spent proportionally to joint travel, not per turn, so small corrections are cheap and long reaches are expensive.
 - There is no "done" button: the environment detects success automatically as soon as the task (including returning home, when required) is satisfied. Only call `give_up` if the task is genuinely unrecoverable.
 
@@ -123,6 +123,7 @@ class BimanualPoseToolset:
         self.enable_depth = bool(enable_depth)
         self.task_name = task_name or getattr(embodiment, "task_name", None)
         self.finished: Optional[str] = None
+        self._give_up_warned = False
         self._arms = tuple(getattr(embodiment, "arms", rd_pose.ARMS))
         self._valid_labels = set(rd_pose.dimension_labels(self._arms))
         self._pending_arrival_text: Optional[str] = None
@@ -192,12 +193,26 @@ class BimanualPoseToolset:
             if arm not in self.obs.arms:
                 continue
             cur = self.obs.arms[arm]
-            pos_mm = float(np.linalg.norm(cur.eef_pos - wanted_pos)) * 1000.0
-            ori_deg = rd_pose.orientation_error_deg(cur.eef_quat, wanted_quat)
-            arrival_map[arm] = {"pos_error_mm": round(pos_mm, 1), "ori_error_deg": round(ori_deg, 1)}
+            measured = result.arrival_error.get(arm)
+            if measured is None:
+                measured = {
+                    "pos_error_mm": float(np.linalg.norm(cur.eef_pos - wanted_pos)) * 1000.0,
+                    "ori_error_deg": rd_pose.orientation_error_deg(cur.eef_quat, wanted_quat),
+                }
+            arrival_map[arm] = measured
+            pos_mm = measured["pos_error_mm"]
+            ori_deg = measured["ori_error_deg"]
             arrival_parts.append(f"{arm} {pos_mm:.0f} mm and {ori_deg:.1f} deg away")
+        gripper_state: Dict[str, Dict[str, float]] = {}
+        for arm, command in sorted(result.gripper_commands.items()):
+            state = self.obs.arms[arm]
+            opening = state.gripper_open if state.gripper_open is not None else state.gripper_gap
+            commanded = round(command, 3)
+            measured = round(float(opening), 3)
+            gripper_state[arm] = {"commanded": commanded, "measured": measured}
+            arrival_parts.append(f"{arm} gripper commanded {commanded:.3f}, measured {measured:.3f}")
         self._pending_arrival_text = (
-            "Arrival check for the previous move_eef target: " + "; ".join(arrival_parts) + "."
+            "Previous move_eef feedback. " + ". ".join(arrival_parts) + "."
             if arrival_parts
             else None
         )
@@ -211,6 +226,8 @@ class BimanualPoseToolset:
         }
         if arrival_map:
             payload["arrival_error"] = arrival_map
+        if gripper_state:
+            payload["gripper_state"] = gripper_state
         if result.message:
             payload["message"] = result.message
         return ToolResult(payload)
@@ -293,11 +310,27 @@ class BimanualPoseToolset:
 
     @tool
     def give_up(self, reason: str, hindsight: str = "") -> ToolResult:
-        """Stop the episode only if the task is genuinely unrecoverable.
+        """Stop an unrecoverable episode after confirmation if steps remain.
 
         Args:
             reason: Why the task cannot be completed from the current state.
             hindsight: Brief note on what went wrong or what would have worked better.
         """
+        remaining_steps = self.obs.remaining_steps
+        if remaining_steps > 0 and not self._give_up_warned:
+            self._give_up_warned = True
+            return ToolResult(
+                {
+                    "stopped": False,
+                    "confirmation_required": True,
+                    "remaining_steps": remaining_steps,
+                    "task_success": self.obs.success,
+                    "message": (
+                        f"You still have {remaining_steps} environment steps left and the episode is still active. "
+                        "Before giving up, consider a different arm, approach angle, or recovery move. "
+                        "If the task is genuinely unrecoverable, call give_up a second time to stop."
+                    ),
+                }
+            )
         self.finished = f"{reason} ({hindsight})" if hindsight else reason
         return ToolResult({"stopped": True, "task_success": self.obs.success})

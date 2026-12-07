@@ -72,9 +72,11 @@ class Obs:
 class MoveResult:
     """How one closed-loop motion ended."""
 
-    outcome: str  # reached | stopped | refused | success | budget | timeout
+    outcome: str  # reached | partial_arrival | stopped | refused | success | budget | timeout
     executed: int  # native actions it took
     message: Optional[str] = None  # optional diagnostic or planner refusal reason
+    arrival_error: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    gripper_commands: Dict[str, float] = field(default_factory=dict)  # goals actually sent
 
 
 @dataclass
