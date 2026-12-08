@@ -14,28 +14,28 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ....diffusion.schedule import RectifiedFlow
-from ....diffusion.spec import DiffusionSpec
-from ....diffusion.stepping import EulerSampler, UniformSteps
-from ....diffusion.timesteps import TimestepSampler, UniformShift
-from ....diffusion.weights import Bsmntw
-from ....heads.flow import build_flow_head
-from ....losses import LossMaskSpec, LossSpec, TokenMeanSquaredError
-from ....heads.hidden_ref import HiddenStateRef
-from ....heads.spec import HeadSpec
-from ....streams.blocks import ActionStream, WanVideoStream
-from ....streams.conditions import ConditionSpec, InjectionKind
-from ....streams.encoders import linear_token_encoder
-from ....streams.engine import AttentionGroup
-from ....streams.spec import TokenTimestep
-from ....visibility.combine import Visibility
-from ....visibility.presets import get_preset
-from ....visibility.rules import prefix_only, same_stream, stream_edge
-from ...core import Spec, register_provider
-from ...overrides import (StreamShift, reject_config, resolve_diffusion,
+from ...diffusion.schedule import RectifiedFlow
+from ...diffusion.spec import DiffusionSpec
+from ...diffusion.stepping import EulerSampler, UniformSteps
+from ...diffusion.timesteps import TimestepSampler, UniformShift
+from ...diffusion.weights import Bsmntw
+from ...heads.flow import build_flow_head
+from ...losses import LossMaskSpec, LossSpec, TokenMeanSquaredError
+from ...heads.hidden_ref import HiddenStateRef
+from ...heads.spec import HeadSpec
+from ...streams.blocks import ActionStream, WanVideoStream
+from ...streams.conditions import ConditionSpec, InjectionKind
+from ...streams.encoders import linear_token_encoder
+from ...streams.engine import AttentionGroup
+from ...streams.spec import TokenTimestep
+from ...visibility.combine import Visibility
+from ...visibility.presets import get_preset
+from ...visibility.rules import prefix_only, same_stream, stream_edge
+from ...spec.core import Spec, register_provider
+from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
-from ...world import WorldModelSpec
-from ..dual_stream_wan import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
+from ...spec.world import WorldModelSpec
+from ..families.dual_stream_wan_stream_specs import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
 
 
 _FASTWAM_STREAM_SCALARS: dict[str, int] = {}

@@ -31,7 +31,7 @@ from loongforge.embodied.model.arch.visibility.mask import (
     AttentionPlan, Capability, CompiledMask, Scenario)
 from loongforge.embodied.model.arch.visibility.rules import same_stream
 
-import loongforge.embodied.model.arch.spec.providers  # noqa: F401  registers on import
+import loongforge.embodied.model.arch.factory  # noqa: F401  registers on import
 
 MODEL_TYPES = ("vpp2", "fastwam", "internw0_delta")
 

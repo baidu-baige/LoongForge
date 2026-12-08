@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from ...streams.spec import StreamSpec, TokenTimestep
 from ...towers import build_wan_vae
-from ..core import Spec
+from ...spec.core import Spec
 
 
 def _dual_stream_wan_streams(

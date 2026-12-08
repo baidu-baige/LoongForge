@@ -32,7 +32,7 @@ import torch
 from loongforge.embodied.model.arch.heads.flow import (
     IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
 from loongforge.embodied.model.arch.spec.core import Spec, build
-from loongforge.embodied.model.arch.spec.providers.internw0_delta.spec import (
+from loongforge.embodied.model.arch.factory.internw0_delta.spec import (
     track_query_head)
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 

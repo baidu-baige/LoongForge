@@ -38,7 +38,7 @@ from loongforge.embodied.model.arch.streams.conditions import (
 from loongforge.embodied.model.arch.streams.encoders import (
     TokenEncoder, linear_token_encoder)
 
-import loongforge.embodied.model.arch.spec.providers  # noqa: F401  registers on import
+import loongforge.embodied.model.arch.factory  # noqa: F401  registers on import
 
 from test_arch_blocks import (BATCH, CONTEXT_LEN, build_streams, fake_bus,
                               fake_inputs, tiny_spec)
