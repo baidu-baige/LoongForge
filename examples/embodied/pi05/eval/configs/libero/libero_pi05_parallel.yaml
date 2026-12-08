@@ -2,21 +2,28 @@
 # N sim workers per GPU, global queue).
 # Fill /path/to/... below and run with examples/embodied/pi05/eval/run_libero_eval_parallel.sh.
 #
-# Measured on 8xA800 with FastWAM (2000 episodes, chunk_execute_steps=10):
-# 4.9x worker-phase speedup over the official script (~4.3x including model
-# loading). Numbers depend on model, suite and machine; re-calibrate with
+# Measured on 8xA800 with pi0.5 (2000 episodes, chunk_execute_steps=10, EGL):
+# 4.9x end-to-end speedup over the official script (~6.1x steady throughput).
+# Numbers depend on model, suite and machine; re-calibrate with
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
-#       --config <this file> --n 16,24,48 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
+#       --config <this file> --n 16,24,32,48 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
 
 benchmark:
   name: libero
-  suite: libero_spatial  # libero_spatial | libero_object | libero_goal | libero_10
-  episodes_per_task: 10
-  episodes_per_chunk: 1  # floor(E / slots): 10 tasks x 10 eps over 8x16 slots
-  max_steps: 280         # 280 for libero_spatial; 0 uses suite default (280 / 300 / 520)
+  suites: [libero_spatial, libero_object, libero_goal, libero_10]
+  episodes_per_task: 50
+  episodes_per_chunk: 4  # floor(E / (4 x slots)): 2000 eps over 8x32 slots
+  max_steps: 0
+  suite_overrides:
+    libero_spatial: {max_steps: 280}
+    libero_object: {max_steps: 280}
+    libero_goal: {max_steps: 300}
+    libero_10: {max_steps: 520}
   num_steps_wait: 10
   continuous_gripper: true
   prefer_controller_ee: false
+  return_action_chunk: true
+  skip_intra_chunk_obs: true
   plan_order: lpt
 
 model:
@@ -58,8 +65,8 @@ servers:
 
 pools:
   cpu_sim:
-    # reference machine plateaued around N~48
-    n_sims_per_server: 16
+    # reference machine plateaued around N~48; full run used 32
+    n_sims_per_server: 32
 
 env:
   eval_root: /path/to/LoongForge/loongforge/embodied/eval

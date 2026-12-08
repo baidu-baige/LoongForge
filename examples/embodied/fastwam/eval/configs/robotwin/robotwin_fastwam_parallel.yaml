@@ -77,7 +77,7 @@ servers:
 
 pools:
   gpu_sim:
-    n_sims_per_server: 8   # 10 measures at ~81 GB/card; 8 leaves ~24 GB
+    n_sims_per_server: 8   # clean: 8 (10 measures at ~81 GB/card). random: 6 (same VRAM headroom).
     placement: co_locate
 
 # Fail-fast budget: N x per-sim + model must fit in one card. The numbers are
