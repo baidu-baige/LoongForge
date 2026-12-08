@@ -41,7 +41,7 @@ from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.arch.streams.spec import TokenTimestep
 from loongforge.embodied.model.arch.visibility.mask import AttentionPlan
 
-import loongforge.embodied.model.arch.spec.providers  # noqa: F401  registers on import
+import loongforge.embodied.model.arch.factory  # noqa: F401  registers on import
 
 MODEL_TYPES = ("vpp2", "fastwam", "internw0_delta")
 

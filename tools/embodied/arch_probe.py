@@ -48,7 +48,7 @@ from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.conditions import InjectionKind
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 
-import loongforge.embodied.model.arch.spec.providers  # noqa: F401
+import loongforge.embodied.model.arch.factory  # noqa: F401
 
 BATCH = 2
 TEXT_LEN = 5

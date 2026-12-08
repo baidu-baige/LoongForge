@@ -361,12 +361,13 @@ class ArchModelConfig:
         dataclasses, and building it is pure dataclass construction. Callers who
         need the spec more than once hold on to the result.
         """
-        # Registration is an import side effect, and the provider package
-        # cannot be imported at module scope here: the providers import
-        # ``spec.world``, which this module also imports. Importing inside the
-        # one function that needs a populated registry keeps that cycle out
-        # while guaranteeing the lookup never sees an empty table.
-        from ..spec import providers as _providers  # noqa: F401
+        # Registration is an import side effect: each factory model package
+        # imports its own ``spec.py`` on initialization, which runs the
+        # ``@register_provider`` decorators. Importing the model packages inside
+        # the one function that needs a populated registry keeps the import
+        # cycle out (a model package imports ``families`` -> ``base``) while
+        # guaranteeing the lookup never sees an empty table.
+        from . import fastwam, internw0_delta, vpp2  # noqa: F401
 
         return build_world_model_spec(self)
 

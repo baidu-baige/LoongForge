@@ -15,28 +15,28 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from ....diffusion.schedule import RectifiedFlow
-from ....diffusion.spec import DiffusionSpec
-from ....diffusion.stepping import EulerSampler, UniformSteps
-from ....diffusion.timesteps import TimestepSampler, UniformShift
-from ....geometry import GeometrySpec
-from ....heads.flow import build_flow_head
-from ....losses import CosineDistance, LossSpec, WeightRamp
-from ....heads.hidden_ref import HiddenStateRef
-from ....heads.spec import HeadSpec
-from ....streams.blocks import ActionStream, WanVideoStream
-from ....streams.conditions import ConditionSpec, InjectionKind
-from ....streams.encoders import linear_token_encoder
-from ....streams.engine import AttentionGroup
-from ....streams.spec import TokenTimestep
-from ....visibility.combine import Visibility
-from ....visibility.phases import (CONDITION, REAL_VIDEO, Phase, phase_labels)
-from ....visibility.rules import frame_causal, label_edge, same_stream
-from ...core import Spec, register_provider
-from ...overrides import (StreamShift, reject_config, resolve_diffusion,
+from ...diffusion.schedule import RectifiedFlow
+from ...diffusion.spec import DiffusionSpec
+from ...diffusion.stepping import EulerSampler, UniformSteps
+from ...diffusion.timesteps import TimestepSampler, UniformShift
+from ...geometry import GeometrySpec
+from ...heads.flow import build_flow_head
+from ...losses import CosineDistance, LossSpec, WeightRamp
+from ...heads.hidden_ref import HiddenStateRef
+from ...heads.spec import HeadSpec
+from ...streams.blocks import ActionStream, WanVideoStream
+from ...streams.conditions import ConditionSpec, InjectionKind
+from ...streams.encoders import linear_token_encoder
+from ...streams.engine import AttentionGroup
+from ...streams.spec import TokenTimestep
+from ...visibility.combine import Visibility
+from ...visibility.phases import (CONDITION, REAL_VIDEO, Phase, phase_labels)
+from ...visibility.rules import frame_causal, label_edge, same_stream
+from ...spec.core import Spec, register_provider
+from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
-from ...world import WorldModelSpec
-from ..dual_stream_wan import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
+from ...spec.world import WorldModelSpec
+from ..families.dual_stream_wan_stream_specs import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
 
 
 # ---- the track_align head impl, used by this provider only ----
