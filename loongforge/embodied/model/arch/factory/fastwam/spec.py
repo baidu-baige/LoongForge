@@ -18,9 +18,9 @@ from ...diffusion.schedule import RectifiedFlow
 from ...diffusion.spec import DiffusionSpec
 from ...diffusion.stepping import EulerSampler, UniformSteps
 from ...diffusion.timesteps import TimestepSampler, UniformShift
-from ...diffusion.weights import Bsmntw
+from ...diffusion.loss import Bsmntw
 from ...heads.flow import build_flow_head
-from ...losses import LossMaskSpec, LossSpec, TokenMeanSquaredError
+from ...diffusion.loss import LossMaskSpec, LossSpec, TokenMeanSquaredError
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
 from ...streams.blocks import ActionStream, WanVideoStream

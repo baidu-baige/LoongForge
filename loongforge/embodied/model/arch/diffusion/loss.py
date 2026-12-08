@@ -1,13 +1,12 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""L3 supervision specs, objectives, gates, reducers and loss masks (Lane C).
+"""L3 supervision: loss specs, objectives, gates, masks and timestep weights (Lane C).
 
-Decoupled from ``diffusion/`` so non-diffusion objectives (self-distillation
-``CosineDistance``, curriculum ``WeightRamp``, batch-sourced regression or
-classification targets, per-sample gates, and custom reducers) live outside the
-diffusion package. Diffusion-specific timestep weights (``Bsmntw``) implement
-``TimestepWeight`` inside ``diffusion/weights.py``.
+The protocols these implement live in ``arch/loss_proto.py``; this module holds
+the declarations (``LossSpec``, ``LossMaskSpec``, ``WeightRamp``) and the
+implementations. A new objective such as a distillation loss is added here
+(or in any module) by implementing ``LossObjective``.
 
 The **number** of loss terms differs per model (1 / 2 / 3 / 5 terms), so
 ``WorldModelSpec.losses`` is a tuple rather than a fixed set of parameters.
@@ -17,95 +16,28 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from functools import lru_cache
+from typing import Any
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from .broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
-
-if TYPE_CHECKING:
-    from .diffusion.timesteps import TimestepSampler
-    from .layout import TokenLayout
+from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
+from ..loss_proto import LossGate, LossObjective, Reducer, TimestepWeight
+from .timesteps import Constant, TimestepSampler, UniformShift
 
 __all__ = [
     "BatchGate",
-    "LossMaskSpec",
+    "Bsmntw",
     "CosineDistance",
-    "LossGate",
-    "LossObjective",
+    "LossMaskSpec",
     "LossSpec",
     "MeanSquaredError",
-    "Reducer",
-    "TimestepWeight",
     "TokenMeanSquaredError",
     "UniformWeight",
     "WeightRamp",
 ]
-
-
-class LossObjective(Protocol):
-    """What is computed between prediction and target, producing ``[B]``.
-
-    Why not a ``"mse"`` / ``"cosine"`` string: in the existing code that shows
-    up as three separate ``if`` chains (weighting, logging, backward), so adding
-    an objective means editing three places. As an object it has one
-    implementation site.
-
-    Why it returns ``[B]`` rather than a scalar: besides ``LossSpec.weight_at``
-    there is per-sample weighting (``LossSpec.weight_of``) and gating
-    (``LossSpec.gate``), and applying either after the batch mean is not
-    equivalent. Models whose timestep weight varies per frame or token pass a
-    ``Reducer`` on ``LossSpec.reducer``, which receives the unreduced error via
-    ``unreduced`` when implemented.
-    """
-
-    def __call__(self, prediction: Tensor, target: Tensor, *,
-                 valid: Tensor | None = None) -> Tensor:
-        """``[B, ...]`` x ``[B, ...]`` -> ``[B]``.
-
-        ``valid`` is a bool ``[B, T]`` over the objective's token axis (True
-        counts); an objective without a masked reduction raises when given one.
-        """
-        ...
-
-
-class Reducer(Protocol):
-    """Reduces an uncollapsed error tensor to a 0-D scalar term (Lane C v2 §1.5).
-
-    Used when weighting or masking must happen *before* collapsing intra-sample
-    axes (e.g. per-frame ``bsmntw`` in DreamZero / LingBot-VA, whole-batch
-    masked token means in GR00T, or DP-collective reductions in InternW0-Delta).
-    """
-
-    def __call__(self, error: Tensor, *,
-                 weight: Tensor | None = None,
-                 valid: Tensor | None = None,
-                 active: Tensor | None = None,
-                 layout: TokenLayout | None = None) -> Tensor:
-        """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
-        ...
-
-
-class LossGate(Protocol):
-    """Per-sample runtime gate for a loss term (Lane C v2 §1.9, §1.17).
-
-    Returns a bool ``[B]`` tensor (True counts) or ``None`` when every sample in
-    the batch is active. Gated-out samples contribute 0 while keeping the head
-    output attached to the autograd graph so DDP/FSDP never hangs on an all-off
-    micro-batch.
-    """
-
-    @property
-    def batch_keys(self) -> tuple[str, ...]:
-        """Batch keys the shell should forward into ``WorldModel`` when present."""
-        ...
-
-    def __call__(self, batch: Mapping[str, Any], *,
-                 timesteps: Mapping[str, Tensor]) -> Tensor | None:
-        """Return bool ``[B]`` active mask, or ``None`` for all active."""
-        ...
 
 
 @dataclass(frozen=True)
@@ -384,23 +316,56 @@ class CosineDistance:
         return distance.flatten(1).mean(dim=1)
 
 
-class TimestepWeight(Protocol):
-    """Timestep-dimension loss weight: per-sample or per-unit weight from ``t``.
+@lru_cache(maxsize=None)
+def _bsmntw_stats(shift: float, steps: int) -> tuple[float, float]:
+    """Minimum and mean-normalizer of the bell curve on the training grid.
 
-    The input is the training timestep ``DiffusionRuntime.model_timesteps``
-    (already cast per ``RngPolicy``), not sigma: the Wan family computes its
-    weight from the cast t in float32, and multiplying sigma back by
-    ``num_train_timesteps`` misses by one bf16 step (Lane C v2 §1.4).
+    Same grid as master ``WanContinuousFlowMatchScheduler``: descending fp64 u
+    excluding the endpoint 0, pushed through the shift and scaled to steps.
+    """
+    u = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float64)[:-1]
+    t = shift * u / (1.0 + (shift - 1.0) * u) * float(steps)
+    y = torch.exp(-2.0 * ((t - (steps / 2.0)) / steps) ** 2)
+    y_min = float(y.min().item())
+    return y_min, float((y - y_min).mean().item())
+
+
+@dataclass(frozen=True)
+class Bsmntw:
+    """Bell-shaped, mean-normalized timestep weight (DiffSynth ``bsmntw``).
+
+    ``exp(-2 * ((t - T/2) / T)^2)``, shifted so its minimum on the training
+    grid is 0 and divided by its mean there. The grid depends on the source
+    stream's ``UniformShift.shift``, which is read from the sampler rather
+    than written here a second time. Used by the VPP2 action loss and both
+    fastwam losses (master ``scheduler.py:training_weight``).
+
+    Attributes:
+        eps: Floor added to the normalizer; master uses 1e-10.
     """
 
+    eps: float = 1e-10
+
     def check(self, sampler: TimestepSampler, *, loss: str) -> None:
-        """Construction-time check against the source stream's sampler."""
-        ...
+        if isinstance(sampler.distribution, Constant):
+            # The grid minimum sits at u=1, so a Constant(1.0) stream would get
+            # weight 0 forever: a silently dead loss term (v2 T24).
+            raise ValueError(
+                f"LossSpec({loss!r}) weights a Constant timestep stream with Bsmntw, "
+                "whose weight at sigma=1 is exactly 0; use UniformWeight")
+        if not isinstance(sampler.distribution, UniformShift):
+            raise ValueError(
+                f"LossSpec({loss!r}): Bsmntw normalizes on the UniformShift training "
+                f"grid, but the source stream draws from {type(sampler.distribution).__name__}")
 
     def __call__(self, t: Tensor, *, sampler: TimestepSampler,
-                 num_train_timesteps: int) -> Tensor | None:
-        """Training timesteps -> weights, or ``None`` for no weighting."""
-        ...
+                 num_train_timesteps: int) -> Tensor:
+        y_min, norm = _bsmntw_stats(float(sampler.distribution.shift), int(num_train_timesteps))
+        t = t.to(dtype=torch.float32)
+        steps = float(num_train_timesteps)
+        y = torch.exp(-2.0 * ((t - (steps / 2.0)) / steps) ** 2)
+        weight = (y - y_min) / (norm + self.eps)
+        return weight.reshape(()) if weight.numel() == 1 else weight
 
 
 @dataclass(frozen=True)

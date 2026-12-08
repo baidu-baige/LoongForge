@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""L3 diffusion: timesteps, noise schedules, timestep weights and inference stepping (Lane C)."""
+"""L3 diffusion: timesteps, noise schedules, loss terms and inference stepping (Lane C)."""
 
 from __future__ import annotations
 
@@ -13,9 +13,15 @@ from .timesteps import (
     BetaDist, Constant, LogitNormal, RngPolicy, TimestepDistribution,
     TimestepSampler, UniformShift,
 )
-from .weights import Bsmntw
+from .loss import (BatchGate, Bsmntw, CosineDistance, LossMaskSpec, LossSpec,
+                   MeanSquaredError, TokenMeanSquaredError, UniformWeight,
+                   WeightRamp)
 
 __all__ = [
+    # loss specs and implementations (protocols: arch/loss_proto.py)
+    "LossSpec", "LossMaskSpec", "WeightRamp", "BatchGate",
+    "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
+    "UniformWeight", "Bsmntw",
     # spec
     "DiffusionSpec",
     # timesteps
@@ -23,8 +29,6 @@ __all__ = [
     "UniformShift", "LogitNormal", "BetaDist", "Constant",
     # schedule
     "NoiseSchedule", "RectifiedFlow", "ConstantSigma",
-    # diffusion timestep weights
-    "Bsmntw",
     # stepping
     "Trajectory", "SteppingGate", "UniformSteps", "Sampler", "EulerSampler",
 ]

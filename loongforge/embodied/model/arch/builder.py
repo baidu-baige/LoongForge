@@ -30,7 +30,7 @@ from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
 from .diffusion.spec import DiffusionSpec
-from .losses import LossSpec
+from .diffusion.loss import LossSpec
 from .heads.spec import HeadSpec
 from .layout import LabelView, TokenLayout
 from .spec.core import build

@@ -28,10 +28,10 @@ import torch
 
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.builder import WorldModel
-from loongforge.embodied.model.arch.diffusion.weights import Bsmntw
+from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.arch.heads import HeadSpec
-from loongforge.embodied.model.arch.losses import (
+from loongforge.embodied.model.arch.diffusion.loss import (
     BatchGate,
     LossMaskSpec,
     LossSpec,

@@ -5,7 +5,8 @@
 
 One ``DiffusionSpec`` describes how a model draws timesteps, adds noise and
 runs iterative inference. Supervision loss terms live on
-``WorldModelSpec.losses`` (``arch/losses.py``), decoupled from diffusion so
+``WorldModelSpec.losses`` (``diffusion/loss.py``, protocols in
+``arch/loss_proto.py``), decoupled from diffusion so
 non-diffusion and hybrid models do not carry a ``DiffusionSpec`` for their
 losses.
 """

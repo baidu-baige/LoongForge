@@ -35,8 +35,8 @@ import torch
 from loongforge.embodied.model.arch.builder import (
     STEP_HOOK_EVENTS, DiffusionDraw, DiffusionRuntime, WorldModel)
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
-from loongforge.embodied.model.arch.diffusion.weights import Bsmntw
-from loongforge.embodied.model.arch.losses import LossMaskSpec, LossSpec, WeightRamp
+from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
+from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import RngPolicy, TimestepSampler
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.conditions import InjectionKind

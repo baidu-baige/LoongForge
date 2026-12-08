@@ -421,8 +421,8 @@ def test_fastwam_declares_the_losses_master_trains():
     """``mot/fastwam.py:464-635``: per-frame video and per-token action MSE over
     the units that are not padding, each weighted by its scheduler's bsmntw;
     the action scheduler's shift is 1.0 (``modeling_configuration_fastwam.py:113-115``)."""
-    from loongforge.embodied.model.arch.diffusion.weights import Bsmntw
-    from loongforge.embodied.model.arch.losses import (
+    from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
+    from loongforge.embodied.model.arch.diffusion.loss import (
         LossMaskSpec, TokenMeanSquaredError)
 
     spec = get_provider("fastwam")()

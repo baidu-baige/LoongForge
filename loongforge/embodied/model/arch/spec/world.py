@@ -32,7 +32,7 @@ from ..diffusion.spec import DiffusionSpec
 from ..geometry import GeometrySpec
 from ..heads.spec import HeadSpec
 from ..layout import TokenLayout
-from ..losses import LossMaskSpec, LossSpec, UniformWeight, WeightRamp
+from ..diffusion.loss import LossMaskSpec, LossSpec, UniformWeight, WeightRamp
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
