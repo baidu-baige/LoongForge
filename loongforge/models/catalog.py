@@ -433,22 +433,20 @@ MODEL_CONFIG_REGISTRY = {
 }
 
 
-def _iter_model_specs():
-    for engine, families in MODEL_CONFIG_REGISTRY.items():
-        for models in families.values():
-            for model_name, config in models.items():
-                configs = config if engine == TrainingEngine.TORCH else (config,)
-                yield model_name, ModelSpec(engine, *configs)
-
-
 def get_model_spec(model_name: str) -> ModelSpec:
     """Resolve a public model name to its engine and config."""
     name = model_name.lower()
-    for registered_name, spec in _iter_model_specs():
-        lookup_name = name.replace("-", "_") if spec.engine == TrainingEngine.TORCH else name
-        if registered_name == lookup_name:
-            return spec
-    available = sorted(registered_name for registered_name, _ in _iter_model_specs())
+    for engine, families in MODEL_CONFIG_REGISTRY.items():
+        lookup_name = name.replace("-", "_") if engine == TrainingEngine.TORCH else name
+        for models in families.values():
+            if lookup_name in models:
+                config = models[lookup_name]
+                if engine == TrainingEngine.TORCH:
+                    return ModelSpec(engine, *config)
+                return ModelSpec(engine, config)
+    available = sorted(
+        name for families in MODEL_CONFIG_REGISTRY.values() for models in families.values() for name in models
+    )
     raise KeyError(
         f"Unknown model_name {model_name!r}. Register it in "
         f"{__name__}.MODEL_CONFIG_REGISTRY. Available: {available}"
