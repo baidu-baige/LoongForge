@@ -15,13 +15,10 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
-from loongforge.embodied.agent.embodiments.robodojo import pose as rd_pose
-from loongforge.embodied.agent.embodiments.robodojo.recipes import load_task_recipe
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, image_part, text_part
+from loongforge.embodied.agent.rsi.adapters import TaskAdapter, get_adapter
+from loongforge.embodied.agent.rsi.demos import Demo, demos_text
 from loongforge.embodied.agent.rsi.attribute import VersionReport, failure_frames, feedback_text
-from loongforge.embodied.agent.rsi.demos import Demo, demo_frames, demos_text
-from loongforge.embodied.agent.toolsets.code import api_doc
 
 logger = logging.getLogger("loongforge.embodied.agent.rsi")
 
@@ -121,6 +118,7 @@ def system_prompt(
     task: str,
     instruction: Optional[str] = None,
     *,
+    adapter: Optional[TaskAdapter] = None,
     depth: bool = False,
     max_asks: int = 0,
     help_mode: bool = False,
@@ -131,10 +129,11 @@ def system_prompt(
     ``help_mode``: the loop takes run-time model help away step by step and
     ``max_help`` is the budget of the version being written (0: none left).
     """
+    adapter = adapter or get_adapter("robodojo")
     parts = []
     if instruction:
         parts.append(f"Instruction given at run time (also available as `api.instruction`): {instruction}")
-    recipe = load_task_recipe(task)
+    recipe = adapter.recipe(task)
     if recipe:
         parts.append(recipe)
     if help_mode:
@@ -144,13 +143,13 @@ def system_prompt(
         max_help = 0
         clause = ASK_CLAUSE.format(max_asks=max_asks) if max_asks > 0 else ""
     fallback = "handing that sub-goal to the model with `api.assist`" if max_help > 0 else "going on without it"
-    doc = api_doc(depth=depth, max_asks=max_asks, table_z=rd_cameras.TABLE_Z, max_help=max_help).strip()
+    doc = adapter.api_doc(depth=depth, max_asks=max_asks, max_help=max_help)
     return (
         SYSTEM_PROMPT.replace("{ask_clause}", clause)
         .replace("{refusal_fallback}", fallback)
         .replace("{judging}", JUDGING_WITH_HELP if help_mode else JUDGING)
         .replace("{api_doc}", f"{OBSERVATION_NOTE[bool(depth)]}\n\n{doc}")
-        .replace("{bounds}", rd_pose.bounds_summary())
+        .replace("{bounds}", adapter.bounds_summary())
         .replace("{environment}", ENVIRONMENT_FILE.read_text(encoding="utf-8").strip())
         .replace("{task}", task)
         .replace("{task_text}", "\n\n".join(parts) or "(no description available)")
@@ -307,6 +306,7 @@ def propose(
     help_mode: bool = False,
     max_help: int = 0,
     best_cap: Optional[int] = None,
+    adapter: Optional[TaskAdapter] = None,
     max_repairs: int = 2,
     max_llm_retries: int = 5,
     retry_wait_s: float = 60.0,
@@ -315,7 +315,10 @@ def propose(
     instruction = None
     if best_report is not None:
         instruction = next((e.record.get("instruction") for e in best_report.valid if e.record.get("instruction")), None)
-    system = system_prompt(task, instruction, depth=depth, max_asks=max_asks, help_mode=help_mode, max_help=max_help)
+    adapter = adapter or get_adapter("robodojo")
+    system = system_prompt(
+        task, instruction, adapter=adapter, depth=depth, max_asks=max_asks, help_mode=help_mode, max_help=max_help
+    )
     text = user_text(
         best_version, best_source, best_report, rejected or [], demos, max_asks,
         help_mode=help_mode, max_help=max_help, best_cap=best_cap,
@@ -323,7 +326,7 @@ def propose(
     content: List[Dict[str, Any]] = [text_part(text)]
     if with_images and demos and best_report is None:
         # what the scene of each recorded episode looked like, to read its coordinates against
-        for caption, path in demo_frames(demos):
+        for caption, path in adapter.demo_frames(demos):
             content.append(text_part(f"[{caption}]"))
             content.append(image_part(_load_rgb(path), str(path)))
     if with_images and best_report is not None:

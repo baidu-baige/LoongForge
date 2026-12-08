@@ -117,9 +117,9 @@ def test_gate_and_split() -> None:
     # A tie is rolled back (otherwise "best" drifts while nothing improves); a higher score with equal wins is kept.
     assert not gate.decide(best, _report(7, [(True, "success", 1.0), (False, "budget", 0.15), (False, "finish", 0.0)])).accept
     assert gate.decide(best, _report(8, [(True, "success", 1.0), (False, "finish", 0.3), (False, "finish", 0.0)])).accept
-    # Layouts hit by infrastructure failures are left out of the comparison; nothing judged is never accepted.
+    # Infrastructure failures require a retry; a candidate cannot be promoted on a smaller subset.
     partly = _report(5, [(True, "success", 1.0), (False, "error", 0.0), (False, "finish", 0.3)])
-    assert partly.successes == 1 and partly.invalid_layouts == [1] and gate.decide(best, partly).accept
+    assert partly.successes == 1 and partly.invalid_layouts == [1] and not gate.decide(best, partly).accept
     assert not gate.decide(best, _report(6, [(False, "error", 0.0)] * 3)).accept
 
     split = make_split("0-2", "5,6")
@@ -418,7 +418,7 @@ def test_first_version_is_distilled_from_recorded_episodes(tmp_path) -> None:
 
     good = "PLAN:\n- as recorded\n```python\ndef run(api):\n    api.move(left_z=0.8)\n```\n"
     llm = ScriptedLLM([{"content": good}])
-    proposal = evolve.propose(llm, "stack_bowls", demos=chosen, max_asks=8, retry_wait_s=0.0)
+    proposal = evolve.propose(llm, "stack_bowls", demos=chosen, max_asks=8, retry_wait_s=0.0, adapter=__import__("loongforge.embodied.agent.rsi.adapters", fromlist=["get_adapter"]).get_adapter("robodojo"))
     assert "turning what worked in the recorded episodes into a program" in proposal.prompt_text
     assert "Episode on layout 1: SUCCESS" in proposal.prompt_text and "`api.ask`" in proposal.prompt_text
     assert sum(1 for part in llm.sent[0][1]["content"] if part["type"] == "image") == 2
@@ -654,10 +654,10 @@ def test_older_images_are_left_out_when_the_endpoint_limits_them() -> None:
     # four moves, three camera views each: 12 images where the endpoint takes 5
     messages = [{"role": "user", "content": [text_part(f"move {i}")] + [image_part(frame)] * 3} for i in range(4)]
     assert client.chat(messages)["content"] == "ready"
-    assert sent == [12, 3]  # refused once (not retried as it stood), then only the newest move keeps its views
+    assert sent == [12, 5]  # refused once, then newest-first per-image trimming keeps five views
     assert client.max_images == 5 and client.usage.calls == 1
     client.chat(messages[:1])
     assert sent[-1] == 3  # the limit is remembered: nothing is refused again
     kept = to_openai(messages, max_images=7)
-    assert [sum(p["type"] == "image_url" for p in m["content"]) for m in kept] == [0, 0, 3, 3]
+    assert [sum(p["type"] == "image_url" for p in m["content"]) for m in kept] == [0, 1, 3, 3]
     assert kept[0]["content"][1] == text_part(OMITTED_IMAGE)

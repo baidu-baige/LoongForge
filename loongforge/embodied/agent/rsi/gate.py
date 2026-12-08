@@ -36,14 +36,25 @@ def decide(best: Optional[VersionReport], candidate: VersionReport) -> Decision:
     evidence behind it and nothing would accumulate. A candidate that saves
     model calls but loses a layout or score is rolled back as well.
 
-    Only layouts judged for both versions are compared, so an infrastructure
-    failure on one side neither helps nor hurts. A candidate with nothing
-    judged is never accepted.
+    Evaluations must be complete and cover the same unique layouts.
+    Infrastructure failures require a retry, not promotion on a smaller subset.
     """
     if not candidate.valid:
         return Decision(False, "no layout of the candidate was judged (infrastructure failure)")
+    if candidate.invalid_layouts:
+        return Decision(False, "candidate evaluation is incomplete; retry before promotion")
     if best is None:
         return Decision(True, "first version, kept as the baseline")
+    if best.invalid_layouts:
+        return Decision(False, "baseline evaluation is incomplete; retry before comparison")
+    best_layouts = [e.layout for e in best.episodes]
+    candidate_layouts = [e.layout for e in candidate.episodes]
+    if (
+        len(set(best_layouts)) != len(best_layouts)
+        or len(set(candidate_layouts)) != len(candidate_layouts)
+        or set(best_layouts) != set(candidate_layouts)
+    ):
+        return Decision(False, "baseline and candidate must cover the same unique layouts")
     common = {e.layout for e in best.valid} & {e.layout for e in candidate.valid}
     if not common:
         return Decision(False, "candidate and best share no judged layout")

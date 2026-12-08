@@ -82,15 +82,16 @@ def to_openai(
     ]
     if max_image_messages > 0:
         bearing = bearing[-max_image_messages:]
-    if max_images > 0:
-        newest, total = [], 0
-        for i in reversed(bearing):
-            total += sum(p.get("type") == "image" for p in messages[i]["content"])
-            if total > max_images:
-                break
-            newest.append(i)
-        bearing = newest
     keep = set(bearing)
+    image_positions = [
+        (i, j)
+        for i in bearing
+        for j, part in enumerate(messages[i]["content"])
+        if part.get("type") == "image"
+    ]
+    if max_images > 0:
+        image_positions = image_positions[-max_images:]
+    keep_images = set(image_positions)
     out = []
     for index, message in enumerate(messages):
         content = message.get("content")
@@ -98,10 +99,10 @@ def to_openai(
             out.append(message)
             continue
         parts = []
-        for part in content:
+        for part_index, part in enumerate(content):
             if part.get("type") != "image":
                 parts.append(part)
-            elif index in keep:
+            elif index in keep and (index, part_index) in keep_images:
                 parts.append({"type": "image_url", "image_url": {"url": _image_data_url(part["image"])}})
             else:
                 parts.append(text_part(OMITTED_IMAGE))

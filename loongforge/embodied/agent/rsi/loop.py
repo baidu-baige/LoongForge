@@ -54,8 +54,8 @@ from typing import Any, Dict, List, Optional
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
 from loongforge.embodied.agent.rsi import evolve, gate
+from loongforge.embodied.agent.rsi.adapters import feedback_metadata, get_adapter
 from loongforge.embodied.agent.rsi.attribute import VersionReport, collect
-from loongforge.embodied.agent.rsi.demos import load_demos, select
 from loongforge.embodied.agent.rsi.split import format_layouts, make_split
 
 logger = logging.getLogger("loongforge.embodied.agent.rsi")
@@ -66,6 +66,7 @@ class Loop:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.adapter = get_adapter(args.adapter)
         self.out = Path(args.out).resolve()
         self.split = make_split(args.dev, args.holdout)
         for name in ("programs", "runs", "evolve"):
@@ -88,7 +89,9 @@ class Loop:
         self.served: set = set()  # models that really answered (program writing and run-time help)
         self.demos = []
         if args.demos:
-            self.demos = select(load_demos(Path(args.demos), args.suite, args.task), args.max_demos)
+            self.demos = self.adapter.select_demos(
+                self.adapter.load_demos(Path(args.demos), args.suite, args.task), args.max_demos
+            )
             logger.info("recorded episodes used: %s", [d.headline() for d in self.demos] or "none found")
         # run-time model help that is taken away step by step: budget (model calls per episode) of each version
         self.help_mode = args.max_help != 0
@@ -149,13 +152,15 @@ class Loop:
 
     def _run_episodes(self, program: Path, layouts: List[int], run_out: Path, attempt: int, cap: int = 0) -> None:
         run_out.mkdir(parents=True, exist_ok=True)
+        execution = self.adapter.execution(self.args.task)
         command = [
             sys.executable, "-u", "-m", "loongforge.embodied.agent.run",
             "--mode", "program", "--program", str(program),
-            "--embodiment", "robodojo", "--suite", self.args.suite, "--tasks", self.args.task,
+            "--embodiment", execution.embodiment, "--suite", self.args.suite, "--tasks", self.args.task,
             "--episodes", format_layouts(layouts), "--env-seed", str(self.args.env_seed),
             "--device-id", str(self.args.device_id),
             "--program-timeout", str(self.args.episode_timeout), "--out", str(run_out),
+            *execution.extra_args,
         ]  # fmt: skip
         if self.args.depth:
             command.append("--depth")
@@ -207,7 +212,7 @@ class Loop:
             llm, self.args.task, best_version, best_source, best_report, rejected,
             with_images=not self.args.no_images, depth=self.args.depth, max_asks=self.args.max_asks,
             demos=self.demos, help_mode=self.help_mode, max_help=self.caps.get(version, 0),
-            best_cap=self.caps.get(best_version) if best_version else None,
+            best_cap=self.caps.get(best_version) if best_version else None, adapter=self.adapter,
         )  # fmt: skip
         self.program_path(version).write_text(proposal.source)
         (self.out / "evolve" / f"v{version:03d}_prompt.txt").write_text(proposal.prompt_text)
@@ -286,7 +291,7 @@ class Loop:
             rounds_done = round_index
 
         summary: Dict[str, Any] = {
-            "task": args.task,
+            **feedback_metadata(self.adapter, args.task, self.split),
             "model": self.llm_config.model,
             "dev_layouts": self.split.dev,
             "holdout_layouts": self.split.holdout,
@@ -331,7 +336,8 @@ class Loop:
 def build_parser() -> argparse.ArgumentParser:
     """CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--task", required=True, help="RoboDojo task name, e.g. stack_bowls")
+    parser.add_argument("--task", required=True, help="task name understood by the selected adapter")
+    parser.add_argument("--adapter", default="robodojo", help="registered RSI task adapter")
     parser.add_argument("--suite", default="robodojo")
     parser.add_argument("--dev", default="0-2", help="layouts the loop learns from, e.g. 0-4")
     parser.add_argument("--holdout", default="", help="layouts that only score the final program, e.g. 5-9")
