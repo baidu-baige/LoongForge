@@ -78,9 +78,16 @@ class PI05ModelFactory:
         original_predict_action = model.predict_action
 
         @torch.no_grad()
-        def _predict_action_wrapper(images, instructions, state=None, dataset_stats=None):
+        def _predict_action_wrapper(
+            images, instructions, state=None, dataset_stats=None, image_mask=None, seeds=None
+        ):
+            # Forward ``image_mask`` / ``seeds`` to the real predict_action. Without
+            # this the server's ``_filter_supported_kwargs`` drops the mask (it only
+            # keeps kwargs present in this wrapper's signature), so pi05 ``empty_cameras``
+            # padding never reaches the model and DROID runs on the real views only.
             out = original_predict_action(
                 images, instructions, state=state, dataset_stats=dataset_stats,
+                image_mask=image_mask, seeds=seeds,
                 image_normalize_mode=image_norm_mode, normalization_mode=norm_mode,
             )
             return out[:, :chunk_execute_steps] if chunk_execute_steps > 0 else out

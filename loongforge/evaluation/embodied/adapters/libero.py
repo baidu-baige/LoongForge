@@ -27,6 +27,28 @@ SUITE_MAX_STEPS = {
     "libero_90": 400,
 }
 
+# LIBERO-Pro registers perturbation suites as derived names on top of the stock
+# ones (libero_goal_lan, libero_object_swap, ...). They keep the base suite's
+# protocol (step budget), so every lookup below goes through base_suite_name().
+_DERIVED_SUITE_SUFFIXES = ("_lan", "_object", "_swap", "_task", "_env", "_temp")
+
+
+def base_suite_name(suite_name: str) -> str:
+    """Map a derived LIBERO suite to its base suite.
+
+    ``libero_goal_lan`` -> ``libero_goal``; stock names are returned unchanged.
+    Unknown names are also returned unchanged so the caller's validation still
+    reports them.
+    """
+    if suite_name in SUITE_MAX_STEPS:
+        return suite_name
+    for suffix in _DERIVED_SUITE_SUFFIXES:
+        if suite_name.endswith(suffix):
+            base = suite_name[: -len(suffix)]
+            if base in SUITE_MAX_STEPS:
+                return base
+    return suite_name
+
 
 def binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
     """Map model open-gripper scalar to LIBERO gripper command.
@@ -38,6 +60,25 @@ def binarize_gripper_open(open_val: np.ndarray | float) -> np.ndarray:
     arr = np.asarray(open_val, dtype=np.float32).reshape(-1)
     value = float(arr[0])
     return np.asarray([1.0 - 2.0 * (value > 0.5)], dtype=np.float32)
+
+
+def resize_with_pad_pil(image: np.ndarray, size: int) -> np.ndarray:
+    """Client-side uint8 resize matching openpi_client.image_tools.resize_with_pad."""
+    from PIL import Image
+
+    if image.dtype != np.uint8:
+        raise ValueError("PIL client resize expects uint8 images")
+    if image.shape[:2] == (size, size):
+        return image
+    height, width = image.shape[:2]
+    ratio = max(width / size, height / size)
+    resized_width, resized_height = int(width / ratio), int(height / ratio)
+    resized = Image.fromarray(image).resize(
+        (resized_width, resized_height), resample=Image.Resampling.BILINEAR
+    )
+    padded = Image.new(resized.mode, (size, size), 0)
+    padded.paste(resized, (int((size - resized_width) / 2), int((size - resized_height) / 2)))
+    return np.array(padded)  # writable, like openpi's np.stack output
 
 
 class LiberoAdapter(BaseBenchmarkAdapter):
@@ -65,9 +106,11 @@ class LiberoAdapter(BaseBenchmarkAdapter):
         resolution: int = LIBERO_ENV_RESOLUTION,
         continuous_gripper: bool = False,
         prefer_controller_ee: bool = True,
+        client_image_resize: str = "none",
+        client_image_size: int = 224,
     ) -> None:
         """Initialize the LIBERO adapter."""
-        if suite_name not in SUITE_MAX_STEPS:
+        if base_suite_name(suite_name) not in SUITE_MAX_STEPS:
             raise ValueError(f"Unknown LIBERO suite {suite_name!r}; choose one of {sorted(SUITE_MAX_STEPS)}")
         self.suite_name = suite_name
         self.robot_setup = robot_setup
@@ -76,11 +119,20 @@ class LiberoAdapter(BaseBenchmarkAdapter):
         self.resolution = resolution
         self.continuous_gripper = continuous_gripper
         self.prefer_controller_ee = bool(prefer_controller_ee)
+        if client_image_resize not in ("none", "pil"):
+            raise ValueError(f"Unknown client_image_resize: {client_image_resize!r}")
+        if client_image_size <= 0:
+            raise ValueError("client_image_size must be positive")
+        self.client_image_resize = client_image_resize
+        self.client_image_size = int(client_image_size)
 
     def obs_to_canonical(self, env_obs: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         """Convert a LIBERO obs into a benchmark-neutral canonical dict."""
         primary = np.ascontiguousarray(env_obs["agentview_image"][::-1, ::-1])
         wrist = np.ascontiguousarray(env_obs["robot0_eye_in_hand_image"][::-1, ::-1])
+        if self.client_image_resize == "pil":
+            primary = resize_with_pad_pil(primary, self.client_image_size)
+            wrist = resize_with_pad_pil(wrist, self.client_image_size)
 
         eef_pos = np.asarray(env_obs.get("robot0_eef_pos"), dtype=np.float32).reshape(-1)[:3]
         eef_quat = np.asarray(env_obs.get("robot0_eef_quat"), dtype=np.float32).reshape(-1)[:4]
@@ -168,7 +220,7 @@ class LiberoAdapter(BaseBenchmarkAdapter):
             "benchmark": "libero",
             "robot_setup": self.robot_setup,
             "control_hz": self.control_hz,
-            "max_steps": {self.suite_name: SUITE_MAX_STEPS[self.suite_name]},
+            "max_steps": {self.suite_name: SUITE_MAX_STEPS[base_suite_name(self.suite_name)]},
             "action_scale": {
                 "pos_scale": 1.0,
                 "rot_scale": 1.0,

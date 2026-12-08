@@ -313,9 +313,16 @@ class GenericPredictActionPolicy:
         state_batch = np.stack(states, axis=0)
 
         start = time.perf_counter()
-        seed_kwargs = (
+        extra_kwargs = (
             {"seeds": [int(base_seed)] * len(payloads)} if base_seed is not None else {}
         )
+        # ``image_mask`` (pi05 ``empty_cameras`` padding) is per-view and must be
+        # identical across rows; forward it so batch mode masks the padded slot too.
+        image_mask = payloads[0].get("image_mask")
+        if image_mask is not None:
+            if any(p.get("image_mask") != image_mask for p in payloads):
+                raise ValueError("batched inference requires an identical image_mask across payloads")
+            extra_kwargs["image_mask"] = image_mask
         # Same instance-level state as the sequential path: hold the lock so a
         # batched call cannot overlap a plain request from the no-batcher path.
         with self._infer_lock:
@@ -324,7 +331,7 @@ class GenericPredictActionPolicy:
                 instructions=instructions,
                 state=state_batch,
                 dataset_stats=self._dataset_stats,
-                **seed_kwargs,
+                **extra_kwargs,
             )
         latency_ms = (time.perf_counter() - start) * 1000.0
         actions = np.asarray(result, dtype=np.float32)

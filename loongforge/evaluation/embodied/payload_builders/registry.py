@@ -50,6 +50,7 @@ def _auto_import_payload_builder_modules() -> None:
         "loongforge.evaluation.embodied.payload_builders.dreamzero",
         "loongforge.evaluation.embodied.payload_builders.fastwam",
         "loongforge.evaluation.embodied.payload_builders.giga_brain07",
+        "loongforge.evaluation.embodied.payload_builders.cosmos3",
         "loongforge.evaluation.embodied.payload_builders.lingbot_vla_v2",
     ]
     for mod in _MODULES:
