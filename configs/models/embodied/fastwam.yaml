@@ -1,7 +1,10 @@
-# FastWAM video/action world model adapter
+# FastWAM video/action world model adapter (legacy implementation)
+#
+# ``--model-name legacy_fastwam`` selects this file. ``fastwam`` now selects the
+# arch implementation in ``configs/models/embodied/arch/fastwam.yaml``.
 
 model:
-  model_type: fastwam
+  model_type: legacy_fastwam
   variant: uncond
 
   # Model IDs — change when switching pretrained weights

@@ -63,15 +63,16 @@ class FastWAMPreparedBatch(PreparedBatch):
 
 
 @register_preprocessor("fastwam")
+@register_preprocessor("legacy_fastwam")
 @register_preprocessor("internw0_delta")
 class FastWAMPreprocessor(BasePreprocessor):
     """Collate LeRobot-style samples into upstream FastWAM sample dicts.
 
-    Also serves ``internw0_delta``: it consumes the same pixel-space batch and
-    reads the same four config attributes (``tokenizer_max_len``,
-    ``video_dit_config["text_dim"]``, ``model_id``, ``action_horizon``), so a
-    separate collator would be a copy. VPP2 owns its own collator in
-    ``datasets/vpp2``, matching master.
+    Also serves ``legacy_fastwam`` and ``internw0_delta``: they consume the same
+    pixel-space batch and read the same four config attributes
+    (``tokenizer_max_len``, ``video_dit_config["text_dim"]``, ``model_id``,
+    ``action_horizon``), so a separate collator would be a copy. VPP2 owns its
+    own collator in ``datasets/vpp2``, matching master.
     """
 
     def __init__(self, model_cfg: Any, data_cfg: Any):
@@ -216,7 +217,13 @@ class FastWAMPreprocessor(BasePreprocessor):
                     raise KeyError(f"FastWAM text cache missing context/mask tensors: {path}")
                 contexts.append(context)
                 masks.append(mask)
-            context = torch.stack(contexts, dim=0).float()
+            # ``detach()`` is required, not cosmetic: the cache stores the text
+            # encoder's output with ``requires_grad=True``, so stacking those
+            # leaves produces a non-leaf tensor that still carries a graph. A
+            # DataLoader worker cannot put such a tensor on its queue
+            # (``reduce_tensor`` refuses), and with no workers the graph would
+            # only be walked by ``backward()`` for nothing.
+            context = torch.stack(contexts, dim=0).float().detach()
             mask = torch.stack(masks, dim=0).bool()
             context[~mask] = 0.0
             return context, torch.ones_like(mask, dtype=torch.bool)

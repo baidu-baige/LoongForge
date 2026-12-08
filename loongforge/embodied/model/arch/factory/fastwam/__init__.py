@@ -1,9 +1,11 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""fastwam: spec provider and checkpoint rename table; no model class of its own."""
+"""fastwam: the whole arch model -- spec provider, config, model, rename table."""
 
 from . import spec  # noqa: F401  importing is registering
+from .config import FastwamConfig
+from .modeling import FastwamModel
 from .transfer import fastwam_to_arch
 
-__all__ = ["fastwam_to_arch"]
+__all__ = ["FastwamConfig", "FastwamModel", "fastwam_to_arch"]

@@ -117,8 +117,9 @@ class _FixedEpochSampler(Sampler[int]):
 
 
 @register_sampler_builder("fastwam")
+@register_sampler_builder("legacy_fastwam")
 def build_fastwam_sampler(context: SamplerBuilderContext) -> Sampler | None:
-    """Build the FastWAM training sampler.
+    """Build the FastWAM training sampler (arch and legacy keys).
 
     ``--sampler-epoch-mode=advance`` (default) returns exactly what the default
     builder returns -- same class, same arguments, so existing runs stay
