@@ -50,6 +50,22 @@ def test_managed_server_external_is_noop() -> None:
     assert server.process is None
 
 
+def test_external_urls_pool_collapses_onto_the_single_spelling() -> None:
+    """A resident pool also works where only ``external_url`` is read."""
+    out = apply_config(
+        _args(), {"server": {"external_urls": ["ws://h:1", "ws://h:2"]}}
+    )
+    assert out.external_urls == ["ws://h:1", "ws://h:2"]
+    assert out.external_url == "ws://h:1"
+    assert (out.host, out.port) == ("h", 1)
+
+
+def test_external_urls_rejects_a_malformed_entry() -> None:
+    """Run test_external_urls_rejects_a_malformed_entry."""
+    with pytest.raises(ValueError):
+        apply_config(_args(), {"server": {"external_urls": ["ws://h:1", "host-without-port"]}})
+
+
 def test_managed_server_internal_does_start(monkeypatch) -> None:
     """Run test_managed_server_internal_does_start."""
     called = {}
