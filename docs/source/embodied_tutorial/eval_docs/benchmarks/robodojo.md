@@ -150,3 +150,32 @@ the offline parity check reads.
 
 A client that exits 0 without its `(eval completed)` line counts as failed: the official
 client also exits 0 when it fails while building the environment.
+
+## Performance Optimization & 8-GPU Benchmarks
+
+When running the full 54-configuration (2,100-episode) sweep on 8×96 GB GPUs, LoongForge combines resident Kit process reuse (`kit_reuse`), `chunk_start_obs_only` with `stride=1` intermediate render-sync flush (`ObsManager.render_for_capture()` without GPU-to-CPU readback or intermediate `ffmpeg`/`deepcopy`/`update_obs_batch` RPC), non-essential USD listener muting (`usd_extra_listeners_off`), `joint_state_nocopy`, and LPT task scheduling (`lpt_long`).
+
+### Recommended 8×96 GB GPU Concurrency & Optimization Parameters
+
+| Model | Official Optimal (`eval_batch`) | LoongForge Optimal (`k×e`) | Key LoongForge Flags (`OMP_NUM_THREADS=6`) |
+|---|---|---|---|
+| **FastWAM** | `k2e10` (`FastWAM_EvalBatch`, `eval_batch=true`) | `k3e10` (`--stagger 40`) | `kit_reuse`, `chunk_start_obs_only (stride=1)`, `usd_extra_listeners_off`, `joint_state_nocopy`, `lpt_long` |
+| **pi0.5** | `k2e10` (native `eval_batch=true`, `XLA_MEM=0.3`) | `k4e10` (`--stagger 35`) | Same as above + `batch_parallel` (`max_bs=16`); heavy 54-task scenes (`~17–19 GB/Kit`) make `k5e10` OOM |
+| **X-VLA** | `k4e10` (native `eval_batch=true`) | `k4e10` (`--stagger 35`) | Same as FastWAM (`k5e10` similarly hits heavy-scene VRAM limit) |
+| **GR00T-N1.7** | `k4e10` (`GR00T_N17_EvalBatch`, `eval_batch=true`) | `k4e10` (`--stagger 35`) | Same as FastWAM |
+| **LingBot-VA** | `k2e1` (`eval_batch=false` required) | `k2e1` | `eval_batch=false`, `chunk_start_obs_only=false`, `kit_reuse`, `usd_extra_listeners_off`, `lpt_long` |
+
+### 8-GPU 2,100-Episode Fair Speedup & Precision Comparison
+
+Both sides are tuned to their empirical maximum stable concurrency per 96 GB GPU with `eval_batch=true` enabled on all batch-capable baselines:
+
+| Model | Official Wall Time | LoongForge Wall Time | Fair Speedup | 2,100-ep Precision (95% CI) |
+|---|---|---|---|---|
+| **FastWAM** | `13,053.5 s` (3.63 h, `k2e10`, peak 87.5 GB) | `4,920.66 s` (1.37 h, `k3e10`, peak ~85 GB)¹ | **2.65×** (−62.3%) | `27/2095` vs `28/2099` (−0.045 ± 0.689 pp, within CI) |
+| **pi0.5** | `12,157.17 s` (3.38 h, `k2e10`, peak 95.6 GB) | `6,328.07 s` (1.76 h, `k4e10`; `k3e10` `6,636.06 s`) | **1.92×** (−47.9%) | `172/2085 (8.25%)` vs `193/2078 (9.29%)` (−1.04 ± 1.72 pp, within CI)² |
+| **X-VLA** | `12,971.73 s` (3.60 h, `k4e10`, peak 86.3 GB) | `9,135.18 s` (2.54 h, `k4e10`, incl. hang tail)³ | **1.42×** (~**1.85×** steady-state) | `150/2087 (7.19%)` vs `146/2077 (7.03%)` (+0.16 ± 1.56 pp, within CI) |
+| **GR00T-N1.7** | `11,553.39 s` (3.21 h, `k4e10`, peak 95.0 GB) | `6,366.50 s` (1.77 h, `k4e10`, 2,100 covered) | **1.81×** (−44.9%) | `13/2087 (0.62%)` vs `21/2096 (1.00%)` (−0.38 ± 0.54 pp, within CI) |
+
+1. FastWAM was measured in Phase 1 prior to enabling the `stride=1` intermediate render-sync flush (which keeps RTX `DLAA`+GI temporal buffers clean while skipping readback/`ffmpeg`/RPC).
+2. Two independent official `Pi_05` full runs scored `9.29%` (`193/2078`) and `7.76%` (`163/2100`); LoongForge `k4e10` (`8.25%`) and `k3e10` (`8.41%`) fall in between.
+3. In X-VLA `k4e10`, 72/73 scheduled units completed in `7,027.7 s`; a single `fasten_screws` cold-init hang added `~2,075 s` (`903 s` idle wait before manual `kill -9` + `1,170 s` serial retry).
