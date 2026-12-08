@@ -586,3 +586,131 @@ def test_usd_extra_listeners_off_revokes_ui_and_fastguards_watcher(monkeypatch):
     watcher._on_prim_change(ProbeNotice(), "fake_stage")
     assert calls == ["info"]
     assert watcher._change_info_only_dispatcher.seen == [["/b"]]
+
+
+def _install_fake_kit_modules(monkeypatch, settings_obj, loop_obj):
+    import types
+
+    fake_carb_settings = types.SimpleNamespace(get_settings=lambda: settings_obj)
+    fake_carb = types.SimpleNamespace(settings=fake_carb_settings)
+    fake_loop_mod = types.SimpleNamespace(acquire_loop_interface=lambda: loop_obj)
+    fake_loop_pkg = types.SimpleNamespace(_loop=fake_loop_mod)
+    fake_kit = types.SimpleNamespace(loop=fake_loop_pkg)
+    fake_omni = types.SimpleNamespace(kit=fake_kit)
+    for name, mod_obj in (
+        ("carb", fake_carb),
+        ("carb.settings", fake_carb_settings),
+        ("omni", fake_omni),
+        ("omni.kit", fake_kit),
+        ("omni.kit.loop", fake_loop_pkg),
+        ("omni.kit.loop._loop", fake_loop_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod_obj)
+
+
+def test_unpaced_render_disables_and_restores_rate_limit(monkeypatch, capsys):
+    import types
+    from loongforge.embodied.eval.sim_patches import unpaced_render
+
+    monkeypatch.setattr(unpaced_render, "_REPORTED", False)
+    seen = {"rate_limit": True, "calls": [], "step_index": 7, "dt": 0.04}
+
+    class FakeSettings:
+        def get(self, key):
+            assert key == unpaced_render._RATE_LIMIT_KEY
+            return seen["rate_limit"]
+
+        def set_bool(self, key, value):
+            assert key == unpaced_render._RATE_LIMIT_KEY
+            seen["rate_limit"] = value
+
+    class FakeLoop:
+        def get_manual_mode(self):
+            return True
+
+        def get_manual_step_size(self):
+            return seen["dt"]
+
+    class FakeInnerSim:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.current_time_step_index = seen["step_index"]
+
+        def get_rendering_dt(self):
+            return seen["dt"]
+
+        def render(self):
+            seen["calls"].append(seen["rate_limit"])
+            if self.fail:
+                raise RuntimeError("boom")
+
+    class FakeBaseEnv:
+        def __init__(self, inner=None):
+            self.sim = types.SimpleNamespace(sim=inner) if inner is not None else None
+
+        def render(self):
+            """
+            Render the simulation. This will call the render function of the simulation backend.
+            """
+            if self.sim is not None:
+                self.sim.sim.render()
+
+    _install_fake_kit_modules(monkeypatch, FakeSettings(), FakeLoop())
+
+    mod = types.SimpleNamespace(BaseEnv=FakeBaseEnv)
+    sim_patches.check_fingerprints(mod, unpaced_render.FINGERPRINTS)
+    unpaced_render.apply(mod)
+
+    FakeBaseEnv(None).render()
+    env = FakeBaseEnv(FakeInnerSim())
+    env.render()
+    env.render()
+    assert seen["calls"] == [False, False]
+    assert seen["rate_limit"] is True
+
+    # Restores rate_limit even if sim.render() raises
+    with pytest.raises(RuntimeError, match="boom"):
+        FakeBaseEnv(FakeInnerSim(fail=True)).render()
+    assert seen["rate_limit"] is True
+
+    err = capsys.readouterr().err
+    assert err.count("unpaced_render active") == 1
+
+
+def test_unpaced_render_rejects_non_manual_mode(monkeypatch):
+    from loongforge.embodied.eval.sim_patches import unpaced_render
+
+    state = {"manual": False, "step": 0.04, "rate_limit": True}
+
+    class FakeSettings:
+        def get(self, key):
+            return state["rate_limit"]
+
+        def set_bool(self, key, value):
+            state["rate_limit"] = value
+
+    class FakeLoop:
+        def get_manual_mode(self):
+            return state["manual"]
+
+        def get_manual_step_size(self):
+            return state["step"]
+
+    class FakeInnerSim:
+        current_time_step_index = 1
+
+        def get_rendering_dt(self):
+            return 0.04
+
+        def render(self):
+            pass
+
+    _install_fake_kit_modules(monkeypatch, FakeSettings(), FakeLoop())
+
+    with pytest.raises(RuntimeError, match="manual loop mode"):
+        unpaced_render._render_unpaced(FakeInnerSim())
+
+    state["manual"] = True
+    state["step"] = 0.05
+    with pytest.raises(RuntimeError, match="manual loop mode"):
+        unpaced_render._render_unpaced(FakeInnerSim())

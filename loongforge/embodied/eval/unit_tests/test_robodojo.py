@@ -1857,6 +1857,39 @@ def test_runner_detects_kit_shutdown_hang(tmp_path, monkeypatch):
     assert robodojo_runner._shutdown_hung(log, since)
 
 
+def test_runner_detects_cold_startup_hang_ignoring_prior_unit_steps(tmp_path, monkeypatch):
+    clock = [2000.0]
+    monkeypatch.setattr(robodojo_runner.time, "time", lambda: clock[0])
+    log = tmp_path / "official.log"
+    # Prior resident unit already wrote step progress before the new dispatch.
+    log.write_text("env0 step: 10 / 100\n(eval completed)\n", encoding="utf-8")
+    state = {"t0": clock[0], "pos": log.stat().st_size, "progressed": False}
+
+    assert not robodojo_runner._startup_hung(log, state)
+    # Appending init logs without "step: " must not clear the watchdog.
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("Physics step-size : 0.004\n")
+    clock[0] += robodojo_runner.STARTUP_HANG_SEC - 1
+    assert not robodojo_runner._startup_hung(log, state)
+    clock[0] += 2
+    assert robodojo_runner._startup_hung(log, state)
+
+
+def test_runner_startup_watchdog_clears_on_first_step(tmp_path, monkeypatch):
+    clock = [3000.0]
+    monkeypatch.setattr(robodojo_runner.time, "time", lambda: clock[0])
+    log = tmp_path / "official.log"
+    state = {"t0": clock[0], "pos": 0, "progressed": False}
+    log.write_text("Isaac Sim booting...\n", encoding="utf-8")
+    assert not robodojo_runner._startup_hung(log, state)
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("env0 step: 1 / 100\n")
+    assert not robodojo_runner._startup_hung(log, state)
+    clock[0] += robodojo_runner.STARTUP_HANG_SEC + 100
+    assert not robodojo_runner._startup_hung(log, state)
+    assert state["progressed"] is True
+
+
 def test_runner_client_completed_line(tmp_path):
     log = tmp_path / "sim.log"
     log.write_text("env0 step: 5 / 100\n", encoding="utf-8")

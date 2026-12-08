@@ -350,6 +350,40 @@ def _zenity_hung(log_path: pathlib.Path, since: Dict[str, float]) -> bool:
 # Under load Isaac Sim sometimes never exits after "Simulation App Shutting Down", with the
 # results already written; such a process is stopped after this long.
 SHUTDOWN_HANG_SEC = 120.0
+STARTUP_HANG_SEC = float(os.environ.get("LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC", "600"))
+
+
+def _startup_hung(
+    log_path: pathlib.Path,
+    state: Dict[str, Any],
+    threshold_sec: Optional[float] = None,
+) -> bool:
+    """True once an active unit makes zero step progress for ``STARTUP_HANG_SEC`` since dispatch.
+
+    ``state`` must be initialized at dispatch time with ``{"t0": time.time(), "pos": start_pos,
+    "progressed": False}`` where ``start_pos`` is the existing log byte offset so prior units'
+    ``step: `` lines in a resident session cannot satisfy progress for the new unit.
+    """
+    if state.get("progressed"):
+        return False
+    try:
+        size = log_path.stat().st_size
+        pos = int(state.get("pos", 0))
+        if size > pos:
+            with log_path.open("rb") as handle:
+                handle.seek(pos)
+                chunk = handle.read(size - pos)
+            if b"step: " in chunk or b"(eval completed)" in chunk:
+                state["progressed"] = True
+                return False
+            # Keep a small overlap so tokens split across probe boundaries are still matched.
+            state["pos"] = max(pos, size - 32)
+    except OSError:
+        pass
+    limit = STARTUP_HANG_SEC if threshold_sec is None else float(threshold_sec)
+    if limit <= 0:
+        return False
+    return time.time() - float(state.get("t0", time.time())) >= limit
 
 
 def _shutdown_hung(log_path: pathlib.Path, since: Dict[str, float]) -> bool:
@@ -1130,6 +1164,7 @@ def _wait_kit_sim(sim_proc: subprocess.Popen, sim_log: pathlib.Path, deadline: O
     """
     hang: Dict[str, float] = {}
     shutdown: Dict[str, float] = {}
+    startup: Dict[str, Any] = {"t0": time.time(), "pos": 0, "progressed": False}
     while True:
         try:
             return int(sim_proc.wait(timeout=15))
@@ -1139,6 +1174,14 @@ def _wait_kit_sim(sim_proc: subprocess.Popen, sim_log: pathlib.Path, deadline: O
             print("[loongforge runner] TIMEOUT: stopping the kit group", file=sys.stderr, flush=True)
             _stop_process_group(sim_proc)
             return 124
+        if _startup_hung(sim_log, startup):
+            print(
+                f"[loongforge runner] HUNG: no step progress for {STARTUP_HANG_SEC:.0f} s since dispatch; stopping the kit group",
+                file=sys.stderr,
+                flush=True,
+            )
+            _stop_process_group(sim_proc)
+            return 137
         if _zenity_hung(sim_log, hang):
             print("[loongforge runner] HUNG: no step progress after a zenity crash dialog", file=sys.stderr, flush=True)
             _stop_process_group(sim_proc)
@@ -1390,12 +1433,18 @@ class ResidentKitSession:
                 command, cwd=args.kit_unit_output_dir, env=env, stdin=subprocess.DEVNULL,
                 stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
             self.first = entry
+        log_path = self.ipc / "official.log"
+        try:
+            start_pos = log_path.stat().st_size if log_path.is_file() else 0
+        except OSError:
+            start_pos = 0
         request_id = uuid.uuid4().hex
         self.active_args = args
         kit_reuse_driver.atomic_json(self.ipc / "request.json",
                                     {"request_id": request_id, "unit": entry})
         shutdown = {}
         hang = {}
+        startup: Dict[str, Any] = {"t0": time.time(), "pos": start_pos, "progressed": False}
         last_probe = 0.0
         try:
             while True:
@@ -1422,7 +1471,14 @@ class ResidentKitSession:
                 now = time.monotonic()
                 if now - last_probe >= 1.0:
                     last_probe = now
-                    log_path = self.ipc / "official.log"
+                    if _startup_hung(log_path, startup):
+                        print(
+                            f"[loongforge runner] HUNG: no step progress for {STARTUP_HANG_SEC:.0f} s since unit dispatch; stopping resident kit",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        self.close()
+                        return 137
                     if _shutdown_hung(log_path, shutdown) or _zenity_hung(log_path, hang):
                         self.close()
                         return 137
@@ -1691,6 +1747,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             deadline = start + args.timeout_sec if args.timeout_sec and args.timeout_sec > 0 else None
             hang: Dict[str, float] = {}
             shutdown: Dict[str, float] = {}
+            startup: Dict[str, Any] = {"t0": time.time(), "pos": 0, "progressed": False}
             while True:
                 try:
                     returncode = sim_proc.wait(timeout=15)
@@ -1702,6 +1759,14 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
                     log_file.flush()
                     _stop_process_group(sim_proc)
                     returncode = 124
+                    break
+                if _startup_hung(sim_log, startup):
+                    log_file.write(
+                        f"\nHUNG: no step progress for {STARTUP_HANG_SEC:.0f} s since launch; stopping\n"
+                    )
+                    log_file.flush()
+                    _stop_process_group(sim_proc)
+                    returncode = 137
                     break
                 if _zenity_hung(sim_log, hang):
                     log_file.write(

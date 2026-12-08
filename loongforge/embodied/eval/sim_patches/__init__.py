@@ -196,6 +196,7 @@ def install_from_env() -> List[str]:
     from loongforge.embodied.eval.sim_patches import (  # noqa: F401  (import registers them)
         joint_state_nocopy,
         physx_threads,
+        unpaced_render,
         usd_extra_listeners,
         usd_ui_listeners,
     )
