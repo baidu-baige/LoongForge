@@ -97,10 +97,26 @@ def load_deepspeed_config(path: str, training_args, world_size: int) -> dict:
     return config
 
 
+def prepare_deepspeed_model(model, training_args, ctx):
+    """Apply the model's storage precision before optimizer construction."""
+    from loongforge.embodied.distributed.utils import is_mixed_param_dtype
+    from loongforge.embodied.train.utils.utils import resolve_dtype
+
+    if any(parameter.is_meta for parameter in model.parameters()):
+        raise RuntimeError(
+            "DeepSpeed requires the embodied model to be fully materialized before "
+            "engine initialization."
+        )
+    if is_mixed_param_dtype(model, trainable_only=False):
+        return model.to(device=ctx.device)
+    return model.to(dtype=resolve_dtype(training_args.dtype), device=ctx.device)
+
+
 def initialize_deepspeed(
-    model, optimizer, scheduler, training_args, ctx
+    model, optimizer, scheduler, training_args, ctx, *,
+    train_autocast=True,
 ):
-    """Create the engine around an eagerly loaded model and client optimizer."""
+    """Create the engine around a prepared model and its client optimizer."""
     try:
         import deepspeed
     except ImportError as exc:  # pragma: no cover - dependency is in project extras
@@ -122,14 +138,27 @@ def initialize_deepspeed(
             f"microbatch gradients (installed: {deepspeed.__version__})."
         )
 
-    if any(parameter.is_meta for parameter in model.parameters()):
-        raise RuntimeError(
-            "DeepSpeed requires the embodied model to be fully materialized before "
-            "engine initialization."
-        )
     config = load_deepspeed_config(
         training_args.deepspeed_config, training_args, ctx.world_size
     )
+    trainable_dtypes = {
+        parameter.dtype for parameter in model.parameters() if parameter.requires_grad
+    }
+    autocast_config = config.get("torch_autocast", {})
+    model_aware_autocast = autocast_config.get("enabled") == "auto"
+    if model_aware_autocast:
+        if config["bf16"]["enabled"] and train_autocast:
+            autocast_config["enabled"] = True
+            autocast_config.setdefault("dtype", "bfloat16")
+        else:
+            del config["torch_autocast"]
+    if config["bf16"]["enabled"]:
+        keep_fp32 = model_aware_autocast and trainable_dtypes == {torch.float32}
+        if keep_fp32 or config.get("torch_autocast", {}).get("enabled", False):
+            config["bf16"]["enabled"] = False
+        if keep_fp32:
+            config.setdefault("communication_data_type", "fp32")
+
     engine, ds_optimizer, _, ds_scheduler = deepspeed.initialize(
         model=model,
         optimizer=optimizer,

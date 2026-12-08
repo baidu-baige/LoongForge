@@ -92,6 +92,8 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
         )
 
     def _build_optimizer(self):
+        if self.training_args.distributed_strategy == "deepspeed":
+            return super()._build_optimizer()
         if self.training_args.distributed_strategy != "fsdp":
             raise RuntimeError(
                 "LingBot native nested FSDP2 requires embodied FSDP strategy"
@@ -166,7 +168,10 @@ class LingBotFinetuneTrainer(FinetuneTrainer):
                     ),
                 )
             )
-            loss.backward()
+            if self.training_args.distributed_strategy == "deepspeed":
+                self.model.backward(loss, scale_wrt_gas=False)
+            else:
+                loss.backward()
 
     def _finish_device_loss_guard(self, log_dict: dict, grad_accum: int) -> None:
         records = self._lingbot_loss_guard_records

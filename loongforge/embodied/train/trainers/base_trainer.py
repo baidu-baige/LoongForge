@@ -234,6 +234,19 @@ class BaseTrainer(ABC):
             ):
                 # 7. Parallel wrapping (DDP/FSDP + mixed precision via policy).
                 self._wrap_model_for_training()
+        else:
+            from loongforge.embodied.distributed.activation_checkpointing import (
+                apply_activation_checkpointing,
+            )
+            from loongforge.embodied.distributed.deepspeed import prepare_deepspeed_model
+
+            self.model = prepare_deepspeed_model(self.model, training_args, self.ctx)
+            apply_activation_checkpointing(
+                self.model,
+                training_args.activation_checkpoint_module_patterns,
+                training_args.activation_checkpoint_skip_modules,
+                fp8_backend=training_args.fp8_backend if training_args.fp8 else None,
+            )
 
         # 7.5 Deferred materialize + load_pretrained
         if training_args.init_on_meta and not training_args.resume:
@@ -281,6 +294,7 @@ class BaseTrainer(ABC):
                     self.lr_scheduler,
                     training_args,
                     self.ctx,
+                    train_autocast=not getattr(self.model_cfg, "disable_train_autocast", False),
                 )
 
         # 9. Resume optimizer/scheduler/RNG state (after wrapping + optimizer creation).
