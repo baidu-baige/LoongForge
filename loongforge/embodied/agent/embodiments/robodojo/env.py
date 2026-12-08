@@ -30,6 +30,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 import numpy as np
 
 from loongforge.embodied.agent.core.types import ArmState, ArmTarget, CameraFrame, EpisodeSpec, MoveResult, Obs
+from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
 from loongforge.embodied.agent.embodiments.robodojo.controller import RoboDojoController
 from loongforge.embodied.agent.embodiments.robodojo.pose import (
     ARM_BASE_ORIGIN,
@@ -282,6 +283,9 @@ class RoboDojoEmbodiment:
     arms = ARMS
     cameras = CAMERAS
     environment_notes = ENVIRONMENT_NOTES
+    # constants for RGB-only observation (no depth image, no camera matrices from the simulator)
+    table_z = rd_cameras.TABLE_Z
+    camera_model = staticmethod(rd_cameras.camera_model)
 
     def __init__(
         self,
