@@ -239,8 +239,8 @@ class StreamEngine(Protocol):
     Attributes:
         SUPPORTED_BACKENDS: Backend names this implementation accepts in its
             constructor. It is part of the protocol because the model family
-            is validated against it (``ArchModelBase.validate_spec``) before
-            the engine is constructed.
+            is validated against it (``WorldModel.from_spec``) before the
+            engine is constructed.
     """
 
     SUPPORTED_BACKENDS: tuple[str, ...]
@@ -605,7 +605,7 @@ class JointAttentionEngine:
 
     Attributes:
         SUPPORTED_BACKENDS: The backend names this engine implements. Read by
-            ``ArchModelBase.validate_spec`` so that a model family answers
+            ``WorldModel.from_spec`` so that a model family answers
             "can this backend run here" with the engine it actually uses,
             instead of a whitelist sitting next to the spec that no engine
             consults.

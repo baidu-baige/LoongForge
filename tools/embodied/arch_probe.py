@@ -176,7 +176,11 @@ def fake_batch(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
         for stream in spec.streams
     }
     for condition in spec.conditions:
-        if condition.encoder is not None:
+        if condition.kind is InjectionKind.CHANNEL_CONCAT and condition.encoder is not None:
+            # The i2v encoder takes the conditioning-frame latents only
+            batch[condition.source_key] = torch.randn(
+                BATCH, geo.latent_channels, 1, rows, cols)
+        elif condition.encoder is not None:
             batch[condition.source_key] = torch.randn(
                 BATCH, condition.source_width)
         elif condition.kind is InjectionKind.CROSS_ATTENTION:

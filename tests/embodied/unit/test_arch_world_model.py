@@ -90,7 +90,11 @@ def fake_batch(spec: WorldModelSpec, **extra) -> dict:
         for stream in spec.streams
     }
     for cond in spec.conditions:
-        if cond.encoder is not None:
+        if cond.kind is InjectionKind.CHANNEL_CONCAT and cond.encoder is not None:
+            # The i2v encoder takes the conditioning-frame latents only
+            batch[cond.source_key] = torch.randn(
+                BATCH, geo.latent_channels, 1, height, width)
+        elif cond.encoder is not None:
             batch[cond.source_key] = torch.randn(BATCH, cond.source_width)
         elif cond.kind is InjectionKind.CROSS_ATTENTION:
             batch[cond.source_key] = torch.randn(BATCH, CONTEXT_LEN,
@@ -170,7 +174,9 @@ def test_condition_encoders_are_the_third_parameter_namespace(spec):
     """
     model = world(spec)
     want = {cond.name for cond in spec.conditions if cond.encoder is not None}
-    assert set(model.condition_encoders) == want == {"proprio"}
+    assert set(model.condition_encoders) == want
+    assert want - {"cond_latent"} == {"proprio"}
+    # The i2v channel block owns no parameters, so only proprio has weights
     assert {key for key in model.state_dict()
             if key.startswith("condition_encoders.")} == \
         {"condition_encoders.proprio.weight", "condition_encoders.proprio.bias"}

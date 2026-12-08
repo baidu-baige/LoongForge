@@ -365,16 +365,66 @@ class WorldModel(nn.Module):
         for group in spec.attention_groups:
             self.layer_index_maps.update(group.layer_index_maps())
 
-    def train(self, mode: bool = True) -> WorldModel:
-        """Keep ``frozen_streams`` and inactive heads in eval mode."""
-        super().train(mode)
-        for name in self.frozen_streams:
-            if name in self.blocks:
-                self.blocks[name].eval()
+    @classmethod
+    def from_spec(cls, spec: WorldModelSpec, *,
+                  engine_cls: type | None = None,
+                  frozen_streams: Collection[str] | None = None,
+                  active_streams: Collection[str] | None = None
+                  ) -> WorldModel:
+        """Build the core on ``engine_cls``, checking it before allocating.
+
+        This is the one place that answers "can this backend run here", and it
+        answers it by asking the engine. The spec layer deliberately keeps no
+        backend whitelist: a second list that no engine consults drifts from
+        the implementations in both directions.
+
+        Args:
+            spec: The spec built from the config.
+            engine_cls: The ``StreamEngine`` the family's topology runs on,
+                passed through the shell's ``core_options``.
+            frozen_streams: Streams kept frozen and in eval mode.
+            active_streams: Streams whose heads are supervised.
+
+        Returns:
+            The assembled core.
+
+        Raises:
+            NotImplementedError: No ``engine_cls`` was given, which means the
+                shell skipped a family base.
+            ValueError: The spec names a backend the engine does not implement.
+        """
+        if engine_cls is None:
+            raise NotImplementedError(
+                f"model {spec.model_type!r}: WorldModel needs an engine_cls; "
+                "a model class must inherit from a family base in "
+                "factory/families/, whose core_options decide the attention "
+                "topology")
+        supported = tuple(getattr(engine_cls, "SUPPORTED_BACKENDS", ()))
+        if spec.attention_backend not in supported:
+            raise ValueError(
+                f"model {spec.model_type!r}: attention_backend="
+                f"{spec.attention_backend!r} is not implemented by "
+                f"{engine_cls.__name__}, the engine this family runs on; "
+                f"it supports {list(supported)}")
+        engine = engine_cls(backend=spec.attention_backend,
+                            block_size=spec.attention_block_size)
+        return cls(spec, engine=engine, layout=spec.build_layout(),
+                   frozen_streams=frozen_streams,
+                   active_streams=active_streams)
+
+    def frozen_module_paths(self) -> tuple[str, ...]:
+        """Submodules kept frozen: ``frozen_streams`` blocks, inactive heads."""
         active = {head.name for head in self.spec.heads}
-        for name, head in self.heads.items():
-            if name not in active:
-                head.eval()
+        return (tuple(f"blocks.{name}" for name in self.frozen_streams
+                      if name in self.blocks)
+                + tuple(f"heads.{name}" for name in self.heads
+                        if name not in active))
+
+    def train(self, mode: bool = True) -> WorldModel:
+        """Keep ``frozen_module_paths()`` in eval mode."""
+        super().train(mode)
+        for path in self.frozen_module_paths():
+            self.get_submodule(path).eval()
         return self
 
     def _group_visibility(self, group: AttentionGroup) -> Visibility | None:
