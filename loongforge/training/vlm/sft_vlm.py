@@ -39,7 +39,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
 
 @register_model_trainer(model_family=constants.VisionLanguageModelFamilies.names(),
                         training_phase=data_constants.TrainingPhase.SFT,
-                        engine="megatron")
+                        engine=constants.TrainingEngine.MEGATRON)
 def sft_vlm_trainer(train_args):
     """build trainer"""
     from loongforge.training.vlm import pretrain_vlm

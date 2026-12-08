@@ -28,7 +28,7 @@ from loongforge.engines.torch.distributed.checkpoint import (
 )
 from loongforge.engines.torch.distributed.utils import unwrap_model
 from loongforge.engines.torch.utils.runtime import resolve_dtype
-from loongforge.models.catalog import EmbodiedModelFamilies
+from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied import build_model
 from loongforge.engines.torch.optimizer import (
     build_optimizer,
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 
 @register_model_trainer(
-    EmbodiedModelFamilies.names(), TrainingPhase.SFT, engine="torch"
+    EmbodiedModelFamilies.names(), TrainingPhase.SFT, engine=TrainingEngine.TORCH
 )
 class FinetuneTrainer(BaseTrainer):
     """

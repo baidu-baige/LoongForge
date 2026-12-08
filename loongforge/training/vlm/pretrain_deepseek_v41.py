@@ -177,7 +177,7 @@ def _build_trainer(train_args):
     model_family=constants.VisionLanguageModelFamilies.DEEPSEEK_V41,
     training_phase=data_constants.TrainingPhase.PRETRAIN,
     override=True,
-    engine="megatron",
+    engine=constants.TrainingEngine.MEGATRON,
 )
 def deepseek_v41_pretrain_trainer(train_args):
     return _build_trainer(train_args)
@@ -187,7 +187,7 @@ def deepseek_v41_pretrain_trainer(train_args):
     model_family=constants.VisionLanguageModelFamilies.DEEPSEEK_V41,
     training_phase=data_constants.TrainingPhase.SFT,
     override=True,
-    engine="megatron",
+    engine=constants.TrainingEngine.MEGATRON,
 )
 def deepseek_v41_sft_trainer(train_args):
     return _build_trainer(train_args)

@@ -18,7 +18,7 @@ from loongforge.models.factory import get_model_provider
 from loongforge.engines.megatron.runner import MegatronTrainer
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.engines.megatron import get_args, get_model_config, print_rank_0
-from loongforge.models.catalog import DiffusionModelFamilies
+from loongforge.models.catalog import DiffusionModelFamilies, TrainingEngine
 from loongforge.data.constants import TrainingPhase
 
 from loongforge.models.diffusion.qwen_image.qwen_image_flow_match import QwenImageFlowMatchScheduler
@@ -333,7 +333,7 @@ def train_valid_test_datasets_provider(diffusion, train_val_test_num_samples, vp
 
 
 @register_model_trainer(model_family=SUPPORTED_MODELS, training_phase=TrainingPhase.PRETRAIN,
-                        engine="megatron")
+                        engine=TrainingEngine.MEGATRON)
 def pretrain_qwen_image_trainer(train_args):
     """Register the default Qwen-Image pretrain trainer with MegatronTrainer."""
     diffusion = None

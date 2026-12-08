@@ -19,6 +19,8 @@ import torch
 from loongforge.training.embodied.custom.lingbot_vla_v2.batch_enricher import (
     LingbotVlaV2BatchEnricher,
 )
+from loongforge.data.constants import TrainingPhase
+from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied.lingbot_vla_v2.fm_seed import seed_fm_step
 from loongforge.models.embodied.lingbot_vla_v2.modeling_lingbot_vla_v2 import (
     apply_regional_compile,
@@ -27,8 +29,6 @@ from loongforge.models.embodied.lingbot_vla_v2.moe_load_balance import (
     moe_expert_lr_scale_for,
     register_moe_load_balance_hook,
 )
-from loongforge.data.constants import TrainingPhase
-from loongforge.models.catalog import EmbodiedModelFamilies
 from loongforge.models.embodied.lingbot_vla_v2.parameter_policy import (
     LingbotVlaV2ParameterPolicy,
 )
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 
 @register_model_trainer(EmbodiedModelFamilies.LINGBOT_VLA_V2, TrainingPhase.SFT,
-                        override=True, engine="torch")
+                        override=True, engine=TrainingEngine.TORCH)
 class LingbotVlaV2Trainer(TensorWiseTrainer):
     """LingBot batch/teacher pipeline on the tensor_wise loop."""
 

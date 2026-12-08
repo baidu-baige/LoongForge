@@ -12,7 +12,7 @@ from megatron.training import get_timers
 
 from loongforge.engines.megatron import get_args, print_rank_0
 from loongforge.data.constants import TrainingPhase
-from loongforge.models.catalog import VisionLanguageModelFamilies
+from loongforge.models.catalog import TrainingEngine, VisionLanguageModelFamilies
 from loongforge.data.vlm.ernie.data_utils import ErnieTensorDataset
 from loongforge.engines.megatron.runner import MegatronTrainer
 from loongforge.training.trainer_builder import register_model_trainer
@@ -243,7 +243,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
 
 @register_model_trainer(
     model_family=[VisionLanguageModelFamilies.ERNIE4_5_VL],
-    training_phase=TrainingPhase.SFT, override=True, engine="megatron")
+    training_phase=TrainingPhase.SFT, override=True, engine=TrainingEngine.MEGATRON)
 def sft_ernie_trainer(train_args):
     """build trainer"""
     trainer = MegatronTrainer(

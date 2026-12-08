@@ -18,7 +18,7 @@ from loongforge.models.embodied.lingbot_va.features import (
 )
 
 from loongforge.data.constants import TrainingPhase
-from loongforge.models.catalog import EmbodiedModelFamilies
+from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.training.embodied.sft import (
     FinetuneTrainer,
 )
@@ -63,7 +63,7 @@ def _map_loss_log_dict(log_loss_dict, *, backward_loss, gradient_accumulation_st
 
 
 @register_model_trainer(EmbodiedModelFamilies.LINGBOT_VA, TrainingPhase.SFT,
-                        override=True, engine="torch")
+                        override=True, engine=TrainingEngine.TORCH)
 class LingBotFinetuneTrainer(FinetuneTrainer):
     """LingBot-specific construction and diagnostics over the common trainer.
 

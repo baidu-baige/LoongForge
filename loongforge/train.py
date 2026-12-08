@@ -6,7 +6,7 @@
 import argparse
 import sys
 
-from loongforge.models.catalog import get_model_spec
+from loongforge.models.catalog import TrainingEngine, get_model_spec
 from loongforge.training.trainer_builder import build_model_trainer
 
 
@@ -25,7 +25,7 @@ def main():
 
     # Let the selected engine keep ownership of full argument validation and help.
     if args.model_name is None:
-        engine = "megatron"
+        engine = TrainingEngine.MEGATRON
     else:
         engine = get_model_spec(args.model_name).engine
 

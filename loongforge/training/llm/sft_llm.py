@@ -445,7 +445,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
 @register_model_trainer(
     model_family=constants.LanguageModelFamilies.names(),
     training_phase=data_constants.TrainingPhase.SFT,
-    engine="megatron",
+    engine=constants.TrainingEngine.MEGATRON,
 )
 def sft_llm_trainer(train_args):
     """build trainer"""

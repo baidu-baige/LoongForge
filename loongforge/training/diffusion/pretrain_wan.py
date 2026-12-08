@@ -15,7 +15,7 @@ from megatron.training import get_timers
 
 from loongforge.engines.megatron import get_args, print_rank_0
 from loongforge.data.constants import TrainingPhase
-from loongforge.models.catalog import DiffusionModelFamilies
+from loongforge.models.catalog import DiffusionModelFamilies, TrainingEngine
 
 from loongforge.data.diffusion.latent_dataset import TensorDataset
 
@@ -524,7 +524,7 @@ def train_valid_test_datasets_provider(diffusion, train_val_test_num_samples, vp
 # Set random number seed
 @register_model_trainer(
     model_family=SUPPORTED_MODELS, training_phase=TrainingPhase.PRETRAIN,
-    engine="megatron",
+    engine=TrainingEngine.MEGATRON,
 )
 def pretrain_wan_trainer(train_args):
     """build trainer"""

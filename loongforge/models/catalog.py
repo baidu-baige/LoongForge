@@ -93,6 +93,15 @@ class EmbodiedModelFamilies(_BaseFamilies):
     GIGA_BRAIN07 = "giga_brain07"
 
 
+def get_all_model_families() -> List[str]:
+    """Return all family names defined in the catalog constants."""
+    return [
+        family
+        for family_class in _BaseFamilies.__subclasses__()
+        for family in family_class.names()
+    ]
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Resolved engine and configuration for one public model name."""
@@ -111,8 +120,15 @@ class ModelSchema:
     data_config_cls: Type
 
 
+class TrainingEngine:
+    """Engine names used by the model catalog and trainer registry."""
+
+    MEGATRON = "megatron"
+    TORCH = "torch"
+
+
 MODEL_CONFIG_REGISTRY = {
-    "megatron": {
+    TrainingEngine.MEGATRON: {
         LanguageModelFamilies.DEEPSEEK: {
             "deepseek-v2": "deepseek2/deepseek_v2.yaml",
             "deepseek-v2-lite": "deepseek2/deepseek_v2_lite.yaml",
@@ -126,9 +142,6 @@ MODEL_CONFIG_REGISTRY = {
             "deepseek-v4-flash-lite-4l": "deepseek4/deepseek_v4_flash_lite_4l.yaml",
             "deepseek-v4-flash-lite-6l": "deepseek4/deepseek_v4_flash_lite_6l.yaml",
             "deepseek-v4-pro": "deepseek4/deepseek_v4_pro_base.yaml",
-        },
-        VisionLanguageModelFamilies.DEEPSEEK_V41: {
-            "deepseek-v4.1-flash": "deepseek4.1/deepseek_v41_flash.yaml",
         },
         LanguageModelFamilies.ERNIE5_5: {
             "ernie-5.5-flash-base": "ernie5_5/ernie5_5_flash_base.yaml",
@@ -183,6 +196,24 @@ MODEL_CONFIG_REGISTRY = {
         },
         LanguageModelFamilies.QWEN3_NEXT: {
             "qwen3-next-80b-a3b": "qwen3_next/qwen3_next_80b_a3b.yaml",
+        },
+        LanguageModelFamilies.MIMO: {
+            "mimo": "mimo/mimo_7b.yaml",
+        },
+        LanguageModelFamilies.MINIMAX: {
+            "minimax2.1-230b": "minimax/minimax_m2_1.yaml",
+            "minimax2.5-230b": "minimax/minimax_m2_5.yaml",
+            "minimax2.7-230b": "minimax/minimax_m2_7.yaml",
+        },
+        LanguageModelFamilies.GLM: {
+            "glm5": "glm5/glm5.yaml",
+            "glm5.2": "glm5.2/glm5_2.yaml",
+        },
+        LanguageModelFamilies.GLM5_NEXT: {
+            "glm5.3-flash": "glm5_next/glm5.3_flash.yaml",
+        },
+        VisionLanguageModelFamilies.DEEPSEEK_V41: {
+            "deepseek-v4.1-flash": "deepseek4.1/deepseek_v41_flash.yaml",
         },
         VisionLanguageModelFamilies.KIMI_K3: {
             "kimi-k3": "kimi_k3/kimi_k3.yaml",
@@ -243,23 +274,8 @@ MODEL_CONFIG_REGISTRY = {
         DiffusionModelFamilies.QWEN_IMAGE: {
             "qwen-image-edit-2511": "qwen_image/qwen_image_edit_2511.yaml",
         },
-        LanguageModelFamilies.MIMO: {
-            "mimo": "mimo/mimo_7b.yaml",
-        },
-        LanguageModelFamilies.MINIMAX: {
-            "minimax2.1-230b": "minimax/minimax_m2_1.yaml",
-            "minimax2.5-230b": "minimax/minimax_m2_5.yaml",
-            "minimax2.7-230b": "minimax/minimax_m2_7.yaml",
-        },
-        LanguageModelFamilies.GLM: {
-            "glm5": "glm5/glm5.yaml",
-            "glm5.2": "glm5.2/glm5_2.yaml",
-        },
-        LanguageModelFamilies.GLM5_NEXT: {
-            "glm5.3-flash": "glm5_next/glm5.3_flash.yaml",
-        },
     },
-    "torch": {
+    TrainingEngine.TORCH: {
         EmbodiedModelFamilies.LINGBOT_VA: {
             "lingbot_va_robotwin": (
                 "lingbot_va/lingbot_va_robotwin.yaml",
@@ -421,7 +437,7 @@ def _iter_model_specs():
     for engine, families in MODEL_CONFIG_REGISTRY.items():
         for models in families.values():
             for model_name, config in models.items():
-                configs = config if engine == "torch" else (config,)
+                configs = config if engine == TrainingEngine.TORCH else (config,)
                 yield model_name, ModelSpec(engine, *configs)
 
 
@@ -429,7 +445,7 @@ def get_model_spec(model_name: str) -> ModelSpec:
     """Resolve a public model name to its engine and config."""
     name = model_name.lower()
     for registered_name, spec in _iter_model_specs():
-        lookup_name = name.replace("-", "_") if spec.engine == "torch" else name
+        lookup_name = name.replace("-", "_") if spec.engine == TrainingEngine.TORCH else name
         if registered_name == lookup_name:
             return spec
     available = sorted(registered_name for registered_name, _ in _iter_model_specs())
@@ -442,7 +458,7 @@ def get_model_spec(model_name: str) -> ModelSpec:
 def get_config_from_model_name(model_name: str):
     """Return the Hydra config directory and name for a Megatron model."""
     spec = get_model_spec(model_name)
-    if spec.engine != "megatron":
+    if spec.engine != TrainingEngine.MEGATRON:
         raise ValueError(f"Model {model_name!r} does not use Megatron configs")
     config_file = _CONFIGS_DIR / spec.yaml_file
     return str(config_file.parent), config_file.stem
@@ -464,18 +480,9 @@ def _load_type(path: str) -> Type:
 def get_model_schema(model_name: str) -> ModelSchema:
     """Resolve the typed Torch config classes for a model name."""
     spec = get_model_spec(model_name)
-    if spec.engine != "torch":
+    if spec.engine != TrainingEngine.TORCH:
         raise ValueError(f"Model {model_name!r} does not use Torch config types")
     return ModelSchema(
         _load_type(spec.model_config_type),
         _load_type(spec.data_config_type),
     )
-
-
-def get_all_model_families() -> List[str]:
-    """Return all family names defined in the catalog constants."""
-    return [
-        family
-        for family_class in _BaseFamilies.__subclasses__()
-        for family in family_class.names()
-    ]

@@ -43,12 +43,13 @@ from loongforge.training.embodied.sft import (
 )
 from loongforge.engines.torch.utils.runtime import resolve_dtype
 from loongforge.data.constants import TrainingPhase
+from loongforge.models.catalog import TrainingEngine
 from loongforge.training.trainer_builder import register_model_trainer
 
 logger = logging.getLogger(__name__)
 
 
-@register_model_trainer([], TrainingPhase.SFT, engine="torch")
+@register_model_trainer([], TrainingPhase.SFT, engine=TrainingEngine.TORCH)
 class TensorWiseTrainer(FinetuneTrainer):
     """Finetune loop on ``TensorWiseOptimizer``; subclass it for a new model.
 
@@ -63,9 +64,9 @@ class TensorWiseTrainer(FinetuneTrainer):
         _after_optimizer_built()      work that must follow the parameter plan,
                                       e.g. regional compile
 
-    The rest is the loop contract of ``TensorWiseOptimizer``. A subclass is
-    registered with ``@register_model_trainer(..., engine="torch")``; this trainer is
-    the default of no model family, so ``--trainer-type`` selects it by name.
+    The rest is the loop contract of ``TensorWiseOptimizer``. Register subclasses
+    with @register_model_trainer(..., engine=TrainingEngine.TORCH). TensorWiseTrainer
+    registers without a model family, so --trainer-type selects it by name.
     """
 
     def __init__(self, training_args, model_cfg, data_cfg):

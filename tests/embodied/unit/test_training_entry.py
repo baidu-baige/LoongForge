@@ -18,6 +18,31 @@ from loongforge import train
 from loongforge.training import trainer_builder
 
 
+@pytest.mark.parametrize(("argv", "engine"), [
+    (["train.py", "--model-name", "GR00T-N1-6"], "torch"),
+    (["train.py", "--model-name", "pi05", "--config-file", "custom.yaml"], "torch"),
+    (["train.py", "--model-name", "qwen3-8b"], "megatron"),
+    (["train.py", "--config-file", "model.yaml"], "megatron"),
+    (["train.py"], "megatron"),
+    (["train.py", "--help"], "megatron"),
+    (["train.py", "--model-name", "unknown"], None),
+])
+def test_model_name_selects_the_default_engine(argv, engine):
+    trainer = Mock()
+    with (
+        patch.object(sys, "argv", argv),
+        patch.object(train, "build_model_trainer", return_value=trainer) as build,
+    ):
+        if engine is None:
+            with pytest.raises(KeyError, match="Unknown model_name"):
+                train.main()
+            build.assert_not_called()
+            return
+        train.main()
+    build.assert_called_once_with(engine)
+    trainer.train.assert_called_once_with()
+
+
 def _builder_that_parses(parsed, engines):
     """Emulate an engine parser: record the engine, then parse the argv."""
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -122,31 +147,6 @@ class TrainingEntryTests(unittest.TestCase):
                 self._parse_torch_args(argv)
 
 
-@pytest.mark.parametrize(("argv", "engine"), [
-    (["train.py", "--model-name", "GR00T-N1-6"], "torch"),
-    (["train.py", "--model-name", "pi05", "--config-file", "custom.yaml"], "torch"),
-    (["train.py", "--model-name", "qwen3-8b"], "megatron"),
-    (["train.py", "--config-file", "model.yaml"], "megatron"),
-    (["train.py"], "megatron"),
-    (["train.py", "--help"], "megatron"),
-    (["train.py", "--model-name", "unknown"], None),
-])
-def test_model_name_selects_the_default_engine(argv, engine):
-    trainer = Mock()
-    with (
-        patch.object(sys, "argv", argv),
-        patch.object(train, "build_model_trainer", return_value=trainer) as build,
-    ):
-        if engine is None:
-            with pytest.raises(KeyError, match="Unknown model_name"):
-                train.main()
-            build.assert_not_called()
-            return
-        train.main()
-    build.assert_called_once_with(engine)
-    trainer.train.assert_called_once_with()
-
-
 @pytest.fixture
 def torch_engine(monkeypatch):
     """An engine adapter that returns a fixed lookup key."""
@@ -171,6 +171,23 @@ def register(family, phase, name, recipe=None):
     fn.__name__ = name
     _register(fn)
     return fn
+
+
+def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
+    recipe = Mock()
+    args = SimpleNamespace(model_name="qwen3-8b", model_family="qwen3", training_phase="pretrain")
+    monkeypatch.setattr(
+        trainer_builder,
+        "TRAINERS_BY_ENGINE",
+        {"megatron": {"qwen3": {"pretrain": recipe}}, "torch": {}},
+    )
+    monkeypatch.setitem(
+        trainer_builder.ENGINES,
+        "megatron",
+        lambda: ("qwen3", "pretrain", None, (args,)),
+    )
+    trainer_builder.build_model_trainer("megatron")
+    recipe.assert_called_once_with(args)
 
 
 @pytest.mark.parametrize(("family", "phase", "message"), [
@@ -233,23 +250,6 @@ def test_recipe_registry_keeps_family_case_and_override_rules(monkeypatch):
     assert registry["llama"]["pretrain"] is replacement
     assert register("LLAMA", "sft", training_func=sft, engine="megatron") is None
     assert registry["llama"]["sft"] is sft
-
-
-def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
-    recipe = Mock()
-    args = SimpleNamespace(model_name="qwen3-8b", model_family="qwen3", training_phase="pretrain")
-    monkeypatch.setattr(
-        trainer_builder,
-        "TRAINERS_BY_ENGINE",
-        {"megatron": {"qwen3": {"pretrain": recipe}}, "torch": {}},
-    )
-    monkeypatch.setitem(
-        trainer_builder.ENGINES,
-        "megatron",
-        lambda: ("qwen3", "pretrain", None, (args,)),
-    )
-    trainer_builder.build_model_trainer("megatron")
-    recipe.assert_called_once_with(args)
 
 
 if __name__ == "__main__":

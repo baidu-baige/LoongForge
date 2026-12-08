@@ -191,11 +191,7 @@ def _extend_cuda_graph_scope_choices(parser: argparse.ArgumentParser):
 
 
 def _add_extra_training_args(parser: argparse.ArgumentParser):
-    """Add arguments for training configuration.
-
-    These arguments control training phase, checkpointing, logging,
-    and EMA (Exponential Moving Average).
-    """
+    """Add training loop and checkpoint arguments."""
     group = parser.add_argument_group(
         title="Training Configuration",
         description="Arguments for training loop and checkpoint management"
@@ -269,6 +265,43 @@ def _add_extra_training_args(parser: argparse.ArgumentParser):
     # in place (this provider runs after add_megatron_arguments).
     _extend_cuda_graph_scope_choices(parser)
 
+    return parser
+
+
+def _add_ema_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Add Exponential Moving Average arguments for the training loop."""
+    group = parser.add_argument_group(
+        title="EMA",
+        description="Arguments for Exponential Moving Average of model parameters",
+    )
+    group.add_argument(
+        "--enable-ema",
+        action="store_true",
+        help="Enable Exponential Moving Average (EMA) of model parameters. "
+             "EMA provides smoothed parameter estimates for more stable inference. "
+             "Default: False",
+    )
+    group.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.9999,
+        help="Decay rate for EMA parameter updates. Higher values = slower update. "
+             "Default: 0.9999",
+    )
+    group.add_argument(
+        "--save-ema",
+        type=str,
+        default=None,
+        help="Directory path to save EMA checkpoints. Defaults to ${args.save}/ema. "
+             "Default: None",
+    )
+    group.add_argument(
+        "--load-ema",
+        type=str,
+        default=None,
+        help="Directory path to load EMA checkpoint from. Defaults to ${args.load}/ema. "
+             "Default: None",
+    )
     return parser
 
 
@@ -416,43 +449,6 @@ def _add_freeze_and_init_args(parser: argparse.ArgumentParser) -> argparse.Argum
              "Default: ['all']"
     )
 
-    return parser
-
-
-def _add_ema_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    """Add Exponential Moving Average arguments for the training loop."""
-    group = parser.add_argument_group(
-        title="EMA",
-        description="Arguments for Exponential Moving Average of model parameters",
-    )
-    group.add_argument(
-        "--enable-ema",
-        action="store_true",
-        help="Enable Exponential Moving Average (EMA) of model parameters. "
-             "EMA provides smoothed parameter estimates for more stable inference. "
-             "Default: False",
-    )
-    group.add_argument(
-        "--ema-decay",
-        type=float,
-        default=0.9999,
-        help="Decay rate for EMA parameter updates. Higher values = slower update. "
-             "Default: 0.9999",
-    )
-    group.add_argument(
-        "--save-ema",
-        type=str,
-        default=None,
-        help="Directory path to save EMA checkpoints. Defaults to ${args.save}/ema. "
-             "Default: None",
-    )
-    group.add_argument(
-        "--load-ema",
-        type=str,
-        default=None,
-        help="Directory path to load EMA checkpoint from. Defaults to ${args.load}/ema. "
-             "Default: None",
-    )
     return parser
 
 
