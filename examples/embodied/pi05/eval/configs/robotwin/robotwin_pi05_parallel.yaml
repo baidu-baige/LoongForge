@@ -2,6 +2,9 @@
 # GPU, N sim workers per GPU, global queue).
 # Fill /path/to/... below and run with examples/embodied/pi05/eval/run_robotwin_eval_parallel.sh.
 #
+# Measured on 8xA800 (clean, 50 tasks x 100 episodes): 41.03 h -> 1.77 h E2E /
+# 1.668 h steady (23.2x / 24.6x), success 86.6% (vs 86.26% official).
+#
 # The chunk switches below turn on client-owned chunks plus camera-free steps
 # inside a chunk. That is where most of the speedup comes from, but the policy
 # then re-observes only once per chunk_execute_steps actions, so per-episode

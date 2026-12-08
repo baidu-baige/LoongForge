@@ -3,7 +3,7 @@
 # Fill /path/to/... below and run with examples/embodied/pi05/eval/run_libero_eval_parallel.sh.
 #
 # Measured on 8xA800 with pi0.5 (2000 episodes, chunk_execute_steps=10, EGL):
-# 4.9x end-to-end speedup over the official script (~6.1x steady throughput).
+# 80.24 min -> 16.28 min E2E / 12.55 min steady (4.9x / 6.1x), success 98.4%.
 # Numbers depend on model, suite and machine; re-calibrate with
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 #       --config <this file> --n 16,24,32,48 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib

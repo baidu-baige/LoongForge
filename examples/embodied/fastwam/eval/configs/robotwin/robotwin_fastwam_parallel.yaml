@@ -2,6 +2,10 @@
 # N sim workers per GPU, global queue). Fill /path/to/... below and run with
 # examples/embodied/fastwam/eval/run_robotwin_eval_parallel.sh.
 #
+# Measured on 8xA800 (50 tasks x 100 episodes):
+#   clean  28.6 h -> 1.93 h E2E / 1.84 h steady (14.8x / 15.5x), success 92.1%
+#   random 32.0 h -> 2.36 h E2E / 2.29 h steady (13.5x / 14.0x), success 92.1%
+#
 # The evaluation protocol is the official one and is NOT changed by the
 # acceleration: 3-cam 384x320 T layout, 14D absolute joint actions, z-score
 # stats from the checkpoint, replan 24, official per-task step limits,

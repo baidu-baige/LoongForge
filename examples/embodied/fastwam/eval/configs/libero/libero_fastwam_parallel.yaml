@@ -9,8 +9,8 @@
 # service, one episode per unit chunk, camera renders skipped inside a chunk.
 #
 # Measured on 8xA800 (2000 episodes, chunk_execute_steps=10, batch 8/5):
-#   OSMesa 173.7 min -> 20.32 min E2E / 16.80 min steady (8.5x / 10.1x)
-#   EGL     73.9 min -> 18.02 min E2E / 14.57 min steady (4.1x /  5.1x)
+#   OSMesa 173.7 min -> 20.32 min E2E / 16.80 min steady (8.5x / 10.1x), success 96.6%
+#   EGL     73.9 min -> 18.02 min E2E / 14.57 min steady (4.1x /  5.1x), success 97.4%
 # Re-calibrate N/chunk on a new machine (N is the biggest foot-gun; see the
 # parallel-eval guide):
 #   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
