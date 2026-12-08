@@ -558,6 +558,12 @@ def _await_slot(
 
     Returns ``(proc, timed_out)``; a timed-out unit is killed here so its slot frees
     and it goes through the usual retry/repair path.
+
+    The kill goes through ``_terminate`` (SIGTERM first, then SIGKILL) rather than
+    ``_kill_tree`` so the unit process can run its ``finally`` teardown: a runner
+    that writes temporary files gets a chance to clean up, and one that restores a
+    shared file gets a chance to restore it. A SIGKILL here would leave whatever it
+    was writing half-finished, permanently.
     """
     while True:
         for proc in list(pool):
@@ -568,7 +574,7 @@ def _await_slot(
             for proc, (_, index) in list(pool.items()):
                 if now - started_at[index] > timeout_sec:
                     print(f"[coordinator] unit {index} exceeded {timeout_sec:.0f}s; killing it", flush=True)
-                    _kill_tree(proc)
+                    _terminate(proc)
                     return proc, True
         time.sleep(1)
 
