@@ -1,25 +1,12 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Embodied-only Torch arguments: trainer routing and data loading."""
+"""Embodied-only Torch arguments for data loading."""
 
 from dataclasses import dataclass, field
 from typing import Optional
 
 from loongforge.training.cli_utils import parse_positive_int
-
-
-@dataclass(frozen=True)
-class _EmbodiedRoutingArgs:
-    """Trainer selection for embodied recipes."""
-
-    trainer_type: Optional[str] = field(
-        default=None,
-        metadata={
-            "help": "Optional. Selects a trainer registered without a model family, "
-                    "e.g. TensorWiseTrainer, instead of the model's default trainer."
-        },
-    )
 
 
 @dataclass(frozen=True)

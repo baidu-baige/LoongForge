@@ -21,7 +21,7 @@
 """Muon plus AdamW fallback, exposed as one optimizer to the training loop.
 
 Shared by both ``--optimizer muon`` paths: ``build_optimizer`` over the model
-parameters, and the tensor_wise trainers over their fp32 masters.
+parameters, and TensorWise over its FP32 master parameters.
 """
 
 from typing import Any, Dict, List, Sequence, Tuple

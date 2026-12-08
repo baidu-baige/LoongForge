@@ -38,22 +38,22 @@ from typing import Any, List, Optional, Union, get_args, get_origin
 
 import torch
 
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
+from loongforge.data.constants import TrainingPhase
+from loongforge.engines.torch.utils.global_vars import (
+    set_data_config,
+    set_model_config,
+    set_training_args,
+)
+from loongforge.models.catalog import EmbodiedModelFamilies, get_config_path, get_model_schema
 from loongforge.training.cli_utils import (
     parse_class_names,
     parse_non_negative_int,
     parse_optional_int_list,
     parse_positive_int,
 )
-from loongforge.data.constants import TrainingPhase
-from loongforge.training.embodied.args import _EmbodiedDataArgs, _EmbodiedRoutingArgs
-from loongforge.models.catalog import get_model_schema, get_config_path
-from loongforge.engines.torch.utils.global_vars import (
-    set_data_config,
-    set_model_config,
-    set_training_args,
-)
+from loongforge.training.embodied.args import _EmbodiedDataArgs
 
 logger = logging.getLogger(__name__)
 
@@ -599,7 +599,8 @@ class _OptimizerArgs:
                     "is LoongForge's Muon for --distributed-strategy ddp: "
                     "2-D weights except embeddings and the output head "
                     "use Muon, the rest (including 3-D tensors) AdamW; 3-D "
-                    "expert stacks on Muon need a tensor_wise trainer. "
+                    "expert stacks can use Muon with --use-tensor-wise-optimizer "
+                    "and a model policy that selects them. "
                     "Incompatible with --zero-optimizer and --lr-group."
         },
     )
@@ -1236,6 +1237,15 @@ class _DistributedArgs:
                     "--deepspeed-config).",
         },
     )
+    use_tensor_wise_optimizer: bool = field(
+        default=False,
+        metadata={
+            "help": "Use TensorWiseOptimizer for gradient reduction, FP32 master "
+                    "weights, and parameter synchronization. Requires DDP. "
+                    "Enabled by default for LingBot-VLA-v2.",
+        },
+    )
+    """Use TensorWiseOptimizer on complete DDP replicas."""
     deepspeed_config: Optional[str] = field(
         default=None,
         metadata={
@@ -1618,8 +1628,6 @@ class _DistributedArgs:
 
 @dataclass(frozen=True)
 class TrainingArgs(
-    # Dataclasses read bases in reverse; keep trainer_type last.
-    _EmbodiedRoutingArgs,
     _ModelRoutingArgs,
     _BasicTrainingArgs,
     _LearningRateArgs,
@@ -1658,6 +1666,87 @@ class TrainingArgs(
                 "deterministic_mode=True forces dataloader_seed_workers=True "
                 "(seeding the sampler shuffle and per-worker RNG for reproducibility)."
             )
+
+
+# TensorWiseOptimizer bypasses the DDP wrapper, so these opt-in settings would be ignored.
+_TENSOR_WISE_INCOMPATIBLE_DDP_ARGS = (
+    "ddp_comm_hook",
+    "ddp_comm_hook_logging",
+    "ddp_bucket_cap_mb",
+    "ddp_bucket_cap_mb_list",
+    "ddp_static_graph",
+    "ddp_gradient_as_bucket_view",
+    "ddp_skip_all_reduce_unused_params",
+    "ddp_batched_grad_copy",
+)
+
+_TENSOR_WISE_UNSUPPORTED_FAMILIES = {
+    EmbodiedModelFamilies.GR00T_N1_7.lower(): "GR00T N1.7 builds its own optimizer",
+    EmbodiedModelFamilies.LINGBOT_VA: "LingBot-VA requires nested FSDP",
+    EmbodiedModelFamilies.VLDA: "VLDA uses its own checkpoint protocol",
+}
+
+
+def validate_tensor_wise_args(training_args: TrainingArgs | DictConfig, model_type: str) -> None:
+    """Reject incompatible options for the resolved model_type."""
+    family = model_type.lower()
+    if not training_args.use_tensor_wise_optimizer:
+        if family == EmbodiedModelFamilies.LINGBOT_VLA_V2:
+            raise ValueError(
+                "LingBot-VLA-v2 requires --use-tensor-wise-optimizer for its "
+                "parameter policy and teacher initialization. Remove --no-use-tensor-wise-optimizer."
+            )
+        return
+
+    option = "--use-tensor-wise-optimizer"
+    if family in _TENSOR_WISE_UNSUPPORTED_FAMILIES:
+        raise ValueError(f"{option} is not supported because {_TENSOR_WISE_UNSUPPORTED_FAMILIES[family]}.")
+
+    if training_args.distributed_strategy != "ddp":
+        raise ValueError(f"{option} requires --distributed-strategy=ddp.")
+
+    if (
+        family == EmbodiedModelFamilies.GR00T_N1_6.lower()
+        and training_args.cuda_graph_impl == "local"
+        and training_args.cuda_graph_scope == "per_microbatch"
+    ):
+        raise ValueError(
+            f"{option} is incompatible with --cuda-graph-impl=local and "
+            "--cuda-graph-scope=per_microbatch on GR00T N1.6. "
+            "The CUDA graph runner manages gradient synchronization. Use --cuda-graph-impl=none."
+        )
+
+    if training_args.zero_optimizer:
+        raise ValueError(f"{option} is incompatible with --zero-optimizer.")
+    set_ddp_only = [
+        name for name in _TENSOR_WISE_INCOMPATIBLE_DDP_ARGS
+        if getattr(training_args, name) not in (None, False)
+    ]
+    if set_ddp_only:
+        raise ValueError(
+            f"{option} bypasses the DDP wrapper. Remove: "
+            + ", ".join("--" + name.replace("_", "-") for name in set_ddp_only)
+        )
+    if training_args.fp8:
+        raise ValueError(f"--fp8 is not supported with {option}.")
+    if training_args.init_on_meta:
+        raise ValueError(f"--init-on-meta is not supported with {option}.")
+    if training_args.save_interval:
+        validate_tensor_wise_checkpoint_args(training_args)
+
+
+def validate_tensor_wise_checkpoint_args(training_args: TrainingArgs | DictConfig) -> None:
+    """Require DCP without LoRA when saving rank-local TensorWise training state."""
+    if (
+        training_args.use_tensor_wise_optimizer
+        and training_args.save_training_state
+        and (training_args.use_lora or training_args.save_format != "dcp")
+    ):
+        raise ValueError(
+            "Training-state checkpoints with --use-tensor-wise-optimizer require "
+            "--save-format=dcp and --no-use-lora. Pass "
+            "--no-save-training-state to export weights only."
+        )
 
 
 def validate_muon_args(training_args):
@@ -1732,6 +1821,11 @@ def validate(training_args, model_cfg, data_cfg):
 
     Raises ValueError on hard errors, logs warnings for soft issues.
     """
+    if not model_cfg.model_type:
+        raise ValueError("ModelConfig.model_type must be set (from YAML model.model_type).")
+
+    validate_tensor_wise_args(training_args, model_cfg.model_type)
+
     if training_args.distributed_strategy == "deepspeed":
         if not training_args.deepspeed_config:
             raise ValueError(
@@ -2051,10 +2145,6 @@ def validate(training_args, model_cfg, data_cfg):
                 "TorchAO-specific FP8 options require --fp8-backend=torchao."
             )
 
-    # ── Model config sanity ──
-    if not model_cfg.model_type:
-        raise ValueError("ModelConfig.model_type must be set (from YAML model.model_type).")
-
 
 # ---------------------------------------------------------------------------
 # CLI generation — reflect TrainingArgs into an argparse parser
@@ -2184,6 +2274,13 @@ def parse_train_args():
             model_dc = OmegaConf.merge(model_dc, ov.model)
         if "data" in ov:
             data_dc = OmegaConf.merge(data_dc, ov.data)
+
+    if (
+        "use_tensor_wise_optimizer" not in raw_dict
+        and model_dc.model_type
+        and model_dc.model_type.lower() == EmbodiedModelFamilies.LINGBOT_VLA_V2
+    ):
+        training_dc = OmegaConf.merge(training_dc, {"use_tensor_wise_optimizer": True})
 
     # ── 5. Validate (DictConfig stage) ──
     validate(training_dc, model_dc, data_dc)

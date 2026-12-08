@@ -235,7 +235,7 @@ Notes on fused Adam implementations:
 --optimizer muon
 ```
 
-With `FinetuneTrainer` every rank updates its full replica in the parameters' own dtype; the Muon update matches `torch.optim.Muon` bit for bit. With a tensor_wise trainer (section 4.2.3) the same optimizer runs on the fp32 masters, and a model's parameter policy can also route 3-D expert stacks to Muon, as `lingbot_vla_v2` does. `--zero-optimizer`, `--lr-group` and FSDP are rejected; use `Dmuon` under FSDP. Hyperparameters: `--muon-momentum`, `--muon-nesterov`, `--muon-ns-steps`, `--muon-adjust-lr-fn`.
+With ordinary DDP every rank updates its full replica in the parameters' own dtype; the Muon update matches `torch.optim.Muon` bit for bit. With TensorWise enabled (section 4.2.3) the same optimizer runs on the fp32 masters, and a model's parameter policy can also route 3-D expert stacks to Muon, as `lingbot_vla_v2` does. `--zero-optimizer`, `--lr-group` and FSDP are rejected; use `Dmuon` under FSDP. Hyperparameters: `--muon-momentum`, `--muon-nesterov`, `--muon-ns-steps`, `--muon-adjust-lr-fn`.
 
 #### 3.3.3 Module-level Parameter-group LR
 
@@ -318,7 +318,7 @@ The Trainer module orchestrates the training lifecycle, including distributed co
 
 ### 4.1 Trainer Selection
 
-The model family and `--training-phase` select the registered trainer. `--trainer-type` selects a trainer registered without a model family. The default `FinetuneTrainer` covers standard single-data-stream supervised fine-tuning. For multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom trainer class. Import its module in `loongforge/training/trainer_builder.py`.
+The model family and `--training-phase` select the registered trainer. The default `FinetuneTrainer` covers standard single-data-stream supervised fine-tuning. For multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom trainer class. Import its module in `loongforge/training/trainer_builder.py`.
 
 ### 4.2 Distributed Strategy
 
@@ -430,7 +430,7 @@ Delta-FP8 changes only FSDP parameter communication precision; model computation
 
 tensor_wise (`TensorWiseOptimizer`) is a distributed optimizer under DDP: it keeps a complete compute replica on every rank and splits no tensor. Each parameter is assigned whole to one owner rank: gradients are reduced to the owner, the owner updates its fp32 master and optimizer state, and the updated parameter is broadcast back. It takes over gradient communication, so it replaces the DDP wrapper and is an alternative to `--zero-optimizer`, not a layer on top of it. Compared with `ddp` + `--zero-optimizer`, it uses reduce instead of all-reduce, can publish parameters in bf16 or fp8, and overlaps both collectives with computation. Because an owner holds whole tensors, Muon's Newton-Schulz runs once on the owner without gathering the matrix, unlike element-wise ZeRO-1. "Tensor-wise" is the unit of assignment, as "layer-wise" is in Megatron's `LayerWiseDistributedOptimizer`; collectives still run on owner-aligned buckets.
 
-Currently `lingbot_vla_v2` uses tensor_wise. The trainer enables it, with no separate flag: its family trainer `LingbotVlaV2Trainer` builds `TensorWiseOptimizer`:
+The `lingbot_vla_v2` trainer requires TensorWise and enables it by default under DDP. Its example script uses the following settings. Explicitly passing `--no-use-tensor-wise-optimizer` raises a configuration error before training.
 
 ```bash
 --training-phase sft \
@@ -451,12 +451,25 @@ The collective knobs are the `model.tensor_wise:` section of the model YAML, or 
 
 The `param_sync_fp8_*` and `param_sync_bf16_with_fp8` fields apply only to `fp8_e4m3_delta`.
 
-To bring another model onto tensor_wise, start with `--trainer-type TensorWiseTrainer` (`training/embodied/custom/tensor_wise_trainer.py`). It needs no model-specific code and has been run end to end on FastWAM and Pi0.5; check the constraints below before using it on other models. It keeps every parameter in `--dtype` and runs the `--optimizer` optimizer on fp32 masters, so its loss differs from a `--dtype` DDP run, which updates the low-precision parameters in place. A model that needs its own precision classes, Muon on 3-D tensors (for example MoE expert stacks) or compile subclasses it the way `LingbotVlaV2Trainer` does and returns a `ParameterClassPolicy` as its parameter policy; subclassing `TensorWiseTrainer` is enough to get its option checks. Either way, a `tensor_wise: TensorWiseConfig` field in the model config carries the knobs above; without it the defaults apply.
+Pi05 and FastWAM use ordinary DDP by default in their DDP scripts. To enable TensorWise, replace `--trainer-type TensorWiseTrainer` with `--use-tensor-wise-optimizer`. Both modes use `FinetuneTrainer`. `--optimizer` selects the update algorithm, such as AdamW or Muon. TensorWise updates FP32 master weights, so low-precision training can produce different losses than ordinary DDP.
+
+The Pi05 DDP example enables static graphs and gradient bucket views. For a weights-only TensorWise run, override those options at launch.
+
+```bash
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
+    --use-tensor-wise-optimizer --no-ddp-static-graph \
+    --no-ddp-gradient-as-bucket-view --save-interval 20 --no-save-training-state
+```
+
+GR00T N1.6 supports TensorWise with `--cuda-graph-impl none`. Its local per-microbatch CUDA graph manages gradient synchronization itself. GR00T N1.7, LingBot-VA, and VLDA reject the TensorWise flag.
+
+Custom trainers that previously inherited `TensorWiseTrainer` can inherit `FinetuneTrainer` and override `_build_parameter_policy()` to choose per-parameter precision and optimizer routing. Model configs without a `tensor_wise` field use the `TensorWiseConfig` defaults.
 
 Constraints:
 
-- Requires `--distributed-strategy ddp`; `--zero-optimizer`, `--fp8`, `--init-on-meta` and `--ddp-*` are rejected.
-- Training-state checkpoints require `--save-format dcp` and cannot be combined with `--use-lora`; pass `--no-save-training-state` to export weights only.
+- Requires `--distributed-strategy ddp`. TensorWise rejects `--zero-optimizer`, `--fp8`, `--init-on-meta` and DDP wrapper settings such as `--ddp-static-graph`.
+- To save TensorWise training state, use `--save-format dcp` with LoRA disabled. Keep the same world size, parameter ownership and communication precision on resume. Older shards that contain only the inner optimizer state lack the FP32 master weights required for an exact resume. To export weights only, use `--no-save-training-state`.
+- With `bf16_ef` or `bf16_ef_delta`, restoring weights publishes them again and can change the compute replicas. With a shuffled `StatefulDistributedSampler`, resuming after the first epoch can also change the next batch.
 - Module buffers (for example BatchNorm statistics) are not synchronized. Check this before moving a model onto tensor_wise.
 
 ### 4.3 Stability and Runtime Control

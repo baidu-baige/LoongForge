@@ -57,7 +57,7 @@ What the training loop must do around it (a trainer driving this optimizer):
     * save training state in the dcp layout only (masters are rank-local), and
       call ``close()`` after the final checkpoint is written.
 
-``LingbotVlaV2Trainer`` is the reference implementation.
+FinetuneTrainer implements this lifecycle for Torch SFT.
 """
 
 from __future__ import annotations
@@ -558,4 +558,3 @@ __all__ = [
     "CollectiveConfig",
     "TensorWiseOptimizer",
 ]
-

@@ -860,8 +860,8 @@ def _save_dcp(
     # ``async_save`` is True that write is also done in the background.
     zero_future = None
     if save_training_state:
-        if ctx.is_main and scheduler is not None:
-            torch.save(scheduler.state_dict(), os.path.join(path, "scheduler.pt"))
+        if scheduler is not None and (ctx.is_main or _owns_local_state(optimizer)):
+            torch.save(scheduler.state_dict(), _dcp_scheduler_path(path, optimizer, ctx.rank))
         _save_aux_per_rank(path, ctx, dataloader_state)
         if save_local_zero_state:
             zero_future = _save_zero_optimizer_state(
@@ -997,12 +997,18 @@ def _resume_dcp(model, optimizer, scheduler, checkpoint_path, ctx, restore_rng):
             logger.info("optimizer resumed from rank-local ZeRO state")
 
     sched_path = os.path.join(checkpoint_path, "scheduler.pt")
+    if scheduler is not None and _owns_local_state(optimizer):
+        rank_sched_path = _dcp_scheduler_path(checkpoint_path, optimizer, ctx.rank)
+        if os.path.isfile(rank_sched_path):
+            sched_path = rank_sched_path
     if scheduler is not None and os.path.exists(sched_path):
         scheduler.load_state_dict(torch.load(sched_path, map_location="cpu", weights_only=False))
         if has_local_zero_optim:
             _restore_zero_optimizer_lrs(optimizer, scheduler.get_last_lr())
         if ctx.is_main:
             logger.info("scheduler resumed successfully")
+    elif scheduler is not None and has_local_zero_optim and _owns_local_state(optimizer):
+        raise FileNotFoundError(f"Missing TensorWise scheduler state for rank {ctx.rank} in {checkpoint_path}")
 
     rng_local = _load_rank_rng(checkpoint_path, ctx)
     rng_per_rank = None
@@ -1205,6 +1211,12 @@ def _owns_local_state(optimizer) -> bool:
     return hasattr(optimizer, "local_checkpoint_state_dict")
 
 
+def _dcp_scheduler_path(path: str, optimizer: torch.optim.Optimizer, rank: int) -> str:
+    """TensorWise scheduler groups follow the parameters owned by each rank."""
+    filename = f"scheduler_rank{rank}.pt" if _owns_local_state(optimizer) else "scheduler.pt"
+    return os.path.join(path, filename)
+
+
 def _rank_local_optimizer(child):
     """Return the object that holds a ZeRO child's rank-local state.
 
@@ -1304,7 +1316,7 @@ def _save_zero_optimizer_state(path, optimizer, ctx, async_save: bool = False):
         # can retain the previous step's LR until the next ZeRO update, so
         # checkpoint the public options that the next update will consume.
         _copy_param_group_options(child.param_groups, child.optim.param_groups)
-        local_state.append(_local_optimizer_state_dict(child.optim))
+        local_state.append(_local_optimizer_state_dict(_rank_local_optimizer(child)))
 
     rank_path = os.path.join(state_dir, f"rank_{ctx.rank}.pt")
     future = None

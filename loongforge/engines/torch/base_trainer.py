@@ -510,7 +510,7 @@ class BaseTrainer(ABC):
                 if grad_clip > 0:
                     grad_norm = self._clip_gradients(grad_clip)
                 else:
-                    grad_norm = get_grad_norm(self.model)
+                    grad_norm = self._compute_grad_norm()
 
         # ── Optimizer step ──
         if uses_deepspeed:

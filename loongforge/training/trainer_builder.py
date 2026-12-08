@@ -4,7 +4,7 @@
 """Trainer registration and lookup for every engine."""
 
 import logging
-from typing import Union, List, Callable
+from collections.abc import Callable
 
 from loongforge.models.catalog import TrainingEngine
 
@@ -24,7 +24,7 @@ def _megatron():
     from loongforge.training.vlm import sft_vlm, sft_internvl, sft_ernie  # noqa: F401
     from loongforge.training.diffusion import pretrain_wan, pretrain_qwen_image  # noqa: F401
     from loongforge.training.vlm import pretrain_deepseek_v41  # noqa: F401 - registers family-specific recipes
-    return args.model_family, args.training_phase, None, (args,)
+    return args.model_family, args.training_phase, (args,)
 
 
 def _torch():
@@ -40,106 +40,66 @@ def _torch():
         gr00t_n1_7,
         lingbot_va,
         lingbot_vla_v2,
-        tensor_wise_trainer,
         vlda,
     )
 
-    return (
-        model_cfg.model_type,
-        training_args.training_phase,
-        training_args.trainer_type,
-        (training_args, model_cfg, data_cfg),
-    )
+    return model_cfg.model_type, training_args.training_phase, (training_args, model_cfg, data_cfg)
 
 
 # Each engine parses its own arguments, loads its recipes, and returns the lookup key.
 ENGINES = {TrainingEngine.MEGATRON: _megatron, TrainingEngine.TORCH: _torch}
 # Trainers selected by engine, model family, and training phase.
 TRAINERS_BY_ENGINE = {TrainingEngine.MEGATRON: {}, TrainingEngine.TORCH: {}}
-# Torch trainers registered without a family; only ``--trainer-type`` selects them.
-TRAINERS_BY_NAME = {TrainingEngine.TORCH: {}}
 
 
 def register_model_trainer(
-    model_family: Union[str, List[str]],
+    model_family: str | list[str],
     training_phase: str,
-    training_func: Callable = None,
+    training_func: Callable | None = None,
     override: bool = False,
     *,
     engine: str,
-):
-    """
-    register model training function
+) -> Callable[[Callable], Callable] | None:
+    """Register a model recipe or Trainer for the given engine and phase.
 
     Args:
-        model_family: the YAML ``model_type`` family. Megatron recipes and Torch
-                      trainers both use it; an empty list registers a Torch trainer
-                      without a family, selected only by ``--trainer-type``.
-                      (Case-insensitive)
+        model_family: one or more case-insensitive YAML model_type families.
         training_phase: one of ``pretrain`` or ``sft``, as accepted by both engines' ``--training-phase``.
-        training_func: training function. A Torch trainer registered without a family
-                       must be unique by name within a phase because ``--trainer-type``
-                       selects it.
+        training_func: recipe or Trainer to register. Omit to use as a decorator.
         override: Whether to overwrite existing training functions for the same model/phase.
                   Default: False (no overwrite).
         engine: key of ``ENGINES``.
     """
     if engine not in ENGINES:
         raise ValueError(f"Unknown engine '{engine}'. Available: {sorted(ENGINES)}")
+    families = model_family if isinstance(model_family, list) else [model_family]
+    if not families or any(not family.strip() for family in families):
+        raise ValueError("model_family must contain one or more non-empty families.")
 
-    def _add_trainer(families, phase, func, override):
-        if not isinstance(families, list):
-            families = [families]
-
-        if engine == TrainingEngine.TORCH and not families:
-            named = TRAINERS_BY_NAME[engine].setdefault(phase, {})
-            existing = named.setdefault(func.__name__, func)
-            if existing is not func:
-                raise ValueError(
-                    f"Duplicate trainer name '{func.__name__}' for {engine} {phase}: "
-                    f"{existing.__module__} and {func.__module__}. Rename one of them."
-                )
+    def _register_function(recipe: Callable) -> Callable:
         engine_trainers = TRAINERS_BY_ENGINE[engine]
-        for _family in families:
-            _family = _family.lower()
-            if _family not in engine_trainers:
-                engine_trainers[_family] = {}
-
-            if phase in engine_trainers[_family]:
+        for family in families:
+            family = family.lower()
+            family_trainers = engine_trainers.setdefault(family, {})
+            if training_phase in family_trainers:
                 if not override:
                     continue
-                else:
-                    logger.info(
-                        f"Overriding existing trainer ({engine}, {_family} family, {phase} phase)"
-                    )
-
-            engine_trainers[_family][phase] = func
-
-    def _register_function(fn):
-        _add_trainer(model_family, training_phase, fn, override)
-        return fn
+                logger.info(
+                    f"Overriding existing trainer ({engine}, {family} family, {training_phase} phase)"
+                )
+            family_trainers[training_phase] = recipe
+        return recipe
 
     if training_func is not None:
-        return _add_trainer(model_family, training_phase, training_func, override)
-    else:
-        return _register_function
+        _register_function(training_func)
+        return None
+    return _register_function
 
 
 def build_model_trainer(engine):
     """Build the trainer registered for this run's engine, family, and phase."""
-    family, phase, trainer_type, configs = ENGINES[engine]()
-    raw_family = family
-    family = family.lower()
-
-    if trainer_type:
-        named = TRAINERS_BY_NAME[TrainingEngine.TORCH].get(phase, {})
-        if trainer_type not in named:
-            raise ValueError(
-                f"Unknown --trainer-type '{trainer_type}'. "
-                f"Available: {sorted(named)}"
-            )
-        return named[trainer_type](*configs)
-
+    raw_family, phase, configs = ENGINES[engine]()
+    family = raw_family.lower()
     trainers = TRAINERS_BY_ENGINE[engine]
     if family not in trainers:
         raise ValueError(f"Not found trainer for family: {raw_family}")

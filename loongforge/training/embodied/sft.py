@@ -1,16 +1,14 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FinetuneTrainer — standard single-stream finetune paradigm.
+"""Single-stream supervised finetuning with optional TensorWise optimization."""
 
-Migrated from the former BCTrainer plus the model-independent infrastructure /
-data-state implementations that previously lived in BaseTrainer. BaseTrainer now
-only declares these as abstract methods.
-"""
+from __future__ import annotations
 
 import inspect
 import logging
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from typing import Dict, Tuple
 
 import torch
@@ -19,6 +17,10 @@ from torch.utils.data import DataLoader
 
 from loongforge.data.constants import TrainingPhase
 from loongforge.data.embodied import build_dataloader
+from loongforge.engines.torch.base_trainer import BaseTrainer
+from loongforge.engines.torch.distributed.activation_checkpointing import (
+    apply_activation_checkpointing,
+)
 from loongforge.engines.torch.distributed.checkpoint import (
     detect_checkpoint_format,
     is_lora_adapter_checkpoint,
@@ -26,17 +28,30 @@ from loongforge.engines.torch.distributed.checkpoint import (
     read_adapter_meta,
     save_checkpoint,
 )
-from loongforge.engines.torch.distributed.utils import unwrap_model
+from loongforge.engines.torch.distributed.utils import is_mixed_param_dtype, unwrap_model
+from loongforge.engines.torch.optimizer.clip_gradients import clean_nan_gradients, clip_gradients
+from loongforge.engines.torch.optimizer.lr_scheduler import build_scheduler
+from loongforge.engines.torch.optimizer.muon_builder import (
+    DEFAULT_MUON_NDIMS,
+    build_muon_optimizer_from_args,
+)
+from loongforge.engines.torch.optimizer.optimizer import build_optimizer
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.precision_policy import (
+    DefaultParameterPolicy,
+    ParameterClassPolicy,
+)
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import (
+    CollectiveConfig,
+    TensorWiseOptimizer,
+)
 from loongforge.engines.torch.utils.runtime import resolve_dtype
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied import build_model
-from loongforge.engines.torch.optimizer import (
-    build_optimizer,
-    build_scheduler,
-    clean_nan_gradients,
-    clip_gradients,
+from loongforge.training.torch_args import (
+    TrainingArgs,
+    validate_tensor_wise_args,
+    validate_tensor_wise_checkpoint_args,
 )
-from loongforge.engines.torch.base_trainer import BaseTrainer
 from loongforge.training.trainer_builder import register_model_trainer
 
 logger = logging.getLogger(__name__)
@@ -46,13 +61,14 @@ logger = logging.getLogger(__name__)
     EmbodiedModelFamilies.names(), TrainingPhase.SFT, engine=TrainingEngine.TORCH
 )
 class FinetuneTrainer(BaseTrainer):
-    """
-    Standard single-stream finetune trainer.
+    """Train from the vla dataloader with model hooks and optional TensorWise optimization."""
 
-    forward(batch) → (loss, log_loss_dict) → backward → step, over the single "vla"
-    dataloader. Behaviorally equivalent to the former BCTrainer, with optional
-    model-owned hooks for pre-wrap preparation and training-time policy setup.
-    """
+    _tensor_wise: TensorWiseOptimizer | None = None
+
+    def __init__(self, training_args: TrainingArgs, model_cfg, data_cfg) -> None:
+        model_type = model_cfg.model_type if model_cfg is not None else ""
+        validate_tensor_wise_args(training_args, model_type)
+        super().__init__(training_args, model_cfg, data_cfg)
 
     # ═══════════════════════════════════════════════
     # Compute — model / data / paradigm
@@ -249,22 +265,119 @@ class FinetuneTrainer(BaseTrainer):
     # Infrastructure
     # ═══════════════════════════════════════════════
 
+    def _wrap_model_for_training(self) -> None:
+        if not self.training_args.use_tensor_wise_optimizer:
+            super()._wrap_model_for_training()
+            return
+
+        parameter_policy = self._build_parameter_policy()
+        module = self._prepare_module()
+        tensor_wise = TensorWiseOptimizer(
+            module,
+            parameter_policy,
+            self._create_inner_optimizer,
+            rank=self.ctx.rank,
+            world_size=self.ctx.world_size,
+            collective_config=CollectiveConfig.from_model_config(self.model_cfg),
+        )
+        self._tensor_wise = tensor_wise
+        if self.ctx.is_main:
+            self._log_precision_summary(tensor_wise)
+        self._after_optimizer_built()
+
+    def _build_parameter_policy(self) -> DefaultParameterPolicy | ParameterClassPolicy:
+        """Preserve compute dtype and route eligible matrices to Muon when selected."""
+        if self.training_args.optimizer.lower() == "muon":
+            return DefaultParameterPolicy(muon_ndims=DEFAULT_MUON_NDIMS)
+        return DefaultParameterPolicy()
+
+    def _prepare_module(self) -> nn.Module:
+        """Prepare the compute replica for TensorWise and preserve mixed parameter dtypes."""
+        training_args = self.training_args
+        apply_activation_checkpointing(
+            self.model,
+            training_args.activation_checkpoint_module_patterns,
+            training_args.activation_checkpoint_skip_modules,
+        )
+        if is_mixed_param_dtype(self.model, trainable_only=False):
+            return self.model.to(device=self.ctx.device)
+        return self.model.to(dtype=resolve_dtype(training_args.dtype), device=self.ctx.device)
+
+    def _create_inner_optimizer(self, tensor_wise: TensorWiseOptimizer) -> torch.optim.Optimizer:
+        """Build the optimizer over the FP32 masters owned by this rank."""
+        training_args = self.training_args
+        if training_args.optimizer.lower() != "muon":
+            return build_optimizer(tensor_wise.optimizer_view(), training_args)
+        muon_parameters, adamw_parameters = tensor_wise.parameter_plan.split_masters_by_optimizer()
+        return build_muon_optimizer_from_args(
+            muon_parameters,
+            adamw_parameters,
+            training_args,
+            lr_scale_for=self._muon_lr_scale_for(),
+        )
+
+    def _muon_lr_scale_for(self) -> Callable[[str], float] | None:
+        """Return an optional learning-rate multiplier by parameter name."""
+        return None
+
+    def _after_optimizer_built(self) -> None:
+        """Run model hooks that need the TensorWise parameter plan in place."""
+
+    def _log_precision_summary(self, tensor_wise: TensorWiseOptimizer) -> None:
+        logger.info(
+            f"tensor_wise collective precision: grad_reduce={tensor_wise.grad_reduce_mode} "
+            f"parameter_sync={tensor_wise.param_sync_precision} (precision-critical tensors stay fp32)"
+        )
+        for row in tensor_wise.precision_summary():
+            logger.info(
+                f"  {row['parameter_class']:<16s} compute={row['compute']:<4s} "
+                f"grad_reduce={row['grad_reduce']:<14s} param_sync={row['param_sync']:<14s} "
+                f"params={row['params']:d} numel={row['numel']:d} ({100.0 * row['numel_ratio']:.1f}%)"
+            )
+        plan = tensor_wise.collective_summary()
+        logger.info(
+            f"tensor_wise overlap: grad={plan['grad_overlap']} param={plan['param_overlap']} "
+            f"bucket={plan['bucket_mb']:d}MiB"
+        )
+
     def _build_optimizer(self) -> torch.optim.Optimizer:
-        """Build AdamW with per-module LR groups."""
+        if self._tensor_wise is not None:
+            return self._tensor_wise
         return build_optimizer(self.model, self.training_args)
 
     def _build_scheduler(self):
         """Build LR scheduler."""
         return build_scheduler(self.optimizer, self.training_args)
 
+    @contextmanager
+    def _grad_sync_ctx(self, sync_grads: bool) -> Iterator[None]:
+        if self._tensor_wise is None:
+            with super()._grad_sync_ctx(sync_grads):
+                yield
+            return
+
+        if sync_grads:
+            self._tensor_wise.prepare_for_backward()
+        yield
+
     def _clip_gradients(self, max_norm: float) -> float:
         """Gradient clipping. Returns the pre-clip global gradient norm."""
+        if self._tensor_wise is not None:
+            return self._tensor_wise.clip_grad_norm_(max_norm)
         if hasattr(self.optimizer, "clip_grad_norm"):
             return self.optimizer.clip_grad_norm(max_norm)
         return clip_gradients(self.model, max_norm)
 
-    def _clean_nan_gradients(self):
+    def _compute_grad_norm(self) -> float:
+        if self._tensor_wise is not None:
+            return self._tensor_wise.clip_grad_norm_(0.0)
+        return super()._compute_grad_norm()
+
+    def _clean_nan_gradients(self) -> None:
         """Replace NaN/Inf gradients with 0."""
+        if self._tensor_wise is not None:
+            self._tensor_wise.scrub_nan_gradients()
+            return
         if self.training_args.distributed_strategy == "deepspeed":
             raise RuntimeError(
                 "NaN gradient cleanup cannot safely rewrite ZeRO-2 partitions. "
@@ -360,6 +473,7 @@ class FinetuneTrainer(BaseTrainer):
                 self.logger.log_freeze_not_found(dot_path, resolved_prefix, missing_attr)
 
     def _save_checkpoint(self):
+        validate_tensor_wise_checkpoint_args(self.training_args)
         if self.training_args.distributed_strategy == "deepspeed":
             from loongforge.engines.torch.distributed.deepspeed import (
                 save_deepspeed_checkpoint,
@@ -383,6 +497,13 @@ class FinetuneTrainer(BaseTrainer):
             data_cfg=self.data_cfg,
         )
         return None
+
+    def _finalize(self) -> None:
+        try:
+            super()._finalize()
+        finally:
+            if self._tensor_wise is not None:
+                self._tensor_wise.close()
 
     # ═══════════════════════════════════════════════
     # Data / state — per-loader epoch + one-shot RNG restore

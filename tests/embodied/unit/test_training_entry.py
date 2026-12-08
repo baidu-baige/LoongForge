@@ -9,6 +9,8 @@ import re
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -148,16 +150,183 @@ class TrainingEntryTests(unittest.TestCase):
 
 
 @pytest.fixture
+def torch_training_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch")
+    from loongforge.engines.torch.utils import global_vars
+
+    monkeypatch.setattr(global_vars, "_EMBODIED_TRAINING_ARGS", None)
+    monkeypatch.setattr(global_vars, "_EMBODIED_MODEL_CONFIG", None)
+    monkeypatch.setattr(global_vars, "_EMBODIED_DATA_CONFIG", None)
+
+
+@pytest.mark.parametrize(("model_name", "options", "optimizer", "enabled"), [
+    ("pi05", (), "AdamW", False),
+    ("pi05", (), "muon", False),
+    ("pi05", ("--no-use-tensor-wise-optimizer",), "AdamW", False),
+    ("pi05", ("--use-tensor-wise-optimizer",), "AdamW", True),
+    ("fastwam", ("--use-tensor-wise-optimizer",), "AdamW", True),
+    ("lingbot_vla_v2", (), "muon", True),
+    ("lingbot_vla_v2", ("--use-tensor-wise-optimizer",), "muon", True),
+    (
+        "gr00t_n1_6",
+        ("--use-tensor-wise-optimizer", "--cuda-graph-scope", "per_microbatch"),
+        "AdamW",
+        True,
+    ),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_parser_resolves_tensor_wise_options(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    options: tuple[str, ...],
+    optimizer: str,
+    enabled: bool,
+) -> None:
+    if model_name == "fastwam":
+        pytest.importorskip("lerobot")
+    from loongforge.engines.torch.utils.global_vars import get_training_args
+    from loongforge.training.torch_args import parse_train_args
+
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--model-name", model_name, "--distributed-strategy", "ddp",
+        "--optimizer", optimizer, "--no-save-training-state", *options,
+    ])
+    training_args, _, _ = parse_train_args()
+    assert training_args.use_tensor_wise_optimizer is enabled
+    assert training_args.distributed_strategy == "ddp"
+    assert training_args.optimizer == optimizer
+    assert get_training_args() is training_args
+    with pytest.raises(FrozenInstanceError):
+        training_args.use_tensor_wise_optimizer = not enabled
+
+
+@pytest.mark.parametrize(("override", "model_type", "enabled"), [
+    ((), "lingbot_vla_v2", True),
+    (("model.model_type=pi05",), "pi05", False),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_tensor_wise_default_uses_resolved_model_type(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    override: tuple[str, ...],
+    model_type: str,
+    enabled: bool,
+) -> None:
+    from loongforge.training.torch_args import parse_train_args
+
+    config = tmp_path / "model.yaml"
+    config.write_text("model:\n  model_type: lingbot_vla_v2\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--model-name", "pi05", "--config-file", str(config),
+        "--distributed-strategy", "ddp", "--no-save-training-state", *override,
+    ])
+    training_args, model_config, _ = parse_train_args()
+    assert model_config.model_type == model_type
+    assert training_args.use_tensor_wise_optimizer is enabled
+
+
+@pytest.mark.parametrize(("model_name", "options", "trainer_name"), [
+    ("pi05", (), "FinetuneTrainer"),
+    ("pi05", ("--use-tensor-wise-optimizer",), "FinetuneTrainer"),
+    ("fastwam", ("--use-tensor-wise-optimizer",), "FinetuneTrainer"),
+    ("lingbot_vla_v2", (), "LingbotVlaV2Trainer"),
+    ("gr00t_n1_6", ("--use-tensor-wise-optimizer",), "GrootN1d6Trainer"),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_builder_keeps_family_trainer_with_tensor_wise(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    options: tuple[str, ...],
+    trainer_name: str,
+) -> None:
+    pytest.importorskip("tensorboard")
+    pytest.importorskip("lerobot")
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--model-name", model_name, "--distributed-strategy", "ddp",
+        "--no-save-training-state", *options,
+    ])
+    trainer = trainer_builder.build_model_trainer("torch")
+    assert type(trainer).__name__ == trainer_name
+
+
+@pytest.mark.parametrize("strategy_options", [
+    (),
+    ("--distributed-strategy", "fsdp"),
+    ("--distributed-strategy", "deepspeed"),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_builder_requires_ddp_for_tensor_wise(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy_options: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--model-name", "pi05", "--use-tensor-wise-optimizer", *strategy_options,
+    ])
+    with pytest.raises(ValueError, match="--use-tensor-wise-optimizer requires --distributed-strategy=ddp"):
+        trainer_builder.build_model_trainer("torch")
+
+
+@pytest.mark.parametrize(("model_name", "options", "message"), [
+    ("lingbot_vla_v2", ("--no-use-tensor-wise-optimizer",), "Remove --no-use-tensor-wise-optimizer"),
+    (
+        "pi05", ("--use-tensor-wise-optimizer", "--zero-optimizer"),
+        "--use-tensor-wise-optimizer is incompatible with --zero-optimizer",
+    ),
+    (
+        "gr00t_n1_6",
+        ("--use-tensor-wise-optimizer", "--cuda-graph-impl", "local", "--cuda-graph-scope", "per_microbatch"),
+        "--cuda-graph-scope=per_microbatch on GR00T N1.6",
+    ),
+    ("gr00t_n1_7", ("--use-tensor-wise-optimizer",), "GR00T N1.7 builds its own optimizer"),
+    ("lingbot_va_libero", ("--use-tensor-wise-optimizer",), "LingBot-VA requires nested FSDP"),
+    ("vlda", ("--use-tensor-wise-optimizer",), "VLDA uses its own checkpoint protocol"),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_builder_rejects_tensor_wise_conflicts_during_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    options: tuple[str, ...],
+    message: str,
+) -> None:
+    if model_name == "gr00t_n1_7":
+        pytest.importorskip("lerobot")
+    from loongforge.training import torch_args
+
+    set_training_args = Mock()
+    monkeypatch.setattr(torch_args, "set_training_args", set_training_args)
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "--model-name", model_name, "--distributed-strategy", "ddp",
+        "--no-save-training-state", *options,
+    ])
+    with pytest.raises(ValueError, match=re.escape(message)):
+        trainer_builder.build_model_trainer("torch")
+    set_training_args.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["--trainer-type", "--trainer_type"])
+def test_torch_builder_treats_old_trainer_option_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+) -> None:
+    pytest.importorskip("torch")
+    monkeypatch.setattr(sys, "argv", ["train.py", "--model-name", "pi05", option, "TensorWiseTrainer"])
+    with pytest.raises(SystemExit) as error:
+        trainer_builder.build_model_trainer("torch")
+    assert error.value.code == 2
+    assert f"unrecognized arguments: {option}" in capsys.readouterr().err
+
+
+@pytest.fixture
 def torch_engine(monkeypatch):
     """An engine adapter that returns a fixed lookup key."""
     key = {}
 
     def adapter():
-        return key["family"], key["phase"], key["trainer_type"], key["configs"]
+        return key["family"], key["phase"], key["configs"]
 
     monkeypatch.setitem(trainer_builder.ENGINES, "torch", adapter)
     monkeypatch.setitem(trainer_builder.TRAINERS_BY_ENGINE, "torch", {})
-    monkeypatch.setitem(trainer_builder.TRAINERS_BY_NAME, "torch", {})
     return key
 
 
@@ -184,7 +353,7 @@ def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
     monkeypatch.setitem(
         trainer_builder.ENGINES,
         "megatron",
-        lambda: ("qwen3", "pretrain", None, (args,)),
+        lambda: ("qwen3", "pretrain", (args,)),
     )
     trainer_builder.build_model_trainer("megatron")
     recipe.assert_called_once_with(args)
@@ -196,40 +365,16 @@ def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
 ])
 def test_unregistered_family_or_phase_is_rejected(torch_engine, family, phase, message):
     register("phase_demo", "sft", "phase_recipe")
-    torch_engine.update(family=family, phase=phase, trainer_type=None, configs=())
+    torch_engine.update(family=family, phase=phase, configs=())
     with pytest.raises(ValueError, match=message):
         trainer_builder.build_model_trainer("torch")
 
 
-def test_trainer_type_selects_a_registered_recipe_without_a_family(torch_engine):
-    recipe = register([], "sft", "TensorWiseTrainer")
-    torch_engine.update(
-        family="named_demo", phase="sft", trainer_type="TensorWiseTrainer", configs=(1,)
-    )
-    assert trainer_builder.build_model_trainer("torch") is recipe.return_value
-
-
-@pytest.mark.parametrize("trainer_type", ["FamilyTrainer", "MissingTrainer"])
-def test_unknown_trainer_type_is_rejected(torch_engine, trainer_type):
-    register([], "sft", "TensorWiseTrainer")
-    register("named_demo", "sft", "FamilyTrainer")
-    torch_engine.update(
-        family="named_demo", phase="sft", trainer_type=trainer_type, configs=()
-    )
-    # Only trainers registered without a family can be selected by name.
-    with pytest.raises(
-        ValueError,
-        match=re.escape(
-            f"Unknown --trainer-type '{trainer_type}'. Available: ['TensorWiseTrainer']"
-        ),
-    ):
-        trainer_builder.build_model_trainer("torch")
-
-
-def test_duplicate_trainer_name_is_rejected(torch_engine):
-    register([], "sft", "same_name")
-    with pytest.raises(ValueError, match="Duplicate trainer name 'same_name' for torch sft"):
-        register([], "sft", "same_name")
+@pytest.mark.parametrize("family", [[], "", ["pi05", " "]])
+@pytest.mark.parametrize("engine", ["megatron", "torch"])
+def test_registration_requires_non_empty_families(engine: str, family: str | list[str]) -> None:
+    with pytest.raises(ValueError, match="model_family must contain one or more non-empty families"):
+        trainer_builder.register_model_trainer(family, "sft", engine=engine)
 
 
 def test_recipe_registry_keeps_family_case_and_override_rules(monkeypatch):

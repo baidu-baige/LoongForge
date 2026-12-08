@@ -1,25 +1,18 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""LingBot VLA v2 trainer, on the tensor_wise distributed optimizer.
-
-``LingbotVlaV2Trainer`` subclasses ``TensorWiseTrainer``
-(``training/embodied/custom/tensor_wise_trainer.py``) and adds what is specific to
-LingBot: the parameter policy, the Muon LR scaling and MoE load-balance hook,
-the model-side batch and compile helpers, and the teacher look-ahead (the
-teachers run a step early, and the queue of started batches and the dataloader
-position it hides live here).
-"""
+"""LingBot VLA v2 parameter policy, teacher prefetch, and regional compilation."""
 
 import logging
 from collections import deque
+from collections.abc import Callable
 
 import torch
 
-from loongforge.training.embodied.custom.lingbot_vla_v2.batch_enricher import (
-    LingbotVlaV2BatchEnricher,
-)
 from loongforge.data.constants import TrainingPhase
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import (
+    TensorWiseOptimizer,
+)
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied.lingbot_vla_v2.fm_seed import seed_fm_step
 from loongforge.models.embodied.lingbot_vla_v2.modeling_lingbot_vla_v2 import (
@@ -32,9 +25,10 @@ from loongforge.models.embodied.lingbot_vla_v2.moe_load_balance import (
 from loongforge.models.embodied.lingbot_vla_v2.parameter_policy import (
     LingbotVlaV2ParameterPolicy,
 )
-from loongforge.training.embodied.custom.tensor_wise_trainer import (
-    TensorWiseTrainer,
+from loongforge.training.embodied.custom.lingbot_vla_v2.batch_enricher import (
+    LingbotVlaV2BatchEnricher,
 )
+from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.trainer_builder import register_model_trainer
 
 logger = logging.getLogger(__name__)
@@ -42,8 +36,8 @@ logger = logging.getLogger(__name__)
 
 @register_model_trainer(EmbodiedModelFamilies.LINGBOT_VLA_V2, TrainingPhase.SFT,
                         override=True, engine=TrainingEngine.TORCH)
-class LingbotVlaV2Trainer(TensorWiseTrainer):
-    """LingBot batch/teacher pipeline on the tensor_wise loop."""
+class LingbotVlaV2Trainer(FinetuneTrainer):
+    """Run the LingBot batch and teacher pipeline with TensorWise optimization."""
 
     # True only while ``_train_step`` runs. Evaluation reads the same loader name
     # as training, and must not be served look-ahead batches.
@@ -60,12 +54,10 @@ class LingbotVlaV2Trainer(TensorWiseTrainer):
         self._lookahead = deque()
         self._lookahead_position = None
 
-    # -- TensorWiseTrainer extension points --------------------------------------
-
-    def _build_parameter_policy(self):
+    def _build_parameter_policy(self) -> LingbotVlaV2ParameterPolicy:
         return LingbotVlaV2ParameterPolicy(self.model_cfg)
 
-    def _prepare_module(self):
+    def _prepare_module(self) -> torch.nn.Module:
         module = self.model.policy.to(self.ctx.device)
         if self.model_cfg.gradient_checkpointing and hasattr(
             module, "gradient_checkpointing_enable"
@@ -75,11 +67,11 @@ class LingbotVlaV2Trainer(TensorWiseTrainer):
             )
         return module
 
-    def _muon_lr_scale_for(self):
+    def _muon_lr_scale_for(self) -> Callable[[str], float] | None:
         """MoE experts run at a scaled LR."""
         return moe_expert_lr_scale_for(self.model_cfg)
 
-    def _create_inner_optimizer(self, tensor_wise):
+    def _create_inner_optimizer(self, tensor_wise: TensorWiseOptimizer) -> torch.optim.Optimizer:
         optimizer = super()._create_inner_optimizer(tensor_wise)
         if self.training_args.optimizer.lower() == "muon":
             register_moe_load_balance_hook(optimizer, self.model, self.model_cfg)

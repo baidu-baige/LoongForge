@@ -286,7 +286,7 @@ def _build_plain_muon_optimizer(model: nn.Module, training_args) -> torch.optim.
     if stacked and is_rank_zero():
         logger.info(
             "--optimizer muon: %d 3-D parameters stay on AdamW (e.g. %s); 3-D "
-            "expert stacks on Muon need a tensor_wise trainer.",
+            "expert stacks on Muon require TensorWise and a model policy that selects them.",
             len(stacked), stacked[0],
         )
 

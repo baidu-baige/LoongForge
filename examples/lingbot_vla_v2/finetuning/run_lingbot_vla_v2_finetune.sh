@@ -210,11 +210,7 @@ if [[ ${USE_NSYS_PROFILE:-0} == 1 ]]; then
 fi
 
 DISTRIBUTED_TRAINING_ARGS=(
-    # Data parallel: every rank holds a full compute replica. LingbotVlaV2Trainer
-    # (TRAINING_ARGS) replaces the DDP wrapper with the tensor_wise optimizer:
-    # optimizer state and fp32 masters are owned per tensor, gradients are
-    # reduced to owners and updated parameters published back. No DDP or ZeRO
-    # flag applies.
+    # LingBot-VLA-v2 enables TensorWise by default and requires replicated parameters.
     --distributed-strategy ddp
     --dtype float32
 )
