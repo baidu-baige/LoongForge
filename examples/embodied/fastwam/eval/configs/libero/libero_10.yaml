@@ -63,7 +63,7 @@ benchmark:
 
 model:
   backend: loongforge
-  model_type: fastwam
+  model_type: legacy_fastwam
   name: fastwam-libero-10
   backbone_variant: wan22_5b
   dtype: bfloat16        # official base precision; float32 only for bf16-incompatible rope

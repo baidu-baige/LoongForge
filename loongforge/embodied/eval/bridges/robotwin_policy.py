@@ -42,7 +42,7 @@ _BRIDGE_WIRING = {
     # FastWAM RoboTwin: 14D joint pass-through proprio + absolute 14D qpos
     # actions; the official deploy_policy feeds the chunk straight to
     # take_action (identity decode, no reorder, no per-arm remap).
-    "fastwam_joint14": ("fastwam", "robotwin_joint14", ""),
+    "fastwam_joint14": ("legacy_fastwam", "robotwin_joint14", ""),
 }
 
 

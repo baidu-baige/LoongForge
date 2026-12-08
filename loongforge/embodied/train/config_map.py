@@ -54,6 +54,7 @@ from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 i
 )
 
 from loongforge.embodied.model.arch.factory import (
+    FastwamConfig,
     InternW0DeltaConfig,
     Vpp2Config,
 )
@@ -87,7 +88,9 @@ MODEL_SCHEMA = {
     "vlda": ModelSchema("vlda.yaml", VLDAModelConfig, VLDADataConfig),
     "gr00t_n1_6": ModelSchema("gr00t_n1_6.yaml", GrootN1d6ModelConfig, GrootN1d6DataConfig),
     "xvla": ModelSchema("xvla.yaml", XvlaModelConfig, XvlaDataConfig),
-    "fastwam": ModelSchema("fastwam.yaml", FastWAMModelConfig, FastWAMDataConfig),
+    # The legacy FastWAM implementation, reachable under its own key since
+    # ``fastwam`` now selects the arch model below.
+    "legacy_fastwam": ModelSchema("fastwam.yaml", FastWAMModelConfig, FastWAMDataConfig),
     "gr00t_n1_7": ModelSchema("gr00t_n1_7.yaml", GrootN1d7Config, GrootN1d7DataConfig),
     "cosmos3_nano": ModelSchema("cosmos3/nano.yaml", Cosmos3ModelConfig, Cosmos3DroidConfig),
     "dreamzero_lora_wan22_5b": ModelSchema(
@@ -121,6 +124,12 @@ MODEL_SCHEMA = {
     # geometry, text-embedding cache and norm stats live there, not in the
     # FastWAM config.
     "vpp2": ModelSchema("arch/vpp2.yaml", Vpp2Config, VPP2DataConfig),
+    # FastWAM's arch entry owns the ``fastwam`` key; the legacy implementation
+    # is ``legacy_fastwam`` above. It consumes the same pixel-space batch, so it
+    # reuses FastWAMDataConfig; the video visibility matches legacy cell for cell.
+    "fastwam": ModelSchema(
+        "arch/fastwam.yaml", FastwamConfig, FastWAMDataConfig
+    ),
     "internw0_delta": ModelSchema(
         "arch/internw0_delta.yaml", InternW0DeltaConfig, FastWAMDataConfig
     ),

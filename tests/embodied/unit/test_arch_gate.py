@@ -12,7 +12,7 @@ which fails silently rather than loudly when it breaks:
 2. ``geometry.num_frames`` equals the sampled pixel frame count. VPP2's
    ``data.num_frames`` counts raw frames: 65 at ratio 4 yields 17 pixels.
 3. The model registry maps both arch names onto the one shell, and does *not*
-   steal ``fastwam`` from ``FastWAMPolicy``.
+   steal ``legacy_fastwam`` from ``FastWAMPolicy``.
 4. The shell really converts a pixel batch into ``(loss, metrics)`` — with stub
    encoders, because the real VAE allocates its normalisation buffers on CUDA.
 5. Each ``diffusion:`` key is one the provider lists for ``resolve_diffusion``
@@ -163,15 +163,15 @@ def test_every_arch_subclass_has_a_transfer(model_name):
     assert cls.config_cls is not DualStreamWanBase.config_cls
 
 
-def test_gate_does_not_take_over_fastwam():
-    """``fastwam`` keeps its own policy class.
+def test_gate_does_not_take_over_the_legacy_fastwam_key():
+    """``legacy_fastwam`` keeps its own policy class.
 
     ``@register_model`` decorators stack, so claiming one name too many is a
     one-character mistake that would silently reroute an existing model.
     """
     from loongforge.embodied.model.fastwam.modeling_fastwam import FastWAMPolicy
 
-    assert MODEL_REGISTRY["fastwam"] is FastWAMPolicy
+    assert MODEL_REGISTRY["legacy_fastwam"] is FastWAMPolicy
 
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)

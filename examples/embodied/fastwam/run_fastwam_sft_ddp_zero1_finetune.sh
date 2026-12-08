@@ -66,7 +66,7 @@ ACTION_DIT_PRETRAINED_PATH=${ACTION_DIT_PRETRAINED_PATH:-"$LOCAL_VLA_ARTIFACTS_R
 TEXT_EMBEDDING_CACHE_DIR=${TEXT_EMBEDDING_CACHE_DIR:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/text_embeds"}
 
 # ── Model config ──────────────────────────────────────────────
-MODEL_NAME=${MODEL_NAME:-"fastwam"}
+MODEL_NAME=${MODEL_NAME:-"legacy_fastwam"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )

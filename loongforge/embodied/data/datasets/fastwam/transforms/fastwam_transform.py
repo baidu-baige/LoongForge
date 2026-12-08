@@ -150,8 +150,9 @@ class FastWAMLinearNormalizeTransform(BaseTransform):
 
 
 @register_transform_builder("fastwam")
+@register_transform_builder("legacy_fastwam")
 def build_fastwam_transforms(ctx: TransformBuilderContext):
-    """Build FastWAM-specific per-sample transforms."""
+    """Build FastWAM-specific per-sample transforms (arch and legacy keys)."""
     from loongforge.embodied.data.datasets.transforms.utils.action_transform import ActionTransform
     from loongforge.embodied.data.datasets.transforms.utils.builders import convert_stats
 

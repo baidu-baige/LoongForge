@@ -131,9 +131,9 @@ def encode_robotwin_state_joint14(state_raw: Dict[str, Any]) -> np.ndarray:
     return joint
 
 
-@register_payload_builder("fastwam")
+@register_payload_builder("legacy_fastwam")
 class FastWAMPayloadBuilder(PayloadBuilder):
-    """FastWAM client-side payload assembly."""
+    """Legacy FastWAM client-side payload assembly."""
 
     # Capability declarations (YAML-overridable via type annotations).
     #

@@ -94,9 +94,9 @@ class FastWAMEvalConfig(FastWAMModelConfig):
     noise_dump_path: Optional[str] = None
 
 
-@register_factory("fastwam")
+@register_factory("legacy_fastwam")
 class FastWAMModelFactory:
-    """Build a FastWAM model instance implementing the predict_action interface."""
+    """Build a legacy FastWAM model instance implementing the predict_action interface."""
 
     model_config_cls = FastWAMEvalConfig
 
@@ -171,8 +171,8 @@ class FastWAMModelFactory:
 
         metadata: Dict[str, Any] = {
             "framework": "loongforge",
-            "model_type": "fastwam",
-            "ckpt_path": ckpt_path if not server_args.random_init else "random_init://fastwam",
+            "model_type": "legacy_fastwam",
+            "ckpt_path": ckpt_path if not server_args.random_init else "random_init://legacy_fastwam",
             "random_init": bool(server_args.random_init),
             "loongforge_root": server_args.loongforge_root,
             "action_dim": model_cfg.action_dim,

@@ -1,0 +1,78 @@
+# FastWAM on the five-layer ``arch`` spec.
+#
+# Launch:
+#   torchrun ... loongforge/train.py --model-name fastwam \
+#       --training-phase sft --pretrained-checkpoint <fastwam save_checkpoint .pt>
+#
+# This file and ``FastwamConfig`` are what ``--model-name fastwam`` selects;
+# the legacy ``FastWAMPolicy`` is ``--model-name legacy_fastwam``.
+# Topology (stream count, visibility, condition table, loss terms) is Python
+# code in ``model/arch/factory/fastwam/spec.py`` and the shared family helper,
+# and is not reachable from here -- this file only moves numbers.
+#
+# The video visibility matches legacy ``first_frame_causal`` cell for cell:
+# only the first latent frame's rows are restricted, every later frame stays
+# fully bidirectional (``wan/dit.py:726-729``).
+
+model:
+  # Wan2.2 generation: 48 latent channels, /16 spatial stride. Only the encoder
+  # stack (VAE) is read from here; DiT weights come from
+  # ``--pretrained-checkpoint``.
+  model_id: Wan-AI/Wan2.2-TI2V-5B
+  dtype: bfloat16
+
+  # Token count of the cached text embeddings = length of the ``text``
+  # cross-attention slot. Must match the cache under
+  # ``data.text_embedding_cache_dir``.
+  tokenizer_max_len: 128
+
+  geometry:
+    # ``num_frames`` is the number of *pixel* frames the VAE sees, i.e. what the
+    # dataset yields after subsampling: ``(9 - 1) * 4 + 1 = 33`` raw frames at
+    # ratio 4 give 9. Latent frames are then ``1 + (9 - 1) / 4 = 3``.
+    frame_height: 224
+    frame_width: 224       # one camera; the two cameras are concatenated along width
+    num_frames: 9
+    num_views: 2
+    latent_channels: 48
+    vae_spatial_stride: 16
+    vae_temporal_stride: 4
+    patch_size: [1, 2, 2]
+    action_horizon: 32
+    action_video_freq_ratio: 4
+
+  streams:
+    video:  {residual_width: 3072, num_heads: 24, head_dim: 128, num_layers: 30, ffn_width: 14336}
+    action: {residual_width: 1024, num_heads: 24, head_dim: 128, num_layers: 30, ffn_width: 4096}
+
+  # Both streams sample a timestep here, unlike vpp2 whose video stream is
+  # pinned to pure noise.
+  diffusion:
+    video:  {shift: 5.0}
+    action: {shift: 1.0}
+
+  # Joint training: both terms keep their provider weight of 1.0.
+  heads: {video_flow: {weight: 1.0}, action_flow: {weight: 1.0}}
+
+  # ``action_dim`` is the packed action width, which the provider declares as
+  # ``action_width`` because it feeds both the action stream's entry and the
+  # ``action_flow`` head's output width.
+  action_width: 7
+  proprio_dim: 8
+  inference_steps: 20     # declaration only; WorldModel.sample is not implemented
+
+data:
+  # Must equal model.geometry.num_frames (see the comment there).
+  num_video_frames: 9
+  image_size: 224
+  image_normalize_mode: siglip
+  image_resize_strategy: center_crop
+  text_embedding_cache_dir: data/text_embeds_cache/libero
+  use_image_transform: true
+  normalization_mode: q99
+  norm_stats_path: null
+  fastwam_norm_mode: min/max
+  # LIBERO: eef pose delta, gripper absolute.
+  delta_action_dim_mask: [true, true, true, true, true, true, false]
+  action_padding_strategy: zero
+  action_video_freq_ratio: 4

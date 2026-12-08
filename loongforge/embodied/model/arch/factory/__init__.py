@@ -12,15 +12,16 @@ directory and one import line here -- not editing a shell class.
 ``factory/families/`` holds the per-family layer (engine, batch path, frozen
 towers) and registers nothing: a family is not nameable from YAML.
 
-``fastwam`` has no model class on purpose: that registry key belongs to
-``FastWAMPolicy``. Its package holds a checkpoint rename table only.
+``fastwam`` is one package for the whole model: spec provider, config, model
+class and checkpoint rename table. The legacy implementation is not here; it
+answers to ``legacy_fastwam`` in ``model/fastwam``.
 """
 
 from .base import (ArchModelBase, ArchModelConfig, PROPRIO_PAYLOAD_KEY,
                    RenameRules, attach_proprio, remap_state_dict,
                    resolve_dtype)
 from .families import DualStreamWanBase, DualStreamWanConfig
-from .fastwam import fastwam_to_arch
+from .fastwam import FastwamConfig, FastwamModel, fastwam_to_arch
 from .internw0_delta import (FUTURE_DELTA_QUERY_PREFIX,
                              INTERNW0_DELTA_REJECTED,
                              INTERNW0_DELTA_RENAME_RULES,
@@ -31,6 +32,7 @@ from .vpp2 import (VPP2_RENAME_RULES, VPP2_VIDEO_TOKEN_PREFIXES,
 
 __all__ = ["ArchModelBase", "ArchModelConfig", "DualStreamWanBase",
            "DualStreamWanConfig", "FUTURE_DELTA_QUERY_PREFIX",
+           "FastwamConfig", "FastwamModel",
            "INTERNW0_DELTA_REJECTED", "INTERNW0_DELTA_RENAME_RULES",
            "InternW0DeltaArchModel", "InternW0DeltaConfig",
            "PROPRIO_PAYLOAD_KEY", "RenameRules", "VPP2_RENAME_RULES",
