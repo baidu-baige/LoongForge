@@ -18,7 +18,7 @@ and one planner per benchmark family produces them. The family key comes from
 from __future__ import annotations
 
 import pathlib
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
