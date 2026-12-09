@@ -98,6 +98,8 @@ class ToolCallPlanner:
             turns += 1
             raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
             assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
+            if reply.get("reasoning_content"):
+                assistant["reasoning_content"] = reply["reasoning_content"]
             if raw_calls:
                 assistant["tool_calls"] = [
                     {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}

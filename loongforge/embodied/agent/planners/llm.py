@@ -94,6 +94,8 @@ def to_openai(
     keep_images = set(image_positions)
     out = []
     for index, message in enumerate(messages):
+        if "reasoning_content" in message and not message["reasoning_content"]:
+            message = {key: value for key, value in message.items() if key != "reasoning_content"}
         content = message.get("content")
         if not isinstance(content, list):
             out.append(message)
@@ -362,7 +364,7 @@ class LLMClient:
             extra_body["reasoning_effort"] = self.config.reasoning_effort
         if extra_body:
             request["extra_body"] = extra_body
-        if self.config.stream:
+        if self.config.stream or os.environ.get("LOONGFORGE_LLM_STREAM") == "1":
             return self._call_with_retry(self._stream_chat_completion, request)
         response = self._call_with_retry(self._client.chat.completions.create, request)
         self.usage.calls += 1
@@ -374,11 +376,11 @@ class LLMClient:
             {"id": call.id, "name": call.function.name, "arguments": call.function.arguments}
             for call in (message.tool_calls or [])
         ]
-        return {
-            "content": message.content or "",
-            "reasoning": getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None),
-            "tool_calls": calls,
-        }
+        reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+        reply = {"content": message.content or "", "reasoning": reasoning, "tool_calls": calls}
+        if reasoning:
+            reply["reasoning_content"] = reasoning
+        return reply
 
     def _stream_chat_completion(self, **request: Any) -> Dict[str, Any]:
         """One streamed chat completion, assembled into the same reply dict as the non-streamed path."""
@@ -410,11 +412,15 @@ class LLMClient:
         if usage is not None:
             self.usage.prompt_tokens += usage.prompt_tokens or 0
             self.usage.completion_tokens += usage.completion_tokens or 0
-        return {
+        reasoning_text = "".join(reasoning) or None
+        reply = {
             "content": "".join(content),
-            "reasoning": "".join(reasoning) or None,
+            "reasoning": reasoning_text,
             "tool_calls": [calls[index] for index in sorted(calls)],
         }
+        if reasoning_text:
+            reply["reasoning_content"] = reasoning_text
+        return reply
 
     def _chat_responses(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
