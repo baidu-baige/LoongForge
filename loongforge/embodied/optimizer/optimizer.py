@@ -9,15 +9,16 @@ from collections.abc import MutableMapping
 import torch
 import torch.nn as nn
 from torch.distributed.optim import ZeroRedundancyOptimizer
+from torch.distributed.tensor import DTensor
 from loongforge.embodied.distributed.utils import is_rank_zero, unwrap_model
 from loongforge.embodied.optimizer.lr_scheduler import build_param_groups
 from loongforge.embodied.optimizer.dmuon import build_dmuon_optimizer
 from loongforge.embodied.optimizer.muon_builder import build_muon_optimizer_from_args, muon_route
 
 try:
-    from transformer_engine.pytorch.optimizers import FusedAdam as _TEFusedAdam
+    from transformer_engine.pytorch.optimizers import FusedAdam as _TERawFusedAdam
 except ImportError:
-    _TEFusedAdam = None
+    _TERawFusedAdam = None
 
 try:
     from apex.optimizers import FusedAdam as _ApexFusedAdam
@@ -30,6 +31,83 @@ except ImportError:  # triton missing
     _CoatAdamW = None
 
 logger = logging.getLogger(__name__)
+
+
+def _local_numel(tensor: torch.Tensor) -> int:
+    """Element count of the rank-local shard (DTensor) or of the tensor itself."""
+    return tensor.to_local().numel() if isinstance(tensor, DTensor) else tensor.numel()
+
+
+if _TERawFusedAdam is not None:
+
+    class _TEFusedAdam(_TERawFusedAdam):
+        """TE FusedAdam that leaves parameters with an empty local shard out of the kernel.
+
+        Under FSDP2, small parameters can have a zero-element local shard on some ranks. TE's
+        multi-tensor Adam mis-updates a param group whose last tensor is such an empty shard
+        (TE 2.9.0). An empty shard has nothing to update, so it is hidden from ``step`` (its
+        optimizer state is still created so every rank holds the same state keys).
+        """
+
+        def load_state_dict(self, state_dict):
+            """Restore state and keep capturable ``lr``/``step`` on the params' device.
+
+            TE's ``load_state_dict`` re-initialises the per-parameter state on the
+            params' device but copies ``param_groups`` verbatim, so a capturable
+            group's ``lr``/``step`` can come back as CPU tensors or on another device.
+            They are re-materialised here and the per-group ``step`` is broadcast from
+            rank 0 so a multi-GPU resume cannot diverge on the Adam bias correction.
+            """
+            super().load_state_dict(state_dict)
+            if not self.capturable:
+                return
+            dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
+            for group in self.param_groups:
+                if group["params"]:
+                    device = group["params"][0].device
+                else:
+                    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+                group["lr"] = (
+                    group["lr"].to(device=device, dtype=torch.float32)
+                    if isinstance(group["lr"], torch.Tensor)
+                    else torch.tensor(group["lr"], dtype=torch.float32, device=device)
+                )
+
+                if "step" in group:
+                    step = (
+                        group["step"].to(device=device, dtype=torch.int32)
+                        if isinstance(group["step"], torch.Tensor)
+                        else torch.tensor([group["step"]], dtype=torch.int32, device=device)
+                    )
+                    if dist_ready:
+                        torch.distributed.broadcast(step, 0)
+                    group["step"] = step
+
+        @torch.no_grad()
+        def step(self, closure=None, grad_scaler=None):
+            saved = []
+            for group in self.param_groups:
+                params = group["params"]
+                kept = [p for p in params if _local_numel(p) > 0]
+                if len(kept) == len(params):
+                    continue
+                for p in params:
+                    if _local_numel(p) == 0 and p.grad is not None and len(self.state[p]) == 0:
+                        self.initialize_state(p, False)
+                if not kept and not self.capturable:
+                    # TE skips an empty group; keep its step counter in sync with the other ranks.
+                    group["step"] = group.get("step", 0) + 1
+                saved.append((group, params))
+                group["params"] = kept
+            try:
+                return super().step(closure=closure, grad_scaler=grad_scaler)
+            finally:
+                for group, params in saved:
+                    group["params"] = params
+
+else:
+    _TEFusedAdam = None
 
 OPTIMIZER_REGISTRY = {
     "AdamW": torch.optim.AdamW,
@@ -343,6 +421,15 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
     elif optimizer_name in ("TEFusedAdamW", "ApexFusedAdamW"):
         kwargs.update(betas=(training_args.adam_beta1, training_args.adam_beta2), eps=training_args.adam_eps)
         kwargs["adam_w_mode"] = True
+        capturable = training_args.optimizer_capturable
+        kwargs["capturable"] = capturable
+        if capturable:
+            # Both classes convert only ``defaults["lr"]`` and then call
+            # ``group["lr"].to(device)``; the per-group lr built by
+            # ``build_param_groups`` is a Python float, so make it a tensor first.
+            for group in groups:
+                if not isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"] = torch.tensor(group["lr"], dtype=torch.float32)
         logger.info("Using %s optimizer", optimizer_name)
 
     use_zero = training_args.zero_optimizer
