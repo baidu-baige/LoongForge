@@ -32,11 +32,12 @@ Four things differ:
    ``loongforge/embodied/model/fastwam/``, so there is no environment variable
    and no checkout to find. The gates that remain are the GPU and
    ``flash_attn``.
-4. **The visibility comparison is a bound, not an equality.** The other two
-   providers match their source's mask cell for cell; fastwam's declaration is
-   deliberately stricter than its source's, so the comparison asserts "never
-   more permissive" and then pins the remaining gap as an exact set. See
-   ``test_the_visibility_matrix_is_the_legacy_one_minus_future_frames``.
+4. **The visibility comparison is an equality.** All three providers match
+   their source's mask cell for cell, fastwam included: its declaration negates
+   the single edge the legacy mask closes (first-frame video queries looking at
+   later frames), which leaves every later frame bidirectional exactly as
+   ``wan/dit.py:726-729`` does. See
+   ``test_the_visibility_matrix_is_the_legacy_one``.
 
 The video timestep is per token here as well, but with a one-frame clean
 prefix rather than three (``wan/dit.py:766-775``: ``[:, 0, :] = 0``), which is
@@ -763,51 +764,19 @@ def legacy_structural(spec: WorldModelSpec) -> torch.Tensor:
         device=torch.device("cpu"))
 
 
-def test_the_visibility_matrix_is_the_legacy_one_minus_future_frames():
-    """Against ``_build_mot_attention_mask``, cell for cell, in two parts.
+def test_the_visibility_matrix_is_the_legacy_one():
+    """Against ``_build_mot_attention_mask``, cell for cell.
 
-    fastwam is the one provider that is **not** bit identical to its source
-    here, and deliberately so: ``providers/fastwam/spec.py:67-79`` records that
-    the preset named ``first_frame_causal`` and the code branch of that name
-    are different shapes. The code starts all True and only closes the first
-    frame's rows, so every later frame is bidirectional and may read its own
-    future; the preset is per-frame causal throughout. The stricter side was
-    chosen on the grounds that being too permissive cannot be detected
-    numerically.
-
-    An equality assertion would therefore fail by construction, which is why
-    the divergence is pinned from both sides instead:
-
-    1. **Never more permissive.** No cell is open here and closed there. This
-       is the half that protects the numerical cases in this file -- they hand
-       the legacy driver this side's own ``plan.structural`` (:407), so they
-       would pass just as well under a mask that leaked.
-    2. **Nothing else differs.** The cells the source grants and this side
-       withholds are *exactly* the video rows past the first frame looking at
-       strictly later frames. That is the recorded gap written as a set rather
-       than as prose, so widening it anywhere else turns red, and closing it
-       on purpose turns red too and has to be accompanied by editing this
-       claim. At this fixture's geometry -- four latent frames of four
-       tokens, 20 tokens with the action stream -- the gap is 48 of 400
-       cells, so the set is not vacuously empty and part 1 is not carrying
-       the case on its own.
+    The legacy ``first_frame_causal`` branch starts all True and closes only
+    ``mask[:n, n:]``: the first frame's rows cannot read a later frame, and
+    every later frame stays fully bidirectional, future included. The
+    declaration expresses exactly that as
+    ``same_stream() & ~label_edge("frame", src=(1..F-1), dst=(0,))``, so the
+    two matrices are equal rather than merely one-sided.
     """
     spec = tiny_spec("fastwam")
     got, want = structural_mask(spec), legacy_structural(spec)
-    assert_same_mask(got & want, got, "the legacy mask as an upper bound")
-
-    layout = spec.build_layout()
-    video = layout.range_of("video")
-    frame = layout.labels_of("frame")
-    in_video = torch.zeros(layout.total, dtype=torch.bool)
-    in_video[video.start:video.stop] = True
-    # The characterisation below reads frame ids as an order, which padded
-    # slots (labelled -1) are not part of; this geometry has none.
-    assert (frame[in_video] >= 0).all(), "padded video slots are not covered"
-    later = frame[None, :] > frame[:, None]
-    expected = (in_video[:, None] & in_video[None, :] & later
-                & (frame[:, None] > 0))
-    assert_same_mask(want & ~got, expected, "the gap to the legacy mask")
+    assert_same_mask(got, want, "the declaration against the legacy mask")
 
 
 def test_the_matrix_fed_to_mot_is_the_one_compared_above(sides):

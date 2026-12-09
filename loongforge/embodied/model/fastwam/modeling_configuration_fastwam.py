@@ -47,7 +47,8 @@ class FastWAMModelConfig:
     """FastWAM model-structure config (maps 1:1 to YAML ``model:`` section)."""
 
     # ── Identity ──────────────────────────────────────────────────────────────
-    model_type: str = "fastwam"
+    # ``fastwam`` is the arch implementation's key; this config is the legacy one.
+    model_type: str = "legacy_fastwam"
     variant: str = "joint"          # base | uncond | joint | idm
 
     # ── Model IDs ─────────────────────────────────────────────────────────────

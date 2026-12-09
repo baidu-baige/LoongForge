@@ -206,9 +206,12 @@ def _build_robotwin_t_image(views: list[np.ndarray]) -> np.ndarray:
     return np.concatenate([head_r, bottom], axis=0)  # [384, 320, 3]
 
 
-@register_model("fastwam")
+@register_model("legacy_fastwam")
 class FastWAMPolicy(nn.Module):
     """LoongForge wrapper for the local FastWAM implementation.
+
+    Registered under ``legacy_fastwam``: the ``fastwam`` key now selects the
+    arch implementation in ``model/arch/factory/fastwam``.
 
     ``BCTrainer`` expects ``model(batch)`` to return a dictionary containing
     ``action_loss``. FastWAM returns ``(loss, metrics)`` from ``training_loss``;

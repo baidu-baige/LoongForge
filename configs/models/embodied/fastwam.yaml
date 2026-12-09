@@ -1,7 +1,10 @@
-# FastWAM video/action world model adapter
+# FastWAM video/action world model adapter (legacy implementation)
+#
+# ``--model-name legacy_fastwam`` selects this file. ``fastwam`` now selects the
+# arch implementation in ``configs/models/embodied/arch/fastwam.yaml``.
 
 model:
-  model_type: fastwam
+  model_type: legacy_fastwam
   variant: uncond
 
   # Model IDs — change when switching pretrained weights
@@ -40,7 +43,7 @@ data:
   # checkpoint's *_dataset_stats.json (the file eval passes as
   # dataset_statistics_path) to train with the same statistics eval uses;
   # normalization_mode is then ignored. null keeps the q99 path above.
-  #   e.g. bash run_fastwam_sft_ddp_finetune.sh data.norm_stats_path=/path/to/libero_..._dataset_stats.json
+  #   e.g. bash run_legacy_fastwam_sft_ddp_finetune.sh data.norm_stats_path=/path/to/libero_..._dataset_stats.json
   norm_stats_path: null
   fastwam_norm_mode: min/max  # FastWAM processor norm_default_mode: min/max (LIBERO) | z-score (RoboTwin)
   delta_action_dim_mask: [true, true, true, true, true, true, false]  # LIBERO: eef pose delta, gripper absolute

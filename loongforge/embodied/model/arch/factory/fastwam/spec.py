@@ -29,8 +29,7 @@ from ...streams.encoders import linear_token_encoder
 from ...streams.engine import AttentionGroup
 from ...streams.spec import TokenTimestep
 from ...visibility.combine import Visibility
-from ...visibility.presets import get_preset
-from ...visibility.rules import prefix_only, same_stream, stream_edge
+from ...visibility.rules import label_edge, prefix_only, same_stream, stream_edge
 from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
@@ -50,55 +49,51 @@ first place. YAML can still override key by key (see ``resolve_scalars``).
 """
 
 
-def _fastwam_visibility(tokens_per_frame: int) -> dict[str, Visibility]:
-    """Build fastwam's L1 visibility.
+def _fastwam_visibility(tokens_per_frame: int,
+                        num_video_frames: int) -> dict[str, Visibility]:
+    """Build fastwam's visibility, cell for cell with the legacy mask.
 
-    First-hand facts: ``model/fastwam/mot/fastwam.py:433-456``.
+    First-hand facts: ``model/fastwam/mot/fastwam.py:440-462`` and
+    ``model/fastwam/wan/dit.py:725-729``.
 
-    Three writes, same shape as VPP2: video->video from
-    ``build_video_to_video_mask``, action->action all True (``:452``), and
-    action->**the first latent frame** (``:455``, where
-    ``first_frame_tokens = min(video_tokens_per_frame, video_seq_len)``).
-    Again there is **no video -> action edge**.
+    Legacy writes three blocks into one ``[S, S]`` mask:
 
-    **Two mismatches with the fastwam row of design doc §2. The code wins and
-    the mismatch is recorded here:**
+    - video -> video from ``build_video_to_video_mask`` in
+      ``first_frame_causal`` mode: all True, then ``mask[:n, n:] = False``,
+      so **only the first frame's rows are restricted** and every later frame
+      is fully bidirectional -- it may read its own future;
+    - action -> action all True (``:458``);
+    - action -> the first latent frame only (``:460-461``, where
+      ``first_frame_tokens = min(video_tokens_per_frame, video_seq_len)``).
 
-      1. §2 writes the action side as ``same_stream() & chunk_causal()``;
-         code ``:452`` is all True with no chunk causality at all. Adding that
-         rule would hide the action stream's own future chunks.
-      2. §2's video side maps to ``first_frame_causal``, but **the preset of
-         that name and the code of that name are not the same thing**: the
-         code (``model/fastwam/wan/dit.py:595-600``) starts all True and then
-         removes the edges from the first frame's rows to later frames, so
-         every frame except the first is fully bidirectional and can even see
-         future frames. The preset ``frame_causal() | prefix_only(n)`` is
-         per-frame causal instead.
-         None of the nine atomic rules can express the code's shape ("only
-         the first frame is restricted"). The **stricter** preset is used
-         here: what the equivalence tests need is "never grant extra
-         visibility". Being too permissive would let the model see tokens it
-         should not while the numbers still converge, and that kind of
-         deviation cannot be detected.
+    There is **no video -> action edge**.
 
-    The ``same_stream() &`` term cannot be dropped: the preset only constrains
-    the frame axis, and action tokens carry frame labels too (the layout tags
-    them 0..F-1 according to ``action_video_freq_ratio``). Without that term,
-    ``frame_causal()`` would open action columns with smaller frame ids to
-    video query rows, which is the opposite of "there is no video -> action
-    edge" above.
+    The first block is what ``Visibility`` has to express without a positional
+    rule. ``prefix_only(n)`` alone is key-side only, so it cannot say "rows
+    after the prefix see everything"; ``frame_causal() | prefix_only(n)`` (the
+    preset named ``first_frame_causal``) says more than the code does, because
+    it also closes every later frame's future. The exact form is the negation
+    of the one edge the legacy mask closes:
+
+        same_stream() & ~label_edge("frame", src=(1..F-1), dst=(0,))
+
+    which reads "video keys of a later frame are not visible to a first-frame
+    video query", and nothing else.
 
     Args:
         tokens_per_frame: Video tokens per latent frame, which is also the
             prefix length the action stream may read.
+        num_video_frames: Number of latent video frames, i.e. one more than the
+            largest ``frame`` label a video token carries.
 
     Returns:
         ``{"video": ..., "action": ...}`` visibility rules.
     """
-    first_frame_causal = get_preset("first_frame_causal")
+    first_frame_only = label_edge("frame",
+                                  src=tuple(range(1, num_video_frames)),
+                                  dst=(0,))
     return {
-        "video": same_stream() & first_frame_causal(
-            prefix_tokens=tokens_per_frame),
+        "video": same_stream() & ~first_frame_only,
         "action": same_stream() | (
             stream_edge("video", "action") & prefix_only(tokens_per_frame)
         ),
@@ -325,7 +320,8 @@ def _fastwam(config: Any = None, *,
                           encoder=Spec(linear_token_encoder),
                           source_key="proprio"),
         ) if proprio_dim is not None else ()),
-        visibility=_fastwam_visibility(geometry.tokens_per_frame),
+        visibility=_fastwam_visibility(geometry.tokens_per_frame,
+                                        geometry.latent_grid[0]),
         # ``mot/fastwam.py:433-456`` produces a dense ``[S, S]`` bool mask.
         attention_backend="dense",
     )
