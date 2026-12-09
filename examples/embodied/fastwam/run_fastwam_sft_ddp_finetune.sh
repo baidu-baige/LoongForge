@@ -3,14 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ═══════════════════════════════════════════════════════════════
-# run_fastwam_sft_ddp_finetune.sh - FastWAM SFT Launch Script (DDP)
+# run_fastwam_sft_ddp_finetune.sh - FastWAM on arch (DDP)
+#
+# ``--model-name fastwam`` selects the arch model (``FastwamModel``). The legacy
+# ``FastWAMPolicy`` is ``--model-name legacy_fastwam`` and has its own script,
+# ``run_legacy_fastwam_sft_ddp_finetune.sh``.
 #
 # Usage:
 #   bash run_fastwam_sft_ddp_finetune.sh
-#   TRAIN_ITERS=50 bash run_fastwam_sft_ddp_finetune.sh                          # override via env
-#   bash run_fastwam_sft_ddp_finetune.sh --train-iters 50                        # override a training param (flag form)
-#   bash run_fastwam_sft_ddp_finetune.sh model.action_dit_pretrained_path=/path   # override YAML model:/data: fields (dotlist form)
-# ═══════════════════════════════════════════════════════════════
+#   TRAIN_ITERS=50 bash run_fastwam_sft_ddp_finetune.sh
+#   bash run_fastwam_sft_ddp_finetune.sh --train-iters 50
+#   bash run_fastwam_sft_ddp_finetune.sh model.geometry.num_frames=9
+#
+# Differences from the legacy script, and why:
+#   * No ``model.action_dit_pretrained_path`` / ``model.skip_dit_load_from_pretrain``:
+#     those are ``FastWAMModelConfig`` fields and ``FastwamConfig`` has neither,
+#     so the structured merge would reject them. The arch DiT starts random
+#     unless ``PRETRAINED_CHECKPOINT`` points at a checkpoint to warm-start from.
+#   * ``MODEL_ID`` defaults to the on-disk Wan2.2 directory instead of the repo
+#     id: the arch tower resolves weights on disk only (``arch/towers.py``), and
+#     a bare repo id would silently leave the VAE randomly initialised.
+#   * ``PRETRAINED_CHECKPOINT`` is a legacy ``FastWAM.save_checkpoint`` payload;
+#     ``FastwamModel.transfer`` renames it onto the arch parameter names.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,7 +32,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
 export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
-export DIFFSYNTH_MODEL_BASE_PATH=${DIFFSYNTH_MODEL_BASE_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/"}
 
 # ── Distributed ───────────────────────────────────────────────
 # Cluster schedulers commonly export WORLD_SIZE (node count) and RANK (node rank).
@@ -42,14 +55,15 @@ export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 # ── Paths ─────────────────────────────────────────────────────
 TOKENIZER_PATH=${TOKENIZER_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan2.2-TI2V-5B"}
 DATASET_PATH=${DATASET_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/LIBERO-fastwam/libero_10_no_noops_lerobot"}
-OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_sft_ddp"}
-
-PRETRAINED_CHECKPOINT=${PRETRAINED_CHECKPOINT:-}
-ACTION_DIT_PRETRAINED_PATH=${ACTION_DIT_PRETRAINED_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt"}
+OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_arch_sft_ddp"}
 TEXT_EMBEDDING_CACHE_DIR=${TEXT_EMBEDDING_CACHE_DIR:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/text_embeds"}
+# On-disk Wan2.2 weights for the frozen VAE tower. Must be a directory (or a
+# weight file), not a HuggingFace repo id -- see the header.
+MODEL_ID=${MODEL_ID:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan-AI/Wan2.2-TI2V-5B"}
+PRETRAINED_CHECKPOINT=${PRETRAINED_CHECKPOINT:-}
 
 # ── Model config ──────────────────────────────────────────────
-MODEL_NAME=${MODEL_NAME:-"legacy_fastwam"}
+MODEL_NAME=${MODEL_NAME:-"fastwam"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )
@@ -120,19 +134,20 @@ LOGGING_ARGS=(
 )
 
 # ── Model/data dotlist overrides ──────────────────────────────
-MODEL_DATA_OVERRIDES=()
-if [[ -n "$ACTION_DIT_PRETRAINED_PATH" ]]; then
-    MODEL_DATA_OVERRIDES+=("model.action_dit_pretrained_path=$ACTION_DIT_PRETRAINED_PATH")
-fi
+# ``overrides`` is a positional ``nargs="*"``: the dotlist block must stay
+# contiguous, so it is emitted here and "$@" goes last. An option placed in the
+# middle of the block splits it and the tail becomes "unrecognized arguments".
+MODEL_DATA_OVERRIDES=("model.model_id=$MODEL_ID")
 if [[ -n "$TEXT_EMBEDDING_CACHE_DIR" ]]; then
     MODEL_DATA_OVERRIDES+=("data.text_embedding_cache_dir=$TEXT_EMBEDDING_CACHE_DIR")
 fi
 
 # ── Launch ────────────────────────────────────────────────────
 echo "════════════════════════════════════════════════════════════"
-echo "  LoongForge FastWAM SFT (DDP)"
+echo "  LoongForge FastWAM on arch (DDP)"
 echo "  GPUs:       $GPUS_PER_NODE x $NNODES node(s)"
 echo "  Model:      $MODEL_NAME"
+echo "  Wan2.2:     $MODEL_ID"
 echo "  Data:       $DATASET_PATH"
 echo "  Output:     $OUTPUT_DIR"
 echo "════════════════════════════════════════════════════════════"
