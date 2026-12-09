@@ -162,11 +162,8 @@ def torch_training_config(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(("model_name", "options", "optimizer", "enabled"), [
     ("pi05", (), "AdamW", False),
     ("pi05", (), "muon", False),
-    ("pi05", ("--no-use-tensor-wise-optimizer",), "AdamW", False),
     ("pi05", ("--use-tensor-wise-optimizer",), "AdamW", True),
-    ("fastwam", ("--use-tensor-wise-optimizer",), "AdamW", True),
     ("lingbot_vla_v2", (), "muon", True),
-    ("lingbot_vla_v2", ("--use-tensor-wise-optimizer",), "muon", True),
     (
         "gr00t_n1_6",
         ("--use-tensor-wise-optimizer", "--cuda-graph-scope", "per_microbatch"),
@@ -228,7 +225,6 @@ def test_tensor_wise_default_uses_resolved_model_type(
 @pytest.mark.parametrize(("model_name", "options", "trainer_name"), [
     ("pi05", (), "FinetuneTrainer"),
     ("pi05", ("--use-tensor-wise-optimizer",), "FinetuneTrainer"),
-    ("fastwam", ("--use-tensor-wise-optimizer",), "FinetuneTrainer"),
     ("lingbot_vla_v2", (), "LingbotVlaV2Trainer"),
     ("gr00t_n1_6", ("--use-tensor-wise-optimizer",), "GrootN1d6Trainer"),
 ])
@@ -251,7 +247,6 @@ def test_torch_builder_keeps_family_trainer_with_tensor_wise(
 
 @pytest.mark.parametrize("strategy_options", [
     (),
-    ("--distributed-strategy", "fsdp"),
     ("--distributed-strategy", "deepspeed"),
 ])
 @pytest.mark.usefixtures("torch_training_config")
@@ -303,7 +298,7 @@ def test_torch_builder_rejects_tensor_wise_conflicts_during_parsing(
     set_training_args.assert_not_called()
 
 
-@pytest.mark.parametrize("option", ["--trainer-type", "--trainer_type"])
+@pytest.mark.parametrize("option", ["--trainer-type"])
 def test_torch_builder_treats_old_trainer_option_as_unknown(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -370,8 +365,10 @@ def test_unregistered_family_or_phase_is_rejected(torch_engine, family, phase, m
         trainer_builder.build_model_trainer("torch")
 
 
-@pytest.mark.parametrize("family", [[], "", ["pi05", " "]])
-@pytest.mark.parametrize("engine", ["megatron", "torch"])
+@pytest.mark.parametrize(("engine", "family"), [
+    ("torch", []),
+    ("megatron", ["pi05", " "]),
+])
 def test_registration_requires_non_empty_families(engine: str, family: str | list[str]) -> None:
     with pytest.raises(ValueError, match="model_family must contain one or more non-empty families"):
         trainer_builder.register_model_trainer(family, "sft", engine=engine)

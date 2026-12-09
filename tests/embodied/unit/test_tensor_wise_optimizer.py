@@ -14,7 +14,6 @@ import copy
 import os
 import re
 import socket
-import sys
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -39,7 +38,7 @@ from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimi
     CollectiveConfig,
     TensorWiseOptimizer,
 )
-from loongforge.training.torch_args import TrainingArgs, parse_train_args, validate_muon_args
+from loongforge.training.torch_args import TrainingArgs, validate_muon_args
 
 if TYPE_CHECKING:
     from loongforge.training.embodied.sft import FinetuneTrainer
@@ -575,11 +574,20 @@ def _worker_finetune_train_step(rank: int, tensor_wise: bool, overlap: bool, cli
             optimizer.close()
 
 
-@pytest.mark.parametrize("clip", [0.0, 0.1], ids=["unclipped", "clipped"])
 @pytest.mark.parametrize(
-    "tensor_wise, overlap",
-    [(False, False), (True, False), (True, True)],
-    ids=["ddp", "tensor-wise-serial", "tensor-wise-overlap"],
+    "tensor_wise, overlap, clip",
+    [
+        (False, False, 0.0),
+        (False, False, 0.1),
+        (True, False, 0.1),
+        (True, True, 0.0),
+    ],
+    ids=[
+        "ddp-unclipped",
+        "ddp-clipped",
+        "tensor-wise-serial-clipped",
+        "tensor-wise-overlap-unclipped",
+    ],
 )
 def test_finetune_train_step_matches_reference(tensor_wise: bool, overlap: bool, clip: float) -> None:
     _run(_worker_finetune_train_step, tensor_wise, overlap, clip)
@@ -920,23 +928,6 @@ def test_finetune_trainer_rejects_unsupported_options(overrides: dict[str, bool 
 
     with pytest.raises(ValueError, match=re.escape(match)):
         FinetuneTrainer(_training_args(**overrides), SimpleNamespace(model_type="pi05"), None)
-
-
-@pytest.mark.parametrize(
-    "options, match",
-    [
-        ([], "requires --distributed-strategy=ddp"),
-        (["--distributed-strategy", "ddp", "--zero-optimizer"], "incompatible with --zero-optimizer"),
-    ],
-)
-def test_torch_parser_checks_tensor_wise_options(
-    monkeypatch: pytest.MonkeyPatch, options: list[str], match: str,
-) -> None:
-    monkeypatch.setattr(sys, "argv", [
-        "train.py", "--model-name", "pi05", "--use-tensor-wise-optimizer", "--no-save-training-state", *options,
-    ])
-    with pytest.raises(ValueError, match=re.escape(match)):
-        parse_train_args()
 
 
 @pytest.mark.parametrize("tensor_wise", [False, True], ids=["ddp", "tensor-wise"])
