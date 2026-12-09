@@ -166,6 +166,19 @@ Since optimal training strategies differ across model families and scales, Loong
 
 * **Unified Evaluation** — Closed-loop evaluation of trained policies in the **LIBERO / CALVIN / SimplerEnv / RoboTwin / ManiSkill** simulators; coverage is expanding continuously. [[README](./loongforge/embodied/eval)]
 
+* **Accelerated Evaluation** — Parallel evaluation (one inference service per GPU + N sim workers per GPU behind a global queue) accelerates the official scripts by **4.1×–23.2×** end-to-end with success rates unchanged:
+
+| Model / Benchmark | Success | Accelerated (E2E) | Speedup |
+|---|---|---|---|
+| π0.5 / LIBERO (EGL) | 98.4% | 16.28 min | 4.9× |
+| FastWAM / LIBERO (OSMesa) | 96.6% | 20.32 min | 8.5× |
+| FastWAM / LIBERO (EGL) | 97.4% | 18.02 min | 4.1× |
+| π0.5 / RoboTwin | 86.6% | 1.77 h | 23.2× |
+| FastWAM / RoboTwin (clean) | 92.1% | 1.93 h | 14.8× |
+| FastWAM / RoboTwin (random) | 92.1% | 2.36 h | 13.5× |
+
+Measured on 8×A800-80GB. [[Parallel evaluation](./docs/source/embodied_tutorial/eval_docs/parallel_eval.md)] [[eval README](./loongforge/embodied/eval)]
+
 * **Evaluation Results** — Success rates on par with the corresponding open-source baselines, measured per model across **LIBERO / RoboTwin / SimplerEnv**:
 
 <table width="100%">

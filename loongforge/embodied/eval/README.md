@@ -70,6 +70,21 @@ To calibrate against an inference service that is already running (one model loa
 - **GR00T-N1.7** additionally needs `transformers 4.57.3` in the policy env, the version Isaac-GR00T declares. The 5.3.0 our own `pyproject.toml` installs silently degrades every benchmark (`libero_10` 46/50 → 11/50, WidowX 85/120 → 35/120). See the [LIBERO](docs/patches/libero/gr00t_n1_7.md) / [SimplerEnv](docs/patches/simplerenv/gr00t_n1_7.md) guides.
 - **Detailed results**: see the per-benchmark [benchmark pages](docs/benchmarks/libero.md).
 
+## Performance
+
+Parallel evaluation runs one inference service per GPU plus `N` sim workers per GPU behind a global queue, and accelerates the official scripts while leaving success rates unchanged. Measured on 8×A800-80GB (LIBERO full 2000 episodes, same-backend pairing; RoboTwin full 5000 episodes, GPU-sim):
+
+| Benchmark / Model | Baseline | Accelerated (E2E) | Accelerated (steady) | Speedup (E2E / steady) |
+|---|---|---|---|---|
+| LIBERO / FastWAM (OSMesa) | 173.7 min | 20.32 min | 16.80 min | 8.5× / 10.1× |
+| LIBERO / FastWAM (EGL) | 73.9 min | 18.02 min | 14.57 min | 4.1× / 5.1× |
+| LIBERO / π0.5 (EGL) | 80.24 min | 16.28 min | 12.55 min | 4.9× / 6.1× |
+| RoboTwin / π0.5 | 41.03 h | 1.77 h | 1.668 h | 23.2× / 24.6× |
+| RoboTwin / FastWAM (clean) | 28.6 h | 1.93 h | 1.84 h | 14.8× / 15.5× |
+| RoboTwin / FastWAM (random) | 32.0 h | 2.36 h | 2.29 h | 13.5× / 14.0× |
+
+Per-benchmark measured tables and N sweeps: [LIBERO](docs/benchmarks/libero.md), [RoboTwin](docs/benchmarks/robotwin.md); shared configuration and calibration: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
+
 ## Model Interface
 
 LoongForge model servers share a `predict_action(images, instructions, state=None, dataset_stats=None)` interface instead of a bespoke policy adapter per model. Client-side payload assembly lives in the per-model `PayloadBuilder`; env-side action decoding lives in the `ActionDecoder`; normalization stays inside the model's `predict_action()`. Architecture and protocol: the [evaluation protocol](docs/eval_protocol.md). Step-by-step integration checklist: the [model integration guide](docs/model_integration.md).

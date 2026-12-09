@@ -166,6 +166,19 @@
 
 * **统一评测** —— 在 LIBERO / CALVIN / SimplerEnv / RoboTwin / ManiSkill 仿真环境中对训练出的策略做闭环评测；覆盖范围持续扩展中。[[README](./loongforge/embodied/eval)]
 
+* **评测加速** —— 并行评测（每张 GPU 一个推理服务 + 每服务 N 个 sim worker，全局队列调度）相对官方脚本端到端加速 **4.1×–23.2×**，成功率保持不变：
+
+| 模型 / Benchmark | 成功率 | 加速后用时（E2E） | 加速比 |
+|---|---|---|---|
+| π0.5 / LIBERO（EGL） | 98.4% | 16.28 min | 4.9× |
+| FastWAM / LIBERO（OSMesa） | 96.6% | 20.32 min | 8.5× |
+| FastWAM / LIBERO（EGL） | 97.4% | 18.02 min | 4.1× |
+| π0.5 / RoboTwin | 86.6% | 1.77 h | 23.2× |
+| FastWAM / RoboTwin（clean） | 92.1% | 1.93 h | 14.8× |
+| FastWAM / RoboTwin（random） | 92.1% | 2.36 h | 13.5× |
+
+实测环境 8×A800-80GB。[[并行评测](./docs/source/embodied_tutorial/eval_docs/parallel_eval.md)] [[评测 README](./loongforge/embodied/eval)]
+
 * **评测结果** —— 各模型在 **LIBERO / RoboTwin / SimplerEnv** 上的成功率与对应开源基线持平：
 
 <table width="100%">
