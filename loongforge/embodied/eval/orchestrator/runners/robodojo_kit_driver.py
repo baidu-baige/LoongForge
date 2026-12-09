@@ -1,40 +1,16 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run several RoboDojo units in ONE Isaac Sim process (Kit reuse).
+"""Run live RoboDojo unit transactions in one resident Isaac Sim process.
 
-RoboDojo's official client is a single-unit program: ``src/eval_client/main.py`` creates the
-``SimulationApp`` at *import time* and ``main()`` builds one ``EvalEnv`` from the module-level
-``args_cli``, runs the episode loop and closes the app at the end. A unit therefore pays the
-Kit start once; a sharded run pays it once per shard.
+The official client creates ``SimulationApp`` at import time. This driver imports it once
+with the first request's arguments, then switches the working directory, environment,
+``args_cli`` and PhysX monitor state for each request. A proxy defers ``simulation_app.close()``
+until driver shutdown so the same Kit process can serve the next unit.
 
-This module turns that client into a loop over units without modifying it. The unit queue is
-read from ``LOONGFORGE_KIT_QUEUE`` (written by
-:mod:`loongforge.embodied.eval.orchestrator.runners.robodojo_runner`), the official module is
-imported once under the name ``robodojo_eval_main`` with a ``sys.argv`` that mirrors
-``scripts/eval_policy.sh``, and for every unit it
-
-1. sets ``ROBODOJO_RUN_ID`` / ``EVAL_NUM`` (the official client reads them inside ``main()``,
-   and derives its result directory, videos and resume manifest from the run id),
-2. rewrites the module-level ``args_cli`` fields ``main()`` consumes,
-3. recomputes ``enable_monitor`` (it depends on the unit's task config),
-4. calls ``main()`` -- which rebuilds the env (and the sim context) from scratch, the same
-   path the official client already takes when it re-opens the env between batches -- and
-   writes a ``kit_unit.done`` marker on success,
-5. drops the env reference and runs ``gc.collect()``, logging RSS / CUDA-allocated so a
-   single-GPU run can show whether anything grows per unit.
-
-The per-unit layout restriction (``_resume_<run_id>.json``) is written by the *runner*
-before the sim starts, one per unit: a restarted driver therefore finds each unit's manifest
-exactly as it left it, and a unit that already finished is recognised by its marker and
-skipped.
-
-``main()`` calls ``simulation_app.close()`` on every return, which would tear Kit down after
-the first unit; a proxy around ``simulation_app`` swallows those calls and only forwards the
-driver's own final one. A fatal sim failure (PhysX ``SystemExit(99)``, or the process dying
-with SIGABRT/SIGSEGV) stops the remaining units and exits with the same code, so the
-``eval_policy.sh`` retry loop restarts the whole group against a fresh Kit instead of
-carrying a half-broken one forward.
+Each unit keeps its own manifest and completion marker in its stable working directory.
+The driver publishes a reply correlated to each request. On failure it preserves progress
+when possible and exits; the runner can retry that unit in a fresh Kit process.
 
 This file must stay import-free of ``loongforge``: it runs in RoboDojo's Isaac Sim Python,
 which only has the RoboDojo checkout (and ``XPolicyLab``) on ``PYTHONPATH``.
@@ -53,23 +29,18 @@ import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence
 
-#: Environment variable naming the queue file (one JSON list, one entry per unit).
-QUEUE_ENV = "LOONGFORGE_KIT_QUEUE"
 #: Environment variable overriding where per-unit completion markers are written.
 MARKER_DIR_ENV = "LOONGFORGE_KIT_MARKER_DIR"
-#: Environment variable naming the XPolicyLab plugin (overridable per queue entry).
+#: Environment variable naming the default XPolicyLab plugin when the unit does not specify it.
 POLICY_NAME_ENV = "LOONGFORGE_KIT_POLICY_NAME"
 #: Module name the official client is imported under (keeps it out of ``__main__``).
 MODULE_NAME = "robodojo_eval_main"
-#: XPolicyLab plugin name used when neither the queue entry nor the environment says.
+#: XPolicyLab plugin name used when neither the unit nor the environment specifies it.
 DEFAULT_POLICY_NAME = "LoongForge"
 #: ``scripts/eval_policy.sh`` enables these Kit extensions for every official client run.
 KIT_ENABLE_EXTS = ("isaacsim.replicator.behavior", "isaacsim.sensors.camera")
 #: Name of the per-unit completion marker inside the unit's output directory.
 MARKER_NAME = "kit_unit.done"
-#: Exit codes ``eval_policy.sh`` treats as "restart the client" (PhysX fatal / SIGABRT /
-#: SIGSEGV). The driver must pass them through unchanged so the bash loop can do that.
-SHELL_RESTART_CODES = (99, 134, 139)
 #: ``args_cli`` attributes the official ``main()`` reads and a unit may change.
 UNIT_ARG_FIELDS = (
     "task_name",
@@ -102,11 +73,9 @@ def _as_int(value: Any, field: str, unit_index: int) -> int:
 
 
 def normalize_unit(raw: Any, index: int) -> Dict[str, Any]:
-    """Validate one queue entry and fill the defaults the driver needs.
+    """Validate one unit request and fill the defaults the driver needs.
 
-    Unknown keys are ignored on purpose (diagnostics may be added later); the fields the
-    official ``main()`` depends on are required, so a malformed queue fails here instead of
-    in the middle of a group.
+    Unknown keys are ignored on purpose so that callers can attach extra diagnostics.
     """
     if not isinstance(raw, dict):
         raise ValueError(f"kit unit {index} must be a mapping, got {type(raw).__name__}")
@@ -123,6 +92,9 @@ def normalize_unit(raw: Any, index: int) -> Dict[str, Any]:
         "index": index,
         "task_name": task_name,
         "layout_ids": sorted({_as_int(i, "layout_ids[]", index) for i in (raw.get("layout_ids") or [])}),
+        "fallback_layout_ids": sorted({_as_int(i, "fallback_layout_ids[]", index)
+                                       for i in (raw.get("fallback_layout_ids") or [])}),
+        "layout_plan": str(raw.get("layout_plan") or ""),
         "eval_num": _as_int(raw.get("eval_num") or 0, "eval_num", index),
         "run_id": run_id,
         "seed": _as_int(raw.get("seed") or 0, "seed", index),
@@ -140,20 +112,6 @@ def normalize_unit(raw: Any, index: int) -> Dict[str, Any]:
     }
 
 
-def load_queue(path: str) -> List[Dict[str, Any]]:
-    """Read and validate the unit queue (a non-empty JSON list)."""
-    queue_path = pathlib.Path(path)
-    if not queue_path.is_file():
-        raise FileNotFoundError(f"kit unit queue not found: {queue_path}")
-    raw_units = json.loads(queue_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_units, list) or not raw_units:
-        raise ValueError(f"kit unit queue must be a non-empty JSON list: {queue_path}")
-    units = [normalize_unit(raw, index) for index, raw in enumerate(raw_units)]
-    if not units[0]["env_cfg_type"]:
-        raise ValueError("kit unit 0: env_cfg_type is required")
-    return units
-
-
 def unit_eval_num(unit: Dict[str, Any]) -> int:
     """Episodes this unit may run: the layout count when restricted, else ``eval_num``.
 
@@ -168,7 +126,7 @@ def unit_eval_num(unit: Dict[str, Any]) -> int:
 
 
 def check_homogeneous(units: Sequence[Dict[str, Any]]) -> None:
-    """Reject a group whose units would need a different Kit process.
+    """Reject units that cannot share a Kit process.
 
     ``device_id`` is consumed once, when Kit starts, and ``policy_name`` selects the
     XPolicyLab plugin package, so neither can change between units of one process.
@@ -261,7 +219,7 @@ def marker_path(unit: Dict[str, Any]) -> pathlib.Path:
     if not directory:
         raise ValueError(
             f"kit unit {unit['index']} has neither output_dir nor marker_dir; "
-            f"set {MARKER_DIR_ENV} or the queue entry"
+            f"set {MARKER_DIR_ENV} or specify a directory on the unit"
         )
     return pathlib.Path(str(directory)) / MARKER_NAME
 
@@ -275,6 +233,7 @@ def write_marker(unit: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -
         "run_id": unit["run_id"],
         "task_name": unit["task_name"],
         "layout_ids": unit["layout_ids"],
+        "fallback_layout_ids": unit.get("fallback_layout_ids", []),
         "eval_num": unit_eval_num(unit),
         "returncode": 0,
     }
@@ -284,12 +243,7 @@ def write_marker(unit: Dict[str, Any], extra: Optional[Dict[str, Any]] = None) -
 
 
 def read_marker(unit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The unit's marker payload when it belongs to this unit's ``run_id``, else ``None``.
-
-    A marker left by an earlier attempt at the same run id is what lets a restarted driver
-    (the ``eval_policy.sh`` retry loop) skip the units that already finished: their resume
-    manifest is gone, so re-running them would evaluate every layout of the task again.
-    """
+    """Return the marker only if it matches this unit's identity and coverage contract."""
     path = marker_path(unit)
     if not path.is_file():
         return None
@@ -305,6 +259,8 @@ def read_marker(unit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         }.items()
     ):
         return None
+    if payload.get("fallback_layout_ids", []) != unit.get("fallback_layout_ids", []):
+        return None
     return payload
 
 
@@ -319,6 +275,10 @@ def atomic_json(path: pathlib.Path, payload: Any) -> None:
 def _apply_unit_env(unit: Dict[str, Any]) -> None:
     """The environment the official client reads per ``main()`` call."""
     os.environ["ROBODOJO_RUN_ID"] = unit["run_id"]
+    if unit.get("layout_plan"):
+        os.environ["LOONGFORGE_ROBODOJO_LAYOUT_PLAN"] = unit["layout_plan"]
+    else:
+        os.environ.pop("LOONGFORGE_ROBODOJO_LAYOUT_PLAN", None)
     eval_num = unit_eval_num(unit)
     if eval_num > 0:
         os.environ["EVAL_NUM"] = str(eval_num)
@@ -548,145 +508,22 @@ def run_resident(root: pathlib.Path, ipc: pathlib.Path) -> int:
             guard.close()
 
 
-def run_queue(
-    module: Any,
-    units: Sequence[Dict[str, Any]],
-    main_py: Optional[pathlib.Path] = None,
-) -> int:
-    """Run every unit through the imported official module; return a process exit code.
-
-    On an exception it prints the traceback, skips the remaining units (the Kit state is
-    unknown after a failure) and returns non-zero; a non-zero ``SystemExit`` (the official
-    PhysX-fatal path uses 99) is passed through unchanged so ``eval_policy.sh`` can restart
-    the whole group against a fresh Kit.
-    """
-    argv0 = str(main_py or getattr(module, "__file__", "main.py"))
-    app = getattr(module, "simulation_app", None)
-    guard = SimulationAppGuard(app) if app is not None else None
-    if guard is not None:
-        module.simulation_app = guard
-    else:  # pragma: no cover - the official client always creates one
-        _log("WARNING: the official client exposes no simulation_app; close() cannot be guarded")
-    tracker = _EnvTracker(module)
-
-    returncode = 0
-    try:
-        for position, unit in enumerate(units):
-            done = read_marker(unit)
-            if done is not None:
-                _log(
-                    f"unit {unit['index']} already finished in an earlier attempt "
-                    f"(run_id={unit['run_id']}); skipping"
-                )
-                continue
-            # Keep ``sys.argv`` aligned with the unit being run: the official PhysX-fatal
-            # path re-execs ``sys.executable + sys.argv``, and that must restart *this* unit.
-            sys.argv = [argv0] + unit_argv(argv0, unit)
-            _apply_unit_env(unit)
-            _apply_unit_args(module, unit)
-            monitor = _configure_monitor(module, unit["task_name"])
-            _log(
-                f"unit {unit['index']} ({position + 1}/{len(units)}): task={unit['task_name']} "
-                f"layouts={unit['layout_ids']} eval_num={unit_eval_num(unit)} "
-                f"run_id={unit['run_id']} env={unit['env_cfg_type']} seed={unit['seed']} "
-                f"num_envs={unit['num_envs']} monitor={monitor} pid={os.getpid()}"
-            )
-            started = time.time()
-            try:
-                module.main()
-            except SystemExit as exc:
-                code = 0 if exc.code is None else exc.code
-                if code == 0:
-                    _log(f"unit {unit['index']}: main() raised SystemExit(0); treating as done")
-                else:
-                    note = " (PhysX fatal: bash will restart the group)" if code in SHELL_RESTART_CODES else ""
-                    _log(f"ERROR: unit {unit['index']} exited with SystemExit({code!r}){note}; stopping the group")
-                    returncode = int(code) if isinstance(code, int) else 1
-                    break
-            except BaseException:  # noqa: BLE001 - never swallow: log, then fail the group
-                _log(f"ERROR: unit {unit['index']} raised; traceback follows")
-                traceback.print_exc()
-                returncode = 1
-                break
-            wall_sec = time.time() - started
-            write_marker(
-                unit,
-                {
-                    "started_at": started,
-                    "finished_at": time.time(),
-                    "wall_sec": round(wall_sec, 3),
-                    "monitor": monitor,
-                },
-            )
-            _log(f"unit {unit['index']} done in {wall_sec:.1f}s (marker {marker_path(unit)})")
-            tracker.release(unit)
-        return returncode
-    finally:
-        if guard is not None:
-            guard.allow_close = True
-            try:
-                guard.close()
-            except Exception:  # noqa: BLE001 - a failing Kit shutdown must not hide the result
-                _log("WARNING: simulation_app.close() raised; traceback follows")
-                traceback.print_exc()
-
-
 def build_argparser() -> argparse.ArgumentParser:
-    """Driver options; the unit list itself comes from ``LOONGFORGE_KIT_QUEUE``."""
+    """Options for the resident driver."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--queue", default="", help=f"unit queue JSON (default: ${QUEUE_ENV})")
     parser.add_argument("--robodojo-root", default="", help="RoboDojo checkout (default: $ROBODOJO_ROOT)")
-    parser.add_argument("--resident", default="", help="resident IPC directory (no static queue)")
+    parser.add_argument("--resident", required=True, help="resident IPC directory")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point: read the queue, import the official client once, run every unit."""
+    """Start the resident driver for one Kit process."""
     args = build_argparser().parse_args(argv)
-    queue_path = args.queue or os.environ.get(QUEUE_ENV, "")
     raw_root = args.robodojo_root or os.environ.get("ROBODOJO_ROOT", "")
-    if args.resident and raw_root:
-        return run_resident(pathlib.Path(raw_root).resolve(), pathlib.Path(args.resident).resolve())
-    if not queue_path:
-        _log(f"ERROR: no queue given (pass --queue or set {QUEUE_ENV})")
-        return 2
     if not raw_root:
         _log("ERROR: no RoboDojo checkout given (pass --robodojo-root or set ROBODOJO_ROOT)")
         return 2
-    root = pathlib.Path(raw_root).resolve()
-    main_py = root / "src" / "eval_client" / "main.py"
-    if not main_py.is_file():
-        _log(f"ERROR: official eval client not found: {main_py}")
-        return 2
-    try:
-        units = load_queue(queue_path)
-        check_homogeneous(units)
-    except (OSError, ValueError) as exc:
-        _log(f"ERROR: invalid kit unit queue: {exc}")
-        return 2
-    _log(
-        f"queue={queue_path} units={len(units)} root={root} "
-        f"tasks={[unit['task_name'] for unit in units]}"
-    )
-    # The official client reads ``Assets/...`` and writes ``eval_result/...`` relative to its
-    # project root; ``eval_policy.sh`` does the same ``cd`` before starting it.
-    os.chdir(root)
-    # The official client parses ``sys.argv`` *at import time* (``main.py`` line 64, before
-    # ``AppLauncher``), so the first unit's arguments and run id must be in place before the
-    # import: the module-level parser rejects a driver-style argv.
-    first = units[0]
-    sys.argv = [str(main_py)] + unit_argv(str(main_py), first)
-    _apply_unit_env(first)
-    started = time.time()
-    try:
-        module = load_official_module(main_py)
-    except BaseException:  # noqa: BLE001 - import-time Kit failures must be visible
-        _log("ERROR: importing the official eval client failed; traceback follows")
-        traceback.print_exc()
-        return 1
-    returncode = run_queue(module, units, main_py)
-    _log(f"finished {len(units)} unit(s) rc={returncode} in {time.time() - started:.1f}s")
-    return returncode
+    return run_resident(pathlib.Path(raw_root).resolve(), pathlib.Path(args.resident).resolve())
 
 
 if __name__ == "__main__":

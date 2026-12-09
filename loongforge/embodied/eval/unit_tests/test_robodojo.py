@@ -32,6 +32,8 @@ from loongforge.embodied.eval.bridges.robodojo_policy import (
 )
 from loongforge.embodied.eval.orchestrator import run as orchestrator_run
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner
+from loongforge.embodied.eval.orchestrator.runners.robodojo import scheduling
+from loongforge.embodied.eval.orchestrator.runners.robodojo.planning import plan_robodojo, retry_shard
 
 _EVAL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _REPO_ROOT = _EVAL_ROOT.parents[2]
@@ -1267,8 +1269,6 @@ def test_batch_plugin_chunk_start_obs_only(monkeypatch, lengths):
 
 
 def test_plan_robodojo_units_and_lpt_long():
-    from loongforge.embodied.eval.orchestrator.planning import plan_shards
-
     config = {"benchmark": {
         "name": "robodojo",
         "task_episodes": {"short": 10, "long": 5, "mid": 10},
@@ -1279,39 +1279,47 @@ def test_plan_robodojo_units_and_lpt_long():
         "long_task_est_sec": 300,
         "long_task_episodes_per_chunk": 2,
     }}
-    shards = plan_shards(config, 16)
+    shards = plan_robodojo(config, 16)
     ids = [shard["id"] for shard in shards]
     assert ids[:3] == ["long/eps=0-1", "long/eps=2-3", "long/eps=4-4"]  # the long task goes first
     assert ids[3:] == ["mid/eps=0-4", "short/eps=0-4", "mid/eps=5-9", "short/eps=5-9"]
     assert shards[5]["overrides"]["benchmark"] == {
-        "task_name": "mid", "layout_ids": [5, 6, 8, 9, 10], "episode_offset": 5, "eval_num": 5
+        "task_name": "mid", "layout_ids": [5, 6, 8, 9, 10], "episode_offset": 5, "eval_num": 5,
+        "fallback_layout_ids": [], "env_cfg_type": "arx_x5", "seed": 0,
     }
     assert sum(shard["expected"] for shard in shards) == 25
 
 
-def test_coordinator_unit_config_and_repair_for_robodojo():
+def test_normal_robodojo_retry_keeps_original_worker_config(tmp_path):
     from loongforge.embodied.eval.orchestrator import coordinator
 
-    config = {"benchmark": {"name": "robodojo", "task_episodes": {"t": 2}}, "run": {"run_id": "lf_x"},
+    config = {"benchmark": {"name": "robodojo", "task_episodes": {"t": 6}, "episodes_per_chunk": 3,
+                            "task_layout_ids": {"t": [1, 2, 3, 4, 5, 6]}, "fallback_layout_ids": [7]},
+              "run": {"run_id": "lf_x"},
               "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 2}}}
-    shard = {"id": "t/eps=0-2", "expected": 3, "overrides": {"benchmark": {
-        "task_name": "t", "layout_ids": [4, 5, 6], "episode_offset": 4, "eval_num": 3}}}
-    cfg = coordinator._shard_config(config, shard, "ws://127.0.0.1:6000", "/tmp/out", gpu=3,
-                                    pin_gpu=True, worker_index=4)
-    assert cfg["run"]["run_id"] == "lf_x_w4" and cfg["run"]["cuda_visible_devices"] == "3"
+    first, shard = plan_robodojo(config, 2)
+    worker = str(tmp_path / "worker_1")
+    cfg = scheduling.shard_config(config, shard, "ws://127.0.0.1:6000", worker,
+                                  gpu=3, pin_gpu=True, worker_index=1)
+    resumed = retry_shard(shard)
+    retry_cfg = scheduling.shard_config(config, resumed, "ws://127.0.0.1:6020", worker,
+                                        gpu=5, pin_gpu=True, worker_index=1)
+    assert resumed["id"] == shard["id"] and resumed["expected"] == shard["expected"] == 3
+    assert cfg["benchmark"] == retry_cfg["benchmark"]
     assert cfg["benchmark"]["layout_ids"] == [4, 5, 6]
+    assert cfg["benchmark"]["fallback_layout_ids"] == [7]
+    assert cfg["benchmark"]["episode_offset"] == 3 and cfg["benchmark"]["eval_num"] == 3
+    assert "run" not in shard["overrides"] and retry_cfg["run"]["resume"] is True
+    assert cfg["run"]["run_id"].startswith("lf_x_")
+    assert cfg["run"]["run_id"] == retry_cfg["run"]["run_id"]
+    assert cfg["run"]["output_dir"] == retry_cfg["run"]["output_dir"] == worker
+    assert cfg["run"]["layout_pool_path"] == retry_cfg["run"]["layout_pool_path"]
+    assert "kit_unit_run_id" not in cfg["run"]
+    assert cfg["run"]["cuda_visible_devices"] == "3" and retry_cfg["run"]["cuda_visible_devices"] == "5"
+    first_cfg = scheduling.shard_config(config, first, "ws://127.0.0.1:6000", str(tmp_path / "worker_0"))
+    assert first_cfg["run"]["run_id"] != cfg["run"]["run_id"]
+    assert first_cfg["run"]["layout_pool_path"] == cfg["run"]["layout_pool_path"]
     assert coordinator._resolve_placement(config)[4] is True  # a GPU-sim family: sims pinned
-    # A repair round re-runs the missing layout, not a shifted offset.
-    repairs = coordinator._repair_shards(shard, chunk=1, slots=[2])
-    assert [r["overrides"]["benchmark"]["layout_ids"] for r in repairs] == [[6]]
-    assert repairs[0]["overrides"]["benchmark"]["episode_offset"] == 6
-    assert repairs[0]["overrides"]["benchmark"]["eval_num"] == 1 and repairs[0]["expected"] == 1
-    # Slots are derived from the records: the skipped layout counts as covered, 5 is missing.
-    records = [[
-        {"episode_idx": 4, "episode_id": "robodojo/t/seed0/ep0004"},
-        {"episode_idx": 6, "episode_id": "robodojo/t/seed0/layout0006_skipped", "skipped": True},
-    ]]
-    assert coordinator._missing_slots("t/eps=0-2", 3, [shard], records) == [1]
 
 
 def test_runner_chunk_start_obs_only_switch(tmp_path):
@@ -1709,7 +1717,7 @@ def normal_checkout(tmp_path):
     (root / "env_cfg" / "arx_x5.yml").write_text("{}")
     layouts = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
     layouts.mkdir(parents=True)
-    for layout in (3, 4, 5, 6):
+    for layout in range(7):
         (layouts / f"stack_bowls_{layout}.json").write_text("{}")
     main = root / "src" / "eval_client" / "main.py"
     main.parent.mkdir(parents=True)
@@ -1726,21 +1734,28 @@ manifest = base / f"_resume_{os.environ['ROBODOJO_RUN_ID']}.json"
 state = json.loads(manifest.read_text())
 mode = os.environ.get("NORMAL_MODE", "mixed")
 if mode == "recover":
-    mode = "partial" if os.environ["ROBODOJO_RUN_ID"].endswith("_w0") else "full"
+    mode = "full" if state["completed_layout_ids"] else "partial"
 if mode == "recover_completion":
     mode = "full" if pathlib.Path(os.environ["NORMAL_EVENTS"]).exists() else "no_completion"
 details = state["details"]
 done = {v["layout_id"] for v in details.values()}
-wanted = [i for i in (4, 5) if i not in done and i not in state["abandoned_layout_ids"]]
+available = (4, 5, 6) if mode.startswith("refill_") else (4, 5)
+wanted = [i for i in available if i not in done and i not in state["abandoned_layout_ids"]]
+if len(details) >= int(os.environ["EVAL_NUM"]):
+    wanted = []  # Official main skips new seeds entirely after a full resume.
 with pathlib.Path(os.environ["NORMAL_EVENTS"]).open("a") as f:
     f.write(json.dumps({"wanted": wanted, "state": state}) + "\\n")
 unstable = 0
 for layout in wanted:
-    if mode == "allunstable" or (mode == "mixed" and layout == 4):
+    if len(details) == int(os.environ["EVAL_NUM"]):
+        break
+    if mode == "allunstable" or (mode in ("mixed", "refill_unstable") and layout == 4):
         unstable += 1
         continue
-    if mode == "emptyabandoned" or (mode in ("partial", "abandoned", "manifestpartial") and layout == 4):
+    if mode == "emptyabandoned" or (mode in ("partial", "abandoned", "manifestpartial", "refill_physx") and layout == 4):
         state["abandoned_layout_ids"].append(layout)
+        if mode == "refill_physx":
+            print(f"[PhysX] broken envs=[0] -> abandon seeds=[{layout}]; refill from queue=[6]; new batch=[6, 5]; real_remaining=2")
         continue
     details[str(len(details))] = {"layout_id": layout, "success": False, "score": 0.4}
 state.update(completed_layout_ids=sorted(v["layout_id"] for v in details.values()),
@@ -1749,16 +1764,16 @@ if os.environ.get("NORMAL_DROP_PLAN"):
     # Official persist_resume_manifest serializes only its declared fields.
     state.pop("layout_ids", None)
 manifest.write_text(json.dumps(state))
-if details and mode != "manifestpartial":
+if details and mode not in ("manifestpartial", "manifest_full_crash", "manifest_full_resume"):
     result = base / os.environ["ROBODOJO_RUN_ID"] / "_result.json"
     result.parent.mkdir(parents=True, exist_ok=True)
     result.write_text(json.dumps({"details": details, "eval_time": len(details), "score": 40.0,
                                  "success_rate": 0.0}))
-if mode in ("partial", "manifestpartial"):
+if mode in ("partial", "manifestpartial", "manifest_full_crash"):
     raise SystemExit(1)
 if mode == "no_completion":
     raise SystemExit(0)
-print(f"Success nums: 0, Fail nums: {len(details)}, Unstable nums: {unstable + (mode == 'contradict_counts')}", flush=True)
+print(f"Success nums: 0, Fail nums: {len(details) + (mode == 'contradict_counts')}, Unstable nums: {unstable}", flush=True)
 def _delete_resume_manifest():
     manifest.unlink()
     print(f"[main] removed resume manifest {manifest} (eval completed)", flush=True)
@@ -1796,6 +1811,31 @@ def _normal_public_args(tmp_path, mode):
     return args
 
 
+@pytest.mark.parametrize("mode", ["refill_physx", "refill_unstable"])
+def test_normal_official_refill_completes_real_slots(normal_checkout, tmp_path, mode):
+    args = _normal_public_args(tmp_path, mode)
+    args.layout_fallback_ids = [6]
+    summary = robodojo_runner.run_evaluation(args)
+    assert summary["completed"] and summary["returncode"] == 0
+    assert summary["actual_layout_ids"] == [5, 6]
+    assert summary["refilled_layout_ids"] == [6]
+    assert summary["missing_planned_layout_ids"] == []
+    assert summary["physx_abandoned_layout_ids"] == ([4] if mode == "refill_physx" else [])
+    rows = {row["episode_idx"]: row for row in _normal_rows(args)}
+    assert {slot: row["layout_id"] for slot, row in rows.items()} == {10: 6, 11: 5}
+    assert {slot: row["planned_layout_id"] for slot, row in rows.items()} == {10: 4, 11: 5}
+    assert not any(row.get("skipped") for row in rows.values())
+
+
+def test_normal_refill_pool_exhaustion_is_not_full_coverage(normal_checkout, tmp_path):
+    args = _normal_public_args(tmp_path, "refill_unstable")
+    args.layout_fallback_ids = []
+    summary = robodojo_runner.run_evaluation(args)
+    assert not summary["completed"] and summary["returncode"] != 0
+    assert summary["missing_planned_layout_ids"] == [4]
+    assert [r["layout_id"] for r in _normal_rows(args)] == [5]
+
+
 @pytest.mark.parametrize("mode", ["mixed", "allunstable"])
 def test_normal_authoritative_mixed_and_allunstable_cover_without_repair(normal_checkout, tmp_path, mode):
     from loongforge.embodied.eval.orchestrator import coordinator
@@ -1813,50 +1853,42 @@ def test_normal_authoritative_mixed_and_allunstable_cover_without_repair(normal_
 
 
 def test_normal_partial_preserves_details_and_repairs_exact_missing_layout(normal_checkout, tmp_path):
-    from loongforge.embodied.eval.orchestrator import coordinator
     args = _normal_public_args(tmp_path, "partial")
     partial = robodojo_runner.run_evaluation(args)
     rows = _normal_rows(args)
     assert partial["returncode"] != 0
     assert [(r["layout_id"], r["episode_idx"], r["score"]) for r in rows] == [(5, 11, 0.4)]
     assert rows[0]["episode_id"] == "robodojo/stack_bowls/seed0/layout0005"
-    shard = {"id": "stack_bowls/eps=10-11", "expected": 2,
-             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 10, "eval_num": 2}}}
-    missing = coordinator._missing_slots(shard["id"], 2, [shard], [rows])
-    assert missing == [0]
-    repair = coordinator._repair_shards(shard, 1, slots=missing)[0]
-    args.layout_ids, args.episode_offset = [4], 10
-    args.run_id = "repair_literal"
-    args.output_dir = str(tmp_path / "repair")
+    assert partial["missing_planned_layout_ids"] == [4]
     args.sim_env["NORMAL_MODE"] = "full"
-    assert robodojo_runner.run_evaluation(args)["returncode"] == 0
+    final = robodojo_runner.run_evaluation(args)
+    assert final["completed"] and final["missing_planned_layout_ids"] == []
     repaired = _normal_rows(args)
-    assert coordinator._missing_slots(shard["id"], 2, [shard, repair], [rows, repaired]) is None
-    assert len({r["episode_id"] for r in rows + repaired}) == 2
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [event["wanted"] for event in observed] == [[4, 5], [4]]
+    assert {event["state"]["run_id"] for event in observed} == {args.run_id}
+    assert {(r["layout_id"], r["episode_idx"], r["score"]) for r in repaired} == {(4, 10, 0.4), (5, 11, 0.4)}
     # Both are real official model failures; no missing-layout placeholder was added.
-    assert sum(r["success"] == 0 for r in rows + repaired) == 2
+    assert len(repaired) == 2 and all(r["success"] == 0 and not r.get("skipped") for r in repaired)
 
 
 def test_normal_retry_releases_abandonment_and_reports_incomplete_without_fake_coverage(normal_checkout, tmp_path):
-    from loongforge.embodied.eval.orchestrator import coordinator
     args = _normal_public_args(tmp_path, "partial")
     assert robodojo_runner.run_evaluation(args)["returncode"] != 0
     manifest = robodojo_runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
     state = json.loads(manifest.read_text())
-    assert state["completed_layout_ids"] == [5] and set(state["abandoned_layout_ids"]) == {3, 4, 6}
+    assert state["completed_layout_ids"] == [5] and set(state["abandoned_layout_ids"]) == {0, 1, 2, 3, 4, 6}
     args.sim_env["NORMAL_MODE"] = "abandoned"
     args.output_dir = str(tmp_path / "retry")
     incomplete = robodojo_runner.run_evaluation(args)
     observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
     assert observed[-1]["wanted"] == [4]
     assert observed[-1]["state"]["completed_layout_ids"] == [5]
-    assert set(observed[-1]["state"]["abandoned_layout_ids"]) == {3, 6}
+    assert set(observed[-1]["state"]["abandoned_layout_ids"]) == {0, 1, 2, 3, 6}
     assert incomplete["returncode"] != 0 and not incomplete["completed"] and incomplete["error"]
     rows = _normal_rows(args)
     assert [r["layout_id"] for r in rows] == [5] and not rows[0].get("skipped")
-    shard = {"id": "stack_bowls/eps=10-11", "expected": 2,
-             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 10}}}
-    assert coordinator._missing_slots(shard["id"], 2, [shard], [rows]) == [0]
+    assert incomplete["missing_planned_layout_ids"] == [4]
 
 
 @pytest.mark.parametrize("mode", ["emptyabandoned", "abandoned", "manifestpartial"])
@@ -1883,6 +1915,36 @@ def test_normal_retry_after_completion_deleted_manifest_keeps_real_progress(norm
     assert {r["layout_id"] for r in _normal_rows(args)} == {4, 5}
 
 
+def test_normal_retry_after_refill_keeps_real_episodes_and_slots(normal_checkout, tmp_path):
+    args = _normal_public_args(tmp_path, "refill_physx")
+    args.layout_fallback_ids = [6]
+    assert robodojo_runner.run_evaluation(args)["completed"]
+    first = _normal_rows(args)
+    args.output_dir = str(tmp_path / "second_after_refill")
+    assert robodojo_runner.run_evaluation(args)["completed"]
+    second = _normal_rows(args)
+    columns = ("episode_idx", "episode_id", "layout_id", "planned_layout_id", "success", "score")
+    assert [{k: r[k] for k in columns} for r in first] == [{k: r[k] for k in columns} for r in second]
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert observed[-1]["wanted"] == []
+    assert observed[-1]["state"]["completed_layout_ids"] == [5, 6]
+    assert second[0]["layout_id"] == 5
+    assert 4 not in observed[-1]["state"]["abandoned_layout_ids"]
+
+
+def test_normal_full_resume_preserves_details_when_official_writes_no_result(normal_checkout, tmp_path):
+    args = _normal_public_args(tmp_path, "manifest_full_crash")
+    assert not robodojo_runner.run_evaluation(args)["completed"]
+    assert not (robodojo_runner.result_dir(args) / "_result.json").exists()
+    args.sim_env["NORMAL_MODE"] = "manifest_full_resume"
+    for attempt in range(2):
+        args.output_dir = str(tmp_path / f"full_resume_{attempt}")
+        assert robodojo_runner.run_evaluation(args)["completed"]
+        assert {row["layout_id"] for row in _normal_rows(args)} == {4, 5}
+    observed = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+    assert [entry["wanted"] for entry in observed] == [[4, 5], [], []]
+
+
 @pytest.mark.parametrize("mode", ["partial", "abandoned"])
 def test_normal_retry_same_run_cannot_change_the_planned_set(normal_checkout, tmp_path, mode):
     args = _normal_public_args(tmp_path, mode)
@@ -1902,6 +1964,7 @@ def test_normal_legacy_retry_without_planned_identity_is_rejected_but_preserves_
         normal_checkout, tmp_path, artifact):
     args = _normal_public_args(tmp_path, "partial")
     assert robodojo_runner.run_evaluation(args)["returncode"] != 0
+    robodojo_runner._layout_plan_path(args).unlink()
     manifest = robodojo_runner.result_dir(args).parent / f"_resume_{args.run_id}.json"
     if artifact == "manifest":
         state = json.loads(manifest.read_text())
@@ -2044,6 +2107,7 @@ def test_public_normal_coordinator_coverage_and_bounded_repair(
     config = {
         "benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 2},
                       "task_layout_ids": {"stack_bowls": [4, 5]}, "episodes_per_chunk": 2,
+                      "layout_fallback": False,  # This matrix covers legacy fixed-layout semantics.
                       "kit_group_units": 1, "env_cfg_type": "arx_x5", "seed": 0,
                       "first_chunk_len": 12, "chunk_len": 24},
         "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 1}},
@@ -2066,19 +2130,19 @@ def test_public_normal_coordinator_coverage_and_bounded_repair(
         assert not result["validation"]["ok"] and result["failed_units"]
         assert result["summary"]["n_episodes"] == 0
         assert result["repair_rounds"] == coordinator.MAX_REPAIR_ROUNDS
-        assert len(observed) == coordinator.MAX_ATTEMPTS * (1 + 2 * coordinator.MAX_REPAIR_ROUNDS)
+        assert len(observed) == coordinator.MAX_ATTEMPTS * (1 + coordinator.MAX_REPAIR_ROUNDS)
         assert all(not path.read_text().strip() for path in (tmp_path / "round").glob("worker_*/results.jsonl"))
     elif mode == "recover":
         assert result["validation"]["ok"]
         assert result["summary"]["n_episodes"] == 2 and result["summary"]["successes"] == 0
-        assert [row["wanted"] for row in observed] == [[4, 5], [4], [4]]
-        assert result["repair_rounds"] == 1
-        # Historical exhausted unit failure is not an extra official model fail.
-        assert result["failed_units"] == [0]
+        assert [row["wanted"] for row in observed] == [[4, 5], [4]]
+        assert len({row["state"]["run_id"] for row in observed}) == 1
+        assert result["repair_rounds"] == 0 and result["failed_units"] == []
     elif mode in ("no_completion", "contradict_counts"):
         assert not result["validation"]["ok"] and result["failed_units"] == [0]
         assert result["validation"]["completion_failed_shards"]
-        assert len(observed) == coordinator.MAX_ATTEMPTS and result["repair_rounds"] == 0
+        assert len(observed) == coordinator.MAX_ATTEMPTS * (1 + coordinator.MAX_REPAIR_ROUNDS)
+        assert result["repair_rounds"] == coordinator.MAX_REPAIR_ROUNDS
         assert result["summary"]["n_episodes"] == 2 and result["summary"]["successes"] == 0
         worker_args = _normal_public_args(tmp_path, mode)
         worker_args.output_dir = str(tmp_path / "round" / "worker_0")
@@ -2092,63 +2156,9 @@ def test_public_normal_coordinator_coverage_and_bounded_repair(
         assert result["validation"]["ok"] and result["failed_units"] == []
         assert result["repair_rounds"] == 0 and len(observed) == 1
         assert result["summary"]["n_episodes"] == (0 if mode == "allunstable" else 1)
+        assert result["validation"]["evaluated"] == result["summary"]["n_episodes"]
+        assert result["validation"]["success_rate"] == result["summary"]["success_rate"]
 
-
-def test_gr00t_n1_7_factory_aliases_raw_dataset_stats_and_swallows_kwargs(monkeypatch, tmp_path):
-    """Factory wrapper reuses preconfigured processor on matching raw stats and aliases overrides."""
-    import types
-    import numpy as np
-    from loongforge.embodied.eval.factories import gr00t_n1_7_factory as fac
-
-    raw_stats = {"new_embodiment": {"state": {"x": [0.0]}, "action": {"y": [1.0]}}}
-    stats_file = tmp_path / "statistics.json"
-    stats_file.write_text(json.dumps(raw_stats))
-
-    calls = []
-
-    class _FakeGroot:
-        action_dim = 14
-        action_horizon = 16
-
-        def load_pretrained(self, *a, **kw):
-            pass
-
-        def configure_predict_action(self, **kw):
-            self.configured = kw
-
-        def to(self, *a, **kw):
-            return self
-
-        def eval(self):
-            return self
-
-        def predict_action(self, images, instructions, state=None, dataset_stats=None):
-            calls.append(dataset_stats)
-            return np.zeros((1, 16, 14), dtype=np.float32)
-
-    fake = _FakeGroot()
-    monkeypatch.setattr(fac, "build_model", lambda cfg: fake)
-    monkeypatch.setattr(fac, "GrootN1d7Config", lambda **kw: kw)
-    server_args = types.SimpleNamespace(
-        ckpt_path=str(tmp_path),
-        random_init=True,
-        device="cpu",
-        dataset_statistics_path=str(stats_file),
-        embodiment_tag="robodojo_arx_x5",
-        use_bf16=False,
-        chunk_execute_steps=0,
-        loongforge_root=str(tmp_path),
-    )
-    spec = fac.GrootN1d7ModelFactory().build({"model_name": "stub"}, server_args)
-    assert "robodojo_arx_x5" in fake.configured["checkpoint_statistics"]
-    # Passing matching raw stats from GenericPredictActionPolicy -> forwarded as None, extra kwargs swallowed
-    out = spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=raw_stats, seeds=[0])
-    assert out.shape == (1, 16, 14)
-    assert calls[-1] is None
-    # Passing distinct override stats -> aliased under robodojo_arx_x5
-    other = {"new_embodiment": {"state": {"x": [2.0]}, "action": {"y": [3.0]}}}
-    spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=other)
-    assert "robodojo_arx_x5" in calls[-1]
 
 def _write_layout_assets(root: pathlib.Path, task: str, count: int) -> None:
     directory = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
@@ -2159,13 +2169,11 @@ def _write_layout_assets(root: pathlib.Path, task: str, count: int) -> None:
 
 def test_plan_robodojo_assigns_the_unused_layouts_as_fallback(tmp_path):
     """The official client refills a bad seed from the task pool; the planner hands it over."""
-    from loongforge.embodied.eval.orchestrator.planning import plan_shards
-
     _write_layout_assets(tmp_path, "stack_bowls", 55)
     config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
                             "episodes_per_chunk": 50, "env_cfg_type": "arx_x5", "seed": 0},
               "env": {"robodojo_root": str(tmp_path)}}
-    shards = plan_shards(config, 8)
+    shards = plan_robodojo(config, 8)
     assert len(shards) == 1
     patch = shards[0]["overrides"]["benchmark"]
     assert patch["layout_ids"] == list(range(50))
@@ -2173,29 +2181,26 @@ def test_plan_robodojo_assigns_the_unused_layouts_as_fallback(tmp_path):
     assert shards[0]["expected"] == 50
 
 
-def test_plan_robodojo_fallback_goes_to_the_last_shard_only(tmp_path):
-    from loongforge.embodied.eval.orchestrator.planning import plan_shards
-
+def test_plan_robodojo_all_shards_share_candidates_outside_the_primary_union(tmp_path):
     _write_layout_assets(tmp_path, "stack_bowls", 55)
     config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
                             "episodes_per_chunk": 25, "env_cfg_type": "arx_x5", "seed": 0},
               "env": {"robodojo_root": str(tmp_path)}}
-    shards = plan_shards(config, 8)
+    shards = plan_robodojo(config, 8)
     assert len(shards) == 2
-    assert "fallback_layout_ids" not in shards[0]["overrides"]["benchmark"]
-    assert shards[1]["overrides"]["benchmark"]["fallback_layout_ids"] == list(range(50, 55))
+    patches = [shard["overrides"]["benchmark"] for shard in shards]
+    assert [patch["layout_ids"] for patch in patches] == [list(range(25)), list(range(25, 50))]
+    assert all(patch["fallback_layout_ids"] == list(range(50, 55)) for patch in patches)
 
 
 def test_plan_robodojo_fallback_can_be_disabled(tmp_path):
-    from loongforge.embodied.eval.orchestrator.planning import plan_shards
-
     _write_layout_assets(tmp_path, "stack_bowls", 55)
     config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
                             "episodes_per_chunk": 50, "env_cfg_type": "arx_x5", "seed": 0,
                             "layout_fallback": False},
               "env": {"robodojo_root": str(tmp_path)}}
-    shards = plan_shards(config, 8)
-    assert "fallback_layout_ids" not in shards[0]["overrides"]["benchmark"]
+    shards = plan_robodojo(config, 8)
+    assert shards[0]["overrides"]["benchmark"]["fallback_layout_ids"] is None
 
 
 def test_write_layout_restriction_includes_the_fallback_pool(tmp_path):

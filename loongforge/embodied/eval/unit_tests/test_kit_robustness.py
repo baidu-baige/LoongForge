@@ -17,6 +17,8 @@ import pytest
 from loongforge.embodied.eval.orchestrator import coordinator, planning
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner as runner
 from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver as driver
+from loongforge.embodied.eval.orchestrator.runners.robodojo import scheduling
+from loongforge.embodied.eval.orchestrator.runners.robodojo.planning import plan_robodojo, retry_shard
 from loongforge.embodied.eval.unit_tests.test_kit_reuse import _fake_checkout, _runner_args, _unit
 
 
@@ -49,6 +51,8 @@ def event(kind, layouts):
     with pathlib.Path(os.environ["FAKE_EVENTS"]).open("a") as f:
         f.write(json.dumps({"event": kind, "task": args_cli.task_name,
                             "pid": os.getpid(), "layouts": layouts,
+                            "pythonpath": os.environ.get("PYTHONPATH"),
+                            "sim_patches": os.environ.get("LOONGFORGE_ROBODOJO_SIM_PATCHES"),
                             "device": args_cli.device_id, "time": time.monotonic()}) + "\\n")
 def main():
     a = args_cli
@@ -58,7 +62,8 @@ def main():
     state = json.loads(manifest.read_text())
     env = create_eval_env(manifest, state)
     completed = set(state["completed_layout_ids"])
-    wanted = [i for i in (4, 5) if i not in state["abandoned_layout_ids"] and i not in completed]
+    available = (4, 5, 6) if a.task_name.startswith("refill_") else (4, 5)
+    wanted = [i for i in available if i not in state["abandoned_layout_ids"] and i not in completed]
     event("start", wanted)
     if a.task_name == "slow":
         release_tasks = json.loads(os.environ.get("FAKE_RELEASE_TASKS", "[]"))
@@ -83,7 +88,12 @@ def main():
     if a.task_name == "missing": return
     details = state["details"]
     for i in wanted:
-        if a.task_name == "allunstable" or (a.task_name == "unstable" and i == 5):
+        if len(details) == int(os.environ.get("EVAL_NUM", "2")):
+            break
+        if a.task_name == "refill_physx" and i == 4:
+            state["abandoned_layout_ids"].append(i)
+            continue
+        if a.task_name == "allunstable" or (a.task_name == "unstable" and i == 5) or (a.task_name == "refill_unstable" and i == 4):
             state["unstable_nums"] += 1
             env.persist_resume_manifest()
             continue
@@ -133,8 +143,9 @@ while True: time.sleep(0.05)
     (root / "scripts" / "eval_policy.sh").write_text("# fake checkout\n")
     layouts = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
     layouts.mkdir(parents=True)
-    for task in ("a", "b", "slow", "fast", "missing", "short", "nomarker", "partial", "orphan", "policygone", "unstable", "allunstable"):
-        for i in (4, 5):
+    for task in ("a", "b", "slow", "fast", "missing", "short", "nomarker", "partial", "orphan", "policygone",
+                 "unstable", "allunstable", "refill_physx", "refill_unstable"):
+        for i in range(7):
             (layouts / f"{task}_{i}.json").write_text("{}")
     return root
 
@@ -155,6 +166,47 @@ def resident_args(checkout, tmp_path, task="a"):
     return args
 
 
+@pytest.mark.parametrize("task", ["refill_physx", "refill_unstable"])
+def test_public_resident_official_refill_completes_real_slots(checkout, tmp_path, task):
+    args = resident_args(checkout, tmp_path, task)
+    args.layout_fallback_ids = [6]
+    args.episode_offset = 10
+    with runner.ResidentKitSession(tmp_path / "session") as session:
+        summary = runner.run_resident_unit(args, session)
+    assert summary["completed"] and summary["returncode"] == 0
+    rows = [json.loads(line) for line in (pathlib.Path(args.output_dir) / "results.jsonl").read_text().splitlines()]
+    assert {row["episode_idx"]: row["layout_id"] for row in rows} == {10: 6, 11: 5}
+    assert not any(row.get("skipped") for row in rows)
+
+
+def test_resident_overlay_keeps_bootstrap_when_config_adds_pythonpath(checkout, tmp_path):
+    args = resident_args(checkout, tmp_path)
+    args.sim_patches = []
+    extra_path = str(tmp_path / "additional_imports")
+    args.sim_env.update(PYTHONPATH=extra_path, LOONGFORGE_ROBODOJO_SIM_PATCHES="invalid_stale_patch")
+    with runner.ResidentKitSession(tmp_path / "session") as session:
+        assert runner.run_resident_unit(args, session)["completed"]
+    start = next(entry for entry in events(tmp_path) if entry["event"] == "start")
+    paths = start["pythonpath"].split(os.pathsep)
+    assert paths[:2] == [args.kit_unit_output_dir, str(runner._SIM_PATCH_BOOTSTRAP)]
+    assert paths[-1] == extra_path
+    assert start["sim_patches"] is None
+
+
+@pytest.mark.parametrize("change", [{"episode_offset": 10}, {"layout_pool_path": "/different_pool"}])
+def test_resident_completed_marker_cannot_bypass_layout_plan(checkout, tmp_path, change):
+    args = resident_args(checkout, tmp_path, "refill_physx")
+    args.layout_fallback_ids = [6]
+    with runner.ResidentKitSession(tmp_path / "session") as session:
+        assert runner.run_resident_unit(args, session)["completed"]
+        for key, value in change.items():
+            setattr(args, key, value)
+        result = runner.run_resident_unit(args, session)
+    assert not result["completed"]
+    assert "mismatched planned layouts or pool" in result["error"]
+    assert len([entry for entry in events(tmp_path) if entry["event"] == "start"]) == 1
+
+
 @pytest.mark.parametrize("change", [
     {"task_name": "wrong"}, {"layout_ids": [99]}, {"eval_num": 99}, {"returncode": 1},
 ])
@@ -167,7 +219,9 @@ def test_completion_marker_checks_semantics(tmp_path, change):
 def test_resident_plan_preserves_original_units():
     config = {"benchmark": {"name": "robodojo", "task_episodes": {"a": 5},
                             "episodes_per_chunk": 1, "kit_group_units": 3}}
-    assert planning.plan_shards(config, 2) == planning.plan_robodojo(config, 2)
+    shards = plan_robodojo(config, 2)
+    assert planning.plan_shards(config, 2) == shards
+    assert [shard["id"] for shard in shards] == [f"a/eps={i}-{i}" for i in range(5)]
 
 
 def test_unit_identity_survives_worker_device_attempt(tmp_path):
@@ -176,19 +230,21 @@ def test_unit_identity_survives_worker_device_attempt(tmp_path):
               "run": {"run_id": "round"}, "servers": [{"gpus": [0]}]}
     shard = {"id": "a/eps=0-1", "expected": 2,
              "overrides": {"benchmark": {"task_name": "a", "layout_ids": [4, 5], "eval_num": 2}}}
-    first = coordinator._shard_config(config, shard, "ws://localhost:1",
-                                     str(tmp_path / "worker_0"), gpu=0, pin_gpu=True, worker_index=0)
-    retried = copy.deepcopy(shard)
-    retried["overrides"]["benchmark"]["retry_attempt"] = 9
-    second = coordinator._shard_config(config, retried, "ws://localhost:2",
-                                      str(tmp_path / "worker_9"), gpu=3, pin_gpu=True, worker_index=9)
+    first = scheduling.shard_config(config, shard, "ws://localhost:1",
+                                    str(tmp_path / "worker_0"), gpu=0, pin_gpu=True, worker_index=0)
+    retried = retry_shard(shard)
+    second = scheduling.shard_config(config, retried, "ws://localhost:2",
+                                     str(tmp_path / "worker_9"), gpu=3, pin_gpu=True, worker_index=9)
+    assert second["run"]["resume"] is True and not first["run"].get("resume")
+    assert first["run"]["run_id"] == second["run"]["run_id"]
     assert first["run"]["kit_unit_run_id"] == second["run"]["kit_unit_run_id"]
     assert first["run"]["kit_unit_output_dir"] == second["run"]["kit_unit_output_dir"]
+    assert first["run"]["layout_pool_path"] == second["run"]["layout_pool_path"]
     for patch in ({"layout_ids": [4, 6]}, {"seed": 8}, {"env_cfg_type": "other"}):
         different = copy.deepcopy(shard)
         different["overrides"]["benchmark"].update(patch)
-        other = coordinator._shard_config(config, different, "ws://localhost:1",
-                                         str(tmp_path / "worker_2"), worker_index=2)
+        other = scheduling.shard_config(config, different, "ws://localhost:1",
+                                        str(tmp_path / "worker_2"), worker_index=2)
         assert other["run"]["kit_unit_run_id"] != first["run"]["kit_unit_run_id"]
 
 
@@ -692,7 +748,7 @@ def test_resident_retry_prefers_available_untried_gpu_or_slot(
 
     launched = []
     monkeypatch.setattr(runner, "ResidentKitSession", Session)
-    monkeypatch.setattr(coordinator, "_shard_config", lambda *a, **kw: {})
+    monkeypatch.setattr(scheduling, "shard_config", lambda *a, **kw: {})
     monkeypatch.setattr(
         runner, "_apply_config", lambda *a: SimpleNamespace(timeout_sec=0),
     )
@@ -703,10 +759,10 @@ def test_resident_retry_prefers_available_untried_gpu_or_slot(
         return {"returncode": 0 if ok else 1, "completed": ok}
 
     monkeypatch.setattr(runner, "run_resident_unit", run)
-    rc, failed = coordinator._run_kit_batch(
+    rc, failed = scheduling.run_resident_batch(
         {}, [{"id": "partial/eps=4-5"}], [0],
         [(f"server_{gpu}", gpu) for gpu in gpus],
-        tmp_path / "round", tmp_path,
+        tmp_path / "round",
     )
     assert launched == expected
     assert rc == {0: 0} and failed == []
@@ -724,7 +780,7 @@ def test_resident_single_slot_retry_remains_bounded(monkeypatch, tmp_path):
 
     launched = []
     monkeypatch.setattr(runner, "ResidentKitSession", Session)
-    monkeypatch.setattr(coordinator, "_shard_config", lambda *a, **kw: {})
+    monkeypatch.setattr(scheduling, "shard_config", lambda *a, **kw: {})
     monkeypatch.setattr(
         runner, "_apply_config", lambda *a: SimpleNamespace(timeout_sec=0),
     )
@@ -734,9 +790,9 @@ def test_resident_single_slot_retry_remains_bounded(monkeypatch, tmp_path):
         return {"returncode": 1, "completed": False}
 
     monkeypatch.setattr(runner, "run_resident_unit", run)
-    rc, failed = coordinator._run_kit_batch(
+    rc, failed = scheduling.run_resident_batch(
         {}, [{"id": "partial/eps=4-5"}], [0], [("server0", 0)],
-        tmp_path / "round", tmp_path,
+        tmp_path / "round",
     )
     assert len(launched) == coordinator.MAX_ATTEMPTS + coordinator.MAX_REPAIR_ROUNDS
     assert rc == {0: 1} and failed == [0]
@@ -774,12 +830,12 @@ def test_resident_retry_respects_alternative_gpu_stagger(monkeypatch, tmp_path):
             return self.result_value
 
     monkeypatch.setattr(
-        coordinator, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
+        scheduling, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
     )
-    monkeypatch.setattr(coordinator, "ThreadPoolExecutor", Executor)
-    monkeypatch.setattr(coordinator, "wait", lambda pool, **kw: (list(pool), []))
+    monkeypatch.setattr(scheduling, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(scheduling, "wait", lambda pool, **kw: (list(pool), []))
     monkeypatch.setattr(runner, "ResidentKitSession", Session)
-    monkeypatch.setattr(coordinator, "_shard_config", lambda config, shard, *a, **kw: shard)
+    monkeypatch.setattr(scheduling, "shard_config", lambda config, shard, *a, **kw: shard)
     monkeypatch.setattr(runner, "_apply_config", lambda args, cfg:
                         SimpleNamespace(timeout_sec=0, unit=cfg["id"]))
 
@@ -792,9 +848,9 @@ def test_resident_retry_respects_alternative_gpu_stagger(monkeypatch, tmp_path):
         return {"returncode": 0, "completed": True}
 
     monkeypatch.setattr(runner, "run_resident_unit", run)
-    rc, failed = coordinator._run_kit_batch(
+    rc, failed = scheduling.run_resident_batch(
         {}, [{"id": "partial"}, {"id": "fast"}], [0, 1],
-        [("server0", 0), ("server1", 1)], tmp_path / "round", tmp_path,
+        [("server0", 0), ("server1", 1)], tmp_path / "round",
         stagger_sec=10,
     )
     assert launched == [("partial", 0, 0.0), ("fast", 1, 10.0), ("partial", 0, 12.0)]

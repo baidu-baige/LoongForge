@@ -905,6 +905,7 @@ def test_launch_unit_pins_the_cpu_sim_render_gpu(monkeypatch: Any, tmp_path: Any
     """CPU-sim workers render on one GPU instead of all piling onto device 0."""
     from loongforge.embodied.eval.orchestrator import coordinator as coord
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     captured: dict = {}
 
     def fake_popen(args: Any, **kwargs: Any) -> _FakeProc:
@@ -1030,6 +1031,7 @@ def test_actual_batch_retries_rejected_full_records(tmp_path, monkeypatch, proce
     import subprocess
     import sys
     from loongforge.embodied.eval.orchestrator import coordinator as coord
+    from loongforge.embodied.eval.orchestrator.runners.robodojo import scheduling
 
     launches = []
     def launch(config, shard, index, url, output_dir, temporary, **kwargs):
@@ -1046,90 +1048,105 @@ def test_actual_batch_retries_rejected_full_records(tmp_path, monkeypatch, proce
     monkeypatch.setattr(coord, "_launch_unit", launch)
     shard = {"id": "t/eps=0-1", "expected": 2,
              "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 0}}}
-    rc, failed = coord._run_batch({}, [shard], [0], [("unused", 0)], tmp_path, tmp_path)
+    rc, failed = coord._run_batch(
+        {}, [shard], [0], [("unused", 0)], tmp_path, tmp_path, completion=scheduling.unit_completed,
+    )
     assert rc[0] != 0 and failed == [0]
     assert len(launches) == coord.MAX_ATTEMPTS
     assert len((tmp_path / "worker_0" / "results.jsonl").read_text().splitlines()) == 2
 
 
-@pytest.mark.parametrize("mode,ok", [
-    ("rejected_full", False), ("retry_recovers", True),
-    ("partial_repair_recovers", True), ("repair_rejected_full", False),
-])
-def test_public_normal_completion_gate_preserves_partial_recovery(tmp_path, monkeypatch, mode, ok):
+@pytest.mark.parametrize("mode", ["repair", "wrong_index", "no_summary", "rejected", "stale_summary"])
+def test_public_normal_completion_gate_preserves_partial_recovery(tmp_path, monkeypatch, mode):
     import json
-    import subprocess
-    import sys
+
     from loongforge.embodied.eval.orchestrator import coordinator as coord
 
-    monkeypatch.setattr(coord, "start_server", lambda *a, **kw: _FakeProc(None))
-    monkeypatch.setattr(coord, "wait_healthz", lambda *a, **kw: None)
-    attempts = {}
+    monkeypatch.setattr(coord, "wait_healthz", lambda *args: None)
+    attempts = []
+
     def launch(config, shard, index, url, output_dir, temporary, **kwargs):
-        attempts[index] = attempts.get(index, 0) + 1
-        patch = shard["overrides"]["benchmark"]
-        layouts = list(patch["layout_ids"])
-        completed = mode == "retry_recovers" and attempts[index] > 1
-        if mode in ("partial_repair_recovers", "repair_rejected_full"):
-            if index == 0:
-                layouts = [5]
-            else:
-                completed = mode == "partial_repair_recovers"
         worker = output_dir / f"worker_{index}"
         worker.mkdir(exist_ok=True)
-        rows = [{"benchmark": "robodojo", "episode_id": f"robodojo/t/layout{i}",
-                 "layout_id": i, "episode_idx": list(patch["layout_ids"]).index(i) + patch["episode_offset"],
-                 "success": False, "score": 0.4, "failure_reason": "not_successful"} for i in layouts]
+        summary = worker / "robodojo_summary.json"
+        if mode == "stale_summary":
+            summary.write_text(json.dumps({"completed": True, "returncode": 0, "run_id": "old"}))
+        cfg = kwargs["build_config"](config, shard, url, str(worker), worker_index=index)
+        assert not summary.exists()
+        attempts.append((index, cfg))
+        done = [(0, 9)]
+        if mode != "repair" or len(attempts) > coord.MAX_ATTEMPTS:
+            done.append((2 if mode == "wrong_index" else 1, 5))
+        completed = len(done) == 2 and mode != "rejected"
+        rows = [{
+            "benchmark": "robodojo", "task_suite": "t", "seed": 17, "env_cfg_type": "custom",
+            "episode_id": f"robodojo/t/layout{layout}", "layout_id": layout, "episode_idx": ep,
+            "run_id": cfg["run"]["run_id"], "planned_layout_id": 4 if ep == 0 else 5, "success": ep == 0,
+        } for ep, layout in done]
         (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-        (worker / "robodojo_summary.json").write_text(json.dumps({
-            "benchmark": "robodojo", "completed": completed, "returncode": 0 if completed else 1,
-            "error": "" if completed else "official completion rejected",
-        }))
-        return subprocess.Popen([sys.executable, "-c", f"raise SystemExit({0 if completed else 1})"])
+        if mode not in {"no_summary", "stale_summary"}:
+            summary.write_text(json.dumps({
+                "completed": completed, "returncode": 0 if completed else 1,
+                "run_id": cfg["run"]["run_id"], "n_episodes": len(rows),
+            }))
+        return _FakeProc(0)  # A zero exit does not replace authoritative completion.
+
     monkeypatch.setattr(coord, "_launch_unit", launch)
     config = {
-        "benchmark": {"name": "robodojo", "task_episodes": {"t": 2},
-                      "task_layout_ids": {"t": [4, 5]}, "episodes_per_chunk": 2, "kit_group_units": 1},
+        "benchmark": {"name": "robodojo", "task_episodes": {"t": 2}, "seed": 17, "env_cfg_type": "custom",
+                      "task_layout_ids": {"t": [4, 5]}, "task_layout_pool": {"t": [9, 4, 7]},
+                      "episodes_per_chunk": 2},
+        "coordinator": {"max_repair_rounds": 1},
         "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 1}},
+        "server": {"external_url": "ws://127.0.0.1:6000"},
         "run": {"output_dir": str(tmp_path), "run_id": "normal_test"},
     }
     result = coord.run(config)
+    ok = mode == "repair"
     assert result["validation"]["ok"] is ok
-    assert result["summary"]["n_episodes"] == 2
-    assert result["summary"]["successes"] == 0
-    if mode == "rejected_full":
-        assert attempts == {0: coord.MAX_ATTEMPTS} and result["failed_units"] == [0]
-        assert result["validation"]["completion_failed_shards"]
-    elif mode == "retry_recovers":
-        assert attempts == {0: 2} and result["failed_units"] == []
-        assert result["validation"]["completion_failed_shards"] == []
-    elif mode == "partial_repair_recovers":
-        assert attempts == {0: 2, 1: 1}
-        assert result["failed_units"] == [0]  # Historical failure, not a permanent veto.
-        assert result["validation"]["completion_failed_shards"] == []
-    else:
-        assert attempts == {0: 2, 1: 2} and result["failed_units"] == [0, 1]
-        assert result["validation"]["completion_failed_shards"]
-    assert not any(json.loads(line).get("skipped") for path in tmp_path.glob("worker_*/results.jsonl")
-                   for line in path.read_text().splitlines())
+    assert result["validation"]["completion_failed_shards"] == ([] if ok else ["t/eps=0-1"])
+    assert result["summary"]["n_episodes"] == (1 if mode == "wrong_index" else 2)
+    assert result["summary"]["successes"] == 1
+    assert result["failed_units"] == ([] if ok else [0])
+    assert result["repair_rounds"] == 1 and result["n_units_launched"] == 1
+    assert len(attempts) == coord.MAX_ATTEMPTS + (1 if ok else coord.MAX_ATTEMPTS)
+    assert {index for index, _ in attempts} == {0}
+    assert len({cfg["run"]["run_id"] for _, cfg in attempts}) == 1
+    assert len({cfg["run"]["layout_pool_path"] for _, cfg in attempts}) == 1
+    for _, cfg in attempts:
+        assert cfg["benchmark"]["layout_ids"] == [4, 5]
+        assert cfg["benchmark"]["fallback_layout_ids"] == [9, 7]
+        assert cfg["benchmark"]["episode_offset"] == 0
+    assert not attempts[0][1]["run"].get("resume")
+    assert all(cfg["run"]["resume"] for _, cfg in attempts[1:])
+    saved_plan = json.loads((tmp_path / "plan.json").read_text())
+    assert saved_plan["family"] == "robodojo" and saved_plan["launched"] == ["t/eps=0-1"]
 
 
-@pytest.mark.parametrize("summary,rejected", [
-    ({"completed": False, "returncode": 1}, True),
-    ({"completed": True, "returncode": 0}, False),
-    (None, False), ("invalid JSON", False), ([], False),
-    ({"completed": "false"}, False),
-])
-def test_unit_complete_respects_only_explicit_robodojo_rejection(tmp_path, summary, rejected):
+def test_public_non_robodojo_completion_and_statistics_follow_master(tmp_path, monkeypatch):
     import json
+
     from loongforge.embodied.eval.orchestrator import coordinator as coord
 
-    worker = tmp_path / "worker_0"
-    worker.mkdir()
-    rows = [{"episode_id": f"robotwin/task/ep{i}", "success": 0,
-             "failure_reason": "not_successful_within_max_steps"} for i in range(2)]
-    (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    if summary is not None:
-        (worker / "robodojo_summary.json").write_text(
-            summary if isinstance(summary, str) else json.dumps(summary))
-    assert coord._unit_completed(tmp_path, 0, 2) is (not rejected)
+    monkeypatch.setattr(coord, "wait_healthz", lambda *args: None)
+    launches = []
+
+    def launch(config, shard, index, url, output_dir, temporary, **kwargs):
+        launches.append(index)
+        worker = output_dir / f"worker_{index}"
+        worker.mkdir(exist_ok=True)
+        rows = [{"episode_id": "a", "success": True}, {"episode_id": "b", "success": False, "skipped": True}]
+        (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (worker / "robodojo_summary.json").write_text(json.dumps({"completed": False, "returncode": 1}))
+        return _FakeProc(1)  # Nonzero can be an ordinary model failure, not a reason to rerun.
+
+    monkeypatch.setattr(coord, "_launch_unit", launch)
+    result = coord.run({
+        "benchmark": {"name": "robotwin", "task_name": "t", "test_num": 2, "episodes_per_chunk": 2},
+        "server": {"external_url": "ws://127.0.0.1:6000"},
+        "run": {"output_dir": str(tmp_path)},
+    })
+    assert launches == [0]
+    assert result["validation"]["ok"] and "completion_failed_shards" not in result["validation"]
+    assert result["failed_units"] == [] and result["repair_rounds"] == 0
+    assert result["summary"] == {"n_episodes": 2, "successes": 1, "success_rate": 0.5}

@@ -30,7 +30,7 @@ import gc
 import sys
 from typing import Any
 
-from loongforge.embodied.eval.sim_patches import check_fingerprints, register
+from . import check_fingerprints, register
 
 MODULE = "env.environment.base_env"
 PRIM_CACHING_MODULE = "omni.usd._impl.utils"

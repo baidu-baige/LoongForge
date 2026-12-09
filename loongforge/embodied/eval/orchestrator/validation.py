@@ -36,25 +36,27 @@ from loongforge.embodied.eval.metrics.results import INFRA_FAILURE_REASONS
 # layer so the coordinator and the per-run statistics cannot drift apart.
 
 
+def read_unit_records(output_dir: Path, index: int) -> List[Dict[str, Any]]:
+    """Read a worker's parseable ``results.jsonl`` records."""
+    path = output_dir / f"worker_{index}" / "results.jsonl"
+    if not path.exists():
+        return []
+    records: List[Dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "episode_id" in record:
+            records.append(record)
+    return records
+
+
 def read_records_by_unit(output_dir: Path, n_units: int) -> List[List[Dict[str, Any]]]:
     """Read each unit's ``results.jsonl``; index i corresponds to worker_i."""
-    per_unit: List[List[Dict[str, Any]]] = []
-    for i in range(n_units):
-        path = output_dir / f"worker_{i}" / "results.jsonl"
-        records: List[Dict[str, Any]] = []
-        if path.exists():
-            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if "episode_id" in record:
-                    records.append(record)
-        per_unit.append(records)
-    return per_unit
+    return [read_unit_records(output_dir, index) for index in range(n_units)]
 
 
 def short_shards(
@@ -165,9 +167,15 @@ def main() -> None:
     """Run main."""
     args = _build_argparser().parse_args()
     plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-    expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan["shards"]}
-    launched = plan["launched"]
-    report = validate(expected_by_shard, launched, read_records_by_unit(Path(args.output_dir), len(launched)))
+    output_dir = Path(args.output_dir)
+    if plan.get("family") == "robodojo":
+        from loongforge.embodied.eval.orchestrator.runners.robodojo import scheduling
+
+        report, _ = scheduling.report(output_dir, plan["shards"])
+    else:
+        expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan["shards"]}
+        launched = plan["launched"]
+        report = validate(expected_by_shard, launched, read_records_by_unit(output_dir, len(launched)))
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if args.strict and not report["ok"]:
         raise SystemExit(1)

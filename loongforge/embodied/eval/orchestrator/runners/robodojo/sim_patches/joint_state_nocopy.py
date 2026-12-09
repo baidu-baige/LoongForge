@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from loongforge.embodied.eval.sim_patches import register
+from . import register
 
 MODULE = "env.robot_manager.robot_manager"
 

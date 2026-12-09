@@ -20,7 +20,7 @@ import math
 import sys
 from typing import Any
 
-from loongforge.embodied.eval.sim_patches import register
+from . import register
 
 MODULE = "env.environment.base_env"
 _RATE_LIMIT_KEY = "/app/runLoops/main/rateLimitEnabled"

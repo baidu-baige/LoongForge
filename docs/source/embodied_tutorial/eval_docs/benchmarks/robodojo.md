@@ -111,12 +111,18 @@ episodes.
 
 The official client walks the task's whole layout directory and, when a seed is abandoned
 (PhysX) or unstable, pulls the next unused seed from that pool instead of skipping the
-episode. LoongForge hands each unit the task's unused layout ids as
-`benchmark.fallback_layout_ids` (planner switch `benchmark.layout_fallback`, default on),
-so a sharded sweep reaches the same episode count and layout set as the unsharded client.
-The last shard of a multi-shard task carries the pool, so a shard never refills from
-another shard's main range. `layout_fallback: false` restores the skip-and-repair behaviour
-used by the performance rounds, where a fixed amount of work mattered more than refilling.
+episode. By default (`benchmark.layout_fallback: true`), each LoongForge shard uses its
+own primary layouts first and claims replacements only when it runs short. Shards of the
+same task, environment and seed share a replacement pool that excludes all primary
+layouts. Each replacement belongs to just one shard, including across retries.
+
+A sweep is complete only when it has the requested number of evaluated episodes. If
+the pool runs out, the missing episodes are reported rather than counted as failures or
+skips. Parallel shards can select different replacements from the unsharded official
+client even when both reach the same episode count. `results.jsonl` records the actual
+`layout_id` and, for a sharded run, its `planned_layout_id`. Compare the actual layout
+sets before comparing results episode by episode. `layout_fallback: false` opts back
+into the legacy fixed-layout mode.
 
 ## Verification
 
@@ -182,11 +188,11 @@ media granularity, never how success is judged.
 | `benchmark.batch_parallel` | `false` | Send each env's chunk request on its own connection; the server batches what arrives together (its ceiling comes from the model's server config) | pi0.5 +17% at the same `k` | None |
 | `sim_patches: [unpaced_render]` | off (opt-in) | Disable Kit wall-clock rate limiting inside `BaseEnv.render()` | Neutral at 8-GPU saturation (a render already costs ~183 ms vs the 40 ms pacing budget); may help at low concurrency | None |
 | `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | A unit with no `step:` progress for 600 s is killed and re-dispatched | Removes cold-start deadlock tails (one X-VLA sweep: −2,004 s wall) | None |
-| `benchmark.layout_fallback` | `true` | Give each unit the task's unused layout ids; an abandoned or unstable seed is refilled from the next layout, as the unsharded official client does | Same episode count as the official client (no skipped layouts) | None |
+| `benchmark.layout_fallback` | `true` | Refill abandoned or unstable layouts from a shared pool after using the shard's primary layouts | Targets the requested number of evaluated episodes; reports a shortfall if the pool runs out | None |
 
 The three default sim patches are hardware-independent, leave the call order unchanged, and
 refuse to load when the RoboDojo source no longer matches their fingerprints. `sim_patches: []`
-turns them off. `chunk_start_obs_only: false` restores per-step observations and per-step
+turns them off without disabling seed refill. `chunk_start_obs_only: false` restores per-step observations and per-step
 videos. Everything else (`eval_batch`, `num_envs`, `kit_group_units`, `batch_parallel`) depends
 on the GPU: keep them explicit so a small card fails with a clear OOM instead of silently
 running slower.
@@ -241,16 +247,20 @@ the heavy models and `k3e10` for FastWAM, and re-run step 1.
 | **GR00T-N1.7** | `k4e10` (`GR00T_N17_EvalBatch`, `eval_batch=true`) | `k4e10` (`launch_stagger_sec: 35`) | Same as FastWAM |
 | **LingBot-VA** | `k2e1` (`eval_batch=false` required) | `k2e1` | `eval_batch: false`, `chunk_start_obs_only: false`, `kit_group_units: 2`, default `sim_patches`, `plan_order: lpt_long` |
 
-### 8-GPU 2,100-Episode Fair Speedup & Precision Comparison
+### Historical 8-GPU Wall Time and Success Rates
 
-Both sides are tuned to their empirical maximum stable concurrency per 96 GB GPU with `eval_batch=true` enabled on all batch-capable baselines:
+These measurements predate layout refill in LoongForge. The planned workload was 2,100
+episodes per model, but skips reduced the number actually evaluated; the denominators in
+the last column are the evaluated episodes. The wall-time ratios are historical observations,
+not speedups for 2,100 evaluated episodes on the same layouts. Both sides used their
+empirical maximum stable concurrency per 96 GB GPU with `eval_batch=true` on batch-capable baselines.
 
-| Model | Official Wall Time | LoongForge Wall Time | Fair Speedup | 2,100-ep Precision (95% CI) |
+| Model | Official Wall Time | LoongForge Wall Time | Observed Wall-Time Ratio | Success Rates on the Precision Reference (95% CI) |
 |---|---|---|---|---|
 | **FastWAM** | `13,053.5 s` (3.63 h, `k2e10`, peak 87.5 GB) | `6,623.07 s` (1.84 h, `k3e10`, peak ~85 GB)¹ | **1.97×** (−49.3%) | `23/2092` vs `28/2099` (−0.24 ± 0.66 pp, within CI) |
 | **pi0.5** | `12,157.17 s` (3.38 h, `k2e10`, peak 95.6 GB) | `6,328.07 s` (1.76 h, `k4e10`; `k3e10` `6,636.06 s`) | **1.92×** (−47.9%) | `172/2085 (8.25%)` vs `193/2078 (9.29%)` (−1.04 ± 1.72 pp, within CI)² |
 | **X-VLA** | `12,971.73 s` (3.60 h, `k4e10`, peak 86.3 GB) | `7,131.49 s` (1.98 h, `k4e10`)³ | **1.82×** (−45.0%) | `143/2089 (6.84%)` vs `146/2077 (7.03%)` (−0.18 ± 1.54 pp, within CI) |
-| **GR00T-N1.7** | `11,553.39 s` (3.21 h, `k4e10`, peak 95.0 GB) | `6,366.50 s` (1.77 h, `k4e10`, 2,100 covered) | **1.81×** (−44.9%) | `13/2087 (0.62%)` vs `21/2096 (1.00%)` (−0.38 ± 0.54 pp, within CI) |
+| **GR00T-N1.7** | `11,553.39 s` (3.21 h, `k4e10`, peak 95.0 GB) | `6,366.50 s` (1.77 h, `k4e10`) | **1.81×** (−44.9%) | `13/2087 (0.62%)` vs `21/2096 (1.00%)` (−0.38 ± 0.54 pp, within CI) |
 
 1. FastWAM was re-measured with the same `stride=1` render-sync flush (`fastwam_phase2_k3e10_flush_unpaced_20261208`: `perf_clean=true`, 2,100 layouts covered, watchdog never fired). The earlier Phase-1 number (`4,920.66 s`, without `stride=1`) is superseded.
 2. Two independent official `Pi_05` full runs scored `9.29%` (`193/2078`) and `7.76%` (`163/2100`); LoongForge `k4e10` (`8.25%`) and `k3e10` (`8.41%`) fall in between.

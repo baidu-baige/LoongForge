@@ -19,10 +19,11 @@ import textwrap
 import numpy as np
 import pytest
 
-from loongforge.embodied.eval import sim_patches
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner
+from loongforge.embodied.eval.orchestrator.runners.robodojo import sim_patches
 
 _PATCH_DIR = pathlib.Path(sim_patches.__file__).resolve().parent
+_SOURCE_ROOT = _PATCH_DIR.parents[6]
 
 
 def _write_module(tmp_path: pathlib.Path, name: str, body: str) -> None:
@@ -155,7 +156,8 @@ def test_bootstrap_exits_when_a_patch_cannot_be_armed(tmp_path):
     script.write_text("print('reached main')\n", encoding="utf-8")
     env = {
         "PATH": "/usr/bin:/bin",
-        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_PATCH_DIR.parents[3]}",
+        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_SOURCE_ROOT}",
+        "PYTHONDONTWRITEBYTECODE": "1",
         sim_patches.ENV_VAR: "no_such_patch",
     }
     done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env)
@@ -172,13 +174,81 @@ def test_bootstrap_leaves_stdout_clean_for_the_official_helpers(tmp_path):
     script.write_text("print('sim_config')\n", encoding="utf-8")
     env = {
         "PATH": "/usr/bin:/bin",
-        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_PATCH_DIR.parents[3]}",
+        "PYTHONPATH": f"{_PATCH_DIR / 'bootstrap'}:{_SOURCE_ROOT}",
+        "PYTHONDONTWRITEBYTECODE": "1",
         sim_patches.ENV_VAR: "joint_state_nocopy",
     }
     done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout == "sim_config\n"
     assert "armed joint_state_nocopy" in done.stderr
+
+
+def test_bootstrap_refuses_a_different_loongforge_tree(tmp_path):
+    import shutil
+    import subprocess
+
+    shutil.copyfile(_PATCH_DIR / "bootstrap" / "sitecustomize.py", tmp_path / "sitecustomize.py")
+    done = subprocess.run(
+        [sys.executable, "-c", "print('reached main')"], capture_output=True, text=True,
+        env={"PYTHONPATH": f"{tmp_path}:{_SOURCE_ROOT}", "PYTHONDONTWRITEBYTECODE": "1",
+             sim_patches.ENV_VAR: "joint_state_nocopy"},
+    )
+    assert done.returncode == 3 and "reached main" not in done.stdout
+    assert "resolve to different trees" in done.stderr
+
+
+def test_official_seed_manager_takes_primary_first_and_claims_shared_spares_once(tmp_path):
+    import json
+    import os
+    import subprocess
+
+    from loongforge.embodied.eval.orchestrator.runners.robodojo import layout_refill
+
+    root = os.environ.get("ROBODOJO_ROOT")
+    if not root or not (pathlib.Path(root) / "env/seed_manager/seed_manager.py").is_file():
+        pytest.skip("ROBODOJO_ROOT is required for the official seed-manager contract")
+    directory = tmp_path / "Eval_Layout/RoboDojo/arx_x5/0"
+    directory.mkdir(parents=True)
+    for i in range(8):  # Official IDs are ordinal even though suffixes are sparse.
+        (directory / f"foo_{i * 2 + 10}.json").write_text("{}")
+    assert layout_refill.available_layouts(directory, "foo") == list(range(8))
+    program = """
+import json, os, sys
+from env.seed_manager import seed_manager as official
+official.ASSETS_PATH = sys.argv[1]
+manager = official.SeedManager({'task_name':'foo','config_name':'arx_x5','num_envs':2,'seed':0})
+manager.init_eval(completed_layout_ids=json.loads(sys.argv[2]))
+if sys.argv[2] == '[]':
+    print('primary', json.dumps(manager.get_seeds(max_count=2)))
+print('spare', json.dumps(manager.get_seeds(max_count=1)))
+"""
+
+    def run(owner, primary, completed=()):
+        plan = tmp_path / f"{owner}.json"
+        plan.write_text(json.dumps({"run_id": owner, "task_name": "foo", "env_cfg_type": "arx_x5",
+                                    "seed": 0, "layout_ids": primary, "fallback_layout_ids": [0, 1],
+                                    "pool": str(tmp_path / "claims.json")}))
+        env = dict(os.environ, PYTHONPATH=f"{_PATCH_DIR / 'bootstrap'}:{_SOURCE_ROOT}:{root}",
+                   PYTHONDONTWRITEBYTECODE="1", ROBODOJO_RUN_ID=owner)
+        env.pop(sim_patches.ENV_VAR, None)
+        env[layout_refill.PLAN_ENV] = str(plan)
+        return subprocess.Popen([sys.executable, "-c", program, str(tmp_path), json.dumps(list(completed))],
+                                cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    a = run("a", [4, 7])
+    b = run("b", [3, 5])
+    selected = {}
+    for owner, primary, proc in (("a", [4, 7], a), ("b", [3, 5], b)):
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, out + err
+        assert "applied layout_refill" in err
+        assert f"primary {primary}" in out
+        selected[owner] = json.loads(out.split("spare ")[-1])[0]
+    assert set(selected.values()) == {0, 1}
+    c = run("a", [4, 7], (4, 7, selected["a"]))
+    out, err = c.communicate(timeout=10)
+    assert c.returncode == 0 and "spare null" in out, out + err
 
 
 def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
@@ -194,6 +264,22 @@ def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
     assert env[robodojo_runner.SIM_PATCHES_ENV] == "joint_state_nocopy"
     args.sim_patches = []
     assert robodojo_runner.SIM_PATCHES_ENV not in robodojo_runner.sim_client_env(args)
+
+
+def test_refill_bootstrap_is_independent_of_optional_patches(tmp_path):
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.layout_refill import PLAN_ENV
+
+    args = robodojo_runner.build_argparser().parse_args([])
+    args.robodojo_root = args.loongforge_root = str(tmp_path)
+    args.run_id, args.layout_fallback_ids, args.sim_patches = "rid", [7], []
+    extra_path = str(tmp_path / "custom")
+    args.sim_env = {"PYTHONPATH": extra_path, PLAN_ENV: "stale", robodojo_runner.SIM_PATCHES_ENV: "unpaced_render"}
+    env = robodojo_runner.sim_client_env(args)
+    assert env[PLAN_ENV] == str(robodojo_runner._layout_plan_path(args))
+    search_path = env["PYTHONPATH"].split(":")
+    assert search_path[0] == str(_PATCH_DIR / "bootstrap")
+    assert str(tmp_path) in search_path and search_path[-1] == extra_path
+    assert robodojo_runner.SIM_PATCHES_ENV not in env
 
 
 def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
@@ -326,7 +412,7 @@ def _fake_module(joint_pos, robots):
 def test_joint_state_nocopy_returns_the_same_values_and_expands_once(monkeypatch):
     import torch
 
-    from loongforge.embodied.eval.sim_patches import joint_state_nocopy
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.sim_patches import joint_state_nocopy
 
     torch.manual_seed(0)
     joint_pos = torch.rand(3, 14)
@@ -366,7 +452,7 @@ def test_usd_ui_listeners_off_revokes_live_listeners_and_silences_new_ones(monke
     ones registered afterwards bind the no-op. Fingerprints guard the two Kit callbacks."""
     import types
 
-    from loongforge.embodied.eval.sim_patches import usd_ui_listeners
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.sim_patches import usd_ui_listeners
 
     class _Listener:
         def __init__(self, callback):
@@ -426,7 +512,7 @@ def test_usd_ui_listeners_off_revokes_live_listeners_and_silences_new_ones(monke
 def test_usd_extra_listeners_off_revokes_ui_and_fastguards_watcher(monkeypatch):
     """usd_extra_listeners_off silences UI/scripting listeners and skips empty UsdWatcher copies."""
     import types
-    from loongforge.embodied.eval.sim_patches import usd_extra_listeners as mod
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.sim_patches import usd_extra_listeners as mod
 
     revoked = []
 
@@ -563,7 +649,7 @@ def _install_fake_kit_modules(monkeypatch, settings_obj, loop_obj):
 
 def test_unpaced_render_disables_and_restores_rate_limit(monkeypatch, capsys):
     import types
-    from loongforge.embodied.eval.sim_patches import unpaced_render
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.sim_patches import unpaced_render
 
     monkeypatch.setattr(unpaced_render, "_REPORTED", False)
     seen = {"rate_limit": True, "calls": [], "step_index": 7, "dt": 0.04}
@@ -631,7 +717,7 @@ def test_unpaced_render_disables_and_restores_rate_limit(monkeypatch, capsys):
 
 
 def test_unpaced_render_rejects_non_manual_mode(monkeypatch):
-    from loongforge.embodied.eval.sim_patches import unpaced_render
+    from loongforge.embodied.eval.orchestrator.runners.robodojo.sim_patches import unpaced_render
 
     state = {"manual": False, "step": 0.04, "rate_limit": True}
 

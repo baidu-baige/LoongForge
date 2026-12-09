@@ -4,13 +4,9 @@
 """Interpreter bootstrap for the RoboDojo sim-patch switches.
 
 Python imports a top-level ``sitecustomize`` at startup, so putting *this directory* on
-``PYTHONPATH`` runs the patches' installer before RoboDojo's ``main.py`` -- early enough to
-reach PhysX settings and the env classes -- without touching the RoboDojo checkout or its
-command line. The runner adds the directory whenever at least one patch is armed; the
-hardware-independent patches are armed by default.
-
-Nothing happens unless ``LOONGFORGE_ROBODOJO_SIM_PATCHES`` names at least one patch, because
-the same ``PYTHONPATH`` also reaches the small ``python3 -c`` helpers in ``eval_policy.sh``.
+``PYTHONPATH`` runs the patches' installer before RoboDojo's ``main.py`` without touching the
+RoboDojo checkout or its command line. The runner adds it for sim optimizations or refill;
+the latter is armed separately via ``LOONGFORGE_ROBODOJO_LAYOUT_PLAN``.
 Any other ``sitecustomize`` further along ``sys.path`` still runs: Python imports only the
 first one it finds, so this module loads the next one itself.
 """
@@ -42,19 +38,28 @@ def _install():
     gain. The only way to make the failure loud is to leave: print the traceback and
     ``os._exit``, which ``site`` cannot swallow.
     """
-    if not os.environ.get("LOONGFORGE_ROBODOJO_SIM_PATCHES", "").strip():
+    requested = os.environ.get("LOONGFORGE_ROBODOJO_SIM_PATCHES", "").strip()
+    refill = "LOONGFORGE_ROBODOJO_LAYOUT_PLAN" in os.environ
+    if not requested and not refill:
         return
     try:
-        from loongforge.embodied.eval.sim_patches import install_from_env
+        from loongforge.embodied.eval.orchestrator.runners.robodojo import sim_patches
 
-        install_from_env()
+        package_dir = os.path.dirname(os.path.realpath(sim_patches.__file__))
+        if package_dir != os.path.dirname(os.path.dirname(os.path.realpath(__file__))):
+            raise RuntimeError(f"RoboDojo bootstrap and patch package resolve to different trees: {package_dir}")
+        if refill:
+            from loongforge.embodied.eval.orchestrator.runners.robodojo import layout_refill
+
+            layout_refill.install()
+        sim_patches.install_from_env()
     except BaseException:  # noqa: BLE001  (including SystemExit: nothing may be swallowed)
         import traceback
 
         traceback.print_exc()
         sys.stderr.write(
             "[loongforge sim patch] could not arm "
-            f"{os.environ['LOONGFORGE_ROBODOJO_SIM_PATCHES']!r}; stopping this sim process so "
+            f"{requested!r} (refill={refill}); stopping this sim process so "
             "the round is not scored as if the patch had been applied\n"
         )
         sys.stderr.flush()

@@ -356,7 +356,7 @@ RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找�
 
 一个 Isaac Sim 进程跑多个环境：置 `benchmark.eval_batch: true` 与 `benchmark.num_envs: <k>`。运行器会把插件按 `LoongForgeBatch` 这个名字生成、`deploy.yml` 里写 `eval_batch: true`（RoboDojo 在仿真进程里从这里读），并在运行目录写一份只改两行的 `eval_policy.sh` 副本——官方脚本从仿真配置取 `num_envs` 且会丢掉多余参数，传不进去。限制来自显存：ARX X5 场景下每个 Isaac Sim 进程约 10 GB，96 GB 卡上大致是 2 进程 × 10 环境。
 
-种子补齐与官方一致：某个 layout 被 PhysX 放弃或判为 unstable 时，官方 client 会从任务 layout 池里顺延取下一个未用 layout；LoongForge 通过 `benchmark.fallback_layout_ids`（规划开关 `benchmark.layout_fallback`，默认开）把同一份未用 layout 交给 unit，最终 episode 数与 layout 集合和官方一致。`layout_fallback: false` 可回退到性能轮使用的「恰好 N 个 + skip」口径。
+种子补齐：某个 layout 被 PhysX 放弃或判为 unstable 时，官方客户端会顺延取下一个未用布局。LoongForge 默认开启 `benchmark.layout_fallback`，各分片先跑自己的主布局，不足时再从同任务、同环境和同 seed 的共享候补池领取。候补池排除所有主布局，每个候补只归一个分片，重试时归属不变。只有取得足额有效 episode 才算完成；候补耗尽会报告缺口，不计作挑选布局的任务失败或跳过。并行分片即使和官方补到同样数量，实际布局也可能不同，可用 `results.jsonl` 中的 `layout_id`（实际布局）和 `planned_layout_id`（原计划布局）核对。`layout_fallback: false` 回到固定布局模式；`sim_patches: []` 不会关闭补齐。
 
 全量对齐（54 配置 × seed 0，2100 episode，与官方同布局运行对比，括号为差值的 95% CI）：Spatial_Forcing 9.29% vs 9.38%（−0.10 pp ±1.76）、pi0.5 8.43% vs 9.19%（−0.76 pp ±1.71）、X-VLA 7.05% vs 6.95%、FastWAM 1.43% vs 1.33%（+0.10 pp ±0.71）、GR00T-N1.7 0.76% vs 1.00%（−0.24 pp ±0.57）、LingBot-VA 0/2100 vs 1/2100（逐 episode 成功标记 2099/2100 一致）。GR00T-N1.6 与 DreamZero 没有官方 RoboDojo 策略可比（既无权重也无插件），只做冒烟与对官方同族源码的逐项单测。更多细节见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
@@ -558,7 +558,7 @@ python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 
 端到端 = coordinator 启动（含 8 个服务加载与健康检查）→ 最后一集落盘。固定开销约 190 s，在 LIBERO 这轮 16 min 里占约 19%，在 RoboTwin 约 1.8 h 的全量里只占约 6%：**小批量任务（集数少、总时长与启动同量级）的端到端倍数会被 IO 和进程启动明显压低，全量任务影响很小**。跨 benchmark 比较时统一用端到端口径，但不要据此认为小任务的加速能力更差。关闭 `skip_intra_chunk_obs`、`N=48` 时同一 2,000 集需 36.0 min（2,161 s，约 4.8×）；注意这次对照同时改了 `N`，两者的贡献尚未拆开。RoboTwin 的第二个数去掉了模型加载与服务启动（8 个服务约 5 min），仿真 worker 的进程启动仍计入。
 
-RoboDojo 四模型对比均在 8×96 GB GPU 上将**官方（能开 `eval_batch=true` 的全部开启）与 LoongForge 双端分别调至最优并发**，共用常驻 Kit 复用、`chunk_start_obs_only`（默认 `stride=1` 中间步仅刷新 RTX 渲染不回传观测、保持与官方全帧渲染的像素/动作等价）、`usd_extra_listeners_off`、`joint_state_nocopy` 与 `lpt_long` 调度，并启用 600 s 冷启无步进看门狗（unit 卡死自动强杀重派）。`unpaced_render` 默认开启，但经 X-VLA 单变量 A/B 判定在 8 卡满载下为中性（单次渲染 182.6 ms 已远超 40 ms 锁帧预算），不作为加速来源。X-VLA 与 GR00T-N1.7 因重型场景单 Kit 占 ~17–19 GB 显存而双端同停在 `k4e10`，加速纯粹来自单槽执行与冷启优化；四模型 2100 集聚合成功率均通过 95% CI 精度检验（pi0.5 `8.25%` 落在两轮独立官方全量 `9.29%` 与 `7.76%` 之间），详细参数与逐项指标见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+表中 RoboDojo 四行是 LoongForge 启用候补补齐前的历史观测。每轮计划 2,100 集，但实际进入成功率分母的集数分别为 2,092、2,085、2,089、2,087，含跳过的覆盖数不能当成足额有效评测，表中倍率也不代表同一布局集合上的足额加速。两端在 8×96 GB GPU 上分别调到最优稳定并发，官方支持批量的模型启用 `eval_batch=true`；LoongForge 使用常驻 Kit、`chunk_start_obs_only`（`stride=1`，中间步仅刷新 RTX 渲染而不回传观测）、默认仿真补丁、`lpt_long` 调度和 600 s 冷启看门狗。`unpaced_render` 当前为可选项；在 X-VLA 的 8 卡满载测量中，单次渲染约 183 ms，已超过 40 ms 锁帧预算，未测出收益。各轮真实分母、置信区间与参数见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
 > **可复现性说明**：该链路上不是逐位可复现的——同一配置连续跑两次（固定 `model.noise_seed`、`max_batch_size: 1`），同一 seed 的步数仍会差 1–3 步。因此逐集回归不能作为等价性判据，只能比较聚合成功率（n≥50 时二项噪声约 ±7pt @1σ、±14pt @95%）。这也是 RoboTwin 的动作块开关默认关闭的原因：其逐集影响无法与噪声底分开。
 

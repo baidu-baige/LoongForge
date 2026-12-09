@@ -311,6 +311,20 @@ def test_plan_shards_dispatches_on_the_family(monkeypatch: Any) -> None:
     assert maniskill[0]["overrides"]["benchmark"]["task_name"] == "t"
 
 
+def test_plan_robodojo_shares_ordered_eligibility_without_any_task_main_layouts() -> None:
+    config = {"benchmark": {
+        "name": "robodojo", "task_episodes": {"a": 3, "b": 2}, "episodes_per_chunk": 1,
+        "task_layout_ids": {"a": [4, 2, 6], "b": [3, 8]},
+        "task_layout_pool": {"a": [7, 4, 9, 2, 7, 6], "b": [8, 3]},
+        "kit_group_units": 3,
+    }}
+    patches = [shard["overrides"]["benchmark"] for shard in plan_shards(config, 2)]
+    assert [(p["task_name"], p["episode_offset"], p["layout_ids"], p["fallback_layout_ids"]) for p in patches] == [
+        ("a", 0, [4], [7, 9]), ("a", 1, [2], [7, 9]), ("a", 2, [6], [7, 9]),
+        ("b", 0, [3], []), ("b", 1, [8], []),
+    ]
+
+
 def test_plan_robotwin_fans_out_over_tasks() -> None:
     """benchmark.tasks gives every task its own seed range and stride."""
     config: dict = {

@@ -124,6 +124,18 @@ class GrootN1d6ModelFactory:
         if server_args.use_bf16 and resolved_device.type == "cuda":
             model = model.to(dtype=torch.bfloat16)
 
+        if embodiment_tag in _STATISTICS_TAG_ALIASES:
+            predict_action = model.predict_action
+
+            def _predict_action_with_statistics_alias(images, instructions, state=None, dataset_stats=None):
+                # GenericPredictActionPolicy reloads the raw JSON, so the alias at
+                # configure time is not reflected in request-time statistics.
+                if dataset_stats is not None:
+                    dataset_stats = _statistics_for_tag(dataset_stats, embodiment_tag)
+                return predict_action(images, instructions, state=state, dataset_stats=dataset_stats)
+
+            model.predict_action = _predict_action_with_statistics_alias
+
         # Open-loop execution horizon: keep only the first N steps of each
         # predicted chunk before the policy replans (official SimplerEnv WidowX
         # uses n_action_steps=4). 0 -> no truncation (full chunk). The generic

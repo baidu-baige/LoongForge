@@ -1,12 +1,11 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in patches applied inside RoboDojo's Isaac Sim process.
+"""Patches applied inside RoboDojo's Isaac Sim process.
 
-Some evaluation-speed problems live in the benchmark's own env code (per-substep tensor
-clones, a control expansion computed once per robot, PhysX running single-threaded). We do
-not edit the RoboDojo checkout and we do not add launch flags for them: the checkout stays
-exactly as published, so a user runs the official client unchanged.
+Some evaluation costs live in the benchmark's own env code (per-substep tensor clones,
+redundant control expansion, UI listeners). Neither the RoboDojo checkout nor its launch
+flags need to change.
 
 Instead the runner puts ``sim_patches/bootstrap`` on ``PYTHONPATH`` and names the wanted
 patches in ``LOONGFORGE_ROBODOJO_SIM_PATCHES``. Python imports ``bootstrap/sitecustomize.py``
@@ -26,7 +25,8 @@ Writing a patch:
   bypasses ``sys.meta_path``; :data:`SWEEP_TRIGGERS` covers them. Whatever the route, the log
   carries one ``applied <name> to <module>`` line per patch per sim process, and an
   ``ERROR: never applied`` line at exit if one did not run -- check it before trusting a round.
-- Keep patch modules free of ``loongforge`` imports: they run in RoboDojo's own environment.
+- Keep patch modules independent of LoongForge's model dependencies: they run in RoboDojo's
+  own environment.
 """
 
 from __future__ import annotations
@@ -147,7 +147,9 @@ def _apply_pending(module_name: str, module: Any) -> None:
 def _sweep_imported() -> None:
     """Apply pending patches whose target module is already imported (see SWEEP_TRIGGERS)."""
     for module_name in [name for name in _PENDING if name in sys.modules]:
-        _apply_pending(module_name, sys.modules[module_name])
+        module = sys.modules[module_name]
+        if module is not None and not getattr(getattr(module, "__spec__", None), "_initializing", False):
+            _apply_pending(module_name, module)
 
 
 def _report_unapplied() -> None:
@@ -193,7 +195,7 @@ def install_from_env() -> List[str]:
     names = [part.strip() for part in os.environ.get(ENV_VAR, "").split(",") if part.strip()]
     if not names:
         return []
-    from loongforge.embodied.eval.sim_patches import (  # noqa: F401  (import registers them)
+    from . import (  # noqa: F401  (import registers them)
         joint_state_nocopy,
         unpaced_render,
         usd_extra_listeners,

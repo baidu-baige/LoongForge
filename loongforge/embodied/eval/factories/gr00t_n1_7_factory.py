@@ -167,37 +167,41 @@ class GrootN1d7ModelFactory:
             os.environ.setdefault("GROOT_ALLOW_TRAINABLE_PARAM_BF16", "1")
             model = model.to(dtype=torch.bfloat16)
 
+        if embodiment_tag in _STATISTICS_TAG_ALIASES:
+            predict_action = model.predict_action
+
+            def _predict_action_with_statistics_alias(images, instructions, state=None, dataset_stats=None):
+                # GenericPredictActionPolicy reloads the raw JSON, so the alias at
+                # configure time is not reflected in request-time statistics.
+                if dataset_stats is not None:
+                    dataset_stats = _statistics_for_tag(dataset_stats, embodiment_tag)
+                return predict_action(images, instructions, state=state, dataset_stats=dataset_stats)
+
+            model.predict_action = _predict_action_with_statistics_alias
+
         # Open-loop execution horizon: keep only the first N steps of each
         # predicted chunk before the policy replans (official Isaac-GR00T LIBERO
         # client uses --n_action_steps 8). 0 -> no truncation (full chunk). The
         # generic policy then caches the truncated chunk and steps through it.
         _chunk_execute_steps = int(getattr(server_args, "chunk_execute_steps", 0) or 0)
-        _orig_predict_action = model.predict_action
+        if _chunk_execute_steps > 0:
+            _orig_predict_action = model.predict_action
 
-        def _predict_action_eval(images, instructions, state=None, dataset_stats=None, **kwargs):
-            # GenericPredictActionPolicy reloads server.dataset_statistics_path raw (without
-            # _STATISTICS_TAG_ALIASES) and passes it on every call. When it matches the
-            # server's own statistics (or is None), pass None so GrootN1d7Policy reuses the
-            # pre-built _predict_action_default_processor; otherwise apply tag aliasing.
-            # Extra eval payload keys (seeds, cfg_scale, unnorm_key, ...) are swallowed here.
-            eff_stats = (
-                None
-                if (dataset_stats is None or dataset_stats == statistics)
-                else _statistics_for_tag(dataset_stats, embodiment_tag)
-            )
-            result = _orig_predict_action(
-                images, instructions, state=state, dataset_stats=eff_stats
-            )
-            if _chunk_execute_steps > 0:
+            def _predict_action_truncate(images, instructions, state=None, dataset_stats=None, **kwargs):
+                # Extra eval payload keys (cfg_scale, unnorm_key, ...) are swallowed
+                # here and NOT forwarded: GrootN1d7Policy.predict_action does not
+                # consume them.
+                result = _orig_predict_action(
+                    images, instructions, state=state, dataset_stats=dataset_stats
+                )
                 arr = np.asarray(result)
                 if arr.ndim == 3 and arr.shape[1] > _chunk_execute_steps:
-                    return arr[:, :_chunk_execute_steps]
-                if arr.ndim == 2 and arr.shape[0] > _chunk_execute_steps:
-                    return arr[:_chunk_execute_steps]
+                    arr = arr[:, :_chunk_execute_steps]
+                elif arr.ndim == 2 and arr.shape[0] > _chunk_execute_steps:
+                    arr = arr[:_chunk_execute_steps]
                 return arr
-            return result
 
-        model.predict_action = _predict_action_eval
+            model.predict_action = _predict_action_truncate
 
         metadata: Dict[str, Any] = {
             "framework": "loongforge",

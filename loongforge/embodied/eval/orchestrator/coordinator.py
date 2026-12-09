@@ -25,8 +25,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import json
 import os
 import signal
@@ -50,13 +48,7 @@ from loongforge.embodied.eval.orchestrator.server_manager import (
     start_server,
     wait_healthz,
 )
-from loongforge.embodied.eval.orchestrator.planning import (
-    Shard,
-    benchmark_family,
-    kit_group_units,
-    plan_shards,
-    shard_kit_units,
-)
+from loongforge.embodied.eval.orchestrator.planning import Shard, benchmark_family, plan_shards
 from loongforge.embodied.eval.transport.client import PolicyClient
 from loongforge.embodied.eval.orchestrator.validation import (
     format_report,
@@ -147,22 +139,6 @@ def _shard_config(
     if worker_index is not None:
         base_setting = str(run_cfg.get("ckpt_setting") or "unit")
         run_cfg["ckpt_setting"] = f"{base_setting}_w{worker_index}"
-    if str(benchmark.get("name") or "").lower() == "robodojo" and kit_group_units(shard_cfg) > 1:
-        identity = {
-            "original_shard_id": shard.get("original_id") or shard["id"],
-            "task": benchmark.get("task_name"),
-            "seed": int(benchmark.get("seed") or 0),
-            "env": benchmark.get("env_cfg_type") or "arx_x5",
-            "layouts": sorted(set(benchmark.get("layout_ids") or [])),
-            "eval_num": int(benchmark.get("eval_num") or shard.get("expected") or 0),
-        }
-        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
-        run_cfg["kit_unit_run_id"] = f"{run_cfg.get('run_id') or 'lf_robodojo'}_{digest}"
-        run_cfg["kit_unit_output_dir"] = str(Path(output_dir).parent / "kit_units" / f"unit_{digest}")
-        benchmark["original_unit_id"] = identity["original_shard_id"]
-    elif worker_index is not None and benchmark_family(shard_cfg) == "robodojo":
-        # ROBODOJO_RUN_ID names the official result and resume files: one per unit.
-        run_cfg["run_id"] = f"{run_cfg.get('run_id') or 'lf_robodojo'}_w{worker_index}"
     if pin_gpu and gpu is not None:
         run_cfg["cuda_visible_devices"] = str(gpu)
     # Retry infra-level episode failures (episode_error / timeouts / server_unreachable) by
@@ -202,9 +178,7 @@ def _aggregate(output_dir: Path, n_units: int) -> Dict[str, Any]:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "episode_id" in record and not record.get("skipped"):
-                # ``skipped``: a layout the official client dropped as unstable (RoboDojo
-                # units); it counts for coverage, not for the success rate.
+            if "episode_id" in record:
                 seen[str(record["episode_id"])] = bool(record.get("success"))
     total = len(seen)
     successes = sum(seen.values())
@@ -387,7 +361,7 @@ def _assert_ports_free(ports: List[int]) -> None:
 
 def _launch_unit(
     config: Dict[str, Any],
-    shard: tuple,
+    shard: Shard,
     index: int,
     external_url: str,
     output_dir: Path,
@@ -395,9 +369,10 @@ def _launch_unit(
     gpu: int | None = None,
     pin_gpu: bool = False,
     sim_gpu: int | None = None,
+    build_config: Callable[..., Dict[str, Any]] = _shard_config,
 ) -> subprocess.Popen:
     """Launch one unit as an ``orchestrator.run`` subprocess pointed at its server."""
-    shard_cfg = _shard_config(
+    shard_cfg = build_config(
         config, shard, external_url, str(output_dir / f"worker_{index}"),
         gpu=gpu, pin_gpu=pin_gpu, worker_index=index,
     )
@@ -453,13 +428,6 @@ def _repair_shards(
     """
     count = int(shard.get("expected") or 0)
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
-    if "kit_units" in patch:                        # RoboDojo Kit group
-        # Several units in one sim process: re-run the group whole. Each unit keeps its own
-        # run_id and resume manifest, so the re-run resumes instead of repeating, and
-        # splitting the group here would need a new sim process per member anyway.
-        return [shard]
-    if "layout_ids" in patch:                       # RoboDojo: explicit layout ids
-        return _repair_robodojo_shards(shard, chunk, slots)
     if "offline_expert_check_offset" in patch:      # RoboTwin consume: cache index
         offset_key, count_key = "offline_expert_check_offset", "test_num"
     elif "episode_offset" in patch:                 # LIBERO episode shard
@@ -491,40 +459,6 @@ def _repair_shards(
         if count_key in b:
             b[count_key] = take
         sub["expected"] = take
-        out.append(sub)
-    return out
-
-
-def _repair_robodojo_shards(
-    shard: Dict[str, Any],
-    chunk: int,
-    slots: Optional[List[int]] = None,
-) -> List[Dict[str, Any]]:
-    """Split a short RoboDojo unit by layout id, not by an offset + count.
-
-    A RoboDojo unit names its layouts (``layout_ids``) and the index of its first episode in
-    the task (``episode_offset``); shifting the offset the way the other benchmarks do would
-    re-run a different layout. ``slots`` are positions in ``layout_ids``, so each becomes a
-    one-layout unit that evaluates exactly the episode the records are missing.
-    """
-    ids = [int(i) for i in (((shard.get("overrides") or {}).get("benchmark") or {})["layout_ids"])]
-    offset = int((((shard.get("overrides") or {}).get("benchmark") or {})).get("episode_offset") or 0)
-    if slots:
-        positions = [[slot] for slot in slots if 0 <= int(slot) < len(ids)]
-    elif chunk > 0 and len(ids) > chunk:
-        positions = [list(range(start, min(start + chunk, len(ids)))) for start in range(0, len(ids), chunk)]
-    else:
-        return [shard]
-    out: List[Dict[str, Any]] = []
-    for group in positions:
-        sub = copy.deepcopy(shard)
-        benchmark = sub["overrides"]["benchmark"]
-        benchmark["layout_ids"] = [ids[position] for position in group]
-        benchmark["episode_offset"] = offset + group[0]
-        benchmark["eval_num"] = len(group)
-        if slots:
-            benchmark["repair_slot"] = int(group[0])
-        sub["expected"] = len(group)
         out.append(sub)
     return out
 
@@ -573,18 +507,6 @@ def _missing_slots(
         if "repair_slot" in patch:
             derived = True
             repairs.append((int(patch["repair_slot"]), ids))
-            continue
-        if "layout_ids" in patch:
-            # A RoboDojo unit numbers its episodes from episode_offset, so the slot is the
-            # position inside the unit. A layout recorded as skipped (unstable scene) covers
-            # its slot: re-running it would fail the same check again.
-            derived = True
-            unit_offset = int(patch.get("episode_offset") or 0)
-            for record in records:
-                idx = record.get("episode_idx")
-                episode_id = record.get("episode_id")
-                if idx is not None and episode_id is not None:
-                    main_slots.setdefault(int(idx) - unit_offset, set()).add(str(episode_id))
             continue
         if "offline_expert_check_offset" not in patch:
             return None
@@ -865,18 +787,6 @@ class _ServerWatchdog(threading.Thread):
         print(f"[watchdog] server {index} back up (pid={proc.pid})", flush=True)
 
 
-def _robodojo_completion(output_dir: Path, index: int) -> Optional[bool]:
-    """Only an existing mapping with a boolean completed field changes the contract."""
-    path = output_dir / f"worker_{index}" / "robodojo_summary.json"
-    try:
-        summary = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if isinstance(summary, dict) and type(summary.get("completed")) is bool:
-        return summary["completed"]
-    return None
-
-
 def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     """True when a unit already wrote the episodes the plan asked for.
 
@@ -884,8 +794,6 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     prints ``Fail!``) even though every episode ran and was recorded. Re-running
     such a unit wastes a full episode budget and produces duplicate records.
     """
-    if _robodojo_completion(output_dir, index) is False:
-        return False
     path = output_dir / f"worker_{index}" / "results.jsonl"
     if not path.exists():
         return False
@@ -900,46 +808,9 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     return len(seen) >= max(1, int(expected or 1))
 
 
-def _normal_completion_failed_shards(
-    output_dir: Path, shards: List[Shard], records: List[List[Dict[str, Any]]],
-) -> List[str]:
-    """Keep transaction rejection distinct from real episode/model results.
-
-    A later successful original-unit transaction can replace a full rejected result.
-    Successful one-layout repairs can settle only the missing work of a real partial
-    result; they cannot use that partial's old failure as a permanent round veto.
-    """
-    completed_layouts: Dict[str, set] = {}
-    completed_units = set()
-    rejected = []
-    for index, (shard, rows) in enumerate(zip(shards, records)):
-        status = _robodojo_completion(output_dir, index)
-        if status is None:
-            continue
-        patch = (shard.get("overrides") or {}).get("benchmark") or {}
-        wanted = set(patch.get("layout_ids") or [])
-        layouts = {row["layout_id"] for row in rows if row.get("layout_id") is not None}
-        if status is True and _unit_completed(output_dir, index, shard.get("expected") or 1):
-            completed_layouts.setdefault(shard["id"], set()).update(layouts)
-            if not wanted:
-                completed_units.add(shard["id"])
-        elif status is False:
-            # A partial has real, reusable episodes; only its owed layouts need repair.
-            # Full coverage with a rejected completion needs a successful transaction
-            # over that same planned work, not a count-only coverage exemption.
-            owed = wanted - layouts
-            rejected.append((shard["id"], owed or wanted))
-    return sorted({
-        sid for sid, owed in rejected
-        if sid not in completed_units
-        and (not owed or not owed <= completed_layouts.get(sid, set()))
-    })
-
-
-
 def _run_batch(
     config: Dict[str, Any],
-    shards: List[tuple],
+    shards: List[Shard],
     indices: List[int],
     slots: List[tuple[str, int]],
     output_dir: Path,
@@ -950,6 +821,8 @@ def _run_batch(
     launch_attempts: Optional[Dict[Tuple[Any, str, int], int]] = None,
     stagger_sec: float = 0.0,
     retry_first: bool = False,
+    build_config: Optional[Callable[..., Dict[str, Any]]] = None,
+    completion: Optional[Callable[[Path, int, Shard], bool]] = None,
 ) -> Tuple[Dict[int, int], List[int]]:
     """Run ``indices`` (into ``shards``) through a bounded pool fed by a global queue.
 
@@ -990,12 +863,13 @@ def _run_batch(
                 patch = shards[index].setdefault("overrides", {}).setdefault("benchmark", {})
                 patch["retry_attempt"] = int(launch_attempts.get(key, 0))
                 launch_attempts[key] = patch["retry_attempt"] + 1
+            worker_hooks = {"build_config": build_config} if build_config is not None else {}
             if pin_gpu:
                 proc = _launch_unit(
-                    config, shards[index], index, url, output_dir, tmp, gpu=gpu, pin_gpu=True
+                    config, shards[index], index, url, output_dir, tmp, gpu=gpu, pin_gpu=True, **worker_hooks
                 )
             else:
-                proc = _launch_unit(config, shards[index], index, url, output_dir, tmp, sim_gpu=gpu)
+                proc = _launch_unit(config, shards[index], index, url, output_dir, tmp, sim_gpu=gpu, **worker_hooks)
             if on_launch is not None:
                 on_launch(proc)
             pool[proc] = (slot, index)
@@ -1013,12 +887,13 @@ def _run_batch(
         free_slots.append(slot)
         returncodes[index] = finished.returncode
         expected = int((shards[index] or {}).get("expected") or 1)
-        completed = _unit_completed(output_dir, index, expected)
-        rejected = _robodojo_completion(output_dir, index) is False
+        completed = (_unit_completed(output_dir, index, expected) if completion is None
+                     else completion(output_dir, index, shards[index]))
+        rejected = completion is not None and not completed
         if rejected:
             returncodes[index] = finished.returncode or 1
         if (finished.returncode != 0 or timed_out or rejected) and not completed:
-            if finished.returncode == GAVE_UP_RETURNCODE:
+            if completion is None and finished.returncode == GAVE_UP_RETURNCODE:
                 failures.append(index)
                 continue
             attempts[index] = attempts.get(index, 0) + 1
@@ -1039,117 +914,18 @@ def _run_batch(
     return returncodes, failures
 
 
-def _run_kit_batch(
-    config: Dict[str, Any], shards: List[Shard], indices: List[int],
-    slots: List[tuple[str, int]], output_dir: Path, tmp: Path,
-    timeout_sec: float = 0.0, stagger_sec: float = 0.0,
-) -> Tuple[Dict[int, int], List[int]]:
-    """Global original-unit queue; each slot owns one resident and one transaction.
-
-    The main loop consumes individual completions immediately. A failed unit goes
-    to the head before any untouched unit, while other slots keep running. Repair
-    is bounded here, not deferred until every other resident has drained.
-    """
-    from loongforge.embodied.eval.orchestrator.runners import robodojo_runner as runner
-
-    pending = deque(indices)
-    free = deque(range(len(slots)))
-    attempts = {}
-    attempts_by_gpu = {}
-    attempts_by_slot = {}
-    returncodes = {}
-    cancel = threading.Event()
-    sessions = [runner.ResidentKitSession(output_dir / "kit_sessions" / f"slot_{i}", cancel)
-                for i in range(len(slots))]
-    pool = {}
-    last_launch = {}
-    max_attempts = MAX_ATTEMPTS + MAX_REPAIR_ROUNDS
-    event_path = output_dir / "kit_dispatch.jsonl"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    def event(kind, index, slot, **extra):
-        with event_path.open("a") as handle:
-            handle.write(json.dumps({"event": kind, "unit_id": shards[index]["id"],
-                                     "index": index, "slot": slot, "time": time.time(),
-                                     **extra}) + "\n")
-
-    def execute(index, slot):
-        url, gpu = slots[slot]
-        cfg = _shard_config(config, shards[index], url, str(output_dir / f"worker_{index}"),
-                            gpu=gpu, pin_gpu=True, worker_index=index)
-        args = runner._apply_config(runner.build_argparser().parse_args([]), cfg)
-        args.timeout_sec = min(float(args.timeout_sec or timeout_sec), timeout_sec) if timeout_sec > 0 else args.timeout_sec
-        return runner.run_resident_unit(args, sessions[slot])
-
-    executor = ThreadPoolExecutor(max_workers=max(1, len(slots)), thread_name_prefix="kit-slot")
-    try:
-        while pending or pool:
-            while pending and free:
-                eligible = [s for s in free if time.monotonic() - last_launch.get(slots[s][1], -float("inf"))
-                            >= stagger_sec]
-                if not eligible:
-                    break
-                index = pending[0]
-                gpu_attempts = attempts_by_gpu.get(index, {})
-                slot_attempts = attempts_by_slot.get(index, {})
-                # A free alternative GPU takes priority on retry; never wait for
-                # busy alternatives or alter the original unit's retry budget.
-                ready = min(eligible, key=lambda s: (
-                    gpu_attempts.get(slots[s][1], 0), slot_attempts.get(s, 0),
-                ))
-                free.remove(ready)
-                index = pending.popleft()
-                attempt = attempts.get(index, 0)
-                attempts[index] = attempt + 1
-                gpu_attempts = attempts_by_gpu.setdefault(index, {})
-                slot_attempts = attempts_by_slot.setdefault(index, {})
-                gpu_attempts[slots[ready][1]] = gpu_attempts.get(slots[ready][1], 0) + 1
-                slot_attempts[ready] = slot_attempts.get(ready, 0) + 1
-                last_launch[slots[ready][1]] = time.monotonic()
-                event("launch", index, ready, attempt=attempt)
-                pool[executor.submit(execute, index, ready)] = (index, ready)
-            if not pool:
-                cancel.wait(0.02)
-                continue
-            completed, _ = wait(pool, timeout=0.02, return_when=FIRST_COMPLETED)
-            for future in completed:
-                index, slot = pool.pop(future)
-                free.appendleft(slot)
-                try:
-                    summary = future.result()
-                except Exception as exc:
-                    sessions[slot].close()
-                    summary = {"returncode": 1, "completed": False, "error": str(exc)}
-                rc = int(summary.get("returncode") or 0)
-                if not summary.get("completed"):
-                    rc = rc or 1
-                returncodes[index] = rc
-                event("finish", index, slot, returncode=rc, error=summary.get("error") or "")
-                if rc and attempts[index] < max_attempts:
-                    pending.appendleft(index)
-                    event("retry", index, slot, attempt=attempts[index])
-    finally:
-        cancel.set()
-        executor.shutdown(wait=True, cancel_futures=True)
-        for session in sessions:
-            session.close()
-    return returncodes, sorted(index for index, rc in returncodes.items() if rc)
-
-
 def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run a coordinated (G server : G x N worker) evaluation with dynamic dispatch."""
     server_gpus, n_per_server, sim_gpus, placement, is_gpu_sim = _resolve_placement(config)
     concurrency = max(1, len(server_gpus) * n_per_server)
     _validate_gpu_resources(config, n_per_server, is_gpu_sim, placement)
     plan = plan_shards(config, concurrency)
-    resident = benchmark_family(config) == "robodojo" and kit_group_units(config) > 1
-    kit_groups = [shard for shard in plan if shard_kit_units(shard)]
-    if kit_groups:
-        print(
-            f"[coordinator] kit groups: {len(kit_groups)} sim process(es) run "
-            f"{sum(len(shard_kit_units(shard)) for shard in kit_groups)} RoboDojo unit(s) back to back",
-            flush=True,
-        )
+    family = benchmark_family(config)
+    family_scheduler = None
+    if family == "robodojo":
+        from loongforge.embodied.eval.orchestrator.runners.robodojo import scheduling
+
+        family_scheduler = scheduling
     expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan}
     shards_by_id = {shard["id"]: shard for shard in plan}
 
@@ -1244,8 +1020,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     watchdog_started = False
     # ``launch_stagger_sec``: seconds between two unit launches on the same sim GPU.
     # ``retry_first``: a re-queued unit goes to the head of the queue instead of the tail.
-    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0)
-    retry_first = bool(coordinator_cfg.get("retry_first", False))
+    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0) if family_scheduler else 0.0
+    retry_first = bool(coordinator_cfg.get("retry_first", False)) if family_scheduler else False
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
     previous_sigterm = _install_sigterm_cleanup()
@@ -1273,21 +1049,28 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # One counter per unit slot: the worker turns it into a candidate-seed
             # salt, so a retry walks seeds the previous launch never tried.
             launch_attempts: Dict[Tuple[Any, str, int], int] = {}
-            if resident:
-                _, failed_units = _run_kit_batch(
-                    config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp,
-                    unit_timeout, stagger_sec=stagger_sec)
+            if family_scheduler is not None:
+                def dispatch(shards, indices, **worker_hooks):
+                    return _run_batch(
+                        config, shards, indices, slots, output_dir, tmp, unit_timeout,
+                        pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
+                        stagger_sec=stagger_sec, retry_first=retry_first, **worker_hooks,
+                    )
+
+                failed_units, repair_rounds = family_scheduler.run_shards(
+                    config, plan, slots, output_dir, dispatch, timeout_sec=unit_timeout,
+                    stagger_sec=stagger_sec, max_repair_rounds=max_repair_rounds,
+                )
             else:
                 _, failed_units = _run_batch(
                     config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
                     pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
-                    stagger_sec=stagger_sec, retry_first=retry_first,
                 )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
             # ``episode_id`` (and a runner with resume only redoes what is missing).
             # Only a still-incomplete run after max_repair_rounds needs a human.
-            for _ in range(0 if resident else max_repair_rounds):
+            for _ in range(0 if family_scheduler is not None else max_repair_rounds):
                 records = read_records_by_unit(output_dir, len(all_shards))
                 launched = [shard["id"] for shard in all_shards]
                 short = short_shards(expected_by_shard, launched, records)
@@ -1303,8 +1086,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
-                    launch_attempts=launch_attempts, stagger_sec=stagger_sec,
-                    retry_first=retry_first,
+                    launch_attempts=launch_attempts,
                 )
                 failed_units.extend(extra_failed)
                 repair_rounds += 1
@@ -1327,15 +1109,14 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
     launched_ids = [shard["id"] for shard in all_shards]
-    records = read_records_by_unit(output_dir, len(all_shards))
-    validation = validate(expected_by_shard, launched_ids, records)
-    if benchmark_family(config) == "robodojo" and not resident:
-        completion_failed = _normal_completion_failed_shards(output_dir, all_shards, records)
-        validation["completion_failed_shards"] = completion_failed
-        if completion_failed:
+    if family_scheduler is not None:
+        validation, summary = family_scheduler.report(output_dir, plan)
+        if failed_units:
             validation["ok"] = False
-    if resident and failed_units:
-        validation["ok"] = False  # complete rows cannot replace a missing completion transaction
+    else:
+        records = read_records_by_unit(output_dir, len(all_shards))
+        validation = validate(expected_by_shard, launched_ids, records)
+        summary = _aggregate(output_dir, len(all_shards))
     print(f"[coordinator] {format_report(validation)}", flush=True)
     _publish_idle_exit(config, output_dir)
     if validation["unexpected"]:
@@ -1359,7 +1140,10 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             flush=True,
         )
     # Persist the plan + launch order so ``python -m ...validation`` can re-check offline.
-    (output_dir / "plan.json").write_text(json.dumps({"shards": plan, "launched": launched_ids}), encoding="utf-8")
+    saved_plan = {"shards": plan, "launched": launched_ids}
+    if family_scheduler is not None:
+        saved_plan["family"] = family
+    (output_dir / "plan.json").write_text(json.dumps(saved_plan), encoding="utf-8")
     result = {
         "benchmark": (config.get("benchmark") or {}).get("suites")
         or (config.get("benchmark") or {}).get("suite")
@@ -1380,7 +1164,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "elapsed_sec": round(time.time() - started, 1),
         "output_dir": str(output_dir),
         "validation": validation,
-        "summary": _aggregate(output_dir, len(all_shards)),
+        "summary": summary,
     }
     (output_dir / "coordinator_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
