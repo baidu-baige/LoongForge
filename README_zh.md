@@ -124,7 +124,7 @@
 <a id="embodied"></a>
 ## 🤖 具身模型
 
-支持视觉-语言-动作（VLA）与世界-动作（WAM）模型的**数据处理、训练与评测**，在已评测模型上训练吞吐相对开源基线提升 **1.79×–4.38×**。[[文档](https://loongforge.readthedocs.io/zh-cn/latest/embodied_tutorial/quick_start_index.html)]（论文即将发布）
+支持视觉-语言-动作（VLA）与世界-动作（WAM）模型的**数据处理、训练与评测**——训练吞吐相对开源基线提升 **1.79×–4.38×**，评测相对官方脚本端到端加速 **4.1×–23.2×**。[[文档](https://loongforge.readthedocs.io/zh-cn/latest/embodied_tutorial/quick_start_index.html)]（论文即将发布）
 
 <p align="center">
   <picture>
@@ -168,16 +168,30 @@
 
 * **评测加速** —— 并行评测（每张 GPU 一个推理服务 + 每服务 N 个 sim worker，全局队列调度）相对官方脚本端到端加速 **4.1×–23.2×**，成功率保持不变：
 
-| 模型 / Benchmark | 成功率 | 加速后用时（E2E） | 加速比 |
-|---|---|---|---|
-| π0.5 / LIBERO（EGL） | 98.4% | 16.28 min | 4.9× |
-| FastWAM / LIBERO（OSMesa） | 96.6% | 20.32 min | 8.5× |
-| FastWAM / LIBERO（EGL） | 97.4% | 18.02 min | 4.1× |
-| π0.5 / RoboTwin | 86.6% | 1.77 h | 23.2× |
-| FastWAM / RoboTwin（clean） | 92.1% | 1.93 h | 14.8× |
-| FastWAM / RoboTwin（random） | 92.1% | 2.36 h | 13.5× |
+<table width="100%">
+<thead>
+<tr>
+  <th align="left" rowspan="2">模型</th>
+  <th align="left" rowspan="2">Benchmark</th>
+  <th align="left" rowspan="2">范围</th>
+  <th style="text-align:center" colspan="2">耗时</th>
+  <th align="left" rowspan="2">加速比</th>
+</tr>
+<tr>
+  <th align="left">加速前</th><th align="left">加速后</th>
+</tr>
+</thead>
+<tbody>
+<tr><td rowspan="2">π0.5</td><td>LIBERO（EGL）</td><td>4 个 suite，每 task 50 集</td><td>80.24 min</td><td>16.28 min</td><td>4.9×</td></tr>
+<tr><td>RoboTwin</td><td>clean，每 task 100 集</td><td>41.03 h</td><td>1.77 h</td><td>23.2×</td></tr>
+<tr><td rowspan="4">FastWAM</td><td>LIBERO（OSMesa）</td><td>4 个 suite，每 task 50 集</td><td>173.7 min</td><td>20.32 min</td><td>8.5×</td></tr>
+<tr><td>LIBERO（EGL）</td><td>4 个 suite，每 task 50 集</td><td>73.9 min</td><td>18.02 min</td><td>4.1×</td></tr>
+<tr><td>RoboTwin</td><td>clean，每 task 100 集</td><td>28.6 h</td><td>1.93 h</td><td>14.8×</td></tr>
+<tr><td>RoboTwin</td><td>random，每 task 100 集</td><td>32.0 h</td><td>2.36 h</td><td>13.5×</td></tr>
+</tbody>
+</table>
 
-实测环境 8×A800-80GB。[[并行评测](./docs/source/embodied_tutorial/eval_docs/parallel_eval.md)] [[评测 README](./loongforge/embodied/eval)]
+加速前 = LF 框架按官方串行方式评测（不加速）；加速后 = 并行评测，耗时取端到端（E2E）口径。实测环境 8×A800-80GB。[[并行评测](./docs/source/embodied_tutorial/eval_docs/parallel_eval.md)] [[评测 README](./loongforge/embodied/eval)]
 
 * **评测结果** —— 各模型在 **LIBERO / RoboTwin / SimplerEnv** 上的成功率与对应开源基线持平：
 
@@ -197,11 +211,13 @@
 <tr><td>Avg.</td><td>96.99%</td><td>97.13%</td></tr>
 <tr><td rowspan="2">SimplerEnv</td><td>Bridge</td><td>62.3%</td><td>62.6%</td></tr>
 <tr><td>Fractal</td><td>72.5%</td><td>72.1%</td></tr>
-<tr><td rowspan="5">FastWAM</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>98.2%</td><td>97.0%</td></tr>
+<tr><td rowspan="7">FastWAM</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>98.2%</td><td>97.0%</td></tr>
 <tr><td>Object</td><td>99.2%</td><td>99.6%</td></tr>
 <tr><td>Goal</td><td>97.8%</td><td>97.2%</td></tr>
 <tr><td>Long</td><td>95.8%</td><td>94.2%</td></tr>
 <tr><td>Avg.</td><td>97.75%</td><td>97.00%</td></tr>
+<tr><td rowspan="2">RoboTwin</td><td>clean</td><td>91.88%</td><td>92.10%</td></tr>
+<tr><td>random</td><td>91.78%</td><td>92.12%</td></tr>
 <tr><td rowspan="3">LingBot-VA</td><td>LIBERO</td><td>Long</td><td>78.8%</td><td>84.6%</td></tr>
 <tr><td rowspan="2">RoboTwin</td><td>Easy</td><td>86.1%</td><td>87.6%</td></tr>
 <tr><td>Hard</td><td>85.1%</td><td>85.7%</td></tr>
