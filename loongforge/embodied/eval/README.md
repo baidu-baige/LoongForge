@@ -54,6 +54,28 @@ To run several sim workers per GPU behind a global queue, add `servers:` and `po
 
 To calibrate against an inference service that is already running (one model load for the whole `N` sweep instead of one per point), set `server.external_urls` in the calibration config and start the services yourself — see [parallel evaluation §5.1](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md#51-reusing-a-resident-inference-service).
 
+## Parallel evaluation
+
+To scale a run beyond one sim per GPU, add `servers:` and `pools:` to the YAML: one inference service per GPU plus `N` sim workers per GPU, all behind a global FIFO queue. The coordinator dispatches episode units to free slots as they drain, so there is no wave barrier.
+
+```yaml
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+pools:
+  cpu_sim:                 # CPU-sim (LIBERO, CALVIN); use gpu_sim for RoboTwin / SimplerEnv
+    n_sims_per_server: 32
+```
+
+Run with the parallel entry (`examples/embodied/pi05/eval/run_*_eval_parallel.sh`). The knobs that matter most:
+
+- `n_sims_per_server` — sim workers per GPU (`N`); sweep it with `calibrate.py` to find the throughput knee.
+- `episodes_per_chunk` — episodes per unit; larger amortizes the per-unit process startup, at the cost of a longer tail.
+- `server.batching` — `max_batch_size` / `max_wait_ms`; batching the request stream raises GPU utilization on inference-heavy models.
+- `plan_order` — `lpt` / `lpt_long` front-load long tasks so they do not strand the tail.
+- `return_action_chunk` + `skip_intra_chunk_obs` — client-owned action chunks with camera renders skipped inside a chunk (open-loop inside a chunk; not bit-identical to a per-step run).
+
+Full config reference, N calibration and result-alignment caveats: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md). Measured speedups are in [Performance](#performance) below.
+
 ## Supported Matrix
 
 | | LIBERO | CALVIN | SimplerEnv (WidowX) | RoboTwin | ManiSkill |
@@ -69,6 +91,21 @@ To calibrate against an inference service that is already running (one model loa
 - **—**: not supported yet — coming soon.
 - **GR00T-N1.7** additionally needs `transformers 4.57.3` in the policy env, the version Isaac-GR00T declares. The 5.3.0 our own `pyproject.toml` installs silently degrades every benchmark (`libero_10` 46/50 → 11/50, WidowX 85/120 → 35/120). See the [LIBERO](docs/patches/libero/gr00t_n1_7.md) / [SimplerEnv](docs/patches/simplerenv/gr00t_n1_7.md) guides.
 - **Detailed results**: see the per-benchmark [benchmark pages](docs/benchmarks/libero.md).
+
+## Performance
+
+Parallel evaluation runs one inference service per GPU plus `N` sim workers per GPU behind a global queue, and accelerates the official scripts while leaving success rates unchanged. Measured on 8×A800-80GB (LIBERO full 2000 episodes, same-backend pairing; RoboTwin full 5000 episodes, GPU-sim):
+
+| Model | Benchmark | Scope | Before | After (E2E) | After (steady) | Speedup (E2E / steady) |
+|---|---|---|---|---|---|---|
+| π0.5 | LIBERO (EGL) | 4 suites, 50 ep/task | 80.24 min | 16.28 min | 12.55 min | 4.9× / 6.1× |
+| π0.5 | RoboTwin | clean, 100 ep/task | 41.03 h | 1.77 h | 1.668 h | 23.2× / 24.6× |
+| FastWAM | LIBERO (OSMesa) | 4 suites, 50 ep/task | 173.7 min | 20.32 min | 16.80 min | 8.5× / 10.1× |
+| FastWAM | LIBERO (EGL) | 4 suites, 50 ep/task | 73.9 min | 18.02 min | 14.57 min | 4.1× / 5.1× |
+| FastWAM | RoboTwin | clean, 100 ep/task | 28.6 h | 1.93 h | 1.84 h | 14.8× / 15.5× |
+| FastWAM | RoboTwin | random, 100 ep/task | 32.0 h | 2.36 h | 2.29 h | 13.5× / 14.0× |
+
+`Before` = unaccelerated (official serial) evaluation; `After` = parallel evaluation (E2E = coordinator start to last record, steady = worker phase only, model load excluded). Per-benchmark measured tables and N sweeps: [LIBERO](docs/benchmarks/libero.md), [RoboTwin](docs/benchmarks/robotwin.md); shared configuration and calibration: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
 
 ## Model Interface
 
