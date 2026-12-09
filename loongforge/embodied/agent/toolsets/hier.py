@@ -58,8 +58,8 @@ class HierBimanualToolset(BimanualPoseToolset):
             "the VLA for `move_eef`.\n"
             "- **When to use `move_eef`**: Switch to `move_eef` when (1) the task requires explicit "
             "reasoning, memory, or open-vocabulary object selection and `vla_act` moves toward the wrong "
-            "object, (2) `vla_act` returns `stalled` or `policy_error`, or (3) you need a brief arm "
-            "retraction / clearance adjustment before resuming `vla_act`."
+            "object, (2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you "
+            "need a brief arm retraction / clearance adjustment before resuming `vla_act`."
         )
 
     @tool(advances=True)
@@ -93,15 +93,17 @@ class HierBimanualToolset(BimanualPoseToolset):
                 "policy_error", name, resolved_instruction, self.obs, self.obs, 0, str(exc),
             )
         if result.outcome == "chunk_budget":
+            disp = ", ".join(f"{arm}={mm:.0f}mm" for arm, mm in result.eef_displacement_mm.items())
             self._pending_arrival_text = (
-                f"Previous vla_act outcome: chunk_budget (executed {result.executed_steps} steps without stalling). "
-                "Inspect the fresh frames: if the VLA is progressing toward the right target, call vla_act "
-                "again to continue; if it is targeting the wrong object or not progressing, switch to move_eef."
+                f"Previous vla_act outcome: chunk_budget (executed {result.executed_steps} steps without "
+                f"stalling; EEF displacement: {disp}). Inspect the fresh frames: if the VLA is progressing "
+                "toward the right target, call vla_act again to continue; if it is targeting the wrong "
+                "object or not progressing, switch to move_eef."
             )
-        elif result.outcome == "stalled":
+        elif result.outcome in ("no_progress", "contact_stall"):
             self._pending_arrival_text = (
-                f"Previous vla_act outcome: stalled after {result.executed_steps} steps. {result.message} "
-                "Use move_eef to recover/reposition or try a different instruction."
+                f"Previous vla_act outcome: {result.outcome} after {result.executed_steps} steps. "
+                f"{result.message} Use move_eef to recover/reposition or try a different instruction."
             )
         else:
             self._pending_arrival_text = f"Previous vla_act outcome: {result.outcome}. {result.message}"

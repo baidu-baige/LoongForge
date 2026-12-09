@@ -7,7 +7,7 @@ from loongforge.embodied.agent.core.types import Obs
 from loongforge.embodied.agent.vla.obs_adapter import ARMS, joint_state
 
 # Use separate tolerances for radians and normalized gripper opening.
-DEFAULT_JOINT_MOTION_RAD = 0.001
+DEFAULT_JOINT_MOTION_RAD = 0.005
 DEFAULT_GRIPPER_MOTION = 0.001
 DEFAULT_STILL_CHUNKS = 3
 DEFAULT_LAG_STEPS = 3
