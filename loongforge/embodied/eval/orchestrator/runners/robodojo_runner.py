@@ -116,7 +116,11 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--num-envs", type=int, default=0,
                         help="envs per Isaac Sim process with --eval-batch (0: the sim config's own count)")
     parser.add_argument("--layout-ids", type=json.loads, default=None,
-                        help="evaluate only these layout ids (a coordinator unit); an unstable one is skipped, not replaced")
+                        help="evaluate only these layout ids (a coordinator unit); with "
+                             "--layout-fallback-ids an abandoned or unstable one is refilled")
+    parser.add_argument("--layout-fallback-ids", type=json.loads, default=None,
+                        help="unused task layouts the official client may refill with "
+                             "(benchmark.layout_fallback_ids from the planner)")
     parser.add_argument("--episode-offset", type=int, default=0,
                         help="index of this unit's first episode within the task")
     parser.add_argument("--batch-parallel", action="store_true",
@@ -163,6 +167,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "chunk_obs_render_stride", "chunk_obs_render_stride"),
         (benchmark, "sim_patches", "sim_patches"),
         (benchmark, "layout_ids", "layout_ids"),
+        (benchmark, "fallback_layout_ids", "layout_fallback_ids"),
         (benchmark, "episode_offset", "episode_offset"),
         (benchmark, "kit_units", "kit_units"),
         (benchmark, "accept_physx_abandoned", "accept_physx_abandoned"),
@@ -619,24 +624,30 @@ def layout_dir(args: argparse.Namespace) -> pathlib.Path:
 
 
 def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]:
-    """Restrict the official client to ``args.layout_ids`` without changing it.
+    """Restrict the official client to this unit's layouts without changing it.
 
     The client resumes from ``_resume_<run_id>.json`` next to its result dir and leaves out
     the layout ids listed there as completed or abandoned. A fresh manifest that abandons
     every other layout of the task makes it evaluate exactly this unit's layouts (in id
-    order); ``EVAL_NUM`` is set to their count. An unstable layout is skipped, not replaced
-    by a later one -- in a sharded run the later ids belong to other units.
+    order); ``EVAL_NUM`` is set to their count. The unit's main ids come first, followed by
+    the unused task layouts (``layout_fallback_ids``): the official client then refills an
+    abandoned or unstable seed from the next layout, as the unsharded client does.
     """
     if not getattr(args, "layout_ids", None):
         return None
     wanted = sorted({int(i) for i in args.layout_ids})
+    fallback = [
+        i for i in sorted({int(i) for i in (getattr(args, "layout_fallback_ids", None) or [])})
+        if i not in set(wanted)
+    ]
+    candidate = wanted + fallback
     pattern = re.compile(rf"{re.escape(args.task_name)}_(\d+)\.json")
     available = sorted(
         int(match.group(1))
         for match in (pattern.fullmatch(path.name) for path in layout_dir(args).iterdir())
         if match
     )
-    missing = sorted(set(wanted) - set(available))
+    missing = sorted(set(candidate) - set(available))
     if missing:
         raise ValueError(f"layout ids {missing} not in {layout_dir(args)}")
     manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
@@ -647,12 +658,13 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
             if "layout_ids" not in state:
                 raise ValueError("planned layouts unknown for existing run_id; use a fresh run_id")
             completed = {int(d["layout_id"]) for d in state.get("details", {}).values()}
-            pending = set(wanted) - completed
+            pending = set(candidate) - completed
             # PhysX abandonment is attempt-local, not evidence of unstable scenes.
             # Never replay completed layouts or release restrictions outside this unit.
             state["abandoned_layout_ids"] = [
                 i for i in state.get("abandoned_layout_ids", []) if i not in pending]
-            state["layout_ids"] = wanted
+            state["layout_ids"] = candidate
+            state["fallback_layout_ids"] = fallback
             robodojo_kit_driver.atomic_json(manifest, state)
         return manifest
     progress = {}
@@ -669,13 +681,14 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
         json.dumps(
             {
                 "run_id": args.run_id,
-                "layout_ids": wanted,
+                "layout_ids": candidate,
+                "fallback_layout_ids": fallback,
                 "success_nums": successes,
                 "fail_nums": len(details) - successes,
                 "unstable_nums": 0,
                 "total_score": sum(d["score"] for d in details.values()),
                 "completed_layout_ids": sorted(d["layout_id"] for d in details.values()),
-                "abandoned_layout_ids": [i for i in available if i not in set(wanted)],
+                "abandoned_layout_ids": [i for i in available if i not in set(candidate)],
                 "details": details,
                 "restart_count": 0,
             },
@@ -693,10 +706,11 @@ def _authoritative_physx_abandoned(args: argparse.Namespace, result: Dict[str, A
     if result.get("_official_completed") is not True:
         return []
     wanted = set(int(i) for i in (getattr(args, "layout_ids", None) or []))
-    if not wanted:
+    allowed = wanted | set(int(i) for i in (getattr(args, "layout_fallback_ids", None) or []))
+    if not allowed:
         return []
     done = {int(item["layout_id"]) for item in (result.get("details") or {}).values()}
-    missing = wanted - done
+    missing = allowed - done
     if not missing:
         return []
     abandoned = {int(i) for i in (result.get("abandoned_layout_ids") or [])}
@@ -714,15 +728,20 @@ def result_complete(args: argparse.Namespace, result: Dict[str, Any]) -> bool:
         details = result.get("details") or {}
         layouts = [int(item["layout_id"]) for item in details.values()]
         wanted = set(int(i) for i in (args.layout_ids or []))
+        allowed = wanted | set(int(i) for i in (getattr(args, "layout_fallback_ids", None) or []))
         count = int(args.eval_num or 0)
         if len(layouts) != len(set(layouts)):
             return False
         if wanted:
-            if not set(layouts) <= wanted:
+            if not set(layouts) <= allowed:
                 return False
-            missing = wanted - set(layouts)
-            if not missing:
+            if count and len(layouts) == count:
+                # The official client refilled abandoned seeds to the target count.
                 return True
+            missing = allowed - set(layouts)
+            if not missing:
+                # The fallback pool was exhausted; the official run would stop here too.
+                return result.get("_official_completed") is True
             abandoned = set(_authoritative_physx_abandoned(args, result))
             remaining_for_unstable = missing - abandoned
             return result.get("_official_completed") is True and (
@@ -761,18 +780,28 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
     records = []
     offset = int(getattr(args, "episode_offset", 0) or 0)
     wanted = [int(i) for i in (getattr(args, "layout_ids", None) or [])]
-    if wanted and int(returncode) == 0:
+    fallback = [int(i) for i in (getattr(args, "layout_fallback_ids", None) or [])]
+    allowed = wanted + [i for i in fallback if i not in set(wanted)]
+    if allowed and int(returncode) == 0:
         # Authorization is supplied by the normal evidence seam or validated resident
         # transaction, never by arbitrary fields in an input result JSON.
         approved = set(approved_skipped_layout_ids or [])
         approved_abandoned = set(approved_physx_abandoned_layout_ids or [])
         done = {int(detail.get("layout_id")) for _, detail in items}
-        for position, layout in enumerate(wanted):
-            if layout not in done and (layout in approved_abandoned or layout in approved):
+        # The official client walks the main ids first and refills an abandoned seed from
+        # the fallback pool. Pair the i-th missing main id with the i-th used fallback id,
+        # so a refill occupies the slot its predecessor would have had; a later missing id
+        # with no refill left is the only one recorded as skipped.
+        main_missing = [layout for layout in wanted if layout not in done]
+        used_fallback = [layout for layout in allowed if layout not in set(wanted) and layout in done]
+        for position, layout in enumerate(main_missing):
+            if position < len(used_fallback):
+                continue
+            if layout in approved_abandoned or layout in approved:
                 reason = "physx_abandoned" if layout in approved_abandoned else "unstable_layout"
                 records.append({
                     **common,
-                    "episode_idx": offset + position,
+                    "episode_idx": offset + wanted.index(layout),
                     "episode_id": f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}",
                     "layout_id": layout,
                     "success": 0,
@@ -781,12 +810,22 @@ def build_records(args: argparse.Namespace, result: Dict[str, Any], returncode: 
                     "skip_category": reason,
                     "failure_reason": reason,
                 })
+        replacement_slot = {
+            used: wanted.index(missing)
+            for missing, used in zip(main_missing, used_fallback)
+        }
+    else:
+        replacement_slot = {}
     for index, detail in items:
         success = int(bool(detail.get("success")))
-        layout = int(detail["layout_id"]) if wanted else detail.get("layout_id")
-        episode_idx = offset + (wanted.index(layout) if wanted else int(index))
+        layout = int(detail["layout_id"]) if allowed else detail.get("layout_id")
+        if allowed:
+            slot = wanted.index(layout) if layout in set(wanted) else replacement_slot.get(layout, len(wanted))
+            episode_idx = offset + slot
+        else:
+            episode_idx = offset + int(index)
         episode_id = (
-            f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}" if wanted
+            f"robodojo/{args.task_name}/seed{args.seed}/layout{layout:04d}" if allowed
             else f"robodojo/{args.task_name}/seed{args.seed}/ep{episode_idx:04d}")
         records.append(
             {
@@ -838,9 +877,10 @@ def _normal_artifact(args: argparse.Namespace, path: pathlib.Path, text: str) ->
         if (root / saved).resolve() != result_dir(args).resolve():
             raise ValueError(f"{path}: mismatched save_dir")
     wanted = set(int(i) for i in (args.layout_ids or []))
+    allowed = wanted | set(int(i) for i in (getattr(args, "layout_fallback_ids", None) or []))
     if "layout_ids" in data:
         ids = [_normal_integer(i) for i in data["layout_ids"]]
-        if len(ids) != len(set(ids)) or set(ids) != wanted:
+        if len(ids) != len(set(ids)) or set(ids) != allowed:
             raise ValueError(f"{path}: mismatched planned layouts")
     for key in ("success_nums", "fail_nums", "unstable_nums", "restart_count"):
         if key in data:
@@ -861,7 +901,7 @@ def _normal_artifact(args: argparse.Namespace, path: pathlib.Path, text: str) ->
         if not isinstance(detail, dict):
             raise ValueError(f"{path}: detail must be a mapping")
         layout = _normal_integer(detail["layout_id"])
-        if layout in layouts or (wanted and layout not in wanted):
+        if layout in layouts or (allowed and layout not in allowed):
             raise ValueError(f"{path}: duplicate or unplanned layout {layout}")
         layouts.append(layout)
         if type(detail.get("success")) not in (bool, int) or detail["success"] not in (0, 1):

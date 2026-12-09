@@ -107,6 +107,17 @@ about 10 GB plus the policy server's own footprint, so a 96 GB card fits roughly
 `None`, it is only marked done), so the runner never creates more envs than the run has
 episodes.
 
+### Seed refill (abandoned / unstable layouts)
+
+The official client walks the task's whole layout directory and, when a seed is abandoned
+(PhysX) or unstable, pulls the next unused seed from that pool instead of skipping the
+episode. LoongForge hands each unit the task's unused layout ids as
+`benchmark.fallback_layout_ids` (planner switch `benchmark.layout_fallback`, default on),
+so a sharded sweep reaches the same episode count and layout set as the unsharded client.
+The last shard of a multi-shard task carries the pool, so a shard never refills from
+another shard's main range. `layout_fallback: false` restores the skip-and-repair behaviour
+used by the performance rounds, where a fixed amount of work mattered more than refilling.
+
 ## Verification
 
 Full sweep, 54 configurations × seed 0 (2,100 episodes), LoongForge versus the benchmark's own
@@ -171,6 +182,7 @@ media granularity, never how success is judged.
 | `benchmark.batch_parallel` | `false` | Send each env's chunk request on its own connection; the server batches what arrives together (its ceiling comes from the model's server config) | pi0.5 +17% at the same `k` | None |
 | `sim_patches: [unpaced_render]` | off (opt-in) | Disable Kit wall-clock rate limiting inside `BaseEnv.render()` | Neutral at 8-GPU saturation (a render already costs ~183 ms vs the 40 ms pacing budget); may help at low concurrency | None |
 | `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | A unit with no `step:` progress for 600 s is killed and re-dispatched | Removes cold-start deadlock tails (one X-VLA sweep: −2,004 s wall) | None |
+| `benchmark.layout_fallback` | `true` | Give each unit the task's unused layout ids; an abandoned or unstable seed is refilled from the next layout, as the unsharded official client does | Same episode count as the official client (no skipped layouts) | None |
 
 The three default sim patches are hardware-independent, leave the call order unchanged, and
 refuse to load when the RoboDojo source no longer matches their fingerprints. `sim_patches: []`

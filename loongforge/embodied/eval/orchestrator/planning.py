@@ -18,6 +18,7 @@ and one planner per benchmark family produces them. The family key comes from
 from __future__ import annotations
 
 import pathlib
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
@@ -419,14 +420,52 @@ def robodojo_task_episodes(config: Dict[str, Any]) -> List[Tuple[str, int]]:
     return [(str(task), default) for task in tasks]
 
 
+def _robodojo_layout_pool(config: Dict[str, Any], task: str, exclude: List[int]) -> List[int]:
+    """Layout ids the official client can fall back to for ``task`` (official refill pool).
+
+    The official client walks the task's whole layout directory and, when a seed is
+    abandoned or unstable, pulls the next unused seed from that pool. A sharded run
+    must hand the same fallback ids to a unit; otherwise a bad seed silently shrinks
+    the sweep. ``benchmark.task_layout_pool`` (a list or a count) overrides the
+    directory listing; otherwise ``env.robodojo_root`` is scanned.
+    """
+    benchmark = _benchmark(config)
+    explicit = (benchmark.get("task_layout_pool") or {}).get(task)
+    if explicit is not None:
+        ids = [int(i) for i in explicit] if isinstance(explicit, (list, tuple)) else list(range(int(explicit)))
+    else:
+        env = config.get("env") or {}
+        root = env.get("robodojo_root")
+        env_cfg_type = benchmark.get("env_cfg_type")
+        if not root or not env_cfg_type:
+            return []
+        directory = (
+            pathlib.Path(str(root)).resolve()
+            / "Assets" / "Eval_Layout" / "RoboDojo" / str(env_cfg_type) / str(benchmark.get("seed", 0))
+        )
+        pattern = re.compile(rf"{re.escape(task)}_(\d+)\.json")
+        try:
+            ids = sorted(
+                int(match.group(1))
+                for match in (pattern.fullmatch(path.name) for path in directory.iterdir())
+                if match
+            )
+        except OSError:
+            return []
+    excluded = set(exclude)
+    return [i for i in sorted(set(ids)) if i not in excluded]
+
+
 def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     """RoboDojo: task x layout range. A shard is one official client run over explicit layout ids.
 
     Layout ids default to ``0 .. episodes-1`` per task (``benchmark.task_layout_ids`` overrides
     them, e.g. with the ids an unsharded run actually evaluated). The runner restricts the
-    official client to the shard's ids; an unstable layout is skipped, not replaced, so a
-    shard can come up one episode short where the unsharded client would move on to the next
-    layout.
+    official client to the shard's ids; with ``layout_fallback`` (default on) the task's
+    remaining layout ids go to the shard as a fallback pool, so an abandoned or unstable
+    seed is refilled from the next layout like the unsharded official client does. In a
+    multi-shard task the fallback pool goes to the last shard: a shard never refills from
+    another shard's main range.
 
     Ordering: ``plan_order`` ``task`` / ``interleave`` / ``lpt`` / ``lpt_long`` as for RoboTwin,
     with a task's expected duration taken from ``benchmark.task_est_sec`` (seconds per
@@ -447,28 +486,32 @@ def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
         return long_est > 0 and est.get(task, 0.0) >= long_est
 
     per_task: List[List[Shard]] = []
+    fallback_enabled = bool(benchmark.get("layout_fallback", True))
     for task, count in tasks:
         ids = [int(i) for i in explicit_ids.get(task, range(count))]
         if len(ids) != count:
             raise ValueError(f"task_layout_ids[{task!r}] has {len(ids)} ids, task_episodes says {count}")
         chunk = long_chunk if (long_chunk > 0 and _is_long(task)) else chunk_default
-        per_task.append(
-            [
+        ranges = list(_ranges(0, count, chunk))
+        fallback = _robodojo_layout_pool(config, task, ids) if fallback_enabled else []
+        shards = []
+        for position, (offset, size) in enumerate(ranges):
+            patch = {
+                "task_name": task,
+                "layout_ids": ids[offset:offset + size],
+                "episode_offset": offset,
+                "eval_num": size,
+            }
+            if fallback and position == len(ranges) - 1:
+                patch["fallback_layout_ids"] = fallback
+            shards.append(
                 {
                     "id": f"{task}/eps={offset}-{offset + size - 1}",
-                    "overrides": {
-                        "benchmark": {
-                            "task_name": task,
-                            "layout_ids": ids[offset:offset + size],
-                            "episode_offset": offset,
-                            "eval_num": size,
-                        }
-                    },
+                    "overrides": {"benchmark": patch},
                     "expected": size,
                 }
-                for offset, size in _ranges(0, count, chunk)
-            ]
-        )
+            )
+        per_task.append(shards)
     order = str(benchmark.get("plan_order") or "task").strip().lower()
     if order == "task":
         return [shard for items in per_task for shard in items]

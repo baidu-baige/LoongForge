@@ -2150,4 +2150,91 @@ def test_gr00t_n1_7_factory_aliases_raw_dataset_stats_and_swallows_kwargs(monkey
     spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=other)
     assert "robodojo_arx_x5" in calls[-1]
 
+def _write_layout_assets(root: pathlib.Path, task: str, count: int) -> None:
+    directory = root / "Assets" / "Eval_Layout" / "RoboDojo" / "arx_x5" / "0"
+    directory.mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        (directory / f"{task}_{i}.json").write_text("{}", encoding="utf-8")
 
+
+def test_plan_robodojo_assigns_the_unused_layouts_as_fallback(tmp_path):
+    """The official client refills a bad seed from the task pool; the planner hands it over."""
+    from loongforge.embodied.eval.orchestrator.planning import plan_shards
+
+    _write_layout_assets(tmp_path, "stack_bowls", 55)
+    config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
+                            "episodes_per_chunk": 50, "env_cfg_type": "arx_x5", "seed": 0},
+              "env": {"robodojo_root": str(tmp_path)}}
+    shards = plan_shards(config, 8)
+    assert len(shards) == 1
+    patch = shards[0]["overrides"]["benchmark"]
+    assert patch["layout_ids"] == list(range(50))
+    assert patch["fallback_layout_ids"] == list(range(50, 55))
+    assert shards[0]["expected"] == 50
+
+
+def test_plan_robodojo_fallback_goes_to_the_last_shard_only(tmp_path):
+    from loongforge.embodied.eval.orchestrator.planning import plan_shards
+
+    _write_layout_assets(tmp_path, "stack_bowls", 55)
+    config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
+                            "episodes_per_chunk": 25, "env_cfg_type": "arx_x5", "seed": 0},
+              "env": {"robodojo_root": str(tmp_path)}}
+    shards = plan_shards(config, 8)
+    assert len(shards) == 2
+    assert "fallback_layout_ids" not in shards[0]["overrides"]["benchmark"]
+    assert shards[1]["overrides"]["benchmark"]["fallback_layout_ids"] == list(range(50, 55))
+
+
+def test_plan_robodojo_fallback_can_be_disabled(tmp_path):
+    from loongforge.embodied.eval.orchestrator.planning import plan_shards
+
+    _write_layout_assets(tmp_path, "stack_bowls", 55)
+    config = {"benchmark": {"name": "robodojo", "task_episodes": {"stack_bowls": 50},
+                            "episodes_per_chunk": 50, "env_cfg_type": "arx_x5", "seed": 0,
+                            "layout_fallback": False},
+              "env": {"robodojo_root": str(tmp_path)}}
+    shards = plan_shards(config, 8)
+    assert "fallback_layout_ids" not in shards[0]["overrides"]["benchmark"]
+
+
+def test_write_layout_restriction_includes_the_fallback_pool(tmp_path):
+    args = _runner_args(tmp_path)
+    args.robodojo_root = str(tmp_path / "rd")
+    _write_layout_assets(pathlib.Path(args.robodojo_root), "stack_bowls", 55)
+    args.run_id = "rid"
+    args.additional_info = ""
+    args.layout_ids = [0, 1, 2]
+    args.layout_fallback_ids = [3, 4]
+    manifest = robodojo_runner.write_layout_restriction(args)
+    state = json.loads(manifest.read_text(encoding="utf-8"))
+    assert state["layout_ids"] == [0, 1, 2, 3, 4]
+    assert state["fallback_layout_ids"] == [3, 4]
+    assert args.eval_num == 3
+    assert state["abandoned_layout_ids"] == list(range(5, 55))
+
+
+def test_build_records_refilled_layout_replaces_the_missing_one(tmp_path):
+    args = _runner_args(tmp_path)
+    args.run_id = "rid"
+    args.layout_ids = [0, 1]
+    args.layout_fallback_ids = [50]
+    result = {"details": {"0": {"layout_id": 0, "success": True, "score": 1.0},
+                          "1": {"layout_id": 50, "success": False, "score": 0.4}}}
+    rows = robodojo_runner.build_records(args, result, 0, 2.0)
+    assert len(rows) == 2
+    assert all("skipped" not in row for row in rows)
+    assert [row["layout_id"] for row in rows] == [0, 50]
+    assert rows[1]["episode_idx"] == 1
+    assert rows[1]["episode_id"].endswith("layout0050")
+
+
+def test_result_complete_accepts_a_refilled_layout(tmp_path):
+    args = _runner_args(tmp_path)
+    args.layout_ids = [0, 1]
+    args.layout_fallback_ids = [50]
+    args.eval_num = 2
+    result = {"_official_completed": True,
+              "details": {"0": {"layout_id": 0, "success": True, "score": 1.0},
+                          "1": {"layout_id": 50, "success": False, "score": 0.4}}}
+    assert robodojo_runner.result_complete(args, result)

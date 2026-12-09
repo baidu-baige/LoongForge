@@ -356,6 +356,8 @@ RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找�
 
 一个 Isaac Sim 进程跑多个环境：置 `benchmark.eval_batch: true` 与 `benchmark.num_envs: <k>`。运行器会把插件按 `LoongForgeBatch` 这个名字生成、`deploy.yml` 里写 `eval_batch: true`（RoboDojo 在仿真进程里从这里读），并在运行目录写一份只改两行的 `eval_policy.sh` 副本——官方脚本从仿真配置取 `num_envs` 且会丢掉多余参数，传不进去。限制来自显存：ARX X5 场景下每个 Isaac Sim 进程约 10 GB，96 GB 卡上大致是 2 进程 × 10 环境。
 
+种子补齐与官方一致：某个 layout 被 PhysX 放弃或判为 unstable 时，官方 client 会从任务 layout 池里顺延取下一个未用 layout；LoongForge 通过 `benchmark.fallback_layout_ids`（规划开关 `benchmark.layout_fallback`，默认开）把同一份未用 layout 交给 unit，最终 episode 数与 layout 集合和官方一致。`layout_fallback: false` 可回退到性能轮使用的「恰好 N 个 + skip」口径。
+
 全量对齐（54 配置 × seed 0，2100 episode，与官方同布局运行对比，括号为差值的 95% CI）：Spatial_Forcing 9.29% vs 9.38%（−0.10 pp ±1.76）、pi0.5 8.43% vs 9.19%（−0.76 pp ±1.71）、X-VLA 7.05% vs 6.95%、FastWAM 1.43% vs 1.33%（+0.10 pp ±0.71）、GR00T-N1.7 0.76% vs 1.00%（−0.24 pp ±0.57）、LingBot-VA 0/2100 vs 1/2100（逐 episode 成功标记 2099/2100 一致）。GR00T-N1.6 与 DreamZero 没有官方 RoboDojo 策略可比（既无权重也无插件），只做冒烟与对官方同族源码的逐项单测。更多细节见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
 **性能优化开关**：每个优化都是 `benchmark` 下的配置字段，默认值保持官方调用顺序与判定语义。与硬件无关、语义等价的 `sim_patches`（`joint_state_nocopy`、`usd_ui_listeners_off`、`usd_extra_listeners_off`）默认开启，`sim_patches: []` 可关闭；`chunk_start_obs_only` 在 `eval_batch: true` 时默认开启（`chunk_obs_render_stride: 1` 每步同步渲染，episode 视频变为每 chunk 一帧，可显式关）；`eval_batch`/`num_envs`、`kit_group_units`、`batch_parallel` 依赖显存与模型，保持显式配置。
