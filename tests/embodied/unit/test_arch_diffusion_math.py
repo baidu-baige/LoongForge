@@ -24,7 +24,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
-from loongforge.embodied.model.arch.losses import (
+from loongforge.embodied.model.arch.diffusion.loss import (
     CosineDistance, LossMaskSpec, LossSpec, MeanSquaredError, TokenMeanSquaredError)
 from loongforge.embodied.model.arch.diffusion.schedule import (
     ConstantSigma, RectifiedFlow)

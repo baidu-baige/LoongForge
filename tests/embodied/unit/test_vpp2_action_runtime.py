@@ -18,7 +18,7 @@ from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2ArchModel
 from loongforge.embodied.model.arch.factory.vpp2.preprocess import (
     action_loss_is_pad as _action_loss_is_pad,
 )
-from loongforge.embodied.model.arch.losses import WeightRamp
+from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
 from test_arch_blocks import tiny_spec
 from test_arch_world_model import fake_batch
 

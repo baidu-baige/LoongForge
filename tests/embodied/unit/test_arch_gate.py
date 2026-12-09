@@ -40,7 +40,7 @@ from loongforge.embodied.model.arch.factory import (ArchModelConfig,
                                                     DualStreamWanConfig,
                                                     InternW0DeltaArchModel,
                                                     Vpp2ArchModel, Vpp2Config)
-from loongforge.embodied.model.arch.losses import WeightRamp
+from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion

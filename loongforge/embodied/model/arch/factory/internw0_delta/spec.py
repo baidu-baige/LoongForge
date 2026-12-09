@@ -21,7 +21,7 @@ from ...diffusion.stepping import EulerSampler, UniformSteps
 from ...diffusion.timesteps import TimestepSampler, UniformShift
 from ...geometry import GeometrySpec
 from ...heads.flow import build_flow_head
-from ...losses import CosineDistance, LossSpec, WeightRamp
+from ...diffusion.loss import CosineDistance, LossSpec, WeightRamp
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
 from ...streams.blocks import ActionStream, WanVideoStream
