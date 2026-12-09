@@ -3,31 +3,34 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ═══════════════════════════════════════════════════════════════
-# run_fastwam_sft_ddp_zero1_finetune.sh - FastWAM SFT Launch Script (DDP + ZeRO-1)
+# run_fastwam_sft_ddp_zero1_finetune.sh - FastWAM on arch (DDP + ZeRO-1)
+#
+# ``--model-name fastwam`` selects the arch model (``FastwamModel``). The legacy
+# ``FastWAMPolicy`` is ``--model-name legacy_fastwam`` and has its own script,
+# ``run_legacy_fastwam_sft_ddp_zero1_finetune.sh``.
 #
 # Everything is driven by environment variables; the script forwards "$@" to
 # train.py. Config knobs that are not CLI flags must go through the dotlist
 # escape hatches below (EXTRA_MODEL_OVERRIDES / EXTRA_DATA_OVERRIDES) — argparse
 # rejects positional overrides placed after the optionals this script emits.
 #
-# ── Official-aligned recipe (matches standalone FastWAM) ──────────────────────
-# LR/clip/sampler/optimizer alignment:
-#   LR_DECAY_STYLE=linear_warmup_cosine_annealing   (official 5% warmup + cosine, eta_min=lr*0.01)
-#   SAMPLER_EPOCH_MODE=fixed                        (official ResumableEpochSampler never advances its epoch)
-#   ZERO_MASTER_PARAM_DTYPE=fp32                    (official DeepSpeed BF16_Optimizer keeps fp32 masters)
-#   CLIP_GRAD=0                                     (official effectively does not clip; see PR #274)
-# Config knobs (only needed when not already in your --config-file):
-#   EXTRA_MODEL_OVERRIDES="model.mot_compile_blocks=none"
-#   EXTRA_DATA_OVERRIDES="data.norm_stats_path=/path/to/dataset_stats.json data.normalization_mode=min_max"
-# e.g. the recipe validated for LIBERO (4-suite joint, 20k, fp32 master, accel on):
+# Differences from the legacy script, and why:
+#   * No ``model.action_dit_pretrained_path``: that is a ``FastWAMModelConfig``
+#     field and ``FastwamConfig`` has no such field, so the structured merge
+#     would reject it. The arch DiT starts random unless PRETRAINED_CHECKPOINT
+#     points at a checkpoint to warm-start from.
+#   * ``MODEL_ID`` defaults to the on-disk Wan2.2 directory instead of the repo
+#     id: the arch tower resolves weights on disk only (``arch/towers.py``), and
+#     a bare repo id would silently leave the VAE randomly initialised.
+#   * The legacy-only knobs in the original header (``model.mot_compile_blocks``,
+#     ``model.disable_train_autocast``, ``model.drop_all_true_cross_attn_mask``)
+#     do not exist on ``FastwamConfig``; do not pass them here.
+#
+# e.g. a LIBERO run with the official-aligned LR schedule:
 #   LR_DECAY_STYLE=linear_warmup_cosine_annealing CLIP_GRAD=0 SAMPLER_EPOCH_MODE=fixed \
 #   ZERO_MASTER_PARAM_DTYPE=fp32 SAVE_FORMAT=dcp ASYNC_SAVE=1 \
-#   EXTRA_MODEL_OVERRIDES="model.mot_compile_blocks=none" \
 #   EXTRA_DATA_OVERRIDES="data.norm_stats_path=/path/to/dataset_stats.json" \
 #   bash run_fastwam_sft_ddp_zero1_finetune.sh --lr-base 1e-4 --lr-warmup-iters 1000 --min-lr 1e-6
-# The "faithful" variant (acceleration switches off) additionally sets
-#   EXTRA_MODEL_OVERRIDES="model.mot_compile_blocks=none model.disable_train_autocast=false model.drop_all_true_cross_attn_mask=false"
-#   EXTRA_DATA_OVERRIDES="data.image_normalize_mode=identity data.image_resize_strategy=resize_only data.normalization_mode=min_max"
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,7 +38,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
 export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
-export DIFFSYNTH_MODEL_BASE_PATH=${DIFFSYNTH_MODEL_BASE_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/"}
 
 # ── Distributed ───────────────────────────────────────────────
 # Cluster schedulers commonly export WORLD_SIZE (node count) and RANK (node rank).
@@ -59,14 +61,15 @@ export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 # ── Paths ─────────────────────────────────────────────────────
 TOKENIZER_PATH=${TOKENIZER_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan2.2-TI2V-5B"}
 DATASET_PATH=${DATASET_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/LIBERO-fastwam/libero_10_no_noops_lerobot"}
-OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_sft_zero1"}
-
-PRETRAINED_CHECKPOINT=${PRETRAINED_CHECKPOINT:-}
-ACTION_DIT_PRETRAINED_PATH=${ACTION_DIT_PRETRAINED_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt"}
+OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_arch_sft_zero1"}
 TEXT_EMBEDDING_CACHE_DIR=${TEXT_EMBEDDING_CACHE_DIR:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/text_embeds"}
+# On-disk Wan2.2 weights for the frozen VAE tower. Must be a directory (or a
+# weight file), not a HuggingFace repo id -- see the header.
+MODEL_ID=${MODEL_ID:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan-AI/Wan2.2-TI2V-5B"}
+PRETRAINED_CHECKPOINT=${PRETRAINED_CHECKPOINT:-}
 
 # ── Model config ──────────────────────────────────────────────
-MODEL_NAME=${MODEL_NAME:-"legacy_fastwam"}
+MODEL_NAME=${MODEL_NAME:-"fastwam"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )
@@ -93,8 +96,8 @@ SEED=${SEED:-3047}
 
 # ── Alignment knobs ───────────────────────────────────────────
 # Defaults reproduce the previous behaviour exactly; the official-aligned recipe
-# (see the header) sets them via the environment. The three opt-in flags below are
-# only appended to the command line when set, so an unset invocation produces the
+# (see the header) sets them via the environment. The opt-in flags below are only
+# appended to the command line when set, so an unset invocation produces the
 # byte-identical argv it always did.
 LR_DECAY_STYLE=${LR_DECAY_STYLE:-cosine_warmup_with_min_lr}
 OPTIMIZER=${OPTIMIZER:-TorchFusedAdamW}
@@ -157,16 +160,13 @@ LOGGING_ARGS=(
 )
 
 # ── Model/data dotlist overrides ──────────────────────────────
-MODEL_DATA_OVERRIDES=()
-if [[ -n "$ACTION_DIT_PRETRAINED_PATH" ]]; then
-    MODEL_DATA_OVERRIDES+=("model.action_dit_pretrained_path=$ACTION_DIT_PRETRAINED_PATH")
-fi
+MODEL_DATA_OVERRIDES=("model.model_id=$MODEL_ID")
 if [[ -n "$TEXT_EMBEDDING_CACHE_DIR" ]]; then
     MODEL_DATA_OVERRIDES+=("data.text_embedding_cache_dir=$TEXT_EMBEDDING_CACHE_DIR")
 fi
 
 # Generic config escape hatches: space-separated dotlist overrides, e.g.
-#   EXTRA_MODEL_OVERRIDES="model.mot_compile_blocks=none"
+#   EXTRA_MODEL_OVERRIDES="model.geometry.num_frames=9"
 #   EXTRA_DATA_OVERRIDES="data.norm_stats_path=/path/to/dataset_stats.json data.normalization_mode=min_max"
 # They must be injected here rather than passed on the command line: this script
 # appends "$@" after its optionals, and argparse rejects positional `overrides`
@@ -182,9 +182,10 @@ fi
 
 # ── Launch ────────────────────────────────────────────────────
 echo "════════════════════════════════════════════════════════════"
-echo "  LoongForge FastWAM SFT (DDP + ZeRO-1)"
+echo "  LoongForge FastWAM on arch (DDP + ZeRO-1)"
 echo "  GPUs:       $GPUS_PER_NODE x $NNODES node(s)"
 echo "  Model:      $MODEL_NAME"
+echo "  Wan2.2:     $MODEL_ID"
 echo "  Data:       $DATASET_PATH"
 echo "  Output:     $OUTPUT_DIR"
 echo "════════════════════════════════════════════════════════════"
