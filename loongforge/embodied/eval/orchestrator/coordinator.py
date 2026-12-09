@@ -235,6 +235,12 @@ def _resolve_placement(config: Dict[str, Any]) -> tuple[List[int], int, List[int
 
     Backwards compatible: without a pool section the worker count falls back to
     ``coordinator.n_workers`` and sims are co-located with their server.
+
+    ``placement: separate`` works for both sim families. For CPU-sim families
+    (e.g. LIBERO) the sim physics still runs on CPU; ``sim_gpus`` then only pins
+    the MuJoCo/EGL camera-render contexts, which lets a LIBERO run host its
+    renderers on cards the policy server does not own (``_launch_unit`` sets
+    ``CUDA_VISIBLE_DEVICES`` + ``MUJOCO_EGL_DEVICE_ID`` from ``sim_gpu``).
     """
     servers = config.get("servers") or []
     coordinator = config.get("coordinator") or {}
@@ -255,12 +261,14 @@ def _resolve_placement(config: Dict[str, Any]) -> tuple[List[int], int, List[int
     if mode not in PLACEMENT_MODES:
         raise ValueError(f"placement must be one of {sorted(PLACEMENT_MODES)}, got {mode!r}")
 
-    if mode == "co_locate" or not is_gpu_sim:
+    if mode == "co_locate":
         sim_gpus = list(server_gpus)
     else:
         sim_gpus = [int(g) for g in (pool.get("sim_gpus") or config.get("sim_gpus") or [])]
         if not sim_gpus:
-            raise ValueError("placement='separate' requires pools.gpu_sim.sim_gpus (the GPUs that host sims)")
+            raise ValueError(
+                f"placement='separate' requires pools.{_pool_name}.sim_gpus (the GPUs that host sims)"
+            )
         overlap = sorted(set(sim_gpus) & set(server_gpus))
         if overlap:
             raise ValueError(f"placement='separate' but these GPUs host both a server and sims: {overlap}")

@@ -590,6 +590,53 @@ def test_separate_placement_rejects_gpu_overlap() -> None:
         coord._resolve_placement(config)
 
 
+def test_separate_placement_cpu_sim_uses_sim_gpus() -> None:
+    """LIBERO can host its EGL renderers on cards the policy server does not own."""
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    config = {
+        "benchmark": {"name": "libero"},
+        "servers": [{"gpus": [0]}],
+        "pools": {
+            "cpu_sim": {
+                "n_sims_per_server": 8,
+                "placement": "separate",
+                "sim_gpus": [1, 2, 3, 4, 5, 6, 7],
+            }
+        },
+    }
+    server_gpus, n_per_server, sim_gpus, placement, is_gpu = coord._resolve_placement(config)
+    assert server_gpus == [0]
+    assert n_per_server == 8
+    assert sim_gpus == [1, 2, 3, 4, 5, 6, 7]
+    assert placement == "separate"
+    assert is_gpu is False
+
+
+def test_separate_placement_cpu_sim_requires_sim_gpus() -> None:
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    config = {
+        "benchmark": {"name": "libero"},
+        "servers": [{"gpus": [0]}],
+        "pools": {"cpu_sim": {"n_sims_per_server": 1, "placement": "separate"}},
+    }
+    with pytest.raises(ValueError, match="pools.cpu_sim.sim_gpus"):
+        coord._resolve_placement(config)
+
+
+def test_separate_placement_cpu_sim_rejects_gpu_overlap() -> None:
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    config = {
+        "benchmark": {"name": "libero"},
+        "servers": [{"gpus": [0]}],
+        "pools": {"cpu_sim": {"n_sims_per_server": 1, "placement": "separate", "sim_gpus": [0, 1]}},
+    }
+    with pytest.raises(ValueError, match="both a server and sims"):
+        coord._resolve_placement(config)
+
+
 def test_build_slots_co_locate_pins_worker_to_its_server_gpu() -> None:
     from loongforge.embodied.eval.orchestrator import coordinator as coord
 
