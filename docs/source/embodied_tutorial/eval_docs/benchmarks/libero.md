@@ -101,6 +101,77 @@ Caveat on the GR00T-N1.6 LIBERO numbers: the shipped configs do not set
 whereas the official GR00T LIBERO client uses `--n_action_steps 8`. The numbers
 above are therefore not strictly the official protocol.
 
+## VPP2 LIBERO: released Video-10k + Action-30k
+
+VPP2 is wired into the standard payload/factory/RPC path and the existing parallel
+coordinator. This integration targets the upstream `original2000` protocol; it is
+not a claim of a completed full-suite success-rate reproduction.
+
+Provision the paired `checkpoints/libero/video_step010000.pt` and
+`action_step030000.pt` from [Haodong082399/VPP2](https://huggingface.co/Haodong082399/VPP2),
+the matching `dataset_stats.json`, and Wan2.1-I2V-14B-480P's config, VAE,
+CLIP, UMT5 and `google/umt5-xxl` tokenizer. The generic Video Stage1/Stage2 or
+RoboDojo checkpoints cannot replace this pair. Pretrained DiT shards and an
+Action training initializer are not needed: evaluation loads the exported pair
+directly. All runtime paths must point to provisioned local files.
+
+Use LIBERO revision `8f1084e3132a39270c3a13ebe37270a43ece2a01` with upstream VPP2's
+standard dependencies (`robosuite==1.4.0`, `mujoco==3.3.2`, NumPy 1.26.x).
+These model-specific pins differ from the older environment notes above; use
+an isolated environment. On PyTorch 2.6+, the trusted packaged NumPy initial
+states require compatibility with the old `torch.load` default: both VPP2
+launchers export `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` (serial entry delegates to
+the parallel one). Model loaders explicitly use `weights_only=True`, which the
+variable does not override.
+
+Fill the paths and GPU list in
+`examples/embodied/vpp2/eval/configs/libero/libero_standard_parallel.yaml`, then:
+
+```bash
+BENCHMARK_PYTHON=/path/to/vpp2/bin/python \
+  bash examples/embodied/vpp2/eval/run_libero_eval_parallel.sh --dry-run
+
+BENCHMARK_PYTHON=/path/to/vpp2/bin/python \
+  bash examples/embodied/vpp2/eval/run_libero_eval_parallel.sh
+```
+
+The `libero_standard.yaml` / `run_libero_eval.sh` variant uses N=1 with the
+same coordinator and protocol. N=2 is only an initial concurrency setting,
+not a measured optimum. Each selected GPU owns one policy server; the existing
+global FIFO dynamically assigns full task units to its simulation slots.
+Model batching is unsupported and must remain disabled.
+
+Protocol details:
+
+- Four suites, 10 tasks each, 50 packaged initial states indexed 0–49 per task.
+  One seed42 environment per task, sequential resets, 30 settle steps,
+  effective horizons 400/400/400/700 and native 256-square camera renders.
+- `prefer_controller_ee=false`, `controller_force_update=false`. The payload
+  converts the native xyzw quaternion to axis-angle before casting state8 to
+  float32; existing models retain the previous float32 quaternion field.
+- Two already-rotated views undergo `training_exact` antialiased tensor resize
+  to 224×224 and horizontal concatenation. No second rotation or uint8
+  requantization. Tokenizer length128, bf16, CPU action/video seeds42/43,
+  action horizon32, 10 Euler steps and shift5.
+- The wrapper returns the first10 predicted actions. `return_action_chunk=true`
+  and `skip_intra_chunk_obs=true` reuse the standard client-owned chunk path;
+  `continuous_gripper=true` passes through the wrapper's already binarized,
+  sign-inverted gripper without a second conversion.
+- Both launchers require `model.backend: loongforge` (mock is rejected), reject
+  `disable_action_cache`, and before launching verify in the benchmark
+  interpreter that `libero`, `robosuite==1.4.0` and `mujoco==3.3.2` resolve from
+  the audited checkout (runtime package bound on worker `PYTHONPATH`).
+- Keep `episodes_per_chunk=50`: independent episode shards, partial-unit
+  resume/retries or repair alter sequential reset RNG. The strict launcher
+  disables those paths locally and rejects incomplete or repaired runs as
+  protocol scores. Rerun an affected full task from its first initial state,
+  rather than treating an infrastructure failure as an ordinary failed episode.
+
+CPU tests are under `loongforge/embodied/eval/unit_tests/test_vpp2_eval_*.py`.
+They check preprocessing against isolated upstream helpers, checkpoint schemas,
+typed configuration, actual chunk consumption and task-level planning. They
+do not substitute for real-weight inference parity or full-suite evaluation.
+
 ## Parallel evaluation
 
 The parallel entry point runs one inference service per GPU plus `N` sim workers per GPU
@@ -222,4 +293,3 @@ separated here. Re-measure at fixed `N` before quoting the split.
 `episodes_per_chunk=1` takes 43.6 min. Numbers are for this checkpoint and protocol; the
 aggregate success rate is aligned within binomial noise (96.80% vs 97.00% reference,
 1,936/2,000 vs 1,940/2,000).
-
