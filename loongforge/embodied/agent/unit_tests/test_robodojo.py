@@ -8,17 +8,22 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from loongforge.embodied.agent import benchmark_robodojo
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.types import ArmState, ArmTarget, CameraFrame, EpisodeSpec, MoveResult, Obs
 from loongforge.embodied.agent.embodiments.robodojo import pose as rd_pose
+from loongforge.embodied.agent.embodiments.robodojo.controller import RoboDojoController, _resample_path
+from loongforge.embodied.agent.embodiments.robodojo.env import RoboDojoEmbodiment
 from loongforge.embodied.agent.embodiments.robodojo.leaderboard import aggregate_run, build_comparison_report, load_episodes
 from loongforge.embodied.agent.embodiments.robodojo.xpolicylab import eval_one_episode, install_xpolicylab_policy
 from loongforge.embodied.agent.planners.llm import parse_responses_reply, to_responses_input, to_responses_tools
 from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
 from loongforge.embodied.agent.unit_tests.fakes import CAM2WORLD, K, ScriptedLLM
 
 
@@ -117,10 +122,11 @@ def test_robodojo_pose_roundtrip_and_grasp_offset() -> None:
         assert np.allclose(rd_pose.grasp_to_flange_xyzw(grasp, q_a), flange, atol=1e-9)
 
 
-def test_bimanual_planner_rgb_only_and_optional_depth(tmp_path) -> None:
-    def call(name: str, **kwargs: Any) -> Dict[str, Any]:
-        return {"id": f"c_{name}", "name": name, "arguments": json.dumps(kwargs)}
+def call(name: str, **kwargs: Any) -> Dict[str, Any]:
+    return {"id": f"c_{name}", "name": name, "arguments": json.dumps(kwargs)}
 
+
+def test_bimanual_planner_rgb_only_and_optional_depth(tmp_path) -> None:
     llm = ScriptedLLM(
         [
             {"tool_calls": [call("move_eef", targets={"left_z": 0.78, "left_gripper": 0.0}, note="grasp")]},
@@ -133,10 +139,11 @@ def test_bimanual_planner_rgb_only_and_optional_depth(tmp_path) -> None:
     assert "Detailed: pick the red bowl" in sys_prompt
     assert "## TASK RECIPE" in sys_prompt and "Stack Bowls" in sys_prompt
 
-    # With depth=True, pixel_to_world is exposed and works; give_up ends the episode.
+    # With depth=True, pixel_to_world is exposed and works.
     llm_d = ScriptedLLM(
         [
             {"tool_calls": [call("pixel_to_world", camera="cam_head", pixels=[[16, 16]])]},
+            {"tool_calls": [call("give_up", reason="unrecoverable", hindsight="test")]},
             {"tool_calls": [call("give_up", reason="unrecoverable", hindsight="test")]},
         ]
     )
@@ -161,6 +168,73 @@ def test_bimanual_planner_rgb_only_and_optional_depth(tmp_path) -> None:
     robot_par = FakeBimanualEmbodiment(enable_depth=False)
     res_par = ToolCallPlanner(llm_par).run(robot_par, EpisodeSpec("robodojo", "stack_bowls", 0), Recorder(tmp_path / "par"))
     assert res_par.success and len(robot_par.moves) == 1 and set(robot_par.moves[0]) == {"left", "right"}
+
+
+@pytest.mark.parametrize("endless_refusals", [False, True])
+def test_bimanual_planner_refused_moves(tmp_path, monkeypatch, endless_refusals) -> None:
+    robot = FakeBimanualEmbodiment()
+    move_arms = robot.move_arms
+    attempts = 0
+
+    def refuse_moves(targets, max_steps=None):
+        nonlocal attempts
+        attempts += 1
+        if endless_refusals or attempts <= 2:
+            return MoveResult("refused", 0)
+        return move_arms(targets, max_steps)
+
+    monkeypatch.setattr(robot, "move_arms", refuse_moves)
+    approach = {"tool_calls": [call("move_eef", targets={"left_z": 0.85}, note="approach")]}
+    grasp = {"tool_calls": [call("move_eef", targets={"left_z": 0.78, "left_gripper": 0.0}, note="grasp")]}
+    llm = ScriptedLLM([approach, approach, approach, grasp, approach])
+    spec = EpisodeSpec("robodojo", "stack_bowls", 0)
+    result = ToolCallPlanner(llm, max_turns=2).run(robot, spec, Recorder(tmp_path))
+
+    assert attempts == result.llm_turns == 4
+    assert json.loads(llm.sent[1][-1]["content"])["outcome"] == "refused"
+    if endless_refusals:
+        assert (result.success, result.end_reason, result.steps) == (False, "max_turns", 0)
+    else:
+        assert (result.success, result.end_reason, result.steps) == (True, "success", 20)
+
+
+def test_bimanual_planner_stops_on_controller_budget(tmp_path, monkeypatch) -> None:
+    robot = FakeBimanualEmbodiment()
+    move_arms = robot.move_arms
+
+    def end_episode(targets, max_steps=None):
+        result = move_arms(targets, max_steps)
+        return MoveResult("budget", result.executed)
+
+    motion = call("move_eef", targets={"left_z": 0.85}, note="approach")
+    give_up = call("give_up", reason="unrecoverable")
+    llm = ScriptedLLM([{"tool_calls": [motion, give_up]}, {"tool_calls": [motion]}])
+    monkeypatch.setattr(robot, "move_arms", end_episode)
+    spec = EpisodeSpec("robodojo", "stack_bowls", 0)
+    result = ToolCallPlanner(llm).run(robot, spec, Recorder(tmp_path))
+
+    assert (result.success, result.end_reason, result.llm_turns, result.steps) == (False, "budget", 1, 10)
+    assert robot.observe().remaining_steps == 190
+    assert result.extra["tool_calls"] == 1
+
+
+@pytest.mark.parametrize("move_between_calls", [False, True])
+def test_bimanual_planner_give_up_requires_confirmation(tmp_path, move_between_calls) -> None:
+    give_up = {"tool_calls": [call("give_up", reason="unrecoverable")]}
+    replies = [give_up]
+    if move_between_calls:
+        replies.append({"tool_calls": [call("move_eef", targets={"left_z": 0.85}, note="recover")]})
+    replies.append(give_up)
+    llm = ScriptedLLM(replies)
+    spec = EpisodeSpec("robodojo", "stack_bowls", 0)
+    result = ToolCallPlanner(llm).run(FakeBimanualEmbodiment(), spec, Recorder(tmp_path))
+
+    warning = json.loads(llm.sent[1][-1]["content"])
+    assert warning["stopped"] is False
+    assert warning["confirmation_required"] is True
+    assert warning["remaining_steps"] == 200
+    assert warning["task_success"] is False
+    assert (result.end_reason, result.llm_turns, result.extra["summary"]) == ("finish", len(replies), "unrecoverable")
 
 
 def test_responses_api_translation() -> None:
@@ -209,14 +283,12 @@ def test_xpolicylab_bridge_and_leaderboard_comparison(tmp_path) -> None:
                 },
             }
 
-    llm = ScriptedLLM([{"tool_calls": [{"id": "c1", "name": "give_up", "arguments": '{"reason":"checked"}'}]}])
+    llm = ScriptedLLM([{"tool_calls": [call("give_up", reason="checked")]}] * 2)
     out_dir = tmp_path / "run_out"
     res = eval_one_episode(MockTaskEnv(), llm=llm, out_dir=out_dir)
     assert res.end_reason == "finish" and (out_dir / "results.jsonl").is_file()
 
     # Verify resample skips origin (t=0) and gripper latching preserves closed command.
-    from loongforge.embodied.agent.embodiments.robodojo.controller import RoboDojoController, _resample_path
-
     poly = np.array([[0.0] * 6, [1.0] * 6], dtype=np.float64)
     sampled = _resample_path(poly, 4)
     assert sampled.shape == (4, 6)
@@ -234,6 +306,9 @@ def test_xpolicylab_bridge_and_leaderboard_comparison(tmp_path) -> None:
 
         def get_robot_by_arm_name(self, name):
             return SimpleNamespace(robot_name=name.replace("_arm", "_robot"), entity_origin_pose=[0, 0, 0, 1, 0, 0, 0])
+
+        def get_real_endpose(self, robot, env_idx_list):
+            return {env_idx_list[0]: [0.2, 0.0, 1.1001, *rd_pose.TOP_DOWN_QUAT_WXYZ]}
 
     class _LatchEnv:
         robot_manager = _FakeManager()
@@ -272,3 +347,142 @@ def test_xpolicylab_bridge_and_leaderboard_comparison(tmp_path) -> None:
     assert (policy_dir / "deploy.py").is_file() and (policy_dir / "deploy.yml").is_file()
     assert benchmark_robodojo.main(["leaderboard"]) == 0
     assert benchmark_robodojo.main(["compare", "--run", f"Test={out_dir}", "--include-starred"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("direct_fails", "error_mm", "error_deg", "tracking_error", "outcome", "gripper_sent"),
+    [
+        pytest.param(True, 12.0, 8.0, 0.0, "partial_arrival", False, id="midpoint-small-error"),
+        pytest.param(True, 0.0, 22.5, 0.0, "partial_arrival", False, id="midpoint-orientation-only"),
+        pytest.param(False, 12.0, 8.0, 0.15, "partial_arrival", True, id="direct-contact"),
+        pytest.param(False, 81.25, 17.5, 0.01, "reached", True, id="direct-tracked"),
+    ],
+)
+def test_controller_cartesian_fallback_and_measured_arrival(
+    direct_fails, error_mm, error_deg, tracking_error, outcome, gripper_sent
+):
+    orientation_only = direct_fails and error_mm == 0.0
+    start_pos = np.array([0.0, 0.0, 1.0])
+    start_quat = np.array(rd_pose.TOP_DOWN_QUAT_XYZW)
+    target_pos = start_pos if orientation_only else np.array([0.1, 0.0, 1.0])
+    yaw_deg = 45.0 if orientation_only else 90.0
+    target_quat = rd_pose.angles_to_quat_xyzw(0.0, 0.0, yaw_deg)
+    planned = []
+    actions = []
+    robot = SimpleNamespace(robot_name="left", entity_origin_pose=[0, 0, 0, 1, 0, 0, 0])
+
+    def plan_path(current_joints, target_pose, real_robot_pose):
+        planned.append(np.array(target_pose))
+        if direct_fails and len(planned) == 1:
+            return {"status": "Fail"}
+        arm_q = current_joints[:6]
+        return {"status": "Success", "position": [arm_q, arm_q + 0.05]}
+
+    def get_joint(robot, env_idx_list):
+        arm_q = np.zeros(6)
+        if actions:
+            arm_q = np.array(actions[-1]["left_arm_joint_state"])
+            arm_q[-1] -= tracking_error
+        return {env_idx_list[0]: np.append(arm_q, 1.0)}
+
+    def get_real_endpose(robot, env_idx_list):
+        assert len(actions) == 1
+        assert actions[0]["left_ee_joint_state"] == [1.0]
+        measured_pos = target_pos - np.array([error_mm / 1000, 0.0, 0.0])
+        measured_quat = rd_pose.angles_to_quat_xyzw(0.0, 0.0, yaw_deg - error_deg)
+        return {0: [*rd_pose.grasp_to_flange_xyzw(measured_pos, measured_quat), *rd_pose.xyzw_to_wxyz(measured_quat)]}
+
+    manager = SimpleNamespace(
+        planner={"left": SimpleNamespace(plan_path=plan_path)},
+        get_robot_by_arm_name=lambda name: robot,
+        get_real_endpose=get_real_endpose,
+        get_joint=get_joint,
+    )
+    env = SimpleNamespace(robot_manager=manager, take_action=actions.append)
+    result = RoboDojoController().plan_and_execute(
+        env,
+        {"left": ArmTarget(pos=target_pos, quat=target_quat, gripper=0.0)},
+        {"left": (start_pos, start_quat)},
+        {"left": np.zeros(6), "right": np.zeros(6)},
+        {"left": 1.0, "right": 1.0},
+        budget=50,
+    )
+
+    assert result.outcome == outcome
+    assert result.executed == len(actions) > 0
+    assert result.arrival_error["left"] == pytest.approx(
+        {"pos_error_mm": error_mm, "ori_error_deg": error_deg, "joint_tracking_error_rad": tracking_error}
+    )
+    assert result.gripper_commands == ({"left": 0.0} if gripper_sent else {})
+    assert actions[-1]["left_ee_joint_state"] == ([0.0] if gripper_sent else [1.0])
+    message = result.message or ""
+    assert ("gripper was held unchanged" in message) == direct_fails
+    if not direct_fails and outcome == "partial_arrival":
+        assert "stopped short of the planned joint target (possible physical contact" in message
+        assert "0.150 rad" in message
+    assert len(planned) == (2 if direct_fails else 1)
+    if direct_fails:
+        mid_quat = rd_pose.wxyz_to_xyzw(planned[1][3:])
+        assert rd_pose.orientation_error_deg(start_quat, mid_quat) == pytest.approx(yaw_deg / 2)
+        assert np.allclose(rd_pose.flange_to_grasp_xyzw(planned[1][:3], mid_quat), (start_pos + target_pos) / 2)
+        assert "50% Cartesian fallback" in result.message
+
+
+def test_move_eef_reports_commanded_and_measured_gripper_state(monkeypatch):
+    robot = FakeBimanualEmbodiment()
+    obs = robot.reset(EpisodeSpec("robodojo", "stack_bowls", 0))
+    toolset = BimanualPoseToolset(robot, obs)
+
+    def move_arms(targets, max_steps=None):
+        command = targets["left"].gripper
+        assert command == 0.0
+        robot.grippers["left"] = 0.4567
+        return MoveResult("reached", 1, gripper_commands={"left": command})
+
+    monkeypatch.setattr(robot, "move_arms", move_arms)
+    result = toolset.move_eef({"left_gripper": 0.0}, note="Grasp the object.")
+    assert result.data["gripper_state"] == {"left": {"commanded": 0.0, "measured": 0.457}}
+    assert "left gripper commanded 0.000, measured 0.457" in toolset.format_state_text(toolset.obs)
+
+
+def test_standalone_reset_replays_layout_after_invalid_joint_telemetry(caplog):
+    manager = Mock()
+    robot = SimpleNamespace(robot_type="arm", arm_name="right_arm")
+    articulation = Mock()
+    articulation.data = SimpleNamespace(default_joint_pos=np.zeros((1, 6)), default_joint_vel=np.zeros((1, 6)))
+    manager.robot_list = [robot]
+    manager.robot_key = [articulation]
+    manager.get_joint.side_effect = [{0: np.array([0.0, -10950.0, 0.0, 0.0, 0.0, 0.0])}, {0: np.zeros(6)}]
+
+    class TaskEnv:
+        def __init__(self, config, sim_app):
+            self.num_envs = 1
+            self.dt = 0.04
+            self.env_seed_list = [1]
+            self.robot_manager = manager
+            self.scene_manager = Mock()
+            self.reward_manager = Mock()
+            self.parent_reset = Mock()
+            self.sim_step = Mock()
+            self.render = Mock()
+
+        def reset(self, seed=None, options=None):
+            self.parent_reset(seed=seed, options=options)
+
+    env = RoboDojoEmbodiment._build_standalone_env(
+        TaskEnv, SimpleNamespace(eval_cfg={"task_name": "match_and_pick_from_conveyor"}), None, Mock(), Mock(), Mock()
+    )
+    env.reset(seed=[1])
+
+    assert env.parent_reset.call_count == 2
+    env.parent_reset.assert_called_with(seed=[1], options=None)
+    assert env.scene_manager.apply_saved_poses.call_count == 2
+    assert manager.set_robot_init_state.call_count == 2
+    assert articulation.write_joint_state_to_sim.call_count == 2
+    articulation.write_joint_state_to_sim.assert_called_with(
+        articulation.data.default_joint_pos, articulation.data.default_joint_vel
+    )
+    manager.set_origin_endpose.assert_called_once()
+    env.reward_manager.init_state.assert_called_once()
+    assert "reset attempt 1 has invalid arm joints" in caplog.text
+    assert "-10950.0" in caplog.text

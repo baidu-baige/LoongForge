@@ -78,3 +78,16 @@ class BimanualEmbodiment(Protocol):
     def close(self) -> None:
         """Release simulator resources."""
         ...
+
+
+class JointStepEmbodiment(BimanualEmbodiment, Protocol):
+    """Bimanual embodiment that also accepts one native absolute joint action."""
+
+    @property
+    def arm_step_rad(self) -> float:
+        """Nominal arm motion per native step, in radians."""
+        ...
+
+    def step_joints(self, command: Dict[str, list[float]]) -> Obs:
+        """Execute one native joint/gripper command and return the updated RGB observation."""
+        ...

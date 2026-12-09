@@ -61,6 +61,7 @@ class Obs:
     score: float = 0.0  # benchmark process score in [0, 1] (1.0 when success)
     detailed_instruction: Optional[str] = None  # official detailed task specification
     arms: Dict[str, ArmState] = field(default_factory=dict)  # per-arm state for multi-arm robots
+    done: bool = False  # environment ended independently of its step counter
 
     @property
     def remaining_steps(self) -> int:
@@ -72,9 +73,11 @@ class Obs:
 class MoveResult:
     """How one closed-loop motion ended."""
 
-    outcome: str  # reached | stopped | refused | success | budget | timeout
+    outcome: str  # reached | partial_arrival | stopped | refused | success | budget | timeout
     executed: int  # native actions it took
     message: Optional[str] = None  # optional diagnostic or planner refusal reason
+    arrival_error: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    gripper_commands: Dict[str, float] = field(default_factory=dict)  # goals actually sent
 
 
 @dataclass
