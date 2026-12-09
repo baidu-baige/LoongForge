@@ -534,14 +534,14 @@ python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 | LIBERO + FastWAM，2000 集 | 官方脚本 173.7 min（8 卡折合） | 16.3 min 端到端（979 s；其中 worker 阶段 13.2 min）/ N=24 即 192 槽位，chunk 4，`skip_intra_chunk_obs` 开 | **10.6×**（worker 口径 13.2×） |
 | RoboTwin + pi05，`adjust_bottle` 50 集 | 1040 s（评测阶段 699 s） | 513 s（199 s） | 2.0× / 3.5× |
 | RoboTwin + pi05，`open_microwave` 50 集 | 4984 s（4701 s） | 756 s（453 s） | 6.6× / 10.4× |
-| RoboDojo + FastWAM，54 任务 / 2100 集 | 官方 `FastWAM_EvalBatch` `k2e10`（13053.5 s / 3.63 h） | 4920.66 s 端到端（1.37 h / `k3e10`，未开 `stride=1` 刷帧） | **2.65×** |
+| RoboDojo + FastWAM，54 任务 / 2100 集 | 官方 `FastWAM_EvalBatch` `k2e10`（13053.5 s / 3.63 h） | 6623.07 s 端到端（1.84 h / `k3e10`，`stride=1` 刷帧） | **1.97×** |
 | RoboDojo + pi0.5，54 任务 / 2100 集 | 官方 `Pi_05` `k2e10`（12157.17 s / 3.38 h） | 6328.07 s 端到端（1.76 h / `k4e10`，`batch_parallel` `max_bs=16`） | **1.92×** |
-| RoboDojo + X-VLA，54 任务 / 2100 集 | 官方 `X_VLA` `k4e10`（12971.73 s / 3.60 h） | 9135.18 s 端到端（2.54 h / `k4e10`，含单槽卡死长尾；前 72/73 unit 稳态 7027.7 s） | **1.42×**（稳态 **~1.85×**） |
+| RoboDojo + X-VLA，54 任务 / 2100 集 | 官方 `X_VLA` `k4e10`（12971.73 s / 3.60 h） | 7131.49 s 端到端（1.98 h / `k4e10`，冷启看门狗自动强杀重派 2 个卡死 unit） | **1.82×** |
 | RoboDojo + GR00T-N1.7，54 任务 / 2100 集 | 官方 `GR00T_N17_EvalBatch` `k4e10`（11553.39 s / 3.21 h） | 6366.50 s 端到端（1.77 h / `k4e10`，`OMP_NUM_THREADS=6`） | **1.81×** |
 
 端到端 = coordinator 启动（含 8 个服务加载与健康检查）→ 最后一集落盘。固定开销约 190 s，在 LIBERO 这轮 16 min 里占约 19%，在 RoboTwin 约 1.8 h 的全量里只占约 6%：**小批量任务（集数少、总时长与启动同量级）的端到端倍数会被 IO 和进程启动明显压低，全量任务影响很小**。跨 benchmark 比较时统一用端到端口径，但不要据此认为小任务的加速能力更差。关闭 `skip_intra_chunk_obs`、`N=48` 时同一 2,000 集需 36.0 min（2,161 s，约 4.8×）；注意这次对照同时改了 `N`，两者的贡献尚未拆开。RoboTwin 的第二个数去掉了模型加载与服务启动（8 个服务约 5 min），仿真 worker 的进程启动仍计入。
 
-RoboDojo 四模型对比均在 8×96 GB GPU 上将**官方（能开 `eval_batch=true` 的全部开启）与 LoongForge 双端分别调至最优并发**，共用常驻 Kit 复用、`chunk_start_obs_only`（默认 `stride=1` 中间步仅刷新 RTX 渲染不回传观测、保持与官方全帧渲染的像素/动作等价）、`usd_extra_listeners_off`、`joint_state_nocopy` 与 `lpt_long` 调度。X-VLA 与 GR00T-N1.7 因重型场景单 Kit 占 ~17–19 GB 显存而双端同停在 `k4e10`，加速纯粹来自单槽执行与冷启优化；四模型 2100 集聚合成功率均通过 95% CI 精度检验（pi0.5 `8.25%` 落在两轮独立官方全量 `9.29%` 与 `7.76%` 之间），详细参数与逐项指标见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+RoboDojo 四模型对比均在 8×96 GB GPU 上将**官方（能开 `eval_batch=true` 的全部开启）与 LoongForge 双端分别调至最优并发**，共用常驻 Kit 复用、`chunk_start_obs_only`（默认 `stride=1` 中间步仅刷新 RTX 渲染不回传观测、保持与官方全帧渲染的像素/动作等价）、`usd_extra_listeners_off`、`joint_state_nocopy` 与 `lpt_long` 调度，并启用 600 s 冷启无步进看门狗（unit 卡死自动强杀重派）。`unpaced_render` 默认开启，但经 X-VLA 单变量 A/B 判定在 8 卡满载下为中性（单次渲染 182.6 ms 已远超 40 ms 锁帧预算），不作为加速来源。X-VLA 与 GR00T-N1.7 因重型场景单 Kit 占 ~17–19 GB 显存而双端同停在 `k4e10`，加速纯粹来自单槽执行与冷启优化；四模型 2100 集聚合成功率均通过 95% CI 精度检验（pi0.5 `8.25%` 落在两轮独立官方全量 `9.29%` 与 `7.76%` 之间），详细参数与逐项指标见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
 > **可复现性说明**：该链路上不是逐位可复现的——同一配置连续跑两次（固定 `model.noise_seed`、`max_batch_size: 1`），同一 seed 的步数仍会差 1–3 步。因此逐集回归不能作为等价性判据，只能比较聚合成功率（n≥50 时二项噪声约 ±7pt @1σ、±14pt @95%）。这也是 RoboTwin 的动作块开关默认关闭的原因：其逐集影响无法与噪声底分开。
 
