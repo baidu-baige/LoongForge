@@ -34,6 +34,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from functools import partial
+from importlib import import_module
 from typing import Any, List, Optional, Union, get_args, get_origin
 
 import torch
@@ -46,7 +47,7 @@ from loongforge.engines.torch.utils.global_vars import (
     set_model_config,
     set_training_args,
 )
-from loongforge.models.catalog import EmbodiedModelFamilies, get_config_path, get_model_schema
+from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine, get_config_path, get_model_spec
 from loongforge.training.cli_utils import (
     parse_class_names,
     parse_non_negative_int,
@@ -175,9 +176,8 @@ class _ModelRoutingArgs:
     model_name: Optional[str] = field(
         default=None,
         metadata={
-            "help": "Model identifier (e.g. 'pi05', 'gr00t_n1_6'). Selects the "
-                    "ModelConfig/DataConfig classes and default YAML via "
-                    "MODEL_CONFIG_REGISTRY. Required."
+            "help": "Model identifier (e.g. 'pi05', 'gr00t_n1_6'). Selects the default "
+                    "YAML and the model family's config classes. Required."
         },
     )
     training_phase: str = field(
@@ -2219,6 +2219,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 
+def _import_config_class(module_path: str, class_name: str) -> type:
+    """Load a config class using a case-insensitive name match."""
+    config_module = import_module(module_path)
+    normalized_class_name = class_name.casefold()
+    for export_name, exported_value in vars(config_module).items():
+        if export_name.casefold() == normalized_class_name and isinstance(exported_value, type):
+            return exported_value
+    raise AttributeError(f"Config class {class_name!r} not found in {module_path!r}")
+
+
 def parse_train_args():
     """Parse CLI + YAML into (TrainingArgs, ModelConfig, DataConfig) instances."""
     parser = build_arg_parser()
@@ -2236,28 +2246,56 @@ def parse_train_args():
         os.environ["TOKENIZER_PATH"] = training_dc.tokenizer_path
 
     # ── 2. Route model_name / config_file → schema + YAML ──
-    if training_dc.config_file:
-        config_path = training_dc.config_file
-        if not training_dc.model_name:
+    model_name = training_dc.model_name
+    if not model_name:
+        if training_dc.config_file:
             raise ValueError(
                 "--model-name is required to select ModelConfig/DataConfig classes "
                 "even when --config-file is provided."
             )
-    elif training_dc.model_name:
-        config_path = get_config_path(training_dc.model_name)
-    else:
         raise ValueError("Must specify --model-name (and optionally --config-file).")
 
-    schema = get_model_schema(training_dc.model_name)
+    model_spec = get_model_spec(model_name)
+    config_path = training_dc.config_file or get_config_path(model_spec)
+    if model_spec.engine != TrainingEngine.TORCH:
+        raise ValueError(f"Model {model_name!r} does not use Torch config types")
+    model_family = model_spec.model_family
+    package_name, class_prefix = {
+        EmbodiedModelFamilies.GR00T_N1_6: ("gr00t_n1_6", "GrootN1d6"),
+        EmbodiedModelFamilies.GR00T_N1_7: ("gr00t_n1_7", "GrootN1d7"),
+    }.get(model_family, (model_family, model_family.replace("_", "")))
+
+    model_module_prefix = "model_configuration"
+    if model_family in (EmbodiedModelFamilies.COSMOS3, EmbodiedModelFamilies.FASTWAM, EmbodiedModelFamilies.VPP2):
+        model_module_prefix = "modeling_configuration"
+    model_class_suffix = "ModelConfig"
+    if model_family in (EmbodiedModelFamilies.DREAMZERO, EmbodiedModelFamilies.GR00T_N1_7):
+        model_class_suffix = "Config"
+
+    data_package = f"loongforge.data.embodied.{package_name}"
+    if model_family == EmbodiedModelFamilies.COSMOS3:
+        data_class_suffix = "DroidConfig"
+    else:
+        data_package += ".transforms"
+        data_class_suffix = "DataConfig"
+
+    model_config_class = _import_config_class(
+        f"loongforge.models.embodied.{package_name}.{model_module_prefix}_{package_name}",
+        f"{class_prefix}{model_class_suffix}",
+    )
+    data_config_class = _import_config_class(
+        f"{data_package}.data_configuration_{package_name}",
+        f"{class_prefix}{data_class_suffix}",
+    )
     yaml_cfg = OmegaConf.load(config_path)
 
     # ── 3. ModelConfig / DataConfig: structured schema ← YAML section ──
     model_dc = OmegaConf.merge(
-        OmegaConf.structured(schema.model_config_cls),
+        OmegaConf.structured(model_config_class),
         yaml_cfg.get("model", {}),
     )
     data_dc = OmegaConf.merge(
-        OmegaConf.structured(schema.data_config_cls),
+        OmegaConf.structured(data_config_class),
         yaml_cfg.get("data", {}),
     )
 

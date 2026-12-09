@@ -6,9 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
-from typing import List, Type
+from typing import List
 
 
 _CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs" / "models"
@@ -102,22 +101,13 @@ def get_all_model_families() -> List[str]:
     ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class ModelSpec:
-    """Resolved engine and configuration for one public model name."""
+    """Resolved engine, family, and default YAML for one public model name."""
 
     engine: str
+    model_family: str
     yaml_file: str
-    model_config_type: str | None = None
-    data_config_type: str | None = None
-
-
-@dataclass(frozen=True)
-class ModelSchema:
-    """Resolved typed Torch configuration classes for one model name."""
-
-    model_config_cls: Type
-    data_config_cls: Type
 
 
 class TrainingEngine:
@@ -277,173 +267,64 @@ MODEL_CONFIG_REGISTRY = {
     },
     TrainingEngine.TORCH: {
         EmbodiedModelFamilies.LINGBOT_VA: {
-            "lingbot_va_robotwin": (
-                "lingbot_va/lingbot_va_robotwin.yaml",
-                "loongforge.models.embodied.lingbot_va.model_configuration_lingbot_va.LingBotVAModelConfig",
-                (
-                    "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va."
-                    "LingBotVADataConfig"
-                ),
-            ),
-            "lingbot_va_libero": (
-                "lingbot_va/lingbot_va_libero.yaml",
-                "loongforge.models.embodied.lingbot_va.model_configuration_lingbot_va.LingBotVAModelConfig",
-                (
-                    "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va."
-                    "LingBotVADataConfig"
-                ),
-            ),
+            "lingbot_va_robotwin": "lingbot_va/lingbot_va_robotwin.yaml",
+            "lingbot_va_libero": "lingbot_va/lingbot_va_libero.yaml",
         },
         EmbodiedModelFamilies.LINGBOT_VLA_V2: {
-            "lingbot_vla_v2": (
-                "lingbot_vla_v2/lingbot_vla_v2.yaml",
-                (
-                    "loongforge.models.embodied.lingbot_vla_v2.model_configuration_lingbot_vla_v2."
-                    "LingbotVLAV2ModelConfig"
-                ),
-                (
-                    "loongforge.data.embodied.lingbot_vla_v2.transforms.data_configuration_lingbot_vla_v2."
-                    "LingbotVLAV2DataConfig"
-                ),
-            ),
+            "lingbot_vla_v2": "lingbot_vla_v2/lingbot_vla_v2.yaml",
         },
         EmbodiedModelFamilies.PI05: {
-            "pi05": (
-                "pi05/pi05.yaml",
-                "loongforge.models.embodied.pi05.model_configuration_pi05.Pi05ModelConfig",
-                "loongforge.data.embodied.pi05.transforms.data_configuration_pi05.Pi05DataConfig",
-            ),
+            "pi05": "pi05/pi05.yaml",
         },
         EmbodiedModelFamilies.VLDA: {
-            "vlda": (
-                "vlda/vlda.yaml",
-                "loongforge.models.embodied.vlda.model_configuration_vlda.VLDAModelConfig",
-                "loongforge.data.embodied.vlda.transforms.data_configuration_vlda.VLDADataConfig",
-            ),
+            "vlda": "vlda/vlda.yaml",
         },
         EmbodiedModelFamilies.GR00T_N1_6: {
-            "gr00t_n1_6": (
-                "gr00t_n1_6/gr00t_n1_6.yaml",
-                "loongforge.models.embodied.gr00t_n1_6.model_configuration_gr00t_n1_6.GrootN1d6ModelConfig",
-                (
-                    "loongforge.data.embodied.gr00t_n1_6.transforms.data_configuration_gr00t_n1_6."
-                    "GrootN1d6DataConfig"
-                ),
-            ),
+            "gr00t_n1_6": "gr00t_n1_6/gr00t_n1_6.yaml",
         },
         EmbodiedModelFamilies.XVLA: {
-            "xvla": (
-                "xvla/xvla.yaml",
-                "loongforge.models.embodied.xvla.model_configuration_xvla.XvlaModelConfig",
-                "loongforge.data.embodied.xvla.transforms.data_configuration_xvla.XvlaDataConfig",
-            ),
+            "xvla": "xvla/xvla.yaml",
         },
         EmbodiedModelFamilies.FASTWAM: {
-            "fastwam": (
-                "fastwam/fastwam.yaml",
-                "loongforge.models.embodied.fastwam.modeling_configuration_fastwam.FastWAMModelConfig",
-                "loongforge.data.embodied.fastwam.transforms.data_configuration_fastwam.FastWAMDataConfig",
-            ),
+            "fastwam": "fastwam/fastwam.yaml",
         },
         EmbodiedModelFamilies.GR00T_N1_7: {
-            "gr00t_n1_7": (
-                "gr00t_n1_7/gr00t_n1_7.yaml",
-                "loongforge.models.embodied.gr00t_n1_7.model_configuration_gr00t_n1_7.GrootN1d7Config",
-                (
-                    "loongforge.data.embodied.gr00t_n1_7.transforms.data_configuration_gr00t_n1_7."
-                    "GrootN1d7DataConfig"
-                ),
-            ),
+            "gr00t_n1_7": "gr00t_n1_7/gr00t_n1_7.yaml",
         },
         EmbodiedModelFamilies.COSMOS3: {
-            "cosmos3_nano": (
-                "cosmos3/nano.yaml",
-                "loongforge.models.embodied.cosmos3.modeling_configuration_cosmos3.Cosmos3ModelConfig",
-                "loongforge.data.embodied.cosmos3.data_configuration_cosmos3.Cosmos3DroidConfig",
-            ),
+            "cosmos3_nano": "cosmos3/nano.yaml",
         },
         EmbodiedModelFamilies.DREAMZERO: {
-            "dreamzero_lora_wan22_5b": (
-                "dreamzero/dreamzero_wan22_5b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_full_wan22_5b": (
-                "dreamzero/dreamzero_wan22_5b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_lora_wan21_14b": (
-                "dreamzero/dreamzero_wan21_14b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_full_wan21_14b": (
-                "dreamzero/dreamzero_wan21_14b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_libero_wan22_5b": (
-                "dreamzero/dreamzero_libero_wan22_5b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_agibot_wan21_14b": (
-                "dreamzero/dreamzero_agibot_wan21_14b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
-            "dreamzero_yam_wan21_14b": (
-                "dreamzero/dreamzero_yam_wan21_14b.yaml",
-                "loongforge.models.embodied.dreamzero.model_configuration_dreamzero.DreamZeroConfig",
-                "loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero.DreamZeroDataConfig",
-            ),
+            "dreamzero_lora_wan22_5b": "dreamzero/dreamzero_wan22_5b.yaml",
+            "dreamzero_full_wan22_5b": "dreamzero/dreamzero_wan22_5b.yaml",
+            "dreamzero_lora_wan21_14b": "dreamzero/dreamzero_wan21_14b.yaml",
+            "dreamzero_full_wan21_14b": "dreamzero/dreamzero_wan21_14b.yaml",
+            "dreamzero_libero_wan22_5b": "dreamzero/dreamzero_libero_wan22_5b.yaml",
+            "dreamzero_agibot_wan21_14b": "dreamzero/dreamzero_agibot_wan21_14b.yaml",
+            "dreamzero_yam_wan21_14b": "dreamzero/dreamzero_yam_wan21_14b.yaml",
         },
         EmbodiedModelFamilies.WALL_OSS_0_5: {
-            "wall_oss_0_5": (
-                "wall_oss_0_5/wall_oss_0_5.yaml",
-                "loongforge.models.embodied.wall_oss_0_5.model_configuration_wall_oss_0_5.WallOss05ModelConfig",
-                (
-                    "loongforge.data.embodied.wall_oss_0_5.transforms.data_configuration_wall_oss_0_5."
-                    "WallOss05DataConfig"
-                ),
-            ),
+            "wall_oss_0_5": "wall_oss_0_5/wall_oss_0_5.yaml",
         },
         EmbodiedModelFamilies.VPP2: {
-            "vpp2": (
-                "vpp2/vpp2.yaml",
-                "loongforge.models.embodied.vpp2.modeling_configuration_vpp2.VPP2ModelConfig",
-                "loongforge.data.embodied.vpp2.transforms.data_configuration_vpp2.VPP2DataConfig",
-            ),
+            "vpp2": "vpp2/vpp2.yaml",
         },
         EmbodiedModelFamilies.GIGA_BRAIN07: {
-            "giga_brain07": (
-                "giga_brain07/giga_brain07.yaml",
-                (
-                    "loongforge.models.embodied.giga_brain07.model_configuration_giga_brain07."
-                    "GigaBrain07ModelConfig"
-                ),
-                (
-                    "loongforge.data.embodied.giga_brain07.transforms.data_configuration_giga_brain07."
-                    "GigaBrain07DataConfig"
-                ),
-            ),
+            "giga_brain07": "giga_brain07/giga_brain07.yaml",
         },
     },
 }
 
 
 def get_model_spec(model_name: str) -> ModelSpec:
-    """Resolve a public model name to its engine and config."""
+    """Resolve a public model name to its engine, family, and default YAML."""
     name = model_name.lower()
     for engine, families in MODEL_CONFIG_REGISTRY.items():
         lookup_name = name.replace("-", "_") if engine == TrainingEngine.TORCH else name
-        for models in families.values():
-            if lookup_name in models:
-                config = models[lookup_name]
-                if engine == TrainingEngine.TORCH:
-                    return ModelSpec(engine, *config)
-                return ModelSpec(engine, config)
+        for model_family, models in families.items():
+            yaml_file = models.get(lookup_name)
+            if yaml_file is not None:
+                return ModelSpec(engine=engine, model_family=model_family, yaml_file=yaml_file)
     available = sorted(
         name for families in MODEL_CONFIG_REGISTRY.values() for models in families.values() for name in models
     )
@@ -462,25 +343,10 @@ def get_config_from_model_name(model_name: str):
     return str(config_file.parent), config_file.stem
 
 
-def get_config_path(model_name: str) -> str:
-    """Return the existing default YAML path for a model name."""
-    config_file = _CONFIGS_DIR / get_model_spec(model_name).yaml_file
+def get_config_path(model_name: str | ModelSpec) -> str:
+    """Return the existing default YAML path for a model name or spec."""
+    spec = get_model_spec(model_name) if isinstance(model_name, str) else model_name
+    config_file = _CONFIGS_DIR / spec.yaml_file
     if not config_file.is_file():
         raise FileNotFoundError(f"Config file not found: {config_file}")
     return str(config_file)
-
-
-def _load_type(path: str) -> Type:
-    module, name = path.rsplit(".", 1)
-    return getattr(import_module(module), name)
-
-
-def get_model_schema(model_name: str) -> ModelSchema:
-    """Resolve the typed Torch config classes for a model name."""
-    spec = get_model_spec(model_name)
-    if spec.engine != TrainingEngine.TORCH:
-        raise ValueError(f"Model {model_name!r} does not use Torch config types")
-    return ModelSchema(
-        _load_type(spec.model_config_type),
-        _load_type(spec.data_config_type),
-    )
