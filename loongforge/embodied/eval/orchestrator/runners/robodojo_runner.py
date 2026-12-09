@@ -25,7 +25,7 @@ deploy.yml (RoboDojo reads it from there), and the runner also writes a copy of
 and drops unknown flags (see ``eval_policy_script``).
 
 ``benchmark.kit_group_units > 1`` groups consecutive plan shards so one Isaac Sim process
-runs several units back to back (see :mod:`loongforge.embodied.eval.tools.kit_reuse_driver`),
+runs several units back to back (see :mod:`loongforge.embodied.eval.orchestrator.runners.robodojo_kit_driver`),
 saving the per-unit Kit start. ``run_evaluation`` then takes the group path, which mirrors the
 one-unit path for everything the coordinator observes: every unit keeps its own ``run_id``,
 output directory, resume manifest and ``results.jsonl`` rows, and the group's ``results.jsonl``
@@ -55,7 +55,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from loongforge.embodied.eval.metrics.results import append_jsonl, write_suite_summary_csv, write_summary_csv
-from loongforge.embodied.eval.tools import kit_reuse_driver
+from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver
 
 PLUGIN_NAME = "LoongForge"
 BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaac Sim process)
@@ -63,14 +63,14 @@ BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaa
 # it then takes an observation only at chunk start.
 CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
 CHUNK_OBS_RENDER_STRIDE_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE"
-CHUNK_OBS_TAIL_RENDERS_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS"
-CHUNK_OBS_FLUSH_PASSES_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES"
-# benchmark.sim_patches: opt-in patches applied inside the sim process (see eval/sim_patches).
-# The names go in an env var and the bootstrap directory on PYTHONPATH, so the RoboDojo
-# checkout and the official command line stay untouched.
+# benchmark.sim_patches: patches applied inside the sim process (see eval/sim_patches).
+# The hardware-independent set is on by default: it changes no call order and no episode
+# result, and its fingerprint check refuses to run against an unexpected RoboDojo version.
+# ``sim_patches: []`` in the config disables them. The names go in an env var and the
+# bootstrap directory on PYTHONPATH, so the RoboDojo checkout and the official command line
+# stay untouched.
 SIM_PATCHES_ENV = "LOONGFORGE_ROBODOJO_SIM_PATCHES"
-# benchmark.physx_threads: PhysX CPU worker threads, read by the physx_threads sim patch.
-PHYSX_THREADS_ENV = "LOONGFORGE_ROBODOJO_PHYSX_THREADS"
+DEFAULT_SIM_PATCHES = ("joint_state_nocopy", "usd_ui_listeners_off", "usd_extra_listeners_off")
 _SIM_PATCH_BOOTSTRAP = pathlib.Path(__file__).resolve().parents[2] / "sim_patches" / "bootstrap"
 BENCHMARK_DIR = "RoboDojo"
 
@@ -121,12 +121,13 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="index of this unit's first episode within the task")
     parser.add_argument("--batch-parallel", action="store_true",
                         help="with --eval-batch: send the envs' chunk requests concurrently")
-    parser.add_argument("--chunk-start-obs-only", action="store_true",
-                        help="with --eval-batch: observe only at chunk start (the policy reads no other)")
-    parser.add_argument("--physx-threads", type=int, default=0,
-                        help="PhysX CPU worker threads (needs the physx_threads sim patch; 0: Isaac default)")
+    parser.add_argument("--chunk-start-obs-only", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="with --eval-batch: observe only at chunk start (default: on with "
+                             "--eval-batch; --no-chunk-start-obs-only restores per-step observations)")
     parser.add_argument("--sim-patches", type=json.loads, default=None,
-                        help="patch names applied inside the sim process (eval/sim_patches), e.g. [\"joint_state_nocopy\"]")
+                        help="patch names applied inside the sim process (eval/sim_patches); "
+                             f"default: {list(DEFAULT_SIM_PATCHES)}, [] disables")
     parser.add_argument("--accept-physx-abandoned", action="store_true",
                         help="explicitly classify official PhysX-abandoned layouts as physx_abandoned instead of failing coverage")
     parser.add_argument("--kit-units", type=json.loads, default=None,
@@ -160,10 +161,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "batch_parallel", "batch_parallel"),
         (benchmark, "chunk_start_obs_only", "chunk_start_obs_only"),
         (benchmark, "chunk_obs_render_stride", "chunk_obs_render_stride"),
-        (benchmark, "chunk_obs_tail_renders", "chunk_obs_tail_renders"),
-        (benchmark, "chunk_obs_flush_passes", "chunk_obs_flush_passes"),
         (benchmark, "sim_patches", "sim_patches"),
-        (benchmark, "physx_threads", "physx_threads"),
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "episode_offset", "episode_offset"),
         (benchmark, "kit_units", "kit_units"),
@@ -206,6 +204,10 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         args.device_id = int(str(run["cuda_visible_devices"]).split(",")[0])
     if not args.policy_python:
         args.policy_python = getattr(args, "server_python", "") or sys.executable
+    if getattr(args, "chunk_start_obs_only", None) is None:
+        # Only the batched loop has in-chunk observations to drop; follow eval_batch unless
+        # the config says otherwise.
+        args.chunk_start_obs_only = bool(getattr(args, "eval_batch", False))
     if getattr(args, "chunk_start_obs_only", False) and not getattr(args, "eval_batch", False):
         # Only the batched loop has in-chunk observations to drop.
         raise ValueError("benchmark.chunk_start_obs_only needs benchmark.eval_batch")
@@ -502,26 +504,15 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
         # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
         # has no access to the deploy config.
         env[CHUNK_START_OBS_ONLY_ENV] = "1"
-        for attr, key in (
-            ("chunk_obs_render_stride", CHUNK_OBS_RENDER_STRIDE_ENV),
-            ("chunk_obs_tail_renders", CHUNK_OBS_TAIL_RENDERS_ENV),
-            ("chunk_obs_flush_passes", CHUNK_OBS_FLUSH_PASSES_ENV),
-        ):
-            val = getattr(args, attr, None)
-            if val is not None:
-                env[key] = str(int(val))
-    patches = [str(name) for name in (getattr(args, "sim_patches", None) or [])]
-    threads = int(getattr(args, "physx_threads", 0) or 0)
-    if threads and "physx_threads" not in patches:
-        raise ValueError("benchmark.physx_threads needs 'physx_threads' in benchmark.sim_patches")
-    if "physx_threads" in patches and not threads:
-        raise ValueError("the physx_threads sim patch needs benchmark.physx_threads > 0")
+        stride = getattr(args, "chunk_obs_render_stride", None)
+        if stride is not None:
+            env[CHUNK_OBS_RENDER_STRIDE_ENV] = str(int(stride))
+    patches = (list(DEFAULT_SIM_PATCHES) if getattr(args, "sim_patches", None) is None
+               else [str(name) for name in args.sim_patches])
     if patches:
         # sitecustomize in the bootstrap dir arms them at interpreter start, before main.py.
         env[SIM_PATCHES_ENV] = ",".join(patches)
         env["PYTHONPATH"] = f"{_SIM_PATCH_BOOTSTRAP}:{env['PYTHONPATH']}"
-    if threads:
-        env[PHYSX_THREADS_ENV] = str(threads)
     for key, value in (args.sim_env or {}).items():
         env[str(key)] = str(value)
     return env
@@ -662,7 +653,7 @@ def write_layout_restriction(args: argparse.Namespace) -> Optional[pathlib.Path]
             state["abandoned_layout_ids"] = [
                 i for i in state.get("abandoned_layout_ids", []) if i not in pending]
             state["layout_ids"] = wanted
-            kit_reuse_driver.atomic_json(manifest, state)
+            robodojo_kit_driver.atomic_json(manifest, state)
         return manifest
     progress = {}
     if not getattr(args, "kit_unit_output_dir", ""):
@@ -1091,7 +1082,7 @@ def kit_eval_policy_script(args: argparse.Namespace, queue_path: pathlib.Path) -
         raise RuntimeError(f"{official} changed; cannot point it at the checkout (expected project-root line)")
     if text.count(EVAL_POLICY_CLIENT_BLOCK) != 1:
         raise RuntimeError(f"{official} changed; cannot swap in the Kit driver (client invocation not found once)")
-    driver = pathlib.Path(kit_reuse_driver.__file__).resolve()
+    driver = pathlib.Path(robodojo_kit_driver.__file__).resolve()
     replacement = (
         f'  python -u "{driver}" \\\n'
         f'    --queue "{queue_path}" \\\n'
@@ -1132,7 +1123,7 @@ def _kit_unit_args(
 def _kit_queue_entry(unit_args: argparse.Namespace, index: int) -> Dict[str, Any]:
     """The queue record the driver reads for one unit (validated by ``normalize_unit``)."""
     port = int(unit_args.policy_server_port)
-    return kit_reuse_driver.normalize_unit(
+    return robodojo_kit_driver.normalize_unit(
         {
             "task_name": unit_args.task_name,
             "layout_ids": list(unit_args.layout_ids or []),
@@ -1238,13 +1229,13 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
         unit_args.append(unit)
 
     units = [_kit_queue_entry(unit, index) for index, unit in enumerate(unit_args)]
-    kit_reuse_driver.check_homogeneous(units)
+    robodojo_kit_driver.check_homogeneous(units)
     if getattr(args, "restart", False):
         # ``run.restart: true`` starts the units over, so no unit may inherit a marker from an
         # earlier launch. A plain re-run (coordinator retry / resume) keeps them, which is what
         # makes the driver skip the units that already finished.
         for unit in units:
-            kit_reuse_driver.marker_path(unit).unlink(missing_ok=True)
+            robodojo_kit_driver.marker_path(unit).unlink(missing_ok=True)
     queue_path = output_dir / "kit_queue.json"
     queue_path.write_text(json.dumps(units, indent=2), encoding="utf-8")
     print(
@@ -1270,8 +1261,8 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
         env = sim_client_env(args)
         # The driver also gets these on its command line; the environment keeps a manually
         # launched driver (and the official ``ROBODOJO_RUN_ID`` default) consistent.
-        env[kit_reuse_driver.QUEUE_ENV] = str(queue_path)
-        env[kit_reuse_driver.POLICY_NAME_ENV] = plugin_name(args)
+        env[robodojo_kit_driver.QUEUE_ENV] = str(queue_path)
+        env[robodojo_kit_driver.POLICY_NAME_ENV] = plugin_name(args)
         env["ROBODOJO_ROOT"] = str(robodojo_root)
         command = build_sim_command(args, kit_eval_policy_script(args, queue_path))
         with sim_log.open("w", encoding="utf-8") as log_file:
@@ -1301,7 +1292,7 @@ def run_kit_group(args: argparse.Namespace, unit_specs: List[Dict[str, Any]]) ->
     unit_summaries: List[Dict[str, Any]] = []
     n_episodes = n_skipped = successes = 0
     for unit, unit_args_item in zip(units, unit_args):
-        marker = kit_reuse_driver.read_marker(unit)
+        marker = robodojo_kit_driver.read_marker(unit)
         unit_rc = 0 if marker is not None else (int(returncode) if int(returncode) != 0 else 1)
         wall_sec = float(marker.get("wall_sec") or 0.0) if marker else time.time() - start
         source = result_dir(unit_args_item)
@@ -1412,7 +1403,7 @@ class ResidentKitSession:
                  policy_process: Optional[subprocess.Popen] = None) -> int:
         deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else float("inf")
         if self.first is not None and any(
-            entry[k] != self.first[k] for k in kit_reuse_driver.HOMOGENEOUS_FIELDS
+            entry[k] != self.first[k] for k in robodojo_kit_driver.HOMOGENEOUS_FIELDS
         ):
             self.close()
         if self.process is not None and self.process.poll() is not None:
@@ -1427,7 +1418,7 @@ class ResidentKitSession:
             env.update({str(k): str(v) for k, v in (args.sim_env or {}).items()})
             env["PYTHONPATH"] = f"{args.kit_unit_output_dir}:{env['PYTHONPATH']}"
             self.log = (self.ipc / "official.log").open("a")
-            command = [args.robodojo_python, "-u", str(pathlib.Path(kit_reuse_driver.__file__).resolve()),
+            command = [args.robodojo_python, "-u", str(pathlib.Path(robodojo_kit_driver.__file__).resolve()),
                        "--resident", str(self.ipc), "--robodojo-root", args.robodojo_root]
             self.process = subprocess.Popen(
                 command, cwd=args.kit_unit_output_dir, env=env, stdin=subprocess.DEVNULL,
@@ -1440,7 +1431,7 @@ class ResidentKitSession:
             start_pos = 0
         request_id = uuid.uuid4().hex
         self.active_args = args
-        kit_reuse_driver.atomic_json(self.ipc / "request.json",
+        robodojo_kit_driver.atomic_json(self.ipc / "request.json",
                                     {"request_id": request_id, "unit": entry})
         shutdown = {}
         hang = {}
@@ -1560,7 +1551,7 @@ def _resident_result(args: argparse.Namespace) -> Dict[str, Any]:
                           if not wanted or layout in wanted}
     marker_args = copy.copy(args)
     marker_args.output_dir = args.kit_unit_output_dir
-    payload["_official_completed"] = kit_reuse_driver.read_marker(
+    payload["_official_completed"] = robodojo_kit_driver.read_marker(
         _kit_queue_entry(marker_args, 0)) is not None
     return payload
 
@@ -1597,8 +1588,8 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
     try:
         if not _resident_artifacts_valid(args):
             raise ValueError("resident artifacts contain duplicate, extra or malformed layouts")
-        if kit_reuse_driver.read_marker(entry) is None or not result_complete(args, _resident_result(args)):
-            kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
+        if robodojo_kit_driver.read_marker(entry) is None or not result_complete(args, _resident_result(args)):
+            robodojo_kit_driver.marker_path(entry).unlink(missing_ok=True)
             manifest = result_dir(args).parent / f"_resume_{args.run_id}.json"
             if manifest.is_file() and args.layout_ids:
                 state = json.loads(manifest.read_text())
@@ -1614,7 +1605,7 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
                 # retrying pending_ids so a layout that passes on retry does not leave
                 # a stale unstable_nums > len(missing) mismatch.
                 state["unstable_nums"] = 0
-                kit_reuse_driver.atomic_json(manifest, state)
+                robodojo_kit_driver.atomic_json(manifest, state)
             deploy = block / "xpolicylab_deploy.yml"
             write_policy_deploy_config(args, deploy)
             policy = start_policy_server(args, deploy, block / "policy.log")
@@ -1644,14 +1635,14 @@ def run_resident_unit(args: argparse.Namespace, session: ResidentKitSession) -> 
     # If every reset was unstable, official main completes without run_eval()
     # and therefore without _result.json. Only its persisted completion counts.
     all_skipped = bool(args.layout_ids) and not result.get("details") and result_complete(args, result)
-    completed = kit_reuse_driver.read_marker(entry) is not None and (
+    completed = robodojo_kit_driver.read_marker(entry) is not None and (
         ((result_dir(args) / "_result.json").is_file() or all_skipped)
         and _resident_artifacts_valid(args)
         and result_complete(args, result))
     if not completed:
         rc = rc or 1
         error = error or "official completion marker/result coverage missing"
-        kit_reuse_driver.marker_path(entry).unlink(missing_ok=True)
+        robodojo_kit_driver.marker_path(entry).unlink(missing_ok=True)
         session.close()
     # Partial results are real episodes, never synthetic skipped rows. Their stable
     # layout ids survive migration and get refreshed with the final unit's result.
@@ -1802,7 +1793,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             # Restore the unit contract without touching its original progress/counts.
             state = _normal_artifact(args, restriction, restriction.read_text())
             state["layout_ids"] = restriction_state["layout_ids"]
-            kit_reuse_driver.atomic_json(restriction, state)
+            robodojo_kit_driver.atomic_json(restriction, state)
         except (OSError, KeyError, TypeError, ValueError, OverflowError):
             # The evidence seam already reports this invalid original artifact.
             # Never repair corrupt data by overwriting it with a bootstrap state.
@@ -1823,7 +1814,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             state.pop("unstable_nums", None)  # Unknown final counts stay unknown.
         else:
             state["unstable_nums"] = counts["unstable_nums"]
-        kit_reuse_driver.atomic_json(restriction, state)
+        robodojo_kit_driver.atomic_json(restriction, state)
     completed = int(returncode) == 0 and evidence["completed"]
     if not completed:
         returncode = returncode or 1

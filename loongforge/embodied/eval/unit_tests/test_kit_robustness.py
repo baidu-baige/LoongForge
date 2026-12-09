@@ -16,7 +16,7 @@ import pytest
 
 from loongforge.embodied.eval.orchestrator import coordinator, planning
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner as runner
-from loongforge.embodied.eval.tools import kit_reuse_driver as driver
+from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver as driver
 from loongforge.embodied.eval.unit_tests.test_kit_reuse import _fake_checkout, _runner_args, _unit
 
 

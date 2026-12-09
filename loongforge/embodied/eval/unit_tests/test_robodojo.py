@@ -1170,6 +1170,16 @@ def test_example_dreamzero_config_matches_official_adapter():
         assert official["skip_img_transform"] is False and official["native_dojo_action"] is False
 
 
+class _FakeObsManager:
+    """Counts the intermediate renders the chunk_start_obs_only switch still performs."""
+
+    def __init__(self):
+        self.renders = 0
+
+    def render_for_capture(self):
+        self.renders += 1
+
+
 # ── eval_batch: several envs per Isaac Sim process (LoongForgeBatch plugin) ──
 class _FakeBatchEnv:
     """Batched env: env i ends after ``lengths[i]`` actions; records the call order."""
@@ -1178,6 +1188,7 @@ class _FakeBatchEnv:
         self.lengths = list(lengths)
         self.taken = [0] * len(lengths)
         self.calls = []
+        self.obs_manager = _FakeObsManager()
 
     def _running(self):
         return [i for i, n in enumerate(self.lengths) if self.taken[i] < n]
@@ -1216,329 +1227,6 @@ class _BatchChunkClient:
             out.append([{"i": start + k} for k in range(self.chunk)])
             self.step[idx] = start + self.chunk
         return out
-
-
-@pytest.fixture
-def timing_deploy(monkeypatch, tmp_path):
-    """Load the real deploy loop with deterministic clocks and no optional imports."""
-    timing_path = tmp_path / "stage_timing.jsonl"
-    monkeypatch.setenv("LOONGFORGE_ROBODOJO_STAGE_TIMING", str(timing_path))
-    monkeypatch.delenv("LOONGFORGE_NVTX", raising=False)
-    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", raising=False)
-    deploy = _load_module(_DEPLOY_MODULE, "lf_robodojo_timing")
-    monkeypatch.setattr(deploy.time, "time", iter(range(1700000000, 1700010000)).__next__)
-    monkeypatch.setattr(deploy.time, "perf_counter", iter(range(100, 10000)).__next__)
-    return deploy, timing_path
-
-
-def _timing_loop_case(batch):
-    if batch:
-        return _FakeBatchEnv([3, 3]), _BatchChunkClient(24), "eval_one_episode_batch", "take_action_batch"
-    return _FakeEnv(3), _StepClient(), "eval_one_episode", "take_action"
-
-
-def _fail_third_action(monkeypatch, env, action_method, error):
-    take_action = getattr(env, action_method)
-    calls = []
-
-    def failing_action(*args):
-        take_action(*args)
-        calls.append(args)
-        if len(calls) == 3:
-            raise error
-
-    monkeypatch.setattr(env, action_method, failing_action)
-    return calls
-
-
-def _record_timing_client_calls(monkeypatch, env, client):
-    original_call = client.call
-    calls = []
-
-    def recording_call(func_name, obs=None):
-        calls.append((func_name, len(env.calls)))
-        return original_call(func_name, obs)
-
-    monkeypatch.setattr(client, "call", recording_call)
-    return calls
-
-
-def _assert_timing_client_order(calls, batch):
-    if batch:
-        assert calls == [
-            ("reset", 0), ("update_obs_batch", 2), ("get_action_batch", 2),
-            ("update_obs_batch", 5), ("update_obs_batch", 8),
-        ]
-    else:
-        assert calls == [
-            ("reset", 0), ("get_action", 2), ("get_action", 5), ("get_action", 8),
-        ]
-
-
-def _assert_three_action_trace(env, batch, completed):
-    if batch:
-        expected = [
-            "end?", ("obs", (0, 1)), ("act", (0, 1), (0, 0)),
-            "end?", ("obs", (0, 1)), ("act", (0, 1), (1, 1)),
-            "end?", ("obs", (0, 1)), ("act", (0, 1), (2, 2)),
-        ]
-        assert env.taken == [3, 3]
-    else:
-        expected = ["end?", "obs", "act0", "end?", "obs", "act1", "end?", "obs", "act2"]
-        assert env.taken == 3
-    assert env.calls == expected + (["end?", "end?"] if completed else [])
-
-
-def _assert_timing_record(record, batch, completed):
-    expected = {
-        "policy_reset": 1, "is_episode_end": 5 if completed else 3,
-        "get_obs": 3, "get_action": 1 if batch else 3, "take_action": 3,
-    }
-    if batch:
-        expected["update_obs"] = 3
-        assert record["n_envs"] == 2
-        assert record["chunk_start_obs_only"] is False
-    assert record["stage_calls"] == expected
-    # Every timed call spans exactly one tick, including the one that raised.
-    assert record["stage_sec"] == {stage: float(calls) for stage, calls in expected.items()}
-    assert record["episode_start_epoch"] == 1700000000
-    assert record["episode_sec"] >= sum(expected.values())
-    assert record["pid"] == os.getpid()
-    assert "process_start_epoch" in record
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_deploy_timing_normal_keeps_original_file_contract(timing_deploy, monkeypatch, batch):
-    deploy, timing_path = timing_deploy
-    env, client, loop, _ = _timing_loop_case(batch)
-    client_calls = _record_timing_client_calls(monkeypatch, env, client)
-    assert getattr(deploy, loop)(env, client) is None
-    _assert_three_action_trace(env, batch, completed=True)
-    _assert_timing_client_order(client_calls, batch)
-    lines = timing_path.read_text().splitlines()
-    assert len(lines) == 1  # No per-action IO or extra normal records.
-    record = json.loads(lines[0])
-    _assert_timing_record(record, batch, completed=True)
-    expected_keys = {
-        "pid", "process_start_epoch", "episode_start_epoch",
-        "episode_sec", "stage_sec", "stage_calls",
-    }
-    if batch:
-        expected_keys.update(("n_envs", "chunk_start_obs_only"))
-    assert set(record) == expected_keys
-    assert not pathlib.Path(str(timing_path) + ".failed.jsonl").exists()
-
-
-@pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("copied", [False, True])
-@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError, KeyboardInterrupt, SystemExit])
-def test_deploy_timing_third_action_failure_is_separate_and_reraised(
-    timing_deploy, monkeypatch, tmp_path, batch, copied, error_type,
-):
-    deploy, timing_path = timing_deploy
-    if copied:
-        copied_path = tmp_path / "deploy.py"
-        copied_path.write_bytes(_DEPLOY_MODULE.read_bytes())
-        deploy = _load_module(copied_path, "lf_copied_robodojo_timing")
-    env, client, loop, action_method = _timing_loop_case(batch)
-    error = error_type("physical third action failure")
-    client_calls = _record_timing_client_calls(monkeypatch, env, client)
-    calls = _fail_third_action(monkeypatch, env, action_method, error)
-    with pytest.raises(error_type) as caught:
-        getattr(deploy, loop)(env, client)
-    assert caught.value is error
-    assert caught.value.__cause__ is None
-    assert len(calls) == 3
-    _assert_three_action_trace(env, batch, completed=False)
-    _assert_timing_client_order(client_calls, batch)
-    assert not timing_path.exists()
-    failed_path = pathlib.Path(str(timing_path) + ".failed.jsonl")
-    assert failed_path.is_file(), "failed loop must preserve all three calls in the separate sidecar"
-    lines = failed_path.read_text().splitlines()
-    assert len(lines) == 1
-    record = json.loads(lines[0])
-    assert record["completed"] is False
-    assert record["error_type"] == error_type.__name__
-    _assert_timing_record(record, batch, completed=False)
-
-
-@pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("io_stage", ["open", "write"])
-@pytest.mark.parametrize("io_error_type", [OSError, KeyboardInterrupt])
-def test_deploy_timing_failed_io_never_masks_physical_exception(
-    timing_deploy, monkeypatch, batch, io_stage, io_error_type,
-):
-    deploy, timing_path = timing_deploy
-    env, client, loop, action_method = _timing_loop_case(batch)
-    error = RuntimeError("physical error must win over telemetry")
-    _fail_third_action(monkeypatch, env, action_method, error)
-    attempts = []
-    original_open = open
-
-    class FailingFile:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def write(self, data):
-            raise io_error_type("sidecar write failed")
-
-    def failing_open(path, mode="r", *args, **kwargs):
-        if path != str(timing_path) + ".failed.jsonl":
-            return original_open(path, mode, *args, **kwargs)
-        attempts.append((path, mode))
-        if io_stage == "open":
-            raise io_error_type("sidecar open failed")
-        return FailingFile()
-
-    monkeypatch.setattr(deploy, "open", failing_open, raising=False)
-    with pytest.raises(RuntimeError) as caught:
-        getattr(deploy, loop)(env, client)
-    assert caught.value is error
-    assert caught.value.__context__ is None
-    assert attempts == [(str(timing_path) + ".failed.jsonl", "a")]
-    assert not timing_path.exists()
-
-
-@pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("fails", [False, True])
-def test_deploy_timing_unset_does_no_io(timing_deploy, monkeypatch, batch, fails):
-    deploy, timing_path = timing_deploy
-    monkeypatch.delenv("LOONGFORGE_ROBODOJO_STAGE_TIMING")
-    deploy = _load_module(_DEPLOY_MODULE, "lf_robodojo_without_timing")
-    env, client, loop, action_method = _timing_loop_case(batch)
-    attempts = []
-
-    def unexpected_open(*args, **kwargs):
-        attempts.append(args)
-        raise AssertionError("timing disabled must not access files or /proc")
-
-    monkeypatch.setattr(deploy, "open", unexpected_open, raising=False)
-    if fails:
-        error = RuntimeError("third action failed with timing off")
-        _fail_third_action(monkeypatch, env, action_method, error)
-        with pytest.raises(RuntimeError) as caught:
-            getattr(deploy, loop)(env, client)
-        assert caught.value is error
-    else:
-        getattr(deploy, loop)(env, client)
-    assert attempts == []
-    assert not timing_path.exists()
-    assert not pathlib.Path(str(timing_path) + ".failed.jsonl").exists()
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_deploy_timing_normal_io_failure_retains_original_behavior(
-    timing_deploy, monkeypatch, batch,
-):
-    deploy, timing_path = timing_deploy
-    env, client, loop, _ = _timing_loop_case(batch)
-    error = OSError("normal timing IO failure")
-    attempts = []
-
-    def failing_open(path, mode="r", *args, **kwargs):
-        attempts.append((path, mode))
-        raise error
-
-    monkeypatch.setattr(deploy, "open", failing_open, raising=False)
-    with pytest.raises(OSError) as caught:
-        getattr(deploy, loop)(env, client)
-    assert caught.value is error
-    assert attempts[-1] == (str(timing_path), "a")
-    assert not any(path.endswith(".failed.jsonl") for path, _ in attempts)
-    _assert_three_action_trace(env, batch, completed=True)
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_deploy_timing_untimed_loop_error_still_records_executed_stages(
-    timing_deploy, monkeypatch, batch,
-):
-    deploy, timing_path = timing_deploy
-    env, client, loop, _ = _timing_loop_case(batch)
-    original_call = client.call
-
-    def malformed_actions(func_name, obs=None):
-        if func_name in {"get_action", "get_action_batch"}:
-            return [] if batch else {}
-        return original_call(func_name, obs)
-
-    monkeypatch.setattr(client, "call", malformed_actions)
-    error_type = IndexError if batch else KeyError
-    with pytest.raises(error_type):
-        getattr(deploy, loop)(env, client)
-    assert not timing_path.exists()
-    record = json.loads(pathlib.Path(str(timing_path) + ".failed.jsonl").read_text())
-    assert record["completed"] is False
-    assert record["error_type"] == error_type.__name__
-    assert record["stage_calls"]["get_action"] == 1
-    assert "take_action" not in record["stage_calls"]
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_deploy_timing_reset_before_loop_is_outside_failure_boundary(
-    timing_deploy, monkeypatch, batch,
-):
-    deploy, timing_path = timing_deploy
-    env, client, loop, _ = _timing_loop_case(batch)
-    error = RuntimeError("reset failed before entering loop")
-
-    def failing_reset(*args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(client, "call", failing_reset)
-    with pytest.raises(RuntimeError) as caught:
-        getattr(deploy, loop)(env, client)
-    assert caught.value is error
-    assert env.calls == []
-    assert not timing_path.exists()
-    assert not pathlib.Path(str(timing_path) + ".failed.jsonl").exists()
-
-
-def test_deploy_timing_initial_batch_env_count_is_outside_failure_boundary(
-    timing_deploy, monkeypatch,
-):
-    deploy, timing_path = timing_deploy
-    env = _FakeBatchEnv([3, 3])
-    error = RuntimeError("initial env count failed before entering loop")
-
-    def failing_env_count():
-        raise error
-
-    monkeypatch.setattr(env, "get_running_env_idx_list", failing_env_count)
-    with pytest.raises(RuntimeError) as caught:
-        deploy.eval_one_episode_batch(env, _BatchChunkClient())
-    assert caught.value is error
-    assert env.calls == []
-    assert not timing_path.exists()
-    assert not pathlib.Path(str(timing_path) + ".failed.jsonl").exists()
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_deploy_timing_failures_append_without_changing_prior_normal_record(
-    timing_deploy, monkeypatch, batch,
-):
-    deploy, timing_path = timing_deploy
-    env, client, loop, _ = _timing_loop_case(batch)
-    getattr(deploy, loop)(env, client)
-    normal = timing_path.read_bytes()
-    for attempt in range(2):
-        env, client, loop, action_method = _timing_loop_case(batch)
-        error = RuntimeError(f"third action failure attempt {attempt}")
-        _fail_third_action(monkeypatch, env, action_method, error)
-        with pytest.raises(RuntimeError) as caught:
-            getattr(deploy, loop)(env, client)
-        assert caught.value is error
-    assert timing_path.read_bytes() == normal
-    failed = [
-        json.loads(line)
-        for line in pathlib.Path(str(timing_path) + ".failed.jsonl").read_text().splitlines()
-    ]
-    assert len(failed) == 2
-    assert [record["episode_start_epoch"] for record in failed] == [1700000001, 1700000002]
-    assert all(record["stage_calls"]["take_action"] == 3 for record in failed)
-    assert all(record["completed"] is False for record in failed)
 
 
 @pytest.mark.parametrize("lengths", [[5, 30, 48], [24, 24], [60, 1, 25, 49]])
@@ -1639,14 +1327,34 @@ def test_runner_chunk_start_obs_only_switch(tmp_path):
         robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
 
 
-def test_batch_plugin_chunk_start_obs_only_render_sync_and_timing(monkeypatch, tmp_path):
+def test_runner_chunk_start_obs_only_follows_eval_batch_by_default():
+    def parse(benchmark):
+        config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls", **benchmark}}
+        args = robodojo_runner._apply_config(
+            robodojo_runner.build_argparser().parse_args([]), config)
+        return args.chunk_start_obs_only
+
+    assert parse({"eval_batch": True}) is True          # on with the batched loop
+    assert parse({"eval_batch": False}) is False        # no in-chunk observations to drop
+    assert parse({"eval_batch": True, "chunk_start_obs_only": False}) is False  # explicit off
+
+
+def test_runner_sim_patches_default_and_disable(tmp_path):
+    args = _runner_args(tmp_path)
+    args.run_id = "rid"
+    args.sim_patches = None
+    env = robodojo_runner.sim_client_env(args)
+    assert env[robodojo_runner.SIM_PATCHES_ENV] == ",".join(robodojo_runner.DEFAULT_SIM_PATCHES)
+    args.sim_patches = []
+    env = robodojo_runner.sim_client_env(args)
+    assert robodojo_runner.SIM_PATCHES_ENV not in env
+    assert robodojo_runner._SIM_PATCH_BOOTSTRAP.as_posix() not in env["PYTHONPATH"]
+
+
+def test_batch_plugin_chunk_start_obs_only_render_sync(monkeypatch, tmp_path):
     """When obs_manager.render_for_capture exists, default stride=1 syncs every skipped step."""
-    timing_path = tmp_path / "stage_timing.jsonl"
-    monkeypatch.setenv("LOONGFORGE_ROBODOJO_STAGE_TIMING", str(timing_path))
     monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "1")
     monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", raising=False)
-    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS", raising=False)
-    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES", raising=False)
     deploy = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_sync_stride1")
 
     class _ObsManager:
@@ -1663,32 +1371,31 @@ def test_batch_plugin_chunk_start_obs_only_render_sync_and_timing(monkeypatch, t
     assert env.taken == [10, 10]
     assert env.obs_manager.renders == 7
     assert len([c for c in env.calls if c[0] == "obs"]) == 3
-    rec = json.loads(timing_path.read_text().splitlines()[0])
-    assert rec["chunk_start_obs_only"] is True
-    assert rec["stage_calls"]["get_obs"] == 3
-    assert rec["stage_calls"]["update_obs"] == 3
-    assert rec["stage_calls"]["flush_render"] == 7
 
-    # Verify custom stride=0 + tail=1 + flush_passes=2 and runner env propagation.
+    # A custom stride is honoured; stride=0 renders nothing.
     monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", "0")
-    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_TAIL_RENDERS", "1")
-    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_FLUSH_PASSES", "2")
-    deploy_custom = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_sync_custom")
+    deploy_custom = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_sync_stride0")
     env2 = _FakeBatchEnv([10, 10])
     env2.obs_manager = _ObsManager()
     deploy_custom.eval_one_episode_batch(env2, _BatchChunkClient(4))
-    # chunk 1 (4 steps): tail(1) at idx=2 + flush(2) at idx=3 -> 3
-    # chunk 2 (4 steps): tail(1) at idx=2 + flush(2) at idx=3 -> 3
-    # chunk 3 (2 steps): idx=0 remaining=3 (not <=1), idx=1 ended=True (no flush) -> 0
-    assert env2.obs_manager.renders == 6
+    assert env2.obs_manager.renders == 0
 
     args = _runner_args(tmp_path)
     args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, True
-    args.chunk_obs_render_stride, args.chunk_obs_tail_renders, args.chunk_obs_flush_passes = 1, 0, 0
+    args.chunk_obs_render_stride = 1
     sim_env = robodojo_runner.sim_client_env(args)
     assert sim_env[robodojo_runner.CHUNK_OBS_RENDER_STRIDE_ENV] == "1"
-    assert sim_env[robodojo_runner.CHUNK_OBS_TAIL_RENDERS_ENV] == "0"
-    assert sim_env[robodojo_runner.CHUNK_OBS_FLUSH_PASSES_ENV] == "0"
+
+
+def test_batch_plugin_chunk_start_obs_only_requires_render_for_capture(monkeypatch):
+    """Without render_for_capture the switch would silently skip the RTX sync: fail instead."""
+    monkeypatch.setenv("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "1")
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", raising=False)
+    deploy = _load_module(_DEPLOY_MODULE, "lf_robodojo_deploy_obs_no_render")
+    env = _FakeBatchEnv([10, 10])
+    env.obs_manager = None  # a RoboDojo version without render_for_capture
+    with pytest.raises(RuntimeError, match="render_for_capture"):
+        deploy.eval_one_episode_batch(env, _BatchChunkClient(4))
 
 
 

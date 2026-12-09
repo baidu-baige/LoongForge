@@ -86,9 +86,9 @@ def test_unknown_patch_name_is_an_error():
 def test_patch_applies_when_a_trigger_import_finds_its_target_already_loaded(tmp_path, monkeypatch):
     """Kit imports extension modules with its own loader, so the finder never sees them.
 
-    Reproduces 11-27: ``physx_threads`` targeted ``isaaclab.sim.simulation_context``, Kit had
-    already loaded it, and the run silently had no patch. A trigger module (one RoboDojo
-    imports normally) sweeps the targets that are already in ``sys.modules``.
+    A patch whose target is an ``isaaclab.*`` module can therefore sit unapplied. A trigger
+    module (one RoboDojo imports normally) sweeps the targets that are already in
+    ``sys.modules``.
     """
     import types
 
@@ -185,12 +185,15 @@ def test_runner_passes_the_patch_names_and_bootstrap_path(tmp_path):
     args = robodojo_runner.build_argparser().parse_args([])
     args.robodojo_root, args.loongforge_root = str(tmp_path), str(tmp_path)
     args.robodojo_python, args.run_id, args.eval_num = sys.executable, "rid", 1
-    assert robodojo_runner.SIM_PATCHES_ENV not in robodojo_runner.sim_client_env(args)
+    env = robodojo_runner.sim_client_env(args)
+    assert env[robodojo_runner.SIM_PATCHES_ENV] == ",".join(robodojo_runner.DEFAULT_SIM_PATCHES)
+    assert env["PYTHONPATH"].split(":")[0] == str(_PATCH_DIR / "bootstrap")
+    assert (pathlib.Path(env["PYTHONPATH"].split(":")[0]) / "sitecustomize.py").is_file()
     args.sim_patches = ["joint_state_nocopy"]
     env = robodojo_runner.sim_client_env(args)
     assert env[robodojo_runner.SIM_PATCHES_ENV] == "joint_state_nocopy"
-    assert env["PYTHONPATH"].split(":")[0] == str(_PATCH_DIR / "bootstrap")
-    assert (pathlib.Path(env["PYTHONPATH"].split(":")[0]) / "sitecustomize.py").is_file()
+    args.sim_patches = []
+    assert robodojo_runner.SIM_PATCHES_ENV not in robodojo_runner.sim_client_env(args)
 
 
 def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
@@ -227,64 +230,14 @@ def test_fingerprint_can_be_computed_from_the_file_text(tmp_path, monkeypatch):
     assert from_text == from_import
 
 
-def test_physx_threads_sets_the_carb_key_while_isaaclab_applies_its_settings(monkeypatch, capsys):
-    """The patch appends the key Isaac Sim reads when the PhysX scene is created."""
-    import types
-
-    from loongforge.embodied.eval.sim_patches import physx_threads
-
-    class _Settings:
-        def __init__(self):
-            self.ints = {}
-
-        def set_int(self, name, value):
-            self.ints[name] = int(value)
-
-        def get(self, name):
-            return self.ints.get(name)
-
-    applied = []
-
-    class _SimulationContext:
-        def __init__(self):
-            self.carb_settings = _Settings()
-
-        def _apply_physics_settings(self):
-            applied.append("original")
-            self.carb_settings.set_int("/physics/other", 1)
-
-    module = types.ModuleType(physx_threads.MODULE)
-    module.SimulationContext = _SimulationContext
-    monkeypatch.setenv(physx_threads.ENV_VAR, "4")
-    physx_threads.apply(module)
-    context = module.SimulationContext()
-    context._apply_physics_settings()
-    assert applied == ["original"]  # the original settings still run
-    assert context.carb_settings.ints[physx_threads.SETTING] == 4
-    assert context.carb_settings.ints["/physics/other"] == 1
-    assert capsys.readouterr().out == ""  # read-back goes to stderr, see _say()
-
-    # A count the runner did not pass is a hard failure, not a silent default.
-    monkeypatch.delenv(physx_threads.ENV_VAR)
-    with pytest.raises(RuntimeError, match=physx_threads.ENV_VAR):
-        physx_threads.apply(types.ModuleType(physx_threads.MODULE))
-
-
-def test_runner_rejects_a_thread_count_without_its_patch(tmp_path):
+def test_runner_passes_the_patch_list_to_the_sim_env(tmp_path):
     args = robodojo_runner.build_argparser().parse_args([])
     args.robodojo_root = args.loongforge_root = str(tmp_path)
     args.robodojo_python, args.run_id, args.eval_num = sys.executable, "rid", 1
-    args.physx_threads, args.sim_patches = 4, []
-    with pytest.raises(ValueError, match="sim_patches"):
-        robodojo_runner.sim_client_env(args)
-    args.sim_patches = ["physx_threads"]
-    args.physx_threads = 0
-    with pytest.raises(ValueError, match="physx_threads"):
-        robodojo_runner.sim_client_env(args)
-    args.physx_threads = 8
+    args.sim_patches = ["joint_state_nocopy"]
     env = robodojo_runner.sim_client_env(args)
-    assert env[robodojo_runner.PHYSX_THREADS_ENV] == "8"
-    assert env[robodojo_runner.SIM_PATCHES_ENV] == "physx_threads"
+    assert env[robodojo_runner.SIM_PATCHES_ENV] == "joint_state_nocopy"
+    assert env["PYTHONPATH"].startswith(str(robodojo_runner._SIM_PATCH_BOOTSTRAP))
 
 
 class _Robot:

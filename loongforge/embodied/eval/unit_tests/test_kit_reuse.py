@@ -3,7 +3,7 @@
 
 """CPU tests for the Kit-reuse driver and the Kit-group orchestration (no Isaac Sim).
 
-``kit_reuse_driver`` is exercised with a fake official module (the only contract it needs is
+``robodojo_kit_driver`` is exercised with a fake official module (the only contract it needs is
 ``args_cli`` / ``simulation_app`` / ``enable_monitor`` / ``main()`` / ``create_eval_env``), so
 the loop, the environment/argument rewriting, the marker bookkeeping and the error paths are
 covered without importing ``isaaclab``.
@@ -23,7 +23,7 @@ import pytest
 
 from loongforge.embodied.eval.orchestrator import coordinator, planning
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner
-from loongforge.embodied.eval.tools import kit_reuse_driver
+from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver
 
 _ROBODOJO_ROOT = pathlib.Path(os.environ.get("ROBODOJO_ROOT", "/nonexistent"))
 
@@ -55,8 +55,8 @@ class _FakeOfficialModule(types.ModuleType):
     """The subset of the official ``main.py`` module the driver relies on."""
 
     def __init__(self, behaviour: Optional[Dict[str, Any]] = None) -> None:
-        super().__init__(kit_reuse_driver.MODULE_NAME)
-        self.args_cli = argparse.Namespace(**{field: None for field in kit_reuse_driver.UNIT_ARG_FIELDS})
+        super().__init__(robodojo_kit_driver.MODULE_NAME)
+        self.args_cli = argparse.Namespace(**{field: None for field in robodojo_kit_driver.UNIT_ARG_FIELDS})
         self.args_cli.kit_args = " --enable a"
         self.args_cli.headless = True
         # ``layout_ids`` is a LoongForge concept: the official client gets it as a resume
@@ -120,7 +120,7 @@ def _unit(index: int, tmp_path: pathlib.Path, **overrides: Any) -> Dict[str, Any
         "output_dir": str(tmp_path / f"u{index}"),
     }
     raw.update(overrides)
-    return kit_reuse_driver.normalize_unit(raw, index)
+    return robodojo_kit_driver.normalize_unit(raw, index)
 
 
 # --------------------------------------------------------------------------- driver: loop
@@ -133,7 +133,7 @@ def test_driver_runs_every_unit_and_closes_kit_once(tmp_path):
     units = [_unit(0, tmp_path), _unit(1, tmp_path)]
     main_py = tmp_path / "src" / "eval_client" / "main.py"
 
-    assert kit_reuse_driver.run_queue(module, units, main_py) == 0
+    assert robodojo_kit_driver.run_queue(module, units, main_py) == 0
 
     assert [call["run_id"] for call in module.calls] == ["r0", "r1"]
     assert [call["eval_num"] for call in module.calls] == ["2", "2"]
@@ -145,12 +145,12 @@ def test_driver_runs_every_unit_and_closes_kit_once(tmp_path):
         assert "--num_envs" in call["argv"]
     # Every unit's main() ran to completion -> one marker each.
     for unit in units:
-        marker = json.loads(kit_reuse_driver.marker_path(unit).read_text(encoding="utf-8"))
+        marker = json.loads(robodojo_kit_driver.marker_path(unit).read_text(encoding="utf-8"))
         assert marker["run_id"] == unit["run_id"] and marker["returncode"] == 0
         assert marker["wall_sec"] >= 0.0
     # close() was called by every unit's main() and blocked, then forwarded once at the end.
     guard = module.simulation_app
-    assert isinstance(guard, kit_reuse_driver.SimulationAppGuard)
+    assert isinstance(guard, robodojo_kit_driver.SimulationAppGuard)
     assert guard.close_calls == len(units) + 1 and guard.closed is True
     assert app.close_calls == 1
 
@@ -164,7 +164,7 @@ def test_driver_clears_eval_num_for_a_native_count_unit(tmp_path):
         _unit(1, tmp_path, layout_ids=[], eval_num=0),  # native episode count
     ]
 
-    assert kit_reuse_driver.run_queue(module, units) == 0
+    assert robodojo_kit_driver.run_queue(module, units) == 0
 
     assert module.calls[0]["eval_num"] == "2"      # from the unit's layout ids
     assert module.calls[1]["eval_num"] is None     # inherited cap removed
@@ -188,7 +188,7 @@ def test_driver_recomputes_enable_monitor_per_unit(tmp_path):
     sys.modules["src.eval_client.physx_warning_monitor"] = fake_monitor
     try:
         units = [_unit(0, tmp_path), _unit(1, tmp_path)]
-        assert kit_reuse_driver.run_queue(module, units) == 0
+        assert robodojo_kit_driver.run_queue(module, units) == 0
     finally:
         sys.modules.pop("src.eval_client.physx_warning_monitor", None)
 
@@ -203,9 +203,9 @@ def test_driver_skips_a_unit_whose_marker_exists(tmp_path):
     """A restarted driver (bash retry) must not re-run a unit that already finished."""
     module = _FakeOfficialModule()
     units = [_unit(0, tmp_path), _unit(1, tmp_path)]
-    kit_reuse_driver.write_marker(units[0])
+    robodojo_kit_driver.write_marker(units[0])
 
-    assert kit_reuse_driver.run_queue(module, units) == 0
+    assert robodojo_kit_driver.run_queue(module, units) == 0
 
     assert [call["run_id"] for call in module.calls] == ["r1"]
 
@@ -214,12 +214,12 @@ def test_driver_ignores_a_marker_from_another_run_id(tmp_path):
     """A stale marker (same dir, other run id) is not a completion."""
     module = _FakeOfficialModule()
     unit = _unit(0, tmp_path)
-    path = kit_reuse_driver.marker_path(unit)
+    path = robodojo_kit_driver.marker_path(unit)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"run_id": "someone-else"}), encoding="utf-8")
 
-    assert kit_reuse_driver.read_marker(unit) is None
-    assert kit_reuse_driver.run_queue(module, [unit]) == 0
+    assert robodojo_kit_driver.read_marker(unit) is None
+    assert robodojo_kit_driver.run_queue(module, [unit]) == 0
     assert len(module.calls) == 1
 
 
@@ -229,10 +229,10 @@ def test_driver_propagates_an_exception_and_stops_the_group(tmp_path):
     app = module.simulation_app
     units = [_unit(0, tmp_path), _unit(1, tmp_path)]
 
-    assert kit_reuse_driver.run_queue(module, units) == 1
+    assert robodojo_kit_driver.run_queue(module, units) == 1
 
     assert len(module.calls) == 1  # unit 1 never started: the Kit state is unknown
-    assert not kit_reuse_driver.marker_path(units[0]).exists()
+    assert not robodojo_kit_driver.marker_path(units[0]).exists()
     assert app.close_calls == 1  # Kit is still shut down on the failure path
 
 
@@ -242,41 +242,41 @@ def test_driver_passes_physx_fatal_codes_through(tmp_path, code):
     module = _FakeOfficialModule(behaviour={"task0": code})
     units = [_unit(0, tmp_path), _unit(1, tmp_path)]
 
-    assert kit_reuse_driver.run_queue(module, units) == code
+    assert robodojo_kit_driver.run_queue(module, units) == code
     assert len(module.calls) == 1
-    assert not kit_reuse_driver.marker_path(units[0]).exists()
+    assert not robodojo_kit_driver.marker_path(units[0]).exists()
 
 
 def test_driver_rejects_a_group_that_needs_two_devices(tmp_path):
     units = [_unit(0, tmp_path), _unit(1, tmp_path, device_id=5)]
     with pytest.raises(ValueError, match="device_id"):
-        kit_reuse_driver.check_homogeneous(units)
+        robodojo_kit_driver.check_homogeneous(units)
 
 
 def test_normalize_unit_defaults_and_validation(tmp_path):
-    unit = kit_reuse_driver.normalize_unit({"task_name": "t", "run_id": "r"}, 0)
+    unit = robodojo_kit_driver.normalize_unit({"task_name": "t", "run_id": "r"}, 0)
     assert unit["num_envs"] == 1 and unit["host"] == "127.0.0.1" and unit["protocol"] == "ws"
-    assert unit["layout_ids"] == [] and unit["policy_name"] == kit_reuse_driver.DEFAULT_POLICY_NAME
+    assert unit["layout_ids"] == [] and unit["policy_name"] == robodojo_kit_driver.DEFAULT_POLICY_NAME
     with pytest.raises(ValueError, match="task_name"):
-        kit_reuse_driver.normalize_unit({"run_id": "r"}, 0)
+        robodojo_kit_driver.normalize_unit({"run_id": "r"}, 0)
     with pytest.raises(ValueError, match="run_id"):
-        kit_reuse_driver.normalize_unit({"task_name": "t"}, 0)
+        robodojo_kit_driver.normalize_unit({"task_name": "t"}, 0)
     with pytest.raises(ValueError, match="num_envs"):
-        kit_reuse_driver.normalize_unit({"task_name": "t", "run_id": "r", "num_envs": 0}, 0)
+        robodojo_kit_driver.normalize_unit({"task_name": "t", "run_id": "r", "num_envs": 0}, 0)
 
 
 def test_unit_eval_num_prefers_the_layout_count():
-    assert kit_reuse_driver.unit_eval_num({"layout_ids": [3, 1], "eval_num": 9}) == 2
-    assert kit_reuse_driver.unit_eval_num({"layout_ids": [], "eval_num": 9}) == 9
-    assert kit_reuse_driver.unit_eval_num({}) == 0
+    assert robodojo_kit_driver.unit_eval_num({"layout_ids": [3, 1], "eval_num": 9}) == 2
+    assert robodojo_kit_driver.unit_eval_num({"layout_ids": [], "eval_num": 9}) == 9
+    assert robodojo_kit_driver.unit_eval_num({}) == 0
 
 
 def test_unit_argv_mirrors_the_official_script(tmp_path):
     unit = _unit(0, tmp_path)
-    argv = kit_reuse_driver.unit_argv("main.py", unit)
+    argv = robodojo_kit_driver.unit_argv("main.py", unit)
     assert "--headless" in argv and "--enable_cameras" in argv
     kit_args = argv[argv.index("--kit_args") + 1]
-    for extension in kit_reuse_driver.KIT_ENABLE_EXTS:
+    for extension in robodojo_kit_driver.KIT_ENABLE_EXTS:
         assert f"--enable {extension}" in kit_args
     assert "--root_dir" not in argv  # the bash script consumes it, main.py never sees it
     assert argv[argv.index("--policy_server_url") + 1] == "ws://127.0.0.1:10000"
@@ -286,7 +286,7 @@ def test_load_queue_rejects_an_empty_list(tmp_path):
     path = tmp_path / "queue.json"
     path.write_text("[]", encoding="utf-8")
     with pytest.raises(ValueError, match="non-empty"):
-        kit_reuse_driver.load_queue(str(path))
+        robodojo_kit_driver.load_queue(str(path))
 
 
 # ------------------------------------------------------------------- planning: kit groups
@@ -464,7 +464,7 @@ def test_kit_eval_policy_script_swaps_only_the_client_invocation(tmp_path):
     text = copy.read_text(encoding="utf-8")
 
     assert "src/eval_client/main.py" not in text
-    assert str(pathlib.Path(kit_reuse_driver.__file__).resolve()) in text
+    assert str(pathlib.Path(robodojo_kit_driver.__file__).resolve()) in text
     assert str(queue_path) in text and str(tmp_path.resolve()) in text
     assert "99|134|139" in text and "MAX_BASH_RETRIES" in text  # retry loop intact
     assert f'PROJECT_ROOT="{tmp_path.resolve()}"' in text
@@ -506,7 +506,7 @@ def test_unit_argv_only_uses_flags_the_official_client_accepts():
     }
     # AppLauncher.add_app_launcher_args supplies these; they are not declared in main.py.
     from_app_launcher = {"--headless", "--enable_cameras", "--kit_args", "--device"}
-    argv = kit_reuse_driver.unit_argv("main.py", _unit(0, pathlib.Path("/tmp")))
+    argv = robodojo_kit_driver.unit_argv("main.py", _unit(0, pathlib.Path("/tmp")))
     ours = {token for token in argv if token.startswith("--")}
     assert ours - from_app_launcher <= declared
     # The official script's required flags must all be there.
@@ -573,11 +573,11 @@ def test_run_kit_group_wires_units_records_and_markers(monkeypatch, tmp_path):
 
         def __init__(self, command: List[str], **kwargs: Any) -> None:
             entries = json.loads(queue_path.read_text(encoding="utf-8"))
-            normalized = [kit_reuse_driver.normalize_unit(entry, entry["index"]) for entry in entries]
+            normalized = [robodojo_kit_driver.normalize_unit(entry, entry["index"]) for entry in entries]
             # What the real driver sees when it starts: markers of an earlier attempt.
-            launches.append({unit["run_id"]: kit_reuse_driver.read_marker(unit) is not None for unit in normalized})
+            launches.append({unit["run_id"]: robodojo_kit_driver.read_marker(unit) is not None for unit in normalized})
             for entry, unit in zip(entries, normalized):
-                if kit_reuse_driver.read_marker(unit) is not None:
+                if robodojo_kit_driver.read_marker(unit) is not None:
                     continue  # the driver skips finished units
                 source = (
                     tmp_path / "eval_result" / "RoboDojo" / entry["task_name"] / entry["policy_name"]
@@ -590,7 +590,7 @@ def test_run_kit_group_wires_units_records_and_markers(monkeypatch, tmp_path):
                 }), encoding="utf-8")
                 if unit["run_id"] in skip_markers:
                     continue  # simulates a unit that died before finishing
-                kit_reuse_driver.write_marker(unit, {"wall_sec": 1.5})
+                robodojo_kit_driver.write_marker(unit, {"wall_sec": 1.5})
 
         def wait(self, timeout: Optional[float] = None) -> int:
             return 0
@@ -625,8 +625,8 @@ def test_run_kit_group_wires_units_records_and_markers(monkeypatch, tmp_path):
 
     # A re-run keeps the finished units (they are skipped by their marker) and reports the
     # unit that died without a marker as failed, even though the sim exited 0.
-    unit_one = kit_reuse_driver.normalize_unit(json.loads(queue_path.read_text(encoding="utf-8"))[1], 1)
-    kit_reuse_driver.marker_path(unit_one).unlink()
+    unit_one = robodojo_kit_driver.normalize_unit(json.loads(queue_path.read_text(encoding="utf-8"))[1], 1)
+    robodojo_kit_driver.marker_path(unit_one).unlink()
     skip_markers.add("lf_test_u1")
     (tmp_path / "out" / "results.jsonl").unlink()
     retried = robodojo_runner.run_kit_group(args, specs)

@@ -6,7 +6,8 @@
 Python imports a top-level ``sitecustomize`` at startup, so putting *this directory* on
 ``PYTHONPATH`` runs the patches' installer before RoboDojo's ``main.py`` -- early enough to
 reach PhysX settings and the env classes -- without touching the RoboDojo checkout or its
-command line. The runner adds the directory only when ``benchmark.sim_patches`` is set.
+command line. The runner adds the directory whenever at least one patch is armed; the
+hardware-independent patches are armed by default.
 
 Nothing happens unless ``LOONGFORGE_ROBODOJO_SIM_PATCHES`` names at least one patch, because
 the same ``PYTHONPATH`` also reaches the small ``python3 -c`` helpers in ``eval_policy.sh``.

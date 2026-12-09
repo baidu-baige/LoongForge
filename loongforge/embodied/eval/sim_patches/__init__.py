@@ -47,9 +47,9 @@ ENV_VAR = "LOONGFORGE_ROBODOJO_SIM_PATCHES"
 # RoboDojo modules that the sim process imports through the normal import system, after Kit
 # has started its extensions and before the simulation context exists. Kit loads an extension's
 # Python package with its own loader, which never consults ``sys.meta_path``, so a patch whose
-# target lives in an extension (``isaaclab.*``) is not seen by the finder below -- that is how
-# physx_threads silently stayed unapplied on 11-27. Importing one of these triggers a sweep that
-# applies every pending patch whose target is already in ``sys.modules``.
+# target lives in an extension (``isaaclab.*``) is not seen by the finder below. Importing one
+# of these triggers a sweep that applies every pending patch whose target is already in
+# ``sys.modules``.
 SWEEP_TRIGGERS = ("env.environment.base_env", "env.robot_manager.robot_manager")
 
 # name -> (target module, apply callable, {"<dotted target>": "<sha256 prefix>"})
@@ -195,7 +195,6 @@ def install_from_env() -> List[str]:
         return []
     from loongforge.embodied.eval.sim_patches import (  # noqa: F401  (import registers them)
         joint_state_nocopy,
-        physx_threads,
         unpaced_render,
         usd_extra_listeners,
         usd_ui_listeners,
