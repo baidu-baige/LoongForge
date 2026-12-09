@@ -167,9 +167,9 @@ Production publishing requests that enable `publish_internal` or
 `master`. Debug Full Release requests carry a non-production suffix and may be
 dispatched from a non-production branch.
 
-The Release workflow does not publish to PyPI. If package publication is added
-later, it should become an explicit stage switch so it follows the same
-operator-controlled request model as the image stages.
+The image Release workflow does not publish Python distributions. Package
+publication uses the separate `python-release.yml` workflow and the
+[Python package release process](PYTHON_RELEASE.md).
 
 Both candidate and release images pass the trusted image policy before use or
 push. It rejects `bcecmd`, common cloud credential files, persisted source

@@ -22,11 +22,33 @@ jobs:
           python-version: '3.12'
           cache: pip
 
-      - run: python -m pip install --upgrade pip 'build==1.6.0' 'twine==7.0.0'
+      - run: python -m pip install --upgrade pip 'build==1.6.0' 'twine==7.0.0' 'pytest==9.1.1'
+
+      - name: Test core CLI and configuration discovery
+        run: python -m pytest -q tests/test_training_cli.py tests/test_config_paths.py
 
       - run: python -m build --sdist --wheel --outdir dist/
 
       - run: twine check dist/*
+
+      - name: Verify wheel configuration data
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel = next(Path("dist").glob("*.whl"))
+          with ZipFile(wheel) as archive:
+              names = archive.namelist()
+          required = {
+              "loongforge/_configs/data/sft_dataset_config.yaml",
+              "loongforge/_configs/models/qwen3",
+          }
+          for path in required:
+              assert any(name == path or name.startswith(path + "/") for name in names), path
+          PY
 
       - name: Install wheel without optional dependencies
         shell: bash
@@ -34,13 +56,17 @@ jobs:
           set -euo pipefail
           python -m pip install --no-deps dist/*.whl
 
-      - name: Import smoke
+      - name: Installed wheel import and CLI smoke
         shell: bash
         run: |
           set -euo pipefail
           smoke_dir="$(mktemp -d)"
           cd "$smoke_dir"
           python -c "import loongforge; print(loongforge.__file__)"
+          python -c "from loongforge.config_paths import resolve_config; assert list(resolve_config('configs/models/qwen3').glob('*.yaml'))"
+          LoongForge --help
+          version="$(python -c 'from importlib.metadata import version; print(version("LoongForge"))')"
+          test "$(LoongForge --version)" = "LoongForge $version"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
