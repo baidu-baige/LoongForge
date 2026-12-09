@@ -1,0 +1,20 @@
+{
+  "train_batch_size": "auto",
+  "train_micro_batch_size_per_gpu": "auto",
+  "gradient_accumulation_steps": "auto",
+  "gradient_clipping": "auto",
+  "torch_autocast": {
+    "enabled": "auto",
+    "lower_precision_safe_modules": []
+  },
+  "zero_optimization": {
+    "stage": 2,
+    "offload_optimizer": {
+      "device": "none"
+    },
+    "overlap_comm": false,
+    "contiguous_gradients": false,
+    "reduce_bucket_size": 200000000,
+    "allgather_bucket_size": 200000000
+  }
+}
