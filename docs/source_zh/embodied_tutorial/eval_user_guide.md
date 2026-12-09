@@ -358,6 +358,21 @@ RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找�
 
 全量对齐（54 配置 × seed 0，2100 episode，与官方同布局运行对比，括号为差值的 95% CI）：Spatial_Forcing 9.29% vs 9.38%（−0.10 pp ±1.76）、pi0.5 8.43% vs 9.19%（−0.76 pp ±1.71）、X-VLA 7.05% vs 6.95%、FastWAM 1.43% vs 1.33%（+0.10 pp ±0.71）、GR00T-N1.7 0.76% vs 1.00%（−0.24 pp ±0.57）、LingBot-VA 0/2100 vs 1/2100（逐 episode 成功标记 2099/2100 一致）。GR00T-N1.6 与 DreamZero 没有官方 RoboDojo 策略可比（既无权重也无插件），只做冒烟与对官方同族源码的逐项单测。更多细节见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
+**性能优化开关**：每个优化都是 `benchmark` 下的配置字段，默认值保持官方调用顺序与判定语义。与硬件无关、语义等价的 `sim_patches`（`joint_state_nocopy`、`usd_ui_listeners_off`、`usd_extra_listeners_off`）默认开启，`sim_patches: []` 可关闭；`chunk_start_obs_only` 在 `eval_batch: true` 时默认开启（`chunk_obs_render_stride: 1` 每步同步渲染，episode 视频变为每 chunk 一帧，可显式关）；`eval_batch`/`num_envs`、`kit_group_units`、`batch_parallel` 依赖显存与模型，保持显式配置。
+
+| 开关 | 默认 | 作用 | 人类可观测性影响 |
+|---|---|---|---|
+| `benchmark.eval_batch` + `num_envs` | `false` / 原生 | 一个 Isaac Sim 进程跑多环境 | 无（每环境单独视频） |
+| `benchmark.kit_group_units` | `1` | 一个 Kit 进程连续跑多个 unit | 无 |
+| `benchmark.sim_patches` | 三件套 | 关节状态去拷贝、静音非必要 USD 监听 | GUI 调试时属性面板/视口不刷新；无头评测无感 |
+| `benchmark.chunk_start_obs_only` | `eval_batch` 时开 | 中间步不取观测，仅同步渲染 | 视频从每步一帧变为每 chunk 一帧 |
+| `benchmark.batch_parallel` | `false` | 各环境 chunk 请求并发发送 | 无 |
+| `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | 无步进进展的冷启 unit 自动强杀重派 | 无 |
+
+**调参方法**（单卡实验，再上全量）：固定 `num_envs=10`、从 `k=2` 起扫每卡 Kit 数，取峰值显存不超过卡容量 ~95% 且 ep/h 不再上升的最大 `k`（ARX X5 每 Kit 约 10 GB + 每环境 1–2 GB，重型任务单 Kit 可达 17–19 GB）；再在最优 `k` 附近比较 `num_envs=5/10`；用 `coordinator.launch_stagger_sec: 35..40` 错峰启动避免冷缓存/图捕获峰值；8 卡主机设 `OMP_NUM_THREADS=6`；用最重任务（`make_toast*`、`imitate_sorting_sequence`）验证显存余量。
+
+**人类调试模式**：需要 GUI 或逐帧视频时，置 `benchmark.eval_batch: false`、`chunk_start_obs_only: false`、`sim_patches: []`；只损失吞吐，评测逻辑与成功判定不变。完整开关表、推荐配方与加速比见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+
 ---
 
 ## 5. 输出
