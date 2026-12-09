@@ -23,7 +23,8 @@ import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
 from loongforge.embodied.model.arch.visibility.mask import (
-    KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask, Scenario)
+    KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask, Scenario,
+    latent_canvas_valid, patch_canvas_valid)
 from loongforge.embodied.model.arch.visibility.rules import (
     frame_causal, same_stream, stream_edge)
 
@@ -334,3 +335,24 @@ def test_supports_negotiation_table():
         same_stream(), Scenario(phase="train",
                                 backend="varlen")) is Capability.EXACT
     assert cap(backend="flash") is Capability.UNSUPPORTED
+
+
+def test_canvas_validity_projection_helpers():
+    """``latent_canvas_valid`` and ``patch_canvas_valid`` require full-cell coverage."""
+    video = torch.zeros(2, 4, 3, 4, 4)
+    pixel = torch.ones(2, 8, 8, dtype=torch.bool)
+    pixel[0, 6:, :] = False
+    pixel[1, 7, 7] = False
+    spatial = latent_canvas_valid({"video_spatial_valid_mask": pixel}, video)
+    assert spatial is not None
+    assert spatial.shape == (2, 4, 4)
+    assert spatial[0, :3].all() and not spatial[0, 3].any()
+    assert spatial[1, 3, 3].item() is False
+    tokens = patch_canvas_valid(spatial, (2, 2))
+    assert tokens.tolist() == [
+        [True, True, False, False],
+        [True, True, True, False],
+    ]
+    assert latent_canvas_valid({}, video) is None
+    with pytest.raises(ValueError, match="video_spatial_valid_mask"):
+        latent_canvas_valid({"video_spatial_valid_mask": torch.ones(2, 8)}, video)

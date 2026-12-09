@@ -43,16 +43,27 @@ class HiddenStateRef:
     Attributes:
         stream: Name of the stream to read.
         layer: Joint layer index, or None for the stream's final output.
+        token_range: Optional ``(start, stop)`` slice along axis 1 of the
+            resolved tensor.
+        detach: When True, detach the resolved tensor from autograd (for
+            online self-distillation teacher targets).
     """
 
     stream: str
     layer: int | None = None
+    token_range: tuple[int, int] | None = None
+    detach: bool = False
 
     def __post_init__(self) -> None:
         if self.layer is not None and self.layer < 0:
             raise ValueError(
                 f"HiddenStateRef({self.stream!r}).layer must be non-negative "
                 f"or None, got {self.layer}"
+            )
+        if self.token_range is not None and not 0 <= self.token_range[0] < self.token_range[1]:
+            raise ValueError(
+                f"HiddenStateRef({self.stream!r}).token_range must be a non-empty "
+                f"non-negative range, got {self.token_range}"
             )
 
     @property
@@ -91,9 +102,17 @@ class HiddenStateRef:
         Raises:
             KeyError: If the stream or the requested capture is missing.
         """
-        if self.layer is None:
-            return output.require(self.stream).hidden
-        return output.require_capture(self.stream, self.layer)
+        tensor = (output.require(self.stream).hidden if self.layer is None
+                  else output.require_capture(self.stream, self.layer))
+        if self.token_range is not None:
+            start, stop = self.token_range
+            if tensor.ndim < 2 or tensor.shape[1] < stop:
+                raise ValueError(
+                    f"HiddenStateRef({self.stream!r}, layer={self.layer}).token_range="
+                    f"{self.token_range} exceeds tensor shape {tuple(tensor.shape)}"
+                )
+            tensor = tensor[:, start:stop]
+        return tensor.detach() if self.detach else tensor
 
 
 def captures_from_refs(

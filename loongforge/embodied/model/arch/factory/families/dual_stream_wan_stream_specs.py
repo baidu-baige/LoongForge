@@ -15,8 +15,8 @@ first half of the three, and neither YAML nor the launch arguments can name it
 
 from __future__ import annotations
 
+from ...streams.blocks import build_wan_vae
 from ...streams.spec import StreamSpec, TokenTimestep
-from ...towers import build_wan_vae
 from ...spec.core import Spec
 
 

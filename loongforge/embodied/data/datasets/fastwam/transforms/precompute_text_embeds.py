@@ -29,14 +29,20 @@ cache files consumable by ``FastWAMPreprocessor``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Iterable
 
 import torch
+
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    cache_path as _cache_path,
+    encode_batch as _encode_batch,
+    load_text_encoder as _load_text_encoder,
+    model_id_to_enc_id as _model_id_to_enc_id,
+    resolve_dtype as _resolve_dtype,
+)
 
 
 DEFAULT_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B"
@@ -44,13 +50,6 @@ DEFAULT_TOKENIZER_MODEL_ID = "Wan-AI/Wan2.1-T2V-1.3B"
 DEFAULT_PROMPT_TEMPLATE = "A video recorded from a robot's point of view executing the following instruction: {task}"
 
 logger = logging.getLogger("precompute_fastwam_text_embeds")
-
-
-def _model_id_to_enc_id(model_id: str) -> str:
-    """Convert a HuggingFace model ID to a filesystem-safe encoder identifier."""
-    base = str(model_id).split("/")[-1]
-    enc_id = re.sub(r"[^a-z0-9]+", "", base.lower())
-    return enc_id or "textenc"
 
 
 def _read_jsonl(path: Path) -> Iterable[dict]:
@@ -128,63 +127,6 @@ def _format_prompt(task: str) -> str:
     return DEFAULT_PROMPT_TEMPLATE.format(task=task)
 
 
-def _resolve_dtype(dtype: str):
-    """Map a dtype string (bf16/fp16/fp32 and aliases) to a torch.dtype."""
-    normalized = dtype.lower()
-    if normalized in {"bf16", "bfloat16"}:
-        return torch.bfloat16
-    if normalized in {"fp16", "float16", "half"}:
-        return torch.float16
-    if normalized in {"fp32", "float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported dtype: {dtype}")
-
-
-def _load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype):
-    """Load the Wan T5 text encoder and tokenizer from the configured model paths."""
-    from loongforge.embodied.model.fastwam.wan.loader import _load_registered_model, _resolve_configs
-    from loongforge.embodied.model.fastwam.wan.text_encoder import HuggingfaceTokenizer
-
-    _, text_config, _, tokenizer_config = _resolve_configs(
-        model_id=args.model_id,
-        tokenizer_model_id=args.tokenizer_model_id,
-        redirect_common_files=True,
-    )
-    text_config.download_if_necessary()
-    tokenizer_config.download_if_necessary()
-
-    text_encoder = _load_registered_model(
-        text_config.path,
-        "wan_video_text_encoder",
-        torch_dtype=dtype,
-        device=device,
-    ).eval()
-    tokenizer = HuggingfaceTokenizer(
-        name=tokenizer_config.path,
-        seq_len=args.context_len,
-        clean="whitespace",
-    )
-    return text_encoder, tokenizer
-
-
-def _encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length."""
-    ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
-    ids = ids.to(device)
-    mask = mask.to(device, dtype=torch.bool)
-    context = text_encoder(ids, mask)
-    seq_lens = mask.gt(0).sum(dim=1).long()
-    for index, seq_len in enumerate(seq_lens):
-        context[index, seq_len:] = 0
-    return context.cpu(), mask.cpu()
-
-
-def _cache_path(cache_dir: Path, prompt: str, context_len: int, enc_id: str) -> Path:
-    """Return the cache file path for a given prompt, context length, and encoder id."""
-    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    return cache_dir / f"{digest}.t5_len{context_len}.{enc_id}.pt"
-
-
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for the text embedding precompute script."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -248,7 +190,13 @@ def main() -> None:
         logger.warning("CUDA is not available; falling back to CPU")
         args.device = "cpu"
     dtype = _resolve_dtype(args.dtype)
-    text_encoder, tokenizer = _load_text_encoder(args, args.device, dtype)
+    text_encoder, tokenizer = _load_text_encoder(
+        model_id=args.model_id,
+        tokenizer_model_id=args.tokenizer_model_id,
+        context_len=args.context_len,
+        device=args.device,
+        dtype=dtype,
+    )
 
     for start in range(0, len(pending), args.batch_size):
         batch_prompts = pending[start:start + args.batch_size]

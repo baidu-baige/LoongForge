@@ -9,8 +9,9 @@ which fails silently rather than loudly when it breaks:
 
 1. ``MODEL_SCHEMA`` rows resolve to YAML files that exist and merge cleanly into
    the typed config classes.
-2. ``geometry.num_frames`` equals the sampled pixel frame count. VPP2's
-   ``data.num_frames`` counts raw frames: 65 at ratio 4 yields 17 pixels.
+2. Data sampling and model geometry agree for each family. VPP2 samples 17
+   frames from a 65-frame window; InternW0 encodes a nine-frame window and
+   two separate memory frames into a five-frame latent sequence.
 3. The model registry maps both arch names onto the one shell, and does *not*
    steal ``legacy_fastwam`` from ``FastWAMPolicy``.
 4. The shell really converts a pixel batch into ``(loss, metrics)`` — with stub
@@ -22,15 +23,35 @@ which fails silently rather than loudly when it breaks:
 from __future__ import annotations
 
 import dataclasses
+import logging
+import sys
 import re
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 from omegaconf import OmegaConf
+from safetensors.torch import save_file
 
 from loongforge.embodied.model.arch.builder import WorldModel
+from loongforge.embodied.model.arch.streams.blocks import (
+    QwenVLEncoderConfig,
+    build_qwen_vl_encoder,
+    build_wan_clip,
+    build_wan_vae,
+    qwen_vl_encoder as qwen_vl_encoder_module,
+    wan_encoders,
+)
+from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
+from loongforge.embodied.model.arch.heads.flow import NormLinearHead, build_flow_head
+from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_transform import (
+    build_internw0_transforms,
+)
+from loongforge.embodied.data.datasets.transforms.registry import TransformBuilderContext
+from loongforge.embodied.train import parser as train_parser
+from loongforge.embodied.train.training_args import TrainingArgs
 from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 \
     import VPP2DataConfig
 from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
@@ -45,14 +66,21 @@ from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
-from loongforge.embodied.model.arch.towers import build_wan_clip, build_wan_vae
 from loongforge.embodied.model.registry import MODEL_REGISTRY
-from loongforge.embodied.train.config_map import get_config_path, get_model_schema
+from loongforge.embodied.train.config_map import (
+    get_config_path,
+    get_model_schema,
+)
+from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+    InternW0DataConfig,
+)
 from loongforge.embodied.train.trainers.supervised.finetune_trainer import FinetuneTrainer
 
 from test_arch_blocks import BATCH, CONTEXT_LEN, TINY_SCALARS, tiny_spec
 
 ARCH_MODELS = ("vpp2", "internw0_delta")
+INTERNW0_OBJECTIVES = ("video_flow", "action_flow", "future_delta", "semantic_future")
+INTERNW0_WEIGHTS = (0.5, 1.0, 0.5, 0.1)
 
 
 def load_config(model_name: str):
@@ -110,11 +138,7 @@ def test_model_identity_is_not_written_in_the_yaml(model_name):
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
 def test_geometry_frame_count_matches_the_dataloader(model_name):
-    """``geometry.num_frames`` is the pixel frame count handed to the VAE.
-
-    Merge the schema's actual data class rather than assuming both families
-    use FastWAM's pixel-count field. VPP2 samples raw observation indices.
-    """
+    """Check each family's data-to-geometry frame contract from typed configs."""
     yaml_cfg = OmegaConf.load(get_config_path(model_name))
     schema = get_model_schema(model_name)
     data_cfg = OmegaConf.to_object(OmegaConf.merge(
@@ -127,9 +151,12 @@ def test_geometry_frame_count_matches_the_dataloader(model_name):
         assert data_cfg.observation_delta_indices == list(range(0, 65, 4))
         assert geometry.num_frames == len(data_cfg.observation_delta_indices) == 17
         assert geometry.latent_grid[0] == 5
+        assert geometry.action_video_freq_ratio == data_cfg.action_video_freq_ratio
     else:
-        assert geometry.num_frames == data_cfg.num_video_frames
-    assert geometry.action_video_freq_ratio == data_cfg.action_video_freq_ratio
+        assert isinstance(data_cfg, InternW0DataConfig)
+        assert "action_video_freq_ratio" not in yaml_cfg.data
+        assert (data_cfg.num_video_frames - 1) * geometry.action_video_freq_ratio == geometry.action_horizon
+        assert geometry.num_frames == data_cfg.num_video_frames + 2 * geometry.vae_temporal_stride
 
 
 # ---- 3. the registries ----
@@ -174,29 +201,84 @@ def test_gate_does_not_take_over_the_legacy_fastwam_key():
     assert MODEL_REGISTRY["legacy_fastwam"] is FastWAMPolicy
 
 
-@pytest.mark.parametrize("model_name", ARCH_MODELS)
-def test_arch_models_resolve_their_current_preprocessor(model_name):
-    """VPP2 uses the merged master collator; InternW0-Delta reuses FastWAM."""
+def test_arch_models_take_their_data_packages_preprocessor():
+    """Preprocessor lookup is by ``model_type``; each model owns its contract."""
     import loongforge.embodied.data.datasets.fastwam.transforms  # noqa: F401
+    import loongforge.embodied.data.datasets.internw0_delta.transforms  # noqa: F401
     import loongforge.embodied.data.datasets.vpp2.transforms  # noqa: F401
     from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_collator \
         import FastWAMPreprocessor
     from loongforge.embodied.data.datasets.transforms.collator import (
         _PREPROCESSOR_REGISTRY)
-    from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
-        import VPP2Preprocessor
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator \
+        import InternW0DeltaPreprocessor
+    assert _PREPROCESSOR_REGISTRY["fastwam"] is FastWAMPreprocessor
+    assert _PREPROCESSOR_REGISTRY["internw0_delta"] is InternW0DeltaPreprocessor
+    assert _PREPROCESSOR_REGISTRY["vpp2"] is VPP2Preprocessor
+    assert type(VPP2Preprocessor.from_config(load_config("vpp2"), VPP2DataConfig())) is VPP2Preprocessor
+    assert get_model_schema("internw0_delta").data_config_cls is InternW0DataConfig
 
-    expected = (VPP2Preprocessor if model_name == "vpp2"
-                else FastWAMPreprocessor)
-    assert _PREPROCESSOR_REGISTRY[model_name] is expected
-    if model_name == "vpp2":
-        assert type(expected.from_config(load_config(model_name),
-                                        VPP2DataConfig())) is VPP2Preprocessor
+
+def test_internw0_uses_a_registered_native_dataset_strategy():
+    """Resolve the native reader through the lazy strategy registry."""
+    from loongforge.embodied.data.datasets.dataset_builder import (
+        _DATASET_STRATEGY_LOADERS,
+        _internw0_delta_strategy_builder,
+    )
+
+    assert _DATASET_STRATEGY_LOADERS["internw0_delta"] is _internw0_delta_strategy_builder
+    assert _internw0_delta_strategy_builder().__name__ == "build_internw0_delta_dataset"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "strategy", "expected"),
+    [
+        ("internw0_delta", None, "default"),
+        ("internw0_delta", "internw0_delta", "internw0_delta"),
+        ("vpp2", None, "default"),
+        ("vpp2", "unregistered", "default"),
+        ("internw0_delta", "default", "default"),
+        ("internw0_delta", "fastwam", "fastwam"),
+    ],
+)
+def test_dataset_strategy_uses_cli_default_or_explicit_value(monkeypatch, model_name, strategy, expected):
+    from loongforge.embodied.data.datasets import dataset_builder
+    from loongforge.embodied.data.datasets.dataset_builder import (
+        _DATASET_STRATEGY_LOADERS,
+        build_dataset_by_strategy,
+    )
+    from loongforge.embodied.train.training_args import TrainingArgs, build_arg_parser
+
+    cli = ["--model-name", model_name]
+    if strategy is not None:
+        cli.extend(("--dataset-strategy", strategy))
+    parsed = vars(build_arg_parser().parse_args(cli))
+    parsed.pop("overrides")
+    args = TrainingArgs(**parsed)
+
+    for name in ("internw0_delta", "default", "fastwam"):
+        monkeypatch.setitem(_DATASET_STRATEGY_LOADERS, name, lambda name=name: lambda *_: name)
+    monkeypatch.setattr(dataset_builder, "_default_strategy_builder", _DATASET_STRATEGY_LOADERS["default"])
+
+    assert build_dataset_by_strategy(load_config(args.model_name), None, args) == expected
+
+
+def test_internw0_real_yaml_declares_the_frozen_action_vlm_contract():
+    """The production YAML selects VLM K/V input and the published width."""
+    spec = load_config("internw0_delta").build_spec()
+
+    assert spec.stream("action").cross_kv_slots == ("vlm",)
+    assert spec.stream("video").cross_kv_slots == ("text",)
+    assert spec.condition("text").mask_key == "context_mask"
+    assert spec.condition("vlm").mask_key == "vlm_mask_cache"
+    assert spec.condition("vlm").width == 2048
+    assert spec.condition("action_proprio").width == 2048
+    assert spec.condition("action_proprio").source_width == 80
 
 
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
 def test_config_exposes_what_the_collator_reads(model_name):
-    """The four attributes ``FastWAMPreprocessor`` reads off ``model_cfg``.
+    """The shared model-derived fields remain available to each data adapter.
 
     Two of them are properties read back off the built spec rather than fields:
     restating the action horizon or the text width in YAML would let the data
@@ -591,6 +673,9 @@ def test_every_provider_declares_the_frozen_towers_it_needs(model_name):
     clip = next((c for c in spec.conditions if c.name == "clip_image"), None)
     if clip is not None:
         assert clip.source_encoder.impl is build_wan_clip
+    vlm = next((c for c in spec.conditions if c.name == "vlm"), None)
+    if vlm is not None:
+        assert vlm.source_encoder.impl is build_qwen_vl_encoder
 
 
 def test_the_shared_config_carries_no_weight_path():
@@ -617,7 +702,12 @@ def test_provider_kwargs_stops_at_the_family_fields(model_name):
     no such parameter.
     """
     cfg = load_config(model_name)
+    if model_name == "internw0_delta":
+        cfg = dataclasses.replace(cfg, vae_weight_path="/weights/Wan2.2_VAE.pth", require_vae_weights=True,
+                                  action_vlm_encoder=QwenVLEncoderConfig(model_path="org/model"),
+                                  mot_checkpoint_mixed_attn=True)
     kwargs = cfg.provider_kwargs()
+    assert cfg.build_spec().model_type == model_name
     assert "model_id" not in kwargs
     assert "compile_vae_encode" not in kwargs
     own = {f.name for f in dataclasses.fields(type(cfg))} - {
@@ -908,3 +998,246 @@ def test_diffusion_blocks_reject_unknown_empty_streams_and_non_mappings():
             "legal diffusion keys are ['shift', 't_max']")):
         resolve_diffusion("toy", defaults, {"video": {"zeta": 1.0, "alpha": 2.0}})
     assert StreamShift(shift=3.0).shift == 3.0
+
+
+@pytest.fixture
+def wan_vae_factory(monkeypatch):
+    from loongforge.embodied.model.dreamzero.modules import wan_video_vae
+
+    calls = []
+
+    class Vae(nn.Module):
+        def __init__(self, *, z_dim, vae_pretrained_path):
+            super().__init__()
+            calls.append((z_dim, vae_pretrained_path))
+            self.model = nn.Linear(2, 2)
+            self.mean = torch.tensor([-0.2289, 0.0132])
+            self.std = torch.tensor([0.4765, 1.0364])
+            self.scale = [self.mean, 1.0 / self.std]
+
+    monkeypatch.setattr(wan_video_vae, "WanVideoVAE", Vae)
+    monkeypatch.setattr(wan_video_vae, "WanVideoVAE38", Vae)
+    return calls
+
+
+def _wan_vae_spec(*, latent_channels=48, spatial_stride=16, temporal_stride=4):
+    return SimpleNamespace(
+        geometry=SimpleNamespace(
+            latent_channels=latent_channels,
+            vae_spatial_stride=spatial_stride,
+            vae_temporal_stride=temporal_stride,
+        ),
+    )
+
+
+def _build_wan_vae(spec, path="", require_weights=False):
+    return wan_encoders.build_wan_vae(spec=spec, path=path, require_weights=require_weights, strict=require_weights)
+
+
+def test_missing_required_vae_fails_before_initializing_a_tower(tmp_path, wan_vae_factory):
+    with pytest.raises(FileNotFoundError, match="Required Wan VAE"):
+        _build_wan_vae(_wan_vae_spec(), path=str(tmp_path), require_weights=True)
+    assert not wan_vae_factory
+
+
+@pytest.mark.parametrize(("channels", "spatial_stride"), [(16, 8), (48, 16)])
+def test_vae_rejects_incompatible_temporal_stride_before_initializing(channels, spatial_stride, wan_vae_factory):
+    spec = _wan_vae_spec(latent_channels=channels, spatial_stride=spatial_stride, temporal_stride=2)
+    with pytest.raises(ValueError, match=r"vae_temporal_stride=2.*requires temporal stride 4"):
+        _build_wan_vae(spec)
+    assert not wan_vae_factory
+
+
+@pytest.mark.parametrize("format", ["pth", "safetensors"])
+def test_strict_vae_loads_actual_weights_once_and_logs_key_counts(tmp_path, wan_vae_factory, format, caplog):
+    state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
+    path = tmp_path / f"Wan2.2_VAE.{format}"
+    if format == "pth":
+        torch.save(state, path)
+    else:
+        save_file(state, str(path))
+    with caplog.at_level(logging.INFO, logger=wan_encoders.__name__):
+        vae = _build_wan_vae(_wan_vae_spec(), path=str(tmp_path), require_weights=True)
+    for name, value in vae.model.state_dict().items():
+        torch.testing.assert_close(value, state[name], rtol=0, atol=0)
+    assert wan_vae_factory == [(48, str(path))]
+    assert not vae.training and not any(p.requires_grad for p in vae.parameters())
+    assert f"VAE loaded from {path}; strict=True tensors=2 missing=0 unexpected=0" in caplog.text
+
+
+def test_wrong_vae_keys_are_rejected_in_training_mode(tmp_path, wan_vae_factory):
+    path = tmp_path / "Wan2.2_VAE.pth"
+    torch.save({"wrong.weight": torch.ones(2, 2)}, path)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        _build_wan_vae(_wan_vae_spec(), path=str(path), require_weights=True)
+
+
+def test_shared_vae_default_retains_non_strict_loading(tmp_path, wan_vae_factory, caplog):
+    path = tmp_path / "Wan2.2_VAE.pth"
+    torch.save({"model_state": {"weight": torch.full((2, 2), 3.0)}}, path)
+    with caplog.at_level(logging.INFO, logger=wan_encoders.__name__):
+        vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec(), path=str(tmp_path))
+    torch.testing.assert_close(vae.model.weight, torch.full((2, 2), 3.0), rtol=0, atol=0)
+    assert "strict=False tensors=1 missing=1 unexpected=0" in caplog.text
+    assert wan_vae_factory == [(48, str(path))]
+
+
+def test_shared_vae_supports_direct_safetensors(tmp_path, wan_vae_factory):
+    path = tmp_path / "Wan2.2_VAE.safetensors"
+    state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
+    save_file(state, str(path))
+    vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec(), path=str(path), require_weights=True, strict=True)
+    assert wan_vae_factory == [(48, str(path))]
+    for name, value in vae.model.state_dict().items():
+        torch.testing.assert_close(value, state[name], rtol=0, atol=0)
+
+
+def test_explicit_test_mode_can_still_initialize_without_weights(wan_vae_factory):
+    vae = _build_wan_vae(_wan_vae_spec())
+    assert wan_vae_factory == [(48, None)]
+    assert not vae.training and not any(p.requires_grad for p in vae.parameters())
+
+
+def test_internw0_vae_reciprocal_uses_the_training_dtype(wan_vae_factory):
+    shared_vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec())
+    assert shared_vae.mean.dtype == torch.float32 and shared_vae.std.dtype == torch.float32
+
+    cfg = InternW0DeltaConfig(dtype="bfloat16")
+    vae = InternW0DeltaArchModel.build_towers(cfg, cfg.build_spec())["vae"]
+    assert vae.mean.dtype == torch.bfloat16 and vae.std.dtype == torch.bfloat16
+    assert torch.equal(vae.scale[1], 1.0 / vae.std)
+    assert not torch.equal(vae.scale[1], (1.0 / torch.tensor([0.4765, 1.0364])).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("configured", (False, True), ids=("provider", "yaml"))
+def test_internw0_recipe_declares_its_four_objectives(configured):
+    if configured:
+        doc = OmegaConf.to_container(
+            OmegaConf.load(get_config_path("internw0_delta")), resolve=True
+        )
+        assert set(doc["model"]["heads"]) == set(INTERNW0_OBJECTIVES)
+        assert doc["data"]["num_video_frames"] == 9
+        spec = InternW0DeltaConfig(**doc["model"]).build_spec()
+    else:
+        spec = InternW0DeltaConfig().build_spec()
+    assert tuple(h.name for h in spec.heads) == INTERNW0_OBJECTIVES
+    assert tuple(loss_spec.name for loss_spec in spec.losses) == INTERNW0_OBJECTIVES
+    assert tuple(loss_spec.weight_at(0) for loss_spec in spec.losses) == INTERNW0_WEIGHTS
+    assert spec.head("semantic_future").source.layer == 8
+    assert spec.head("future_delta").impl.impl is build_flow_head
+    assert spec.head("future_delta").impl.params["form"] == "norm_linear"
+    assert spec.stream("video").token_timestep.clean_prefix == 3
+    assert spec.stream("video").num_layers >= 21
+
+
+@pytest.mark.parametrize("model_name", ARCH_MODELS)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_from_pretrained_assembles_the_declared_core_and_towers(monkeypatch, model_name, dtype):
+    tiny = tiny_spec(model_name)
+    cls = ARCH_SUBCLASSES[model_name]
+    config = cls.config_cls(dtype=str(dtype).split(".")[-1])
+    tower_calls = []
+    vae = nn.Linear(1, 1).requires_grad_(False)
+
+    def towers(cls, cfg, spec):
+        tower_calls.append((cls, cfg, spec))
+        return {"vae": vae, "image_encoder": None}
+
+    monkeypatch.setattr(cls.config_cls, "build_spec", lambda self: tiny)
+    monkeypatch.setattr(cls, "build_towers", classmethod(towers))
+    # Neither from_pretrained nor build_core is replaced.
+    model = cls.from_pretrained(config)
+    assert tower_calls == [(cls, config, tiny)]
+    assert model.vae is vae and model.image_encoder is None
+    assert all(p.dtype == dtype for p in model.core.parameters())
+    assert vae.weight.dtype == (cls.tower_dtypes or {}).get("vae", dtype)
+    assert any(p.requires_grad for p in model.core.parameters())
+    assert type(model.core) is WorldModel
+    assert type(model.core.engine) is cls.core_options["engine_cls"]
+    model.train()
+    assert not model.vae.training
+    if model_name == "internw0_delta":
+        assert model.core.spec is tiny
+        assert isinstance(model.core.heads["future_delta"], NormLinearHead)
+        assert set(model.core.heads) == set(INTERNW0_OBJECTIVES)
+        assert model.core.captures["video"] == (8, 20)
+        geo = tiny.geometry
+        assert model.core.layout.range_of("video").length == (geo.padded_seq_len + geo.tokens_per_frame)
+        # At frame one the phase equals the quantized frequency base. The second
+        # temporal base for head_dim=8 is 1 / 10000**0.5.
+        phase = torch.tensor(0.01, dtype=dtype).double()
+        expected = torch.polar(torch.ones_like(phase), phase)
+        torch.testing.assert_close(
+            model.core.blocks["video"]._freqs[geo.tokens_per_frame, 0, 1], expected, rtol=0, atol=0)
+    else:
+        assert model.core.spec.geometry == tiny.geometry
+        assert model.core.frozen_streams == ("video",)
+        assert tuple(head.source_stream for head in model.core.spec.heads) == ("action",)
+
+
+def test_online_config_and_worker_builder_do_not_load_training_towers(monkeypatch):
+    def fail_loading(**kwargs):
+        pytest.fail("A data-worker builder must not instantiate the online VLM")
+
+    monkeypatch.setattr(qwen_vl_encoder_module, "QwenVLEncoder", fail_loading)
+    config = OmegaConf.to_object(
+        OmegaConf.merge(
+            OmegaConf.structured(InternW0DeltaConfig),
+            OmegaConf.from_dotlist(["action_vlm_context_width=4", "action_vlm_encoder.model_path=/fake/model"]),
+        )
+    )
+    assert isinstance(config.action_vlm_encoder, QwenVLEncoderConfig)
+    (transform,) = build_internw0_transforms(
+        TransformBuilderContext(
+            config, InternW0DataConfig(require_text_embedding_cache=False), TrainingArgs(), None, {}
+        )
+    )
+    assert transform._defer_vlm_online_encoding and transform._vlm_online_encoder is None
+    with pytest.raises(ValueError, match="action_vlm_context_width"):
+        InternW0DeltaConfig(action_vlm_encoder={"model_path": "/model"})
+
+
+def _parse_internw0_libero_recipe(monkeypatch, *overrides):
+    recipe = get_config_path("internw0_delta")
+    argv = [
+        "train",
+        "--model-name",
+        "internw0_delta",
+        "--config-file",
+        str(recipe),
+        "data.native_posttrain_recipe=libero",
+        *overrides,
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    for setter in ("set_training_args", "set_model_config", "set_data_config"):
+        monkeypatch.setattr(train_parser, setter, lambda _: None)
+    return train_parser.parse_train_args()
+
+
+@pytest.mark.parametrize("overrides,error,message", (
+    ((), ValueError, "LIBERO augmentation requires model.action_vlm_encoder.model_path"),
+    (("model.action_vlm_encoder.precompute_metadata=false",), ValueError,
+     "LIBERO augmentation requires model.action_vlm_encoder.model_path"),
+    (("model.action_vlm_encoder.model_path='   '",), ValueError,
+     "LIBERO augmentation requires model.action_vlm_encoder.model_path"),
+    (("model.action_vlm_encoder.model_path=org/model",), None, ""),
+    (("data.libero_augmentation=false", "data.vlm_cache_dir=/cache", "data.defer_vlm_online_encoding=false"), None, ""),
+    (("model.action_vlm_context_width=null",), None, ""),
+    (("model.action_vlm_encoder.model_path={missing}",), FileNotFoundError, "VLM weights directory does not exist"),
+    (("data.libero_augmentation=false",), ValueError, "LIBERO requires .*model_path or data.vlm_cache_dir"),
+    (("model.action_vlm_encoder.model_path=org/model", "data.vae_cache_dir=/cache"), ValueError,
+     "LIBERO augmentation requires online visual features"),
+    (("model.action_vlm_encoder.model_path=org/model", "data.vlm_cache_dir=/cache"), ValueError,
+     "LIBERO augmentation requires online visual features"),
+    (("model.action_vlm_encoder.model_path={existing}",), None, ""),
+    (("data.libero_augmentation=false", "data.require_vlm_cache=true", "data.vlm_cache_dir=/cache"), None, ""),
+))
+def test_internw0_cli_validates_the_declared_vlm_source(monkeypatch, tmp_path, overrides, error, message):
+    monkeypatch.delenv("INTERNW0_DELTA_SOURCE_ROOT", raising=False)
+    paths = {"missing": str(tmp_path / "missing"), "existing": str(tmp_path)}
+    overrides = tuple(value.format(**paths) for value in overrides)
+    if error is None:
+        _parse_internw0_libero_recipe(monkeypatch, *overrides)
+    else:
+        with pytest.raises(error, match=message):
+            _parse_internw0_libero_recipe(monkeypatch, *overrides)

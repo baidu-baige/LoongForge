@@ -37,12 +37,16 @@ from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility
+from ..visibility.mask import AttentionMaskBuilder
 from .core import get_provider
 
 __all__ = ["WorldModelSpec", "build_world_model_spec"]
 
 LabelProducer = Callable[[TokenLayout], Mapping[str, Tensor]]
 """Builds extra per-token labels from the geometry-derived layout."""
+
+LayoutTransform = Callable[[TokenLayout], TokenLayout]
+"""Optional post-processing transform applied to the built ``TokenLayout``."""
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,11 @@ class WorldModelSpec:
             ``build_layout``. Labels a provider's visibility needs but
             ``GeometrySpec.build_labels`` does not produce (``phase``) live
             here, so the label and the rules that read it stay in one file.
+        layout_transform: Optional post-processing transform applied to the
+            built ``TokenLayout``.
+        attention_masks: Optional ``AttentionMaskBuilder`` computing per-batch
+            ``key_valid`` and ``query_valid`` attention masks in
+            ``WorldModel.add_noise``.
         attention_backend: Concrete backend resolved from YAML; ``"auto"`` is
             rejected by the L1 check.
         attention_block_size: Only meaningful for ``backend="flex"``; it must
@@ -95,6 +104,8 @@ class WorldModelSpec:
     # Keyed by stream name; excludes dataset-padded steps/frames from loss
     # reduction without changing static tensor shapes.
     token_labels: LabelProducer | None = None
+    layout_transform: LayoutTransform | None = None
+    attention_masks: AttentionMaskBuilder | None = None
     attention_backend: str = "dense"    # [YAML] resolved backend, not "auto"
     attention_block_size: int | None = None
     # Only meaningful for backend="flex"; must match Scenario.block_size.
@@ -116,6 +127,10 @@ class WorldModelSpec:
                 raise TypeError(
                     f"loss_masks[{stream!r}] must be a LossMaskSpec, "
                     f"got {type(mask_spec).__name__}")
+        if self.attention_masks is not None and not callable(self.attention_masks):
+            raise TypeError(
+                f"WorldModelSpec.attention_masks must be callable, "
+                f"got {type(self.attention_masks).__name__}")
         object.__setattr__(self, "loss_masks",
                            MappingProxyType(dict(self.loss_masks)))
         object.__setattr__(self, "visibility",
@@ -147,7 +162,7 @@ class WorldModelSpec:
         )
 
     def build_layout(self) -> TokenLayout:
-        """Build the token layout, including any provider-declared labels.
+        """Build the token layout, including any provider-declared labels and extensions.
 
         The single production site of the layout: ``WorldModel`` is handed the
         result, and the parity harnesses and probes call this instead of
@@ -158,9 +173,11 @@ class WorldModelSpec:
             The layout for this spec's geometry and streams.
         """
         layout = TokenLayout.from_geometry(self.geometry, self.streams)
-        if self.token_labels is None:
-            return layout
-        return layout.with_labels(**dict(self.token_labels(layout)))
+        if self.token_labels is not None:
+            layout = layout.with_labels(**dict(self.token_labels(layout)))
+        if self.layout_transform is not None:
+            layout = self.layout_transform(layout)
+        return layout
 
     def group_of(self, stream: str) -> AttentionGroup:
         """Find the attention group holding ``stream``.
@@ -234,7 +251,7 @@ class WorldModelSpec:
         )
 
     def captures(self) -> dict[str, tuple[int, ...]]:
-        """Derive the engine's capture requests from the head table.
+        """Derive the engine's capture requests from the head and self-distill tables.
 
         This is the request side of interface I3: declaration to request,
         derived in exactly one place.
@@ -247,6 +264,11 @@ class WorldModelSpec:
             key = spec.capture_key
             if key is not None:
                 wanted.setdefault(key[0], set()).add(key[1])
+        for loss in self.losses:
+            if loss.target_ref is not None:
+                key = loss.target_ref.capture_key
+                if key is not None:
+                    wanted.setdefault(key[0], set()).add(key[1])
         return {stream: tuple(sorted(layers))
                 for stream, layers in wanted.items()}
 
@@ -598,6 +620,22 @@ class WorldModelSpec:
                     f"LossSpec({loss.name!r}).weight_of={type(loss.weight_of).__name__} "
                     f"weights by the source stream's timestep, but stream {stream!r} "
                     "draws none; use UniformWeight (L3/V6)")
+            if loss.target_ref is not None:
+                ref = loss.target_ref
+                if ref.stream not in known_streams:
+                    raise ValueError(
+                        f"LossSpec({loss.name!r}).target_ref points at "
+                        f"unknown stream {ref.stream!r}; streams are {sorted(known_streams)} (L3/V6)"
+                    )
+                if ref.layer is not None:
+                    group = self.group_of(ref.stream)
+                    index_map = group.layer_index_maps()[ref.stream]
+                    if ref.layer not in index_map:
+                        raise ValueError(
+                            f"LossSpec({loss.name!r}).target_ref captures joint layer "
+                            f"{ref.layer} of stream {ref.stream!r}, but that stream does not "
+                            f"participate at that layer; capturable layers are {sorted(index_map)} (L3/V6)"
+                        )
 
     def _validate_head_layer(self) -> None:
         """L4: head names are unique and every head's source is reachable.

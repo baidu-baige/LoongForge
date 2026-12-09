@@ -629,3 +629,19 @@ def test_override_must_return_every_active_stream():
     with pytest.raises(ValueError, match="LayerAttentionOverride returned stream set"):
         run(JointAttentionEngine(), group, layout, modules, states, plan=plan,
             override=_ZeroOverride(1, drop="action"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for fused SDPA")
+def test_cuda_bf16_sdpa_accepts_fp32_planner_bias():
+    from loongforge.embodied.model.arch.streams.engine import _joint_attention
+
+    shape = (1, 16, 2, 16)
+    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    packed = QKV(q=q, k=k, v=v)
+    plan = AttentionPlan(structural=torch.ones((16, 16), dtype=torch.bool, device="cuda").tril())
+    engine = JointAttentionEngine(backend="sdpa")
+    bias = engine._materialize_attention_mask(plan, query_dtype=q.dtype)
+    assert bias.dtype == q.dtype
+    expected = _joint_attention(packed, plan.dense_bool(), backend="dense")
+    actual = engine._joint_attention(packed, bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

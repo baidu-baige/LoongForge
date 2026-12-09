@@ -125,6 +125,11 @@ class ConditionBus:
     """
 
     conditions: dict[str, Condition] = field(default_factory=dict)
+    query_valid: dict[str, Tensor] = field(default_factory=dict)
+
+    def query_valid_for(self, stream: str) -> Tensor | None:
+        """Return the optional ``[B, L]`` query validity mask for ``stream``."""
+        return self.query_valid.get(stream)
 
     def add(self, condition: Condition) -> None:
         """Register one condition.
@@ -276,6 +281,7 @@ class ConditionSpec:
     source_width: int | None = None
     append_to: str | None = None
     mask_key: str | None = None
+    require_mask: bool = False
     enabled: bool = True
     dropout_prob: float = 0.0
 
@@ -341,6 +347,10 @@ class ConditionSpec:
         if self.mask_key == "":
             raise ValueError(
                 f"ConditionSpec({self.name!r}).mask_key must be non-empty or None"
+            )
+        if self.require_mask and self.mask_key is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}): require_mask=True requires mask_key"
             )
 
     def materialize(self, value: Tensor,

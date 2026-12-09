@@ -3,10 +3,8 @@
 
 """L4 output head spec ``HeadSpec`` (Lane C).
 
-The signature follows ``docs/design/mot_layer_interfaces.zh-CN.md`` §5.6, and
-which fields are configurable follows ``mot_spec_config.zh-CN.md`` §3.7:
-**of the seven fields only ``weight`` may be overridden from YAML**; the rest
-describe topology and algorithm, which YAML does not get to touch (R5).
+The provider declares the input reference and projection implementation. YAML
+loss coefficients are applied to ``LossSpec.weight`` by the world-model config.
 """
 
 from __future__ import annotations

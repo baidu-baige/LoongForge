@@ -130,6 +130,11 @@ def validate(training_args, model_cfg, data_cfg):
         logger.warning(
             f"--lr-warmup-iters ({training_args.lr_warmup_iters}) >= scheduler steps ({lr_schedule_steps})"
         )
+    if training_args.lr_warmup_start_factor is not None and (
+        training_args.lr_decay_style != "linear_warmup_cosine_annealing"
+        or not 0 < training_args.lr_warmup_start_factor <= 1
+    ):
+        raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing and a value in (0, 1]")
     if training_args.manual_gc_interval < 0:
         raise ValueError(
             f"--manual-gc-interval must be >= 0, got {training_args.manual_gc_interval}"
@@ -378,3 +383,9 @@ def validate(training_args, model_cfg, data_cfg):
     # ── Model config sanity ──
     if not model_cfg.model_type:
         raise ValueError("ModelConfig.model_type must be set (from YAML model.model_type).")
+    if model_cfg.model_type == "internw0_delta":
+        from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+            validate_internw0_training_data,
+        )
+
+        validate_internw0_training_data(model_cfg, data_cfg)

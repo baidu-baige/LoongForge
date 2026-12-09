@@ -14,19 +14,24 @@ materialized result. The signatures follow
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from ..layout import SegmentRange, TokenLayout
 from .combine import Visibility
 
+if TYPE_CHECKING:
+    from ..spec.world import WorldModelSpec
+
 __all__ = [
-    "AttentionPlan", "Capability", "Scenario", "CompiledMask",
-    "LayerAttentionOverride", "KNOWN_BACKENDS",
+    "AttentionMaskBuilder", "AttentionMasks", "AttentionPlan", "Capability",
+    "Scenario", "CompiledMask", "LayerAttentionOverride", "KNOWN_BACKENDS",
+    "latent_canvas_valid", "patch_canvas_valid",
 ]
 
 KNOWN_BACKENDS = ("dense", "sdpa", "flex", "varlen")
@@ -502,3 +507,68 @@ class LayerAttentionOverride(Protocol):
             each tensor's token count must be unchanged.
         """
         ...
+
+
+@dataclass(frozen=True)
+class AttentionMasks:
+    """Per-batch runtime attention validity masks overlaid onto L1/L2 paths.
+
+    Attributes:
+        key_valid: Optional ``[B, total]`` bool key-validity mask overlaid onto
+            each attention group's ``AttentionPlan``.
+        query_valid: Stream name -> ``[B, L_stream]`` bool query-validity mask
+            forwarded on ``ConditionBus.query_valid``.
+    """
+
+    key_valid: Tensor | None = None
+    query_valid: Mapping[str, Tensor] = field(default_factory=dict)
+
+
+class AttentionMaskBuilder(Protocol):
+    """Builds per-batch attention key/query validity masks for one forward pass."""
+
+    def __call__(
+        self,
+        batch: Mapping[str, Any],
+        spec: WorldModelSpec,
+        layout: TokenLayout,
+        clean_streams: Mapping[str, Tensor],
+    ) -> AttentionMasks:
+        ...
+
+
+def latent_canvas_valid(
+    batch: Mapping[str, Any],
+    ref: Tensor,
+    *,
+    spatial_size: tuple[int, int] | None = None,
+    key: str = "video_spatial_valid_mask",
+) -> Tensor | None:
+    """Project a pixel-space canvas validity mask ``[B, H_px, W_px]`` onto the latent grid."""
+    pixel = batch.get(key)
+    if pixel is None:
+        return None
+    if not isinstance(pixel, Tensor) or pixel.ndim != 3 or pixel.shape[0] != ref.shape[0]:
+        raise ValueError(f"{key} must have shape [B,H,W]")
+    target_hw = ref.shape[-2:] if spatial_size is None else spatial_size
+    fraction = F.adaptive_avg_pool2d(
+        pixel.to(device=ref.device, dtype=torch.float32).unsqueeze(1),
+        target_hw,
+    ).squeeze(1)
+    return fraction >= 1.0 - 1e-6
+
+
+def patch_canvas_valid(
+    spatial_valid: Tensor,
+    patch_size: tuple[int, int],
+) -> Tensor:
+    """Project a latent-grid canvas validity mask ``[B, H, W]`` onto flattened patch tokens."""
+    if spatial_valid.ndim != 3:
+        raise ValueError(f"spatial_valid must have shape [B,H,W], got {tuple(spatial_valid.shape)}")
+    return (
+        F.avg_pool2d(
+            spatial_valid.float().unsqueeze(1),
+            kernel_size=patch_size,
+            stride=patch_size,
+        ).squeeze(1) >= 1.0 - 1e-6
+    ).flatten(1)

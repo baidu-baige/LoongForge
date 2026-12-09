@@ -17,9 +17,9 @@ Four things are checked:
    existing model, and the ``identity`` head has **no parameters at all**.
 3. ``needs_timestep_embedding`` and the timestep embedding passed in agree in both
    directions, and a wrong embedding width raises.
-4. A wrong ``form``, an ``identity`` head with unequal widths, and
-   ``track_align`` not being a flow head all surface at **construction time**
-   rather than drifting into a strict checkpoint load or into the loss.
+4. A wrong ``form`` and an ``identity`` head with unequal widths surface at
+   **construction time** rather than drifting into a strict checkpoint load or
+   into the loss.
 """
 
 from __future__ import annotations
@@ -31,9 +31,7 @@ import torch
 
 from loongforge.embodied.model.arch.heads.flow import (
     IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
-from loongforge.embodied.model.arch.spec.core import Spec, build
-from loongforge.embodied.model.arch.factory.internw0_delta.spec import (
-    track_query_head)
+from loongforge.embodied.model.arch.spec.core import build
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 
 from test_arch_blocks import (BATCH, MODEL_TYPES, build_streams, fake_bus,
@@ -48,9 +46,7 @@ HEAD_FORMS = {
                        "future_delta": NormLinearHead,
                        "semantic_future": IdentityHead},
 }
-# track_align is not a flow head (it is a decoder with learnable queries), so it
-# raises at construction time
-UNBUILT_HEADS = {"internw0_delta": ("track_align",)}
+UNBUILT_HEADS = {}
 
 
 @pytest.fixture(params=MODEL_TYPES)
@@ -129,8 +125,10 @@ def test_intermediate_layer_heads_read_the_captured_hidden(spec):
     # The identity head returns the hidden state unchanged, so the width has
     # to still be the residual width.
     assert out["semantic_future"].shape == (BATCH, tokens, video_width)
-    # The norm_linear head projects to 192.
-    assert out["future_delta"].shape == (BATCH, tokens, 192)
+    geo = spec.geometry
+    future = geo.patch_grid[0] - spec.stream("video").token_timestep.clean_prefix
+    assert out["future_delta"].shape == (
+        BATCH, future * geo.tokens_per_frame, spec.head("future_delta").output_width)
 
 
 def test_every_head_parameter_gets_a_gradient(spec):
@@ -295,26 +293,51 @@ def test_patch_flow_only_accepts_the_two_slot_table(spec):
     from loongforge.embodied.model.arch.streams.spec import DEFAULT_WAN_SLOTS
     head = replace(spec.head("video_flow"), modulation_slots=DEFAULT_WAN_SLOTS)
     with pytest.raises(ValueError, match="accepts only two-slot modulation"):
-        build(replace(head.impl, params={"form": "patch_flow"}),
-              spec=head, geometry=spec.geometry, world=spec)
-
-
-def test_track_align_is_not_a_flow_head(spec):
-    """It is a decoder student network with learnable queries, which none of
-    the four flow forms can express."""
-    if spec.model_type != "internw0_delta":
-        pytest.skip("only InternW0-Delta has track_align")
-    head = spec.head("track_align")
-    assert head.impl.impl is track_query_head
-    with pytest.raises(NotImplementedError, match="track_bridge"):
         build(head.impl, spec=head, geometry=spec.geometry, world=spec)
 
 
-def test_head_impl_params_carry_only_the_form(spec):
-    """No params other than ``form`` are allowed: everything else is already a
-    field on one of the spec layers."""
+def test_base_recipe_does_not_construct_track_alignment(spec):
+    """Unused track parameters must be absent, not hidden by a zero loss weight."""
+    if spec.model_type != "internw0_delta":
+        pytest.skip("only InternW0-Delta has a separate track recipe")
+    assert "track_align" not in {head.name for head in spec.heads}
+    assert "track_align" not in {loss.name for loss in spec.losses}
+
+
+@pytest.mark.parametrize("groups", (1, 2))
+def test_delta_projection_orders_groups_before_query_tokens(groups):
+    spec = tiny_spec("internw0_delta")
+    delta = spec.head("future_delta")
+    impl = replace(delta.impl, params={**delta.impl.params, "output_groups": groups})
+    head = build(impl, spec=delta, geometry=spec.geometry, world=spec)
+    start, stop = impl.params["token_range"]
+    hidden = torch.randn(BATCH, stop,
+                         spec.stream("video").residual_width, requires_grad=True)
+    with pytest.raises(ValueError, match="needs tokens"):
+        head(hidden[:, :stop - 1])
+    with pytest.raises(ValueError, match="consumes the hidden state"):
+        head(torch.zeros(BATCH, stop, hidden.shape[-1] + 1))
+    with pytest.raises(ValueError, match="timestep"):
+        head(hidden, timestep_embedding=torch.zeros(BATCH, hidden.shape[-1]))
+    result = head(hidden)
+    projected = head.head(head.norm(hidden[:, start:stop]))
+    expected = torch.cat(projected.split(head.output_width, dim=-1), dim=1)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    result.square().mean().backward()
+    assert all(parameter.grad is not None for parameter in head.parameters())
+    assert torch.count_nonzero(hidden.grad[:, :start]) == 0
+
+
+def test_head_impls_use_the_common_factory(spec):
     for head in spec.heads:
-        if head.impl.impl is build_flow_head:
+        assert head.impl.impl is build_flow_head
+        if spec.model_type != "internw0_delta" or head.name in ("action_flow", "semantic_future"):
             assert set(head.impl.params) == {"form"}, head.name
-        else:
-            assert isinstance(head.impl, Spec)
+    if spec.model_type == "internw0_delta":
+        video = spec.head("video_flow").impl.params
+        assert video["token_range"] == (0, spec.geometry.video_seq_len)
+        assert video["norm_cls"] is torch.nn.LayerNorm
+        delta = spec.head("future_delta").impl.params
+        start = spec.geometry.padded_seq_len
+        assert delta["token_range"] == (start, start + spec.geometry.tokens_per_frame)
+        assert delta["output_groups"] == spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix

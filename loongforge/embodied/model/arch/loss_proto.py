@@ -22,8 +22,9 @@ from torch import Tensor
 if TYPE_CHECKING:
     from .diffusion.timesteps import TimestepSampler
     from .layout import TokenLayout
+    from .spec.world import WorldModelSpec
 
-__all__ = ["LossGate", "LossObjective", "Reducer", "TimestepWeight"]
+__all__ = ["LossGate", "LossMask", "LossObjective", "Reducer", "TargetBuilder", "TimestepWeight"]
 
 
 class LossObjective(Protocol):
@@ -64,8 +65,27 @@ class Reducer(Protocol):
                  weight: Tensor | None = None,
                  valid: Tensor | None = None,
                  active: Tensor | None = None,
-                 layout: TokenLayout | None = None) -> Tensor:
+                 layout: TokenLayout | None = None,
+                 **context: Any) -> Tensor:
         """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
+        ...
+
+
+class LossMask(Protocol):
+    """Per-term validity mask for a ``LossSpec`` (L3 supervision).
+
+    Returns a bool validity mask aligned with the loss target/error layout
+    (True counts), or ``None`` when every unit in the batch is valid.
+    """
+
+    @property
+    def batch_keys(self) -> tuple[str, ...]:
+        """Batch keys the shell should forward into ``WorldModel`` when present."""
+        ...
+
+    def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
+              temporal_stride: int = 1) -> Tensor | None:
+        """Return a bool validity mask for ``raw``, or ``None`` when unmasked."""
         ...
 
 
@@ -105,4 +125,19 @@ class TimestepWeight(Protocol):
     def __call__(self, t: Tensor, *, sampler: TimestepSampler,
                  num_train_timesteps: int) -> Tensor | None:
         """Training timesteps -> weights, or ``None`` for no weighting."""
+        ...
+
+
+class TargetBuilder(Protocol):
+    """Builds a derived supervision target from clean stream tensors (Lane C).
+
+    Called by ``WorldModel.add_noise`` with the batch, the (value-masked) clean
+    stream tensors, and the active ``WorldModelSpec`` so derived targets such as
+    inter-frame deltas live on ``LossSpec.target_fn`` rather than in a
+    ``WorldModel`` subclass.
+    """
+
+    def __call__(self, batch: Mapping[str, Any], clean_streams: Mapping[str, Tensor],
+                 spec: WorldModelSpec) -> Tensor:
+        """Return the supervision target tensor for one ``LossSpec``."""
         ...

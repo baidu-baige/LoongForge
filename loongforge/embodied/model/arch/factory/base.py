@@ -52,11 +52,13 @@ optimizer sees those parameters, and which of ``encode_batch`` / a condition
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, is_dataclass
+from functools import partial
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
                     Sequence, Tuple)
 
@@ -249,13 +251,9 @@ literally).
 def attach_proprio(out: Dict[str, Any], payload: Mapping[str, Any]) -> None:
     """Move the sibling ``proprio_encoder`` into ``condition_encoders.proprio``.
 
-    ``TokenEncoder`` subclasses ``nn.Linear``, so ``weight`` and ``bias`` match
-    literally. InternW0-Delta's encoder carries a third parameter,
-    ``type_embedding``, which its forward simply **adds to the output**
-    (``proprio_encoder.py:16-17``: ``super().forward(input) + type_embedding``)
-    with nothing non-linear in between, so it is a second bias and is folded
-    into the first. Folding is exact, and it is preferable to giving the new
-    architecture a parameter whose only job is to be added to another one.
+    FastWAM and VPP2 use a linear encoder. If a source carries a type
+    embedding, this helper folds it into the bias. InternW0-Delta's own
+    transfer maps its bias and type embedding to separate parameters.
 
     Args:
         out: Remapped state dict, modified in place.
@@ -443,6 +441,63 @@ class ArchCore(Protocol):
         """One training step on an encoded batch: ``(loss, metrics)``."""
 
 
+class _LazyTower:
+    """Internal rank-local holder for a frozen tower kept outside ``nn.Module``.
+
+    Kept outside ``nn.Module`` registration so checkpoints, optimizers, and
+    distributed parameter buckets never include the frozen tower weights.
+    """
+
+    def __init__(self, factory: Optional[Callable[..., nn.Module]]) -> None:
+        self._factory = factory
+        self._entry: Optional[Tuple[torch.device, torch.dtype, nn.Module]] = None
+
+    @property
+    def has_factory(self) -> bool:
+        """Whether a lazy tower factory is configured."""
+        return self._factory is not None
+
+    @property
+    def cached(self) -> Optional[Tuple[torch.device, torch.dtype, nn.Module]]:
+        """Current ``(device, dtype, tower)`` entry, or ``None``."""
+        return self._entry
+
+    def close(self) -> None:
+        """Release any cached tower instance."""
+        self._entry = None
+
+    def get(
+        self,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        validator: Optional[Callable[[nn.Module], None]] = None,
+    ) -> Optional[nn.Module]:
+        """Return the cached tower for ``(device, dtype)``, loading lazily."""
+        if self._factory is None:
+            return None
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        key = (device, dtype)
+        if self._entry is None or self._entry[:2] != key:
+            self._entry = None
+            devices = [device] if device.type == "cuda" else []
+            # Pretrained loading must not advance the diffusion RNG.
+            with torch.random.fork_rng(devices=devices):
+                tower = self._factory(device=device, dtype=dtype)
+                tower = tower.to(device=device, dtype=dtype).eval().requires_grad_(False)
+            self._entry = (*key, tower)
+        tower = self._entry[-1]
+        if validator is not None:
+            try:
+                validator(tower)
+            except Exception:
+                self.close()
+                raise
+        return tower
+
+
 @dataclass(frozen=True)
 class TowerSource:
     """Where one frozen tower is declared in the spec.
@@ -450,18 +505,28 @@ class TowerSource:
     Exactly one of ``stream`` / ``condition`` names the spec entry whose
     ``source_encoder`` builds the tower; ``path_field`` names the config field
     holding its weights. A non-``required`` tower is ``None`` when the entry
-    is absent, disabled, or declares no ``source_encoder``.
+    is absent, disabled, or declares no ``source_encoder``. Setting
+    ``lazy=True`` defers construction to a rank-local holder accessed via
+    ``ArchModelBase.get_lazy_tower`` outside ``nn.Module`` registration and
+    configured from ``config_field``.
     """
 
     stream: Optional[str] = None
     condition: Optional[str] = None
     required: bool = True
     path_field: str = "model_id"
+    fallback_path_field: Optional[str] = None
+    require_weights_field: Optional[str] = None
+    post_build: Optional[Callable[[nn.Module, Any], nn.Module]] = None
+    lazy: bool = False
+    config_field: Optional[str] = None
 
     def __post_init__(self) -> None:
         if (self.stream is None) == (self.condition is None):
             raise ValueError(
                 "TowerSource names exactly one of stream= or condition=")
+        if self.lazy and self.config_field is None:
+            raise ValueError("Lazy TowerSource requires config_field")
 
     @property
     def where(self) -> str:
@@ -548,36 +613,72 @@ class ArchModelBase(nn.Module, ABC):
     zero_metrics: Tuple[str, ...] = ()
     """Metric names published as a scalar zero, for dashboards that expect
     a term this training stage does not compute."""
+    quantize_rope_base: bool = False
+    """Quantize RoPE frequency bases to the model dtype after ``from_pretrained`` cast."""
+    checkpoint_mixed_attn_field: Optional[str] = None
+    """Optional config field toggling ``core.set_checkpoint_mixed_attn``."""
 
-    def __init__(self, config: ArchModelConfig, core: ArchCore,
+    def __init__(self, config: ArchModelConfig, core: ArchCore, *,
+                 lazy_tower_factories: Optional[Mapping[str, Callable[..., nn.Module]]] = None,
                  **towers: Optional[nn.Module]) -> None:
         """Wire a built core and its frozen towers into one module.
 
-        Each ``tower_sources`` name becomes an attribute (``None`` when not
-        given); towers in ``tower_dtypes`` are cast, frozen and put in eval.
-        Then runs the opt-in ``spec_checks`` and ``unsupported_config_flags``
-        and freezes what the core reports (see ``freeze_modules``).
+        Each eager ``tower_sources`` name becomes an attribute (``None`` when
+        not given); lazy ``tower_sources`` entries are bound in
+        ``self._lazy_towers`` outside ``nn.Module`` registration. Towers in
+        ``tower_dtypes`` are cast, frozen and put in eval. Then runs the opt-in
+        ``spec_checks`` and ``unsupported_config_flags`` and freezes what the
+        core reports (see ``freeze_modules``).
 
         Args:
             config: Typed config instance for this model.
             core: Assembled core.
-            **towers: Frozen towers keyed by their ``tower_sources`` name.
+            lazy_tower_factories: Optional override factories keyed by lazy
+                ``tower_sources`` name.
+            **towers: Eager frozen towers keyed by their ``tower_sources`` name.
 
         Raises:
-            TypeError: A tower name is not in ``tower_sources``.
+            TypeError: A tower name is not in ``tower_sources`` or a lazy
+                override names an unknown or eager tower.
             NotImplementedError: A flag in ``unsupported_config_flags`` is set.
         """
         super().__init__()
-        unknown = sorted(set(towers) - set(self.tower_sources))
+        eager_names = {name for name, source in self.tower_sources.items() if not source.lazy}
+        lazy_names = {name for name, source in self.tower_sources.items() if source.lazy}
+        unknown = sorted(set(towers) - eager_names)
         if unknown:
             raise TypeError(
                 f"{type(self).__name__} got towers {unknown} that are not in "
-                f"tower_sources {sorted(self.tower_sources)}")
+                f"tower_sources {sorted(eager_names)}")
+        lazy_overrides = dict(lazy_tower_factories or {})
+        unknown_lazy = sorted(set(lazy_overrides) - lazy_names)
+        if unknown_lazy:
+            raise TypeError(
+                f"{type(self).__name__} got lazy_tower_factories {unknown_lazy} "
+                f"that are not lazy tower_sources {sorted(lazy_names)}")
         self.config = config
         self.core = core
         self._dtype = resolve_dtype(config.dtype)
-        for tower_name in self.tower_sources:
+        for tower_name in eager_names:
             setattr(self, tower_name, towers.get(tower_name))
+        self._lazy_towers: Dict[str, _LazyTower] = {}
+        for tower_name, source in self.tower_sources.items():
+            if not source.lazy:
+                continue
+            factory = lazy_overrides.get(tower_name)
+            if factory is None:
+                encoder = source.declared_in(self.spec)
+                tower_cfg = getattr(config, source.config_field, None) if source.config_field else None
+                has_cfg = tower_cfg is not None and (
+                    not hasattr(tower_cfg, "model_path") or bool(tower_cfg.model_path)
+                )
+                if encoder is None and source.required:
+                    raise ValueError(
+                        f"model {self.spec.model_type!r}: {type(self).__name__} needs lazy tower "
+                        f"{tower_name!r} from {source.where}, which declares no source_encoder")
+                if encoder is not None and has_cfg:
+                    factory = partial(build, encoder, spec=self.spec, config=tower_cfg)
+            self._lazy_towers[tower_name] = _LazyTower(factory)
         for tower_name, tower_dtype in (self.tower_dtypes or {}).items():
             tower = getattr(self, tower_name, None)
             if tower is not None:
@@ -588,7 +689,37 @@ class ArchModelBase(nn.Module, ABC):
             if getattr(config, flag, False):
                 raise NotImplementedError(
                     f"{type(self).__name__} does not support {flag}=True")
+        if (self.checkpoint_mixed_attn_field is not None
+                and hasattr(self.core, "set_checkpoint_mixed_attn")):
+            self.core.set_checkpoint_mixed_attn(
+                bool(getattr(config, self.checkpoint_mixed_attn_field, False)))
         self.freeze_modules()
+
+    def get_lazy_tower(
+        self,
+        name: str,
+        *,
+        device: torch.device,
+        dtype: Optional[torch.dtype] = None,
+        validator: Optional[Callable[[nn.Module], None]] = None,
+    ) -> Optional[nn.Module]:
+        """Return a lazily-built frozen tower for ``(device, dtype)``, or ``None``."""
+        tower = self._lazy_towers.get(name)
+        if tower is None:
+            raise KeyError(
+                f"{type(self).__name__} has no lazy tower {name!r}; "
+                f"declared lazy towers: {sorted(self._lazy_towers)}"
+            )
+        return tower.get(
+            device=device,
+            dtype=self._dtype if dtype is None else dtype,
+            validator=validator,
+        )
+
+    def close_training_towers(self) -> None:
+        """Release any rank-local lazy towers retained outside ``nn.Module``."""
+        for tower in self._lazy_towers.values():
+            tower.close()
 
     def freeze_modules(self) -> None:
         """Freeze the submodules the core reports in ``frozen_module_paths``.
@@ -628,9 +759,10 @@ class ArchModelBase(nn.Module, ABC):
         return self
 
     def train(self, mode: bool = True) -> "ArchModelBase":
-        """Keep pinned towers in ``eval`` through the trainer's ``train()``."""
+        """Keep all declared frozen towers in ``eval`` through ``train()``."""
         super().train(mode)
-        for tower_name in self.tower_dtypes or {}:
+        eager_names = (name for name, source in self.tower_sources.items() if not source.lazy)
+        for tower_name in dict.fromkeys((*eager_names, *(self.tower_dtypes or ()))).keys():
             tower = getattr(self, tower_name, None)
             if tower is not None:
                 tower.eval()
@@ -669,11 +801,13 @@ class ArchModelBase(nn.Module, ABC):
     def build_core(cls, spec: WorldModelSpec) -> ArchCore:
         """Assemble the core for one built spec via ``core_cls.from_spec``.
 
-        ``core_options`` (declared by the family) and the model's
-        ``frozen_streams`` / ``active_streams`` (when set) are its options.
-        Any check of the spec against what the core can run happens inside
-        ``from_spec``, before a single parameter is allocated.
+        Runs ``spec_checks`` first, then forwards ``core_options`` (declared by
+        the family) and ``frozen_streams`` / ``active_streams`` (when set) to
+        ``from_spec`` so invalid specs fail before a single parameter is
+        allocated.
         """
+        for check in cls.spec_checks:
+            check(spec)
         options: Dict[str, Any] = dict(cls.core_options)
         if cls.frozen_streams is not None:
             options["frozen_streams"] = cls.frozen_streams
@@ -710,14 +844,29 @@ class ArchModelBase(nn.Module, ABC):
         """
         towers: Dict[str, Any] = {}
         for name, source in cls.tower_sources.items():
+            if source.lazy:
+                continue
             encoder = source.declared_in(spec)
             if encoder is None and source.required:
                 raise ValueError(
                     f"model {spec.model_type!r}: {cls.__name__} needs tower "
                     f"{name!r} from {source.where}, which declares no "
                     "source_encoder")
-            towers[name] = None if encoder is None else build(
-                encoder, spec=spec, path=getattr(cfg, source.path_field))
+            if encoder is None:
+                towers[name] = None
+                continue
+            path = getattr(cfg, source.path_field, None)
+            if not path and source.fallback_path_field is not None:
+                path = getattr(cfg, source.fallback_path_field, None)
+            kwargs: Dict[str, Any] = {"spec": spec, "path": path or ""}
+            if source.require_weights_field is not None:
+                require = bool(getattr(cfg, source.require_weights_field, False))
+                kwargs["require_weights"] = require
+                kwargs["strict"] = require
+            tower = build(encoder, **kwargs)
+            if source.post_build is not None:
+                tower = source.post_build(tower, cfg)
+            towers[name] = tower
         return towers
 
     @classmethod
@@ -745,7 +894,10 @@ class ArchModelBase(nn.Module, ABC):
         spec = cfg.build_spec()
         core = cls.build_core(spec)
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
-        return model.to(dtype=resolve_dtype(cfg.dtype))
+        model = model.to(dtype=resolve_dtype(cfg.dtype))
+        if cls.quantize_rope_base and hasattr(model.core, "set_rope_base_dtype"):
+            model.core.set_rope_base_dtype(model._dtype)
+        return model
 
     @abstractmethod
     def encode_batch(self, sample: Mapping[str, Any]) -> Dict[str, Any]:
@@ -890,7 +1042,10 @@ class ArchModelBase(nn.Module, ABC):
                 f"factory/<model_name>/transfer.py and point the subclass's "
                 f"'transfer' attribute at it")
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        self.core.load_state_dict(self.transfer(payload), strict=True)
+        params = inspect.signature(self.transfer).parameters
+        mapped = (self.transfer(payload, target_spec=self.spec)
+                  if "target_spec" in params else self.transfer(payload))
+        self.core.load_state_dict(mapped, strict=True)
         logger.info("[arch] core weights loaded from %s", path)
         if device is not None:
             self.to(device)

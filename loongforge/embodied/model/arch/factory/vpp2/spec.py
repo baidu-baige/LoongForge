@@ -25,11 +25,10 @@ from ...heads.flow import build_flow_head
 from ...diffusion.loss import LossMaskSpec, LossSpec, TokenMeanSquaredError
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
-from ...streams.blocks import ActionStream, WanVideoStream
+from ...streams.blocks import ActionStream, WanVideoStream, build_wan_clip, build_wan_vae
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import i2v_channel_block, linear_token_encoder
 from ...streams.engine import AttentionGroup
-from ...towers import build_wan_clip, build_wan_vae
 from ...visibility.combine import Visibility
 from ...visibility.phases import CONDITION, Phase, phase_labels
 from ...visibility.rules import label_edge, same_stream

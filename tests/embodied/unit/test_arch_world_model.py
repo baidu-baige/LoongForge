@@ -37,16 +37,17 @@ from loongforge.embodied.model.arch.builder import (
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
+from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
 from loongforge.embodied.model.arch.diffusion.timesteps import RngPolicy, TimestepSampler
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.conditions import InjectionKind
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
+from loongforge.embodied.model.arch.visibility.mask import AttentionMasks
 
 from test_arch_blocks import BATCH, CONTEXT_LEN, tiny_spec
 
-# internw0_delta is absent here: its ``track_align`` head raises
-# NotImplementedError at build time (see the last case in this file), so a
-# whole-model forward is unreachable.
+# InternW0's four-term forward needs static delta queries and multi-frame memory;
+# its training semantics are covered by test_arch_internw0_delta_training.py.
 BUILDABLE = ("vpp2", "fastwam")
 
 
@@ -406,16 +407,9 @@ def test_loss_target_error_lists_both_candidate_keys():
     assert head.source_stream in message
 
 
-def test_internw0_delta_track_head_raises_at_build_time():
-    """``track_align`` is not a flow head, so the build raises rather than
-    constructing a head of the wrong shape.
-
-    This test is also the reason ``internw0_delta`` is absent from
-    ``BUILDABLE``: the whole-model forward is unreachable, so it does not join
-    the parametrize set above.
-    """
-    with pytest.raises(NotImplementedError, match="track_align"):
-        world(tiny_spec("internw0_delta"))
+def test_internw0_delta_base_heads_build_without_track():
+    model = world(tiny_spec("internw0_delta"))
+    assert set(model.heads) == {"video_flow", "action_flow", "future_delta", "semantic_future"}
 
 
 # ---- step 1: one draw, in the declared order ----
@@ -660,3 +654,69 @@ def test_loss_mask_on_an_unknown_stream_is_rejected():
     base = tiny_spec("vpp2")
     with pytest.raises(ValueError, match="loss_masks names unknown streams"):
         replace(base, loss_masks={"text": LossMaskSpec("context_mask")})
+
+
+def test_stream_noising_window_and_value_mask_preserve_clean_prefix_and_rng():
+    """``StreamNoisingSpec`` draws window-only noise, zeros invalid cells and keeps prefix clean."""
+    base = tiny_spec("fastwam")
+    diffusion = replace(
+        base.diffusion,
+        stream_noising={
+            "video": StreamNoisingSpec(
+                frame_start=1,
+                value_mask=lambda batch, raw: batch["video_valid"],
+            ),
+            "action": StreamNoisingSpec(
+                value_mask=lambda batch, raw: batch["action_valid"],
+            ),
+        },
+    )
+    spec = replace(base, diffusion=diffusion)
+    model = world(spec)
+    batch = fake_batch(spec)
+    video_valid = torch.ones((BATCH, 1, 1, *batch["video"].shape[-2:]), dtype=torch.bool)
+    video_valid[:, :, :, -1:, :] = False
+    action_valid = torch.ones_like(batch["action"], dtype=torch.bool)
+    action_valid[:, -1:, :] = False
+    batch["video_valid"] = video_valid
+    batch["action_valid"] = action_valid
+
+    torch.manual_seed(0)
+    draw = model.draw(batch)
+    runtime = model.add_noise(batch, draw)
+    assert torch.equal(draw.noise["video"][:, :, :1], torch.zeros_like(batch["video"][:, :, :1]))
+    assert torch.equal(runtime.targets["video"][:, :, :1], torch.zeros_like(batch["video"][:, :, :1]))
+    expected_prefix = batch["video"][:, :, :1].masked_fill(~video_valid, 0.0)
+    assert torch.equal(runtime.noised["video"][:, :, :1], expected_prefix)
+    assert (runtime.noised["video"][:, :, :, -1:, :] == 0).all()
+    assert (runtime.targets["video"][:, :, :, -1:, :] == 0).all()
+    assert (runtime.noised["action"][:, -1:, :] == 0).all()
+    assert (runtime.targets["action"][:, -1:, :] == 0).all()
+
+    with pytest.raises(ValueError, match="frame_start=2 exceeds TokenTimestep.clean_prefix=1"):
+        bad_diffusion = replace(
+            base.diffusion,
+            stream_noising={"video": StreamNoisingSpec(frame_start=2)},
+        )
+        replace(base, diffusion=bad_diffusion)
+
+
+def test_world_model_attention_masks_populates_runtime_masks():
+    """``WorldModelSpec.attention_masks`` attaches ``key_valid`` and ``query_valid`` without touching ``loss_valid``."""
+    base = tiny_spec("vpp2")
+
+    def build_masks(batch, model_spec, layout, clean_streams):
+        del batch, model_spec
+        bsz = clean_streams["video"].shape[0]
+        return AttentionMasks(
+            key_valid=torch.ones(bsz, layout.total, dtype=torch.bool),
+            query_valid={"video": torch.ones(bsz, layout.range_of("video").length, dtype=torch.bool)},
+        )
+
+    spec = replace(base, attention_masks=build_masks)
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    assert runtime.key_valid is not None and runtime.key_valid.shape == (BATCH, model.layout.total)
+    assert "video" in runtime.query_valid
+    assert runtime.loss_valid == {}

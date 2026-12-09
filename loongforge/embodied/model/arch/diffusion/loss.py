@@ -17,26 +17,40 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+import math
+from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
 
 from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
-from ..loss_proto import LossGate, LossObjective, Reducer, TimestepWeight
+from ..loss_proto import LossGate, LossMask, LossObjective, Reducer, TargetBuilder, TimestepWeight
 from .timesteps import Constant, TimestepSampler, UniformShift
+
+if TYPE_CHECKING:
+    from ..heads.hidden_ref import HiddenStateRef
+    from ..layout import TokenLayout
+    from ..spec.world import WorldModelSpec
 
 __all__ = [
     "BatchGate",
     "Bsmntw",
     "CosineDistance",
+    "FrameDeltaTarget",
     "LossMaskSpec",
     "LossSpec",
+    "MaskedMean",
     "MeanSquaredError",
+    "PooledMaskedMean",
+    "TimestepThresholdGate",
     "TokenMeanSquaredError",
     "UniformWeight",
     "WeightRamp",
+    "sum_detached_loss_statistics",
+    "unfold_frame_delta",
+    "validate_pool_order",
 ]
 
 
@@ -72,6 +86,185 @@ class BatchGate:
             shape = tuple(mask.shape) if isinstance(mask, Tensor) else type(mask).__name__
             raise ValueError(f"BatchGate({self.key!r}): expected a 1-D [B] mask, got {shape}")
         return mask.to(dtype=torch.bool)
+
+
+@dataclass(frozen=True)
+class TimestepThresholdGate:
+    """Select samples whose quantized stream timestep is at or below a ceiling.
+
+    Attributes:
+        stream: Stream name looked up in ``timesteps``.
+        max_timestep: Upper bound on the quantized training timestep.
+    """
+
+    stream: str
+    max_timestep: float
+    batch_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stream, str) or not self.stream:
+            raise ValueError(
+                f"TimestepThresholdGate.stream must be a non-empty string, got {self.stream!r}"
+            )
+        if not math.isfinite(self.max_timestep):
+            raise ValueError(
+                f"TimestepThresholdGate.max_timestep must be finite, got {self.max_timestep!r}"
+            )
+
+    def __call__(self, batch: Mapping[str, Any], *,
+                 timesteps: Mapping[str, Tensor]) -> Tensor:
+        del batch
+        return timesteps[self.stream].float() <= self.max_timestep
+
+
+def sum_detached_loss_statistics(
+    values: Tensor, group: dist.ProcessGroup | None,
+) -> tuple[Tensor, int]:
+    """All-reduce detached loss numerator/denominator statistics across a DP group."""
+    result = values.detach().clone()
+    if not dist.is_available() or not dist.is_initialized():
+        return result, 1
+    dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
+    return result, dist.get_world_size(group)
+
+
+def validate_pool_order(
+    pool_order: tuple[str, ...], group: dist.ProcessGroup | None = None,
+) -> int:
+    """Verify loss pool column order agrees across DP ranks and return its count."""
+    if dist.is_available() and dist.is_initialized():
+        size = dist.get_world_size(group)
+        if size > 1:
+            rank_orders: list[Any] = [None] * size
+            dist.all_gather_object(rank_orders, pool_order, group=group)
+            if any(order != pool_order for order in rank_orders):
+                raise ValueError(
+                    f"Loss pool order differs across data-parallel ranks: {rank_orders}"
+                )
+    return len(pool_order)
+
+
+def unfold_frame_delta(
+    video: Tensor, *, patch_size: tuple[int, int], frame_start: int = 0,
+) -> Tensor:
+    """Compute patch-unfolded inter-frame differences on ``video[:, :, frame_start:]``.
+
+    Args:
+        video: Clean video latents shaped ``[B, C, F, H, W]``.
+        patch_size: Spatial patch height and width ``(ph, pw)``.
+        frame_start: Leading frame index where the delta window begins.
+
+    Returns:
+        Contiguous ``[B, (F - frame_start - 1) * (H // ph) * (W // pw), C * ph * pw]``
+        patch-delta tensor.
+    """
+    if video.ndim != 5:
+        raise ValueError(f"unfold_frame_delta expects [B,C,F,H,W], got {tuple(video.shape)}")
+    if frame_start < 0 or video.shape[2] - frame_start < 2:
+        raise ValueError(
+            f"unfold_frame_delta requires at least 2 frames from frame_start={frame_start}, "
+            f"got F={video.shape[2]}"
+        )
+    window = video[:, :, frame_start:]
+    delta = window[:, :, 1:] - window[:, :, :-1]
+    batch_size, channels, frames, height, width = delta.shape
+    ph, pw = patch_size
+    if ph <= 0 or pw <= 0 or height % ph != 0 or width % pw != 0:
+        raise ValueError(
+            f"unfold_frame_delta patch_size={patch_size} does not divide spatial shape {(height, width)}"
+        )
+    tokens_per_frame = (height // ph) * (width // pw)
+    return F.unfold(
+        delta.permute(0, 2, 1, 3, 4).reshape(batch_size * frames, channels, height, width),
+        kernel_size=patch_size,
+        stride=patch_size,
+    ).transpose(1, 2).reshape(
+        batch_size, frames * tokens_per_frame, channels * ph * pw
+    ).contiguous()
+
+
+@dataclass(frozen=True)
+class FrameDeltaTarget:
+    """Build patch-unfolded inter-frame deltas from a clean video stream.
+
+    Implements ``TargetBuilder`` for ``LossSpec.target_fn``.
+
+    Attributes:
+        stream: Clean stream name looked up in ``clean_streams``.
+        frame_start: Leading latent-frame index where the delta window begins.
+    """
+
+    stream: str = "video"
+    frame_start: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.stream, str) or not self.stream:
+            raise ValueError(
+                f"FrameDeltaTarget.stream must be a non-empty string, got {self.stream!r}"
+            )
+        if isinstance(self.frame_start, bool) or not isinstance(self.frame_start, int) or self.frame_start < 0:
+            raise ValueError(
+                f"FrameDeltaTarget.frame_start must be a non-negative integer, got {self.frame_start!r}"
+            )
+
+    def __call__(
+        self,
+        batch: Mapping[str, Any],
+        clean_streams: Mapping[str, Tensor],
+        spec: WorldModelSpec,
+    ) -> Tensor:
+        del batch
+        return unfold_frame_delta(
+            clean_streams[self.stream],
+            patch_size=spec.geometry.patch_size[1:],
+            frame_start=self.frame_start,
+        )
+
+
+@dataclass(frozen=True)
+class MaskedMean:
+    """Average valid elements across the batch, optionally syncing across DP ranks.
+
+    Low-precision errors (FP16 / BF16) are accumulated in FP32 to prevent
+    overflow in valid-element sums.
+
+    Attributes:
+        distributed: When True, all-reduce detached numerator and valid-count
+            statistics across the DP process group while keeping local gradients
+            exact.
+    """
+
+    distributed: bool = False
+
+    def __call__(
+        self, error: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
+        active: Tensor | None = None, layout: TokenLayout | None = None,
+        group: dist.ProcessGroup | None = None, **_context: Any,
+    ) -> Tensor:
+        del layout
+        if valid is None:
+            valid = torch.ones_like(error, dtype=torch.bool)
+        if error.shape != valid.shape:
+            raise ValueError(f"loss mask shape {valid.shape} does not match {error.shape}")
+        if active is not None:
+            valid = valid.to(device=error.device) & self._expand(active, error)
+        if error.dtype in (torch.float16, torch.bfloat16):
+            error = error.float()
+        if weight is not None:
+            error = error * self._expand(weight, error)
+        counted = valid.to(device=error.device, dtype=error.dtype)
+        numerator = (error * counted).sum()
+        if not self.distributed:
+            return numerator / counted.sum().clamp(min=1.0)
+        statistics, size = sum_detached_loss_statistics(torch.stack((numerator, counted.sum())), group)
+        total, count = statistics.unbind()
+        count = count.clamp(min=1.0)
+        backward = size * numerator / count
+        return backward + (total / count - backward.detach())
+
+    @staticmethod
+    def _expand(value: Tensor, error: Tensor) -> Tensor:
+        return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
 
 
 def _reject_valid(valid: Tensor | None, *, objective: str) -> None:
@@ -194,28 +387,40 @@ class LossMaskSpec:
         unit: ``"step"``: one column per unit on axis 1 of the tensor.
             ``"video_frame"``: one column per pixel frame, folded onto the
             latent frames on axis 2 by the VAE temporal stride.
+        valid_key: Optional batch key of a bool ``[B, T, D]`` cell-validity
+            mask (True counts); ``unit="step"`` only.
+        dim_pad_key: Optional batch key of a bool ``[B, D]`` feature-dimension
+            padding mask (True is padded); ``unit="step"`` only.
     """
 
     pad_key: str
     keep_key: str | None = None
     unit: str = "step"
+    valid_key: str | None = None
+    dim_pad_key: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.pad_key or self.keep_key == "":
+        if (not self.pad_key or self.keep_key == ""
+                or self.valid_key == "" or self.dim_pad_key == ""):
             raise ValueError(
-                "LossMaskSpec: pad_key must be a nonempty batch key, and so must "
-                f"keep_key when given; got pad_key={self.pad_key!r}, "
-                f"keep_key={self.keep_key!r}")
+                "LossMaskSpec: pad_key must be a nonempty batch key, and optional "
+                "mask keys must be nonempty when given; "
+                f"got pad_key={self.pad_key!r}, keep_key={self.keep_key!r}, "
+                f"valid_key={self.valid_key!r}, dim_pad_key={self.dim_pad_key!r}")
         if self.keep_key == self.pad_key:
             raise ValueError(
                 f"LossMaskSpec: keep_key and pad_key are both {self.pad_key!r}")
+        keys = self.batch_keys
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"LossMaskSpec: mask keys must be distinct, got {keys}")
         if self.unit not in _PADDING_UNITS:
             raise ValueError(
                 f"LossMaskSpec.unit must be one of {_PADDING_UNITS}, got {self.unit!r}")
-        if self.keep_key is not None and self.unit != "step":
+        if self.unit != "step" and any(
+                key is not None for key in (self.keep_key, self.valid_key, self.dim_pad_key)):
             raise ValueError(
-                f"LossMaskSpec.keep_key applies to unit='step' only; a padded "
-                f"{self.unit} has no counterpart of a kept terminal step")
+                f"LossMaskSpec: keep_key/valid_key/dim_pad_key apply to unit='step' only; "
+                f"got unit={self.unit!r}")
 
     @property
     def axis(self) -> int:
@@ -225,7 +430,10 @@ class LossMaskSpec:
     @property
     def batch_keys(self) -> tuple[str, ...]:
         """The batch keys this declaration reads, in reading order."""
-        return (self.pad_key,) if self.keep_key is None else (self.pad_key, self.keep_key)
+        return tuple(
+            key for key in (self.pad_key, self.keep_key, self.valid_key, self.dim_pad_key)
+            if key is not None
+        )
 
     def padded(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
                temporal_stride: int) -> Tensor | None:
@@ -282,6 +490,193 @@ class LossMaskSpec:
                 f"temporal stride {stride} (that needs 1 + {stride} x ({frames} - 1))")
         tail = pad[:, 1:].reshape(pad.shape[0], frames - 1, stride).all(dim=2)
         return torch.cat([pad[:, :1], tail], dim=1)
+
+    def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
+              temporal_stride: int = 1) -> Tensor | None:
+        """Return a bool valid mask for ``raw``, or ``None`` when no mask key is present.
+
+        When ``valid_key`` or ``dim_pad_key`` is configured, combines cell validity
+        ``[B, T, D]``, step padding ``[B, T]``, and dimension padding ``[B, D]``
+        into a ``[B, T, D]`` mask; otherwise returns ``~self.padded(...)``.
+        """
+        if self.valid_key is None and self.dim_pad_key is None:
+            padded = self.padded(batch, raw, stream=stream, temporal_stride=temporal_stride)
+            return None if padded is None else ~padded
+        if raw.ndim != 3:
+            raise ValueError(f"stream {stream!r}: cell/dim LossMaskSpec requires [B,T,D], got {tuple(raw.shape)}")
+        cell = None if self.valid_key is None else batch.get(self.valid_key)
+        if cell is not None:
+            if not isinstance(cell, Tensor) or tuple(cell.shape) != tuple(raw.shape):
+                raise ValueError(
+                    f"stream {stream!r}: batch[{self.valid_key!r}] must have shape {tuple(raw.shape)}, "
+                    f"got {getattr(cell, 'shape', type(cell).__name__)}"
+                )
+            cell = cell.to(device=raw.device, dtype=torch.bool)
+        step_pad = self.padded(batch, raw, stream=stream, temporal_stride=temporal_stride)
+        dim_pad = None if self.dim_pad_key is None else batch.get(self.dim_pad_key)
+        if dim_pad is not None:
+            expected_dim = (raw.shape[0], raw.shape[2])
+            if not isinstance(dim_pad, Tensor) or tuple(dim_pad.shape) != expected_dim:
+                raise ValueError(
+                    f"stream {stream!r}: batch[{self.dim_pad_key!r}] must have shape {expected_dim}, "
+                    f"got {getattr(dim_pad, 'shape', type(dim_pad).__name__)}"
+                )
+            dim_pad = dim_pad.to(device=raw.device, dtype=torch.bool)
+        if cell is None and step_pad is None and dim_pad is None:
+            return None
+        mask = torch.ones_like(raw, dtype=torch.bool)
+        if cell is not None:
+            mask &= cell
+        if step_pad is not None:
+            mask &= ~step_pad.unsqueeze(-1)
+        if dim_pad is not None:
+            mask &= ~dim_pad.unsqueeze(1)
+        return mask
+
+
+@dataclass(frozen=True)
+class PooledMaskedMean:
+    """Mix per-sample means with source-weighted family cell means across DP ranks.
+
+    Attributes:
+        mask: Fallback ``LossMaskSpec`` evaluated when ``valid`` is omitted.
+        dim_weight_key: Batch key for optional per-dimension weights ``[B, D]``.
+        sample_weight_key: Batch key for optional per-sample weights ``[B]``.
+        weighted_cells_key: Batch key for bool ``[B]`` pooled-policy flags.
+        pool_key: Batch key for bool ``[B, K]`` family pool membership.
+        pool_count_key: Batch metadata key for expected pool count ``K``.
+    """
+
+    mask: LossMaskSpec = LossMaskSpec(
+        "action_is_pad", valid_key="action_mask", dim_pad_key="action_dim_is_pad",
+    )
+    dim_weight_key: str = "action_dim_loss_weight"
+    sample_weight_key: str = "action_loss_weight"
+    weighted_cells_key: str = "action_loss_weighted_valid_cells"
+    pool_key: str = "action_loss_weighted_valid_cells_pool"
+    pool_count_key: str = "action_loss_pool_count"
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "dim_weight_key", "sample_weight_key", "weighted_cells_key",
+            "pool_key", "pool_count_key",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(
+                    f"PooledMaskedMean.{field_name} must be a non-empty string, got {value!r}"
+                )
+
+    def __call__(
+        self, raw: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
+        active: Tensor | None = None, layout: TokenLayout | None = None,
+        batch: Mapping[str, Any] | None = None, group: dist.ProcessGroup | None = None,
+        expected_pool_count: int | None = None, **_context: Any,
+    ) -> Tensor:
+        del layout
+        if raw.ndim != 3:
+            raise ValueError("PooledMaskedMean error must have shape [B,T,D]")
+        if active is not None:
+            raise ValueError("PooledMaskedMean expects pool membership to describe every sample")
+        batch = {} if batch is None else batch
+        if expected_pool_count is None:
+            raw_pool_count = batch.get(self.pool_count_key)
+            if raw_pool_count is not None:
+                if isinstance(raw_pool_count, bool) or not isinstance(raw_pool_count, int) or raw_pool_count < 0:
+                    raise ValueError(
+                        f"{self.pool_count_key} must be a non-negative integer, got {raw_pool_count!r}"
+                    )
+                expected_pool_count = raw_pool_count
+        if valid is None:
+            resolved = self.mask.valid(batch, raw, stream=self.mask.pad_key)
+            valid = torch.ones_like(raw, dtype=torch.bool) if resolved is None else resolved
+        if valid.shape != raw.shape:
+            raise ValueError(f"mask shape {valid.shape} does not match {raw.shape}")
+        valid = valid.to(device=raw.device, dtype=raw.dtype)
+        if weight is None:
+            weight = raw.new_ones(raw.shape[0])
+        dimension_weight = batch.get(self.dim_weight_key)
+        if dimension_weight is not None:
+            if tuple(dimension_weight.shape) != (raw.shape[0], raw.shape[2]):
+                raise ValueError(f"{self.dim_weight_key} must have shape [B,D]")
+            dimension_weight = dimension_weight.to(device=raw.device, dtype=raw.dtype)
+        element = raw if dimension_weight is None else raw * dimension_weight.unsqueeze(1)
+        per_sample = (element * valid).sum(dim=(1, 2)) / valid.sum(dim=(1, 2)).clamp(min=1.0)
+        weight = weight.to(device=raw.device, dtype=raw.dtype).reshape(-1)
+        if weight.numel() != raw.shape[0]:
+            raise ValueError("timestep weight must have shape [B]")
+        policy = batch.get(self.weighted_cells_key)
+        supplied_policy = policy is not None
+        policy = (torch.zeros_like(per_sample, dtype=torch.bool) if policy is None
+                  else policy.to(device=raw.device, dtype=torch.bool).reshape(-1))
+        if policy.numel() != raw.shape[0]:
+            raise ValueError(f"{self.weighted_cells_key} batch mismatch")
+        pools = batch.get(self.pool_key)
+        if pools is None:
+            if expected_pool_count is not None and expected_pool_count > 1:
+                if bool(policy.any()):
+                    raise ValueError(
+                        "Weighted samples require explicit membership when multiple pools are configured"
+                    )
+                pools = policy.new_zeros((raw.shape[0], expected_pool_count))
+            else:
+                pools = policy[:, None]
+        else:
+            pools = pools.to(device=raw.device, dtype=torch.bool)
+            if pools.ndim == 1:
+                pools = pools.unsqueeze(-1)
+            if pools.ndim != 2 or pools.shape[0] != raw.shape[0] or pools.shape[1] <= 0:
+                raise ValueError(f"{self.pool_key} must have shape [B,K], K>0")
+            if expected_pool_count is not None and pools.shape[1] != expected_pool_count:
+                raise ValueError(
+                    f"Pool membership requires {expected_pool_count} configured columns"
+                )
+            memberships = pools.sum(dim=1)
+            if bool((memberships > 1).any()):
+                raise ValueError("each sample may belong to at most one family pool")
+            pool_policy = memberships == 1
+            if supplied_policy and not torch.equal(pool_policy, policy):
+                raise ValueError("weighted-cell policy disagrees with family pool membership")
+            policy = pool_policy
+        legacy = ~policy
+        cell_weight = valid if dimension_weight is None else valid * dimension_weight.unsqueeze(1)
+        sample_weight = batch.get(self.sample_weight_key)
+        sample_weight = (torch.ones_like(per_sample) if sample_weight is None
+                         else sample_weight.to(device=raw.device, dtype=raw.dtype).reshape(-1))
+        if sample_weight.numel() != raw.shape[0]:
+            raise ValueError(f"{self.sample_weight_key} batch mismatch")
+        if not bool(torch.isfinite(sample_weight).all()) or bool((sample_weight <= 0).any()):
+            raise ValueError(f"{self.sample_weight_key} must be finite and positive")
+        # Non-unit legacy source weights replace canonical dimension weights.
+        nonunit_legacy = legacy & ((sample_weight - 1.0).abs() > 1e-7)
+        uniform = (raw * valid).sum(dim=(1, 2)) / valid.sum(dim=(1, 2)).clamp(min=1.0)
+        per_sample = torch.where(nonunit_legacy, uniform * sample_weight, per_sample)
+        legacy_sum = (per_sample[legacy] * weight[legacy]).sum()
+        legacy_count = legacy.sum().to(per_sample.dtype)
+        numerators, denominators, counts = [], [], []
+        for index in range(pools.shape[1]):
+            members = pools[:, index]
+            absolute = cell_weight[members]
+            relative = absolute / sample_weight[members, None, None]
+            denominators.append(relative.sum())
+            counts.append((relative.sum(dim=(1, 2)) > 0).sum().to(per_sample.dtype))
+            numerators.append((raw[members] * absolute * weight[members, None, None]).sum())
+        statistics, size = sum_detached_loss_statistics(torch.stack((
+            legacy_sum, legacy_count, *numerators, *denominators, *counts)), group)
+        pool_count = pools.shape[1]
+        global_numerator = statistics[2:2 + pool_count]
+        global_denominator = statistics[2 + pool_count:2 + 2 * pool_count].clamp(min=1e-12)
+        global_count = statistics[2 + 2 * pool_count:2 + 3 * pool_count]
+        total_count = (statistics[1] + global_count.sum()).clamp(min=1.0)
+        local_pools = legacy_sum.new_zeros(())
+        global_pools = statistics[0].new_zeros(())
+        for index in range(pool_count):
+            scale = global_count[index] / global_denominator[index]
+            local_pools = local_pools + numerators[index] * scale
+            global_pools = global_pools + global_numerator[index] * scale
+        backward = size * (legacy_sum + local_pools) / total_count
+        global_loss = (statistics[0] + global_pools) / total_count
+        return backward + (global_loss - backward.detach())
 
 
 @dataclass(frozen=True)
@@ -449,8 +844,15 @@ class LossSpec:
         weight_of: Timestep-dimension weight (``UniformWeight`` means none).
         target_key: Optional batch key holding the supervision target directly
             (offline teacher features, autoregressive labels, auxiliary heads).
-        loss_mask: Optional per-term ``LossMaskSpec`` read from the batch to
-            exclude padded steps/frames from loss reduction.
+        target_ref: Optional ``HiddenStateRef`` resolving the target from a
+            captured stream hidden state (e.g. online self-distillation).
+        target_fn: Optional ``TargetBuilder`` deriving the supervision target
+            from clean stream tensors during ``WorldModel.add_noise``.
+        prediction_range: Optional ``(start, stop)`` token slice applied to
+            the head prediction along axis 1 before computing the objective.
+        loss_mask: Optional per-term ``LossMask`` (e.g. ``LossMaskSpec``) read
+            from the batch to exclude padded steps/frames/canvas regions from
+            loss reduction.
         gate: Optional ``LossGate`` for per-sample runtime gating; logs
             ``loss_<name>_active`` when set.
         reducer: Optional ``Reducer`` taking unreduced error, timestep weights,
@@ -467,7 +869,10 @@ class LossSpec:
     enabled: bool = True
     weight_of: TimestepWeight = UniformWeight()
     target_key: str | None = None
-    loss_mask: LossMaskSpec | None = None
+    target_ref: HiddenStateRef | None = None
+    target_fn: TargetBuilder | None = None
+    prediction_range: tuple[int, int] | None = None
+    loss_mask: LossMask | None = None
     gate: LossGate | None = None
     reducer: Reducer | None = None
 
@@ -489,9 +894,29 @@ class LossSpec:
                 f"LossSpec({self.name!r}).target_key must be a non-empty batch key, "
                 f"got {self.target_key!r}"
             )
-        if self.loss_mask is not None and not isinstance(self.loss_mask, LossMaskSpec):
+        if self.target_fn is not None and not callable(self.target_fn):
             raise TypeError(
-                f"LossSpec({self.name!r}).loss_mask must be a LossMaskSpec, "
+                f"LossSpec({self.name!r}).target_fn must be callable, "
+                f"got {type(self.target_fn).__name__}"
+            )
+        target_sources = sum(
+            source is not None for source in (self.target_key, self.target_ref, self.target_fn)
+        )
+        if target_sources > 1:
+            raise ValueError(
+                f"LossSpec({self.name!r}): target_key, target_ref and target_fn are mutually exclusive"
+            )
+        if self.prediction_range is not None and not 0 <= self.prediction_range[0] < self.prediction_range[1]:
+            raise ValueError(
+                f"LossSpec({self.name!r}).prediction_range must be a non-empty "
+                f"non-negative range, got {self.prediction_range}"
+            )
+        if self.loss_mask is not None and not (
+            callable(getattr(self.loss_mask, "valid", None))
+            and hasattr(self.loss_mask, "batch_keys")
+        ):
+            raise TypeError(
+                f"LossSpec({self.name!r}).loss_mask must implement LossMask, "
                 f"got {type(self.loss_mask).__name__}"
             )
 

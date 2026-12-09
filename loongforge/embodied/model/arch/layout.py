@@ -215,6 +215,50 @@ class TokenLayout:
         return TokenLayout(segments=self.segments,
                            labels={**self.labels, **extra})
 
+    def append_stream_tokens(
+        self,
+        stream: str,
+        count: int,
+        *,
+        label_overrides: Mapping[str, int | bool] | None = None,
+        copy_from_prefix: bool = True,
+    ) -> TokenLayout:
+        """Append ``count`` static tokens to ``stream`` and shift later segments.
+
+        Used by models that attach learned query maps (such as future-delta
+        queries) to the tail of an existing stream segment while keeping all
+        visibility rules driven by layout labels.
+        """
+        if count <= 0:
+            raise ValueError(f"TokenLayout.append_stream_tokens: count must be positive, got {count}")
+        target = self.range_of(stream)
+        overrides = dict(label_overrides or {})
+        if copy_from_prefix and target.length < count:
+            raise ValueError(
+                f"TokenLayout.append_stream_tokens: stream {stream!r} has length "
+                f"{target.length} < count {count}"
+            )
+        new_segments: list[SegmentRange] = []
+        shifted = False
+        for seg in self.segments:
+            if seg.stream == stream:
+                new_segments.append(SegmentRange(stream=seg.stream, start=seg.start, stop=seg.stop + count))
+                shifted = True
+            elif shifted:
+                new_segments.append(SegmentRange(stream=seg.stream, start=seg.start + count, stop=seg.stop + count))
+            else:
+                new_segments.append(seg)
+        new_labels: dict[str, Tensor] = {}
+        for name, values in self.labels.items():
+            if name in overrides:
+                extra = torch.full((count,), overrides[name], dtype=values.dtype, device=values.device)
+            elif copy_from_prefix:
+                extra = values[target.start:target.start + count]
+            else:
+                extra = values[target.stop - 1:target.stop].expand(count).clone()
+            new_labels[name] = torch.cat((values[:target.stop], extra, values[target.stop:]))
+        return TokenLayout(segments=tuple(new_segments), labels=new_labels)
+
     def label_views(self) -> tuple[LabelView, LabelView]:
         """Return the (query side, key side) label views handed to ``Predicate``."""
         return LabelView(self, "query"), LabelView(self, "key")
