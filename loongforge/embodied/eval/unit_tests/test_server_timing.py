@@ -127,3 +127,123 @@ def test_concurrent_flush_is_safe(tmp_path) -> None:
         list(pool.map(recorder.record, range(200)))
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["count"] == 200
+
+
+def test_client_latency_writes_raw_samples(tmp_path) -> None:
+    """The client keeps samples (not a summary) so percentiles stay exact."""
+    from loongforge.embodied.eval.transport.client import ClientLatency, merge_client_samples
+
+    path = tmp_path / "worker_0" / "client_timing.json"
+    recorder = ClientLatency(enabled=True, path=str(path), flush_every=1)
+    for value in (10.0, 20.0, 30.0, 40.0):
+        recorder.record(value)
+    merged = merge_client_samples([path])
+    assert merged["count"] == 4
+    assert merged["mean"] == 25.0
+    assert merged["p50"] == 25.0
+
+
+def test_client_latency_is_off_without_the_env_flag(tmp_path) -> None:
+    """No flag -> no file, so the report shows n/a instead of zeros."""
+    from loongforge.embodied.eval.transport.client import ClientLatency
+
+    path = tmp_path / "client_timing.json"
+    ClientLatency(enabled=False, path=str(path)).record(1.0)
+    assert not path.exists()
+
+
+class _FakeListener:
+    """Stand-in for the websockets server object, which only needs ``close``."""
+
+    def __init__(self) -> None:
+        """Run __init__."""
+        self.closed = False
+
+    def close(self) -> None:
+        """Run close."""
+        self.closed = True
+
+
+def test_idle_exit_closes_the_listener_when_nobody_is_connected() -> None:
+    """A resident service with no client for the grace period shuts itself down."""
+    import asyncio
+
+    server = PolicyServer(
+        policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0, exit_when_idle_sec=0.1
+    )
+    listener = _FakeListener()
+    asyncio.run(server._watch_idle(listener))
+    assert listener.closed is True
+
+
+def test_idle_exit_is_disabled_by_default() -> None:
+    """0 keeps the historical behaviour: serve until killed."""
+    import asyncio
+
+    server = PolicyServer(policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0)
+    listener = _FakeListener()
+    asyncio.run(server._watch_idle(listener))  # returns immediately
+    assert listener.closed is False
+    assert server.connections == 0
+
+
+def test_idle_exit_keeps_serving_while_a_client_is_connected() -> None:
+    """Idle is measured on connections, so a busy sim never looks idle."""
+    import asyncio
+
+    async def scenario() -> _FakeListener:
+        server = PolicyServer(
+            policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0, exit_when_idle_sec=0.1
+        )
+        server._connections = 1  # one sim attached
+        listener = _FakeListener()
+        watch = asyncio.create_task(server._watch_idle(listener))
+        await asyncio.sleep(0.3)
+        watch.cancel()
+        return listener
+
+    assert asyncio.run(scenario()).closed is False
+
+
+def _group_spec(tmp_path, runs: int) -> dict:
+    return {"group": "g", "runs": runs, "after_sec": 0.1, "dir": str(tmp_path / "idle")}
+
+
+def _publish(tmp_path, group: str, name: str) -> None:
+    d = tmp_path / "idle" / group
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"run_{name}.done").write_text("{}", encoding="utf-8")
+
+
+def test_group_exit_waits_for_every_run_to_finish(tmp_path) -> None:
+    """One idle service must not retire the group while runs are still going."""
+    import asyncio
+
+    async def scenario() -> _FakeListener:
+        server = PolicyServer(
+            policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0,
+            idle_exit=_group_spec(tmp_path, 2),
+        )
+        _publish(tmp_path, "g", "a")  # only one of two runs done
+        listener = _FakeListener()
+        watch = asyncio.create_task(server._watch_idle(listener))
+        await asyncio.sleep(0.3)  # several poll intervals
+        watch.cancel()
+        return listener
+
+    assert asyncio.run(scenario()).closed is False
+
+
+def test_group_exit_retires_all_services_after_the_last_run(tmp_path) -> None:
+    """Once every run published its marker, an idle service exits."""
+    import asyncio
+
+    server = PolicyServer(
+        policy=MockPolicy(action_chunk_size=1), host="127.0.0.1", port=0,
+        idle_exit=_group_spec(tmp_path, 2),
+    )
+    _publish(tmp_path, "g", "a")
+    _publish(tmp_path, "g", "b")
+    listener = _FakeListener()
+    asyncio.run(server._watch_idle(listener))
+    assert listener.closed is True

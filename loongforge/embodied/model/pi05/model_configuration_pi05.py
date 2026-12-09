@@ -65,6 +65,11 @@ class Pi05ModelConfig:
     # noise per request, matching the official openpi client. Set it only for
     # reproducible / noise-aligned experiments; batching then shares that seed.
     noise_seed: Optional[int] = None
+    # Leading action dims the checkpoint predicts relative to the current state
+    # (openpi ``AbsoluteActions`` output transform). After unnormalization the
+    # raw state is added back to the first ``delta_action_dims`` dims, e.g. 7 for
+    # ``pi05_droid_jointpos`` (7 joint deltas + absolute gripper). 0 = absolute.
+    delta_action_dims: int = 0
 
     # Training-time model switches
     freeze_vision_encoder: bool = False
@@ -79,3 +84,19 @@ class Pi05ModelConfig:
     compile_scope: str = "backbone"
     compile_fullgraph: bool = True
     compile_dynamic: bool = False
+
+    # Prompt format for the state-free pi05 path (``state_encoding: ""``):
+    #   "task_action" — "Task: <instruction>;\nAction: " (LoongForge legacy)
+    #   "raw"         — "<instruction>\n" (openpi pi0 format; matches LIBERO's
+    #                   ``env.language_instruction``, which is lower-cased)
+    prompt_format: str = "task_action"
+    # "openpi": official case-preserving state-free PaligemmaTokenizer,
+    # with newline encoded separately; "raw" remains legacy.
+
+    def __post_init__(self) -> None:
+        """Validate enum-like fields that OmegaConf cannot check."""
+        if self.prompt_format not in ("task_action", "raw", "openpi"):
+            raise ValueError(
+                f"Invalid prompt_format={self.prompt_format!r}; "
+                "expected 'task_action', 'raw' or 'openpi'."
+            )

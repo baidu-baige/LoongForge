@@ -41,7 +41,7 @@ def benchmark_family(config: Dict[str, Any]) -> str:
     name = str(benchmark.get("name") or "").lower()
     if name == "libero" or name.startswith("libero_"):
         return "libero"
-    if name in {"calvin", "simplerenv", "robotwin", "maniskill", "robodojo"}:
+    if name in {"calvin", "simplerenv", "robotwin", "maniskill", "robolab", "robodojo", "molmospaces"}:
         return name
     raise ValueError(f"Unsupported benchmark.name: {benchmark.get('name')!r}")
 
@@ -114,6 +114,11 @@ def plan_libero(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     if explicit_chunk > 0:
         chunk = max(1, explicit_chunk)
     overrides = benchmark.get("suite_overrides") or {}
+    # Optional: run several tasks in one worker process. LIBERO's official
+    # protocol is one episode per task, so without this every episode pays a
+    # fresh torch/robosuite import (dominant on a slow shared filesystem).
+    # Default 1 keeps the original one-task-per-shard plan.
+    tasks_per_unit = max(1, int(benchmark.get("tasks_per_unit") or 1))
     shards: List[Shard] = []
     for suite, tasks in per_suite:
         # In per_task mode the env is seeded once per process and reused, so the
@@ -125,22 +130,26 @@ def plan_libero(config: Dict[str, Any], total_workers: int) -> List[Shard]:
         # normal episode-level chunking is safe even under per_task.
         if suite_mode == "per_task" and not _scene_snapshot_dir(config):
             suite_chunk = max(1, episodes_per_task)
+            group_size = 1
         else:
             suite_chunk = chunk
-        for task in tasks:
+            group_size = tasks_per_unit
+        for start in range(0, len(tasks), group_size):
+            group = tasks[start:start + group_size]
             for offset, count in _ranges(0, episodes_per_task, suite_chunk):
                 patch = {
                     "suite": suite,
-                    "task_ids": [task],
+                    "task_ids": group,
                     "episode_offset": offset,
                     "episodes_per_task": count,
                 }
                 patch.update(overrides.get(suite) or {})
+                task_label = f"{group[0]}" if len(group) == 1 else f"{group[0]}-{group[-1]}"
                 shards.append(
                     {
-                        "id": f"{suite}/task={task}/eps={offset}-{offset + count - 1}",
+                        "id": f"{suite}/task={task_label}/eps={offset}-{offset + count - 1}",
                         "overrides": {"benchmark": patch},
-                        "expected": count,
+                        "expected": count * len(group),
                         "_schedule_group": suite,
                         "_estimated_cost": int(
                             patch.get("max_steps")
@@ -481,6 +490,62 @@ def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     )
 
 
+def robolab_tasks(config: Dict[str, Any]) -> List[str]:
+    """Resolve the RoboLab task list from ``benchmark.tasks`` or ``benchmark.task_name``."""
+    benchmark = _benchmark(config)
+    tasks = benchmark.get("tasks")
+    if isinstance(tasks, str):
+        tasks = [tasks]
+    if tasks:
+        seen: set = set()
+        return [str(task) for task in tasks if not (task in seen or seen.add(task))]
+    task = str(benchmark.get("task_name") or "")
+    if not task:
+        raise ValueError("robolab planning needs benchmark.task_name or benchmark.tasks")
+    return [task]
+
+
+def plan_robolab(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """RoboLab: one shard per task, ``episodes_per_task`` episodes inside it.
+
+    RoboLab steps ``num_envs`` environments in lockstep inside one Isaac Sim
+    process and resets them together once per run, so a task is the natural
+    unit: the shard pins ``num_envs`` / ``num_runs`` / ``seed`` and the runner
+    emits one record per (run, env). Splitting a task across processes would
+    replay the same scene sequence, which is exactly the ``per_task`` trap.
+    """
+    benchmark = _benchmark(config)
+    tasks = robolab_tasks(config)
+    num_envs = max(1, int(benchmark.get("num_envs") or 1))
+    episodes = int(benchmark.get("episodes_per_task") or num_envs)
+    if episodes % num_envs:
+        raise ValueError(
+            f"robolab episodes_per_task={episodes} must be a multiple of num_envs={num_envs} "
+            "(episodes = num_envs * num_runs)"
+        )
+    runs = episodes // num_envs
+    offset = int(benchmark.get("episode_offset") or 0)
+    if benchmark.get("seed") is not None:
+        base_seed = int(benchmark["seed"])
+    else:
+        base_seed = int((config.get("run") or {}).get("seed") or 0)
+    return [
+        {
+            "id": f"{task}/seed={base_seed + offset}",
+            "overrides": {
+                "benchmark": {
+                    "task_name": task,
+                    "seed": base_seed + offset,
+                    "num_envs": num_envs,
+                    "num_runs": runs,
+                }
+            },
+            "expected": episodes,
+        }
+        for task in tasks
+    ]
+
+
 PLANNERS: Dict[str, Planner] = {
     "libero": plan_libero,
     "calvin": plan_calvin,
@@ -488,6 +553,8 @@ PLANNERS: Dict[str, Planner] = {
     "simplerenv": plan_episode_indexed,
     "maniskill": plan_episode_indexed,
     "robodojo": plan_robodojo,
+    "robolab": plan_robolab,
+    "molmospaces": plan_episode_indexed,
 }
 
 #: ``benchmark.kit_group_units``: RoboDojo units one Isaac Sim process runs back to back.

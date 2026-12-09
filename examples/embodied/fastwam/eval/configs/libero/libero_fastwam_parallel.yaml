@@ -1,0 +1,109 @@
+# FastWAM LIBERO parallel-evaluation template (one inference service per GPU,
+# N sim workers per GPU, global queue).
+# Fill /path/to/... below and run with examples/embodied/fastwam/eval/run_libero_eval_parallel.sh.
+#
+# Protocol is the official FastWAM one (see libero_spatial.yaml for the notes
+# that must not change): per_task env seeding, num_steps_wait 30, binarized
+# gripper, 7D delta actions, 10 of each 32-action chunk executed per replan.
+# What changes vs the serial entry is how episodes are driven: N sims per
+# service, one episode per unit chunk, camera renders skipped inside a chunk.
+#
+# Measured on 8xA800 (2000 episodes, chunk_execute_steps=10, batch 8/5):
+#   OSMesa 173.7 min -> 20.32 min E2E / 16.80 min steady (8.5x / 10.1x), success 96.6%
+#   EGL     73.9 min -> 18.02 min E2E / 14.57 min steady (4.1x /  5.1x), success 97.4%
+# Re-calibrate N/chunk on a new machine (N is the biggest foot-gun; see the
+# parallel-eval guide):
+#   python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+#       --config <this file> --n 16,24,48 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
+
+benchmark:
+  name: libero
+  suites: [libero_spatial, libero_object, libero_goal, libero_10]
+  max_tasks: 0
+  episodes_per_task: 50
+  episodes_per_chunk: 4
+  max_steps: 0
+  suite_overrides:
+    libero_spatial: {max_steps: 400}
+    libero_object: {max_steps: 400}
+    libero_goal: {max_steps: 400}
+    libero_10: {max_steps: 700}
+  num_steps_wait: 30
+  continuous_gripper: false
+  prefer_controller_ee: false
+  controller_force_update: false
+  env_seed_mode: per_task
+  # Freeze the pre-reset RNG so an episode can run on any sim (episode-level
+  # sharding). Without it the per_task seed mode only supports task-level split.
+  scene_snapshot_dir: /path/to/libero_snapshots
+  return_action_chunk: true
+  plan_order: lpt
+  skip_intra_chunk_obs: true
+
+model:
+  backend: loongforge
+  model_type: fastwam
+  name: fastwam-libero-parallel
+  backbone_variant: wan22_5b
+  dtype: bfloat16
+  variant: uncond
+  load_text_encoder: true
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+  redirect_common_files: false
+  action_dim: 7
+  action_horizon: 32
+  proprio_dim: 8
+  action_infer_mode: first_frame
+  num_inference_steps: 10
+  sigma_shift: 1.0
+  noise_seed: 42
+  num_video_frames: 9
+  model_id: Wan-AI/Wan2.2-TI2V-5B
+  tokenizer_model_id: /path/to/Wan2.2-TI2V-5B
+
+server:
+  host: 127.0.0.1
+  port: 12200
+  health_port: 12201
+  python: /path/to/loongforge_vla/bin/python
+  log: /path/to/LoongForge-VLA/loongforge/embodied/eval/reports/fastwam/libero/parallel/policy_server.log
+  start_timeout_sec: 1800
+  ckpt_path: /path/to/fastwam_libero_ckpt.pt
+  dataset_statistics_path: /path/to/fastwam_libero_ckpt_dataset_stats.json
+  loongforge_root: /path/to/LoongForge-VLA
+  tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
+  use_bf16: true
+  chunk_execute_steps: 10
+  # FastWAM is inference-heavy on CPU-sim LIBERO; batching keeps the GPU busy.
+  # Set max_batch_size: 1 / max_wait_ms: 0 for per-request latency isolation.
+  batching:
+    max_batch_size: 8
+    max_wait_ms: 5
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+# LIBERO is a CPU-sim family: use pools.cpu_sim (gpu_sim is ignored).
+pools:
+  cpu_sim:
+    n_sims_per_server: 24
+    placement: co_locate
+
+env:
+  eval_root: /path/to/LoongForge-VLA/loongforge/embodied/eval
+  libero_config_path: /path/to/libero_config
+  mujoco_gl: egl        # egl (GPU) or osmesa (CPU software); keep both sides paired
+  pyopengl_platform: egl
+  ld_library_path: /path/to/nvidia_lib
+
+run:
+  output_dir: /path/to/LoongForge-VLA/loongforge/embodied/eval/reports/fastwam/libero/parallel
+  seed: 42
+  save_trace: false
+  save_replay: false
+
+timeouts:
+  policy_call_ms: 600000
+  per_step_sec: 600
+  per_episode_sec: 1800

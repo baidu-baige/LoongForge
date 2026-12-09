@@ -149,10 +149,10 @@ uv pip install -e ".[gpu]"
 
 ### Setup TransformerEngine (GPU only)
 
-The `setup_env.py` script clones, patches, and compiles TransformerEngine:
+The `tools/setup_env.py` script clones, patches, and compiles TransformerEngine:
 
 ```bash
-python setup_env.py --te-tag v2.9
+python tools/setup_env.py --te-tag v2.9
 ```
 
 This script will automatically:

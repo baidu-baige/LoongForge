@@ -2150,3 +2150,5 @@ def test_gr00t_n1_7_factory_aliases_raw_dataset_stats_and_swallows_kwargs(monkey
     other = {"new_embodiment": {"state": {"x": [2.0]}, "action": {"y": [3.0]}}}
     spec.model.predict_action(images=[], instructions=[], state=None, dataset_stats=other)
     assert "robodojo_arx_x5" in calls[-1]
+
+

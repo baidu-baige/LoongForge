@@ -59,9 +59,39 @@ def validate_parallel_config(
 
     k = gpu.get("n_sims_per_server")
     vram_total = env.get("vram_total_mb")
-    if k is not None and vram_total:
-        need = k * (env.get("vram_per_sim_mb") or 0) + (env.get("vram_model_mb") or 0)
-        add("gpu: k*vram_per_sim + vram_model <= vram_total", f"{need} <= {vram_total}", need <= vram_total)
+    vram_per_sim = env.get("vram_per_sim_mb")
+    vram_model = env.get("vram_model_mb")
+    server_total = env.get("server_vram_total_mb")
+    separate = str(env.get("placement") or "co_locate") == "separate"
+    if k is not None and vram_total and vram_per_sim:
+        if separate:
+            # Sim and model live on different cards: each card only has to hold
+            # its own share, so checking them separately is both tighter and
+            # correct (the combined form would over-count the model).
+            need = k * float(vram_per_sim)
+            add("gpu(sim): k*vram_per_sim <= vram_total", f"{need:.0f} <= {vram_total}", need <= float(vram_total))
+            if vram_model is not None and server_total:
+                add(
+                    "gpu(server): vram_model <= server_vram_total",
+                    f"{float(vram_model):.0f} <= {server_total}",
+                    float(vram_model) <= float(server_total),
+                )
+            elif vram_model is not None:
+                add(
+                    "gpu(server): vram_model <= server_vram_total",
+                    f"model {float(vram_model):.0f} MiB, server_vram_total unmeasured",
+                    True,
+                    "unchecked",
+                )
+        else:
+            need = k * float(vram_per_sim) + float(vram_model or 0.0)
+            add(
+                "gpu: k*vram_per_sim + vram_model <= vram_total",
+                f"{need:.0f} <= {vram_total}",
+                need <= float(vram_total),
+            )
+    elif k is not None and vram_total:
+        add("gpu: k*vram_per_sim + vram_model <= vram_total", f"N={k}, vram_per_sim unmeasured", True, "unchecked")
 
     timeout = (calibrated.get("timeouts") or {}).get("policy_call_ms")
     # The queue depth is N (sims per server) whether the pool is CPU- or GPU-sim.
