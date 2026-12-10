@@ -9,6 +9,7 @@ import asyncio
 import logging
 import time
 import traceback
+from pathlib import Path
 from typing import Any, Dict
 
 import websockets.asyncio.server
@@ -32,6 +33,8 @@ class PolicyServer:
         port: int = 10093,
         metadata: Dict[str, Any] | None = None,
         batching: Dict[str, Any] | None = None,
+        exit_when_idle_sec: float = 0.0,
+        idle_exit: Dict[str, Any] | None = None,
     ) -> None:
         """Run __init__."""
         self._policy = policy
@@ -44,6 +47,23 @@ class PolicyServer:
         self._latency = LatencyRecorder.from_env()
         self._batching = dict(batching or {})
         self._batcher: AsyncBatcher | None = None
+        # Opt-in self-shutdown for a resident service: 0 keeps the historical
+        # "serve until killed" behaviour. Idle is measured on *connections*, not
+        # requests -- a sim holds one open for its whole unit, so a slow rollout
+        # or a scene rebuild never looks idle.
+        self._exit_when_idle_sec = float(exit_when_idle_sec or 0.0)
+        self._connections = 0
+        self._idle_since: float | None = None
+        # Group variant: retire only after the *whole* set of runs is done, which
+        # the coordinator announces with one marker file per finished run. A
+        # single idle service means nothing -- the next sweep point may still be
+        # starting -- so the run count is the real signal.
+        self._idle_exit = dict(idle_exit or {})
+
+    @property
+    def connections(self) -> int:
+        """Return the number of live client connections."""
+        return self._connections
 
     def serve_forever(self) -> None:
         """Run serve_forever."""
@@ -80,18 +100,75 @@ class PolicyServer:
                 await self._batcher.start()
                 logger.info("Server-side batching enabled: %s", self._batching)
             try:
-                await server.serve_forever()
+                idle_watch = asyncio.create_task(self._watch_idle(server))
+                try:
+                    await server.serve_forever()
+                finally:
+                    idle_watch.cancel()
             finally:
                 if self._batcher is not None:
                     logger.info("Batcher stats: %s", self._batcher.stats)
                     await self._batcher.stop()
                 self._latency.flush()
 
+    async def _watch_idle(self, server: Any) -> None:
+        """Close the listener once nobody needs this service any more.
+
+    Two modes: ``idle_exit`` retires the whole group after the coordinator has
+    reported ``runs`` finished runs (one marker file each); plain
+    ``exit_when_idle_sec`` retires a single service after that long with no
+    client connected.
+    """
+        group = self._idle_exit.get("runs") if self._idle_exit else 0
+        if not group and self._exit_when_idle_sec <= 0:
+            return
+        after_sec = float(self._idle_exit.get("after_sec") or 0.0) if group else self._exit_when_idle_sec
+        poll = max(0.5, min(5.0, after_sec))
+        while True:
+            await asyncio.sleep(poll)
+            if self._connections:
+                self._idle_since = None
+                continue
+            now = time.monotonic()
+            if self._idle_since is None:
+                self._idle_since = now
+                if group:
+                    logger.info("Idle; waiting for %d finished run(s) before retiring", int(group))
+                else:
+                    logger.info("No client connected; exiting in %.0fs unless one reconnects", after_sec)
+                continue
+            if now - self._idle_since < after_sec:
+                continue
+            if group and self._runs_done() < int(group):
+                continue
+            logger.info("Idle for %.0fs -- shutting the policy server down", now - self._idle_since)
+            server.close()
+            return
+
+    def _runs_done(self) -> int:
+        """Count the finished-run markers this group has published so far."""
+        spec = self._idle_exit
+        directory = Path(str(spec.get("dir") or "/tmp/loongforge_idle")) / str(spec.get("group") or "")
+        try:
+            return len(list(directory.glob("run_*.done")))
+        except OSError:
+            return 0
+
     async def _handler(self, websocket: websockets.asyncio.server.ServerConnection) -> None:
         """Run _handler."""
         packer = msgpack_numpy.Packer()
-        await websocket.send(packer.pack(self._metadata))
+        self._connections += 1
+        self._idle_since = None
+        try:
+            await websocket.send(packer.pack(self._metadata))
+            await self._serve_connection(websocket, packer)
+        finally:
+            self._connections -= 1
 
+    async def _serve_connection(
+        self, websocket: websockets.asyncio.server.ServerConnection, packer: Any
+    ) -> None:
+        """Run one connection until the client goes away."""
         while True:
             try:
                 msg = msgpack_numpy.unpackb(await websocket.recv())

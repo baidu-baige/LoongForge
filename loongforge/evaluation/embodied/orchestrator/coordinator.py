@@ -24,6 +24,7 @@ that come up short are re-run (up to ``MAX_REPAIR_ROUNDS``) instead of aborting.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import signal
@@ -37,7 +38,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from loongforge.evaluation.embodied.orchestrator.config import apply_config
+from loongforge.evaluation.embodied.orchestrator.config import (
+    apply_config,
+    normalise_external_urls,
+    parse_external_url,
+)
 from loongforge.evaluation.embodied.orchestrator.server_manager import (
     build_argparser as build_server_argparser,
     start_server,
@@ -91,6 +96,15 @@ def _server_env(index: int, gpu: int) -> Dict[str, str]:
     if timing_base:
         env["LOONGFORGE_EVAL_TIMING_PATH"] = f"{timing_base}.server{index}"
     return env
+
+
+def _external_urls(config: Dict[str, Any]) -> List[str]:
+    """Return the resident policy server URLs, or ``[]`` when we own the servers.
+
+    In this mode the coordinator never starts, watches or terminates a server:
+    the service outlives every calibration point that connects to it.
+    """
+    return normalise_external_urls(config)
 
 
 def _shard_config(
@@ -278,11 +292,16 @@ def _build_slots(
     return slots
 
 
-def _validate_gpu_resources(config: Dict[str, Any], n_per_server: int, is_gpu_sim: bool) -> None:
+def _validate_gpu_resources(
+    config: Dict[str, Any], n_per_server: int, is_gpu_sim: bool, placement: str = "co_locate"
+) -> None:
     """Fail fast when the requested sim count cannot fit next to the model.
 
     Only runs when the config provides the hardware facts; the numbers come
-    from the calibration report (``resources.gpu_sim``).
+    from the calibration report (``resources.gpu_sim``). With ``separate``
+    placement the sims and the model live on different cards, so the model is
+    checked against ``server_vram_total_mb`` on its own instead of being added
+    to every sim card's budget.
     """
     if not is_gpu_sim:
         return
@@ -292,14 +311,24 @@ def _validate_gpu_resources(config: Dict[str, Any], n_per_server: int, is_gpu_si
     vram_model = resources.get("vram_model_mb")
     if vram_model is None and resources.get("vram_model_gb") is not None:
         vram_model = float(resources["vram_model_gb"]) * 1024
-    if not (vram_total and vram_per_sim and vram_model is not None):
+    if not (vram_total and vram_per_sim):
         return
-    need = n_per_server * float(vram_per_sim) + float(vram_model)
+    need = n_per_server * float(vram_per_sim)
+    separate = placement == "separate"
+    if not separate and vram_model is not None:
+        need += float(vram_model)
     if need > float(vram_total):
         raise ValueError(
-            f"GPU-sim placement needs {need:.0f} MiB per card "
-            f"(N={n_per_server} x {vram_per_sim} MiB + model {vram_model:.0f} MiB) "
+            f"GPU-sim placement needs {need:.0f} MiB per sim card "
+            f"(N={n_per_server} x {vram_per_sim} MiB"
+            f"{'' if separate else f' + model {vram_model:.0f} MiB'}) "
             f"but resources.gpu_sim.vram_total_mb is {vram_total}"
+        )
+    server_total = resources.get("server_vram_total_mb")
+    if separate and vram_model is not None and server_total and float(vram_model) > float(server_total):
+        raise ValueError(
+            f"the resident model needs {float(vram_model):.0f} MiB but "
+            f"resources.gpu_sim.server_vram_total_mb is {server_total}"
         )
 
 
@@ -352,13 +381,18 @@ def _launch_unit(
     # assign a new worker index, so create the directory before the unit starts.
     (output_dir / f"worker_{index}").mkdir(parents=True, exist_ok=True)
     log = open(output_dir / f"worker_{index}.log", "a", buffering=1)
-    env = None
+    env = dict(os.environ)
     if sim_gpu is not None:
         # CPU-sim families render with MuJoCo/EGL (LIBERO) on a GPU the policy
         # server does not own; without a pin every worker lands on device 0.
-        env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = str(sim_gpu)
         env["MUJOCO_EGL_DEVICE_ID"] = str(sim_gpu)
+    if env.get("LOONGFORGE_EVAL_TIMING", "").strip().lower() in {"1", "true", "yes", "on"}:
+        # One client-timing file per unit: the unit is short-lived, so its
+        # samples can be merged into exact per-point percentiles afterwards.
+        # The server-side path must not be reused -- it is cumulative and shared.
+        env["LOONGFORGE_EVAL_TIMING_PATH"] = str(output_dir / f"worker_{index}" / "client_timing.json")
+        env.setdefault("LOONGFORGE_EVAL_TIMING_FLUSH_EVERY", "1")
     return subprocess.Popen(
         [sys.executable, "-m", "loongforge.evaluation.embodied.orchestrator.run", "--config", str(cfg_path)],
         stdout=log,
@@ -524,6 +558,12 @@ def _await_slot(
 
     Returns ``(proc, timed_out)``; a timed-out unit is killed here so its slot frees
     and it goes through the usual retry/repair path.
+
+    The kill goes through ``_terminate`` (SIGTERM first, then SIGKILL) rather than
+    ``_kill_tree`` so the unit process can run its ``finally`` teardown: a runner
+    that writes temporary files gets a chance to clean up, and one that restores a
+    shared file gets a chance to restore it. A SIGKILL here would leave whatever it
+    was writing half-finished, permanently.
     """
     while True:
         for proc in list(pool):
@@ -534,7 +574,7 @@ def _await_slot(
             for proc, (_, index) in list(pool.items()):
                 if now - started_at[index] > timeout_sec:
                     print(f"[coordinator] unit {index} exceeded {timeout_sec:.0f}s; killing it", flush=True)
-                    _kill_tree(proc)
+                    _terminate(proc)
                     return proc, True
         time.sleep(1)
 
@@ -574,6 +614,28 @@ def _terminate(proc: subprocess.Popen, timeout: float = 30) -> None:
         _kill_tree(proc)
 
 
+def _publish_idle_exit(config: Dict[str, Any], output_dir: Path) -> None:
+    """Tell a resident group that this run finished every unit it planned.
+
+    Reached only after the dispatch loop drained the global queue, the repair
+    rounds closed the coverage gaps and no unit is still in flight -- the same
+    condition the non-resident path uses to tear its own servers down. The
+    services count these markers and retire together once ``idle_exit.runs`` of
+    them exist, so a single idle service never takes the group down mid-sweep.
+    Only a resident pool has services to retire, so nothing is published when
+    the coordinator owns its servers.
+    """
+    spec = (config.get("server") or {}).get("idle_exit") or {}
+    runs = int(spec.get("runs") or 0)
+    if not runs or not _external_urls(config):
+        return
+    directory = Path(str(spec.get("dir") or "/tmp/loongforge_idle")) / str(spec.get("group") or "")
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / f"run_{hashlib.sha1(str(output_dir).encode('utf-8')).hexdigest()[:12]}.done"
+    marker.write_text(json.dumps({"output_dir": str(output_dir)}), encoding="utf-8")
+    print(f"[coordinator] idle-exit: published {marker}", flush=True)
+
+
 def _install_sigterm_cleanup() -> Optional[Callable]:
     """Make SIGTERM raise SystemExit so ``run``'s ``finally`` teardown executes.
 
@@ -610,12 +672,16 @@ class _ServerWatchdog(threading.Thread):
         gpus: List[int],
         interval_sec: float = WATCHDOG_INTERVAL_SEC,
         probe_interval_sec: float = WATCHDOG_PROBE_INTERVAL_SEC,
+        ping_timeout_sec: float = PROBE_PING_TIMEOUT_SEC,
     ) -> None:
         super().__init__(daemon=True, name="server-watchdog")
         self._servers = servers  # list of (proc, args); replaced in place on restart
         self._gpus = gpus
         self._interval = interval_sec
         self._probe_interval = probe_interval_sec
+        # A ping queues behind the inferences already in flight, so the budget has
+        # to grow with N; the default is the historical constant.
+        self._ping_timeout_sec = float(ping_timeout_sec or PROBE_PING_TIMEOUT_SEC)
         self._stop_event = threading.Event()  # NB: not ``_stop`` -- Thread reserves that name
         self._unhealthy: Dict[int, int] = {}
         self._last_probe: Dict[int, float] = {}
@@ -656,7 +722,7 @@ class _ServerWatchdog(threading.Thread):
         client = None
         try:
             client = PolicyClient(host=args.host, port=args.port, timeout=PROBE_CONNECT_TIMEOUT_SEC)
-            client.ping(timeout=PROBE_PING_TIMEOUT_SEC)
+            client.ping(timeout=self._ping_timeout_sec)
             return True
         except Exception:
             return False
@@ -811,7 +877,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run a coordinated (G server : G x N worker) evaluation with dynamic dispatch."""
     server_gpus, n_per_server, sim_gpus, placement, is_gpu_sim = _resolve_placement(config)
     concurrency = max(1, len(server_gpus) * n_per_server)
-    _validate_gpu_resources(config, n_per_server, is_gpu_sim)
+    _validate_gpu_resources(config, n_per_server, is_gpu_sim, placement)
     plan = plan_shards(config, concurrency)
     expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan}
     shards_by_id = {shard["id"]: shard for shard in plan}
@@ -837,13 +903,14 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         (config.get("benchmark") or {}).get("offline_expert_check_scan")
     ) and bool(config.get("pools"))
     port_base = int(os.environ.get("LOONGFORGE_COORD_PORT_BASE", str(DEFAULT_PORT_BASE)))
+    external_urls = [] if scan_mode else _external_urls(config)
     servers = []
-    if not scan_mode:
+    if not scan_mode and not external_urls:
         _assert_ports_free(
             [port_base + PORT_STRIDE * index + offset
              for index in range(len(server_gpus)) for offset in (0, 1)]
         )
-    for index, gpu in ([] if scan_mode else enumerate(server_gpus)):
+    for index, gpu in ([] if scan_mode or external_urls else enumerate(server_gpus)):
         port = port_base + PORT_STRIDE * index
         health_port = port + 1
         server_log = str(output_dir / f"policy_server_{index}.log")
@@ -864,7 +931,23 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         server_args.health_port = health_port
         server_args.server_log = server_log
         servers.append((start_server(server_args, _server_env(index, gpu)), server_args))
-    urls = [f"ws://{args.host}:{args.port}" for _, args in servers]
+    if external_urls:
+        # Resident servers: the addresses are given, so there is nothing to bind
+        # and nothing to own. ``server_gpus`` still describes where they live (and
+        # how many there are), which is what pairs slots with sim GPUs.
+        urls = list(external_urls)
+        remote = sorted({parse_external_url(url)[0] for url in urls} - {"127.0.0.1", "localhost", "::1"})
+        if remote:
+            # The RPC and health endpoints have no authentication, and a resident
+            # service stays up far longer than a sweep: say so once.
+            print(
+                f"[coordinator] WARNING: resident services on {remote} have no authentication "
+                "-- bind them to 127.0.0.1 unless the network is trusted",
+                file=sys.stderr,
+                flush=True,
+            )
+    else:
+        urls = [f"ws://{args.host}:{args.port}" for _, args in servers]
     if scan_mode:
         # One (no-server) slot per sim slot, pinned to the sim GPU.
         slots = [(None, gpu) for gpu in sim_gpus for _ in range(n_per_server)]
@@ -884,7 +967,9 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         server_gpus,
         interval_sec=float(coordinator_cfg.get("watchdog_interval_sec") or WATCHDOG_INTERVAL_SEC),
         probe_interval_sec=float(coordinator_cfg.get("watchdog_probe_interval_sec") or WATCHDOG_PROBE_INTERVAL_SEC),
+        ping_timeout_sec=float(coordinator_cfg.get("probe_ping_timeout_sec") or PROBE_PING_TIMEOUT_SEC),
     )
+    max_repair_rounds = int(coordinator_cfg.get("max_repair_rounds") or MAX_REPAIR_ROUNDS)
     watchdog_started = False
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
@@ -892,6 +977,17 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     try:
         for proc, args in servers:
             wait_healthz(f"http://{args.host}:{args.health_port}/healthz", args.server_start_timeout_sec, proc)
+        for url in external_urls:
+            # Fail fast when a resident service is not up. It is not ours, so a
+            # failed probe must never trigger a restart -- the operator owns its
+            # lifecycle (and the health port follows the server port + 1, the
+            # same convention ``start_server`` uses).
+            host, port = parse_external_url(url)
+            wait_healthz(
+                f"http://{host}:{port + 1}/healthz",
+                base_args.server_start_timeout_sec,
+                None,
+            )
         started = time.time()  # worker wall only (exclude model load)
         if servers:
             watchdog.start()
@@ -909,8 +1005,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
             # ``episode_id`` (and a runner with resume only redoes what is missing).
-            # Only a still-incomplete run after MAX_REPAIR_ROUNDS needs a human.
-            for _ in range(MAX_REPAIR_ROUNDS):
+            # Only a still-incomplete run after max_repair_rounds needs a human.
+            for _ in range(max_repair_rounds):
                 records = read_records_by_unit(output_dir, len(all_shards))
                 launched = [shard["id"] for shard in all_shards]
                 short = short_shards(expected_by_shard, launched, records)
@@ -951,6 +1047,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     launched_ids = [shard["id"] for shard in all_shards]
     validation = validate(expected_by_shard, launched_ids, read_records_by_unit(output_dir, len(all_shards)))
     print(f"[coordinator] {format_report(validation)}", flush=True)
+    _publish_idle_exit(config, output_dir)
     if validation["unexpected"]:
         print(
             f"[coordinator] note: {validation['unexpected']} episode(s) ran outside the planned seed range "
@@ -980,6 +1077,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "gpus": server_gpus,
         "sim_gpus": sim_gpus,
         "placement": placement,
+        "external_urls": external_urls,
         "n_sims_per_server": n_per_server,
         "concurrency": concurrency,
         "n_units": len(plan),

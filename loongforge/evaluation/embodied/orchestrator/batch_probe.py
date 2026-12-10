@@ -292,6 +292,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # ``--batches`` only drives the scaling path. Accepting it under
+    # ``--equivalence`` would silently measure a single batch size, which is how
+    # ``--equivalence --batches 1,2,4,8`` used to look like a sweep over four
+    # batch sizes while only one B was measured. Fail before loading the model.
+    if args.equivalence and args.batches:
+        parser.error(
+            "--equivalence measures one batch size; pass --batch-size, "
+            "or drop --equivalence to sweep --batches"
+        )
+
     model, metadata = _build_model(args.config)
     if args.equivalence:
         seeds = [int(seed) for seed in args.seeds.split(",") if seed]

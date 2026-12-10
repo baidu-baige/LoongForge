@@ -3,8 +3,8 @@
 
 """FastWAM collator for LoongForge embodied dataloaders."""
 
-import sys
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -96,8 +96,9 @@ class FastWAMPreprocessor(BasePreprocessor):
 
         # Use pre-computed context from RobotVideoDataset if available
         if "context" in examples[0] and "context_mask" in examples[0]:
-            context = torch.stack([ex["context"].float() for ex in examples], dim=0)
-            context_mask = torch.stack([ex["context_mask"].bool() for ex in examples], dim=0)
+            with torch.no_grad():
+                context = torch.stack([ex["context"].detach().float() for ex in examples], dim=0)
+                context_mask = torch.stack([ex["context_mask"].detach().bool() for ex in examples], dim=0)
         else:
             context, context_mask = self._build_context(prompts)
         video = torch.stack(videos, dim=0)
@@ -105,10 +106,13 @@ class FastWAMPreprocessor(BasePreprocessor):
         proprio_tensor = None
         if not all(p is None for p in proprio):
             proprio_dim = next(p.shape[1] for p in proprio if p is not None)
-            proprio_tensor = torch.stack([
-                p if p is not None else torch.zeros((action.shape[1], proprio_dim), dtype=torch.float32)
-                for p in proprio
-            ], dim=0)
+            proprio_tensor = torch.stack(
+                [
+                    p if p is not None else torch.zeros((action.shape[1], proprio_dim), dtype=torch.float32)
+                    for p in proprio
+                ],
+                dim=0,
+            )
 
         return FastWAMPreparedBatch(
             video=video,
@@ -199,19 +203,20 @@ class FastWAMPreprocessor(BasePreprocessor):
         """Build text context tensors from prompt strings or cache files."""
         cache_paths = self._context_cache_paths(prompts)
         if cache_paths:
-            contexts, masks = [], []
-            for path in cache_paths:
-                payload = torch.load(path, map_location="cpu")
-                context = payload.get("context", payload.get("prompt_emb", payload.get("embedding")))
-                mask = payload.get("context_mask", payload.get("mask", payload.get("attention_mask")))
-                if context is None or mask is None:
-                    raise KeyError(f"FastWAM text cache missing context/mask tensors: {path}")
-                contexts.append(context)
-                masks.append(mask)
-            context = torch.stack(contexts, dim=0).float()
-            mask = torch.stack(masks, dim=0).bool()
-            context[~mask] = 0.0
-            return context, torch.ones_like(mask, dtype=torch.bool)
+            with torch.no_grad():
+                contexts, masks = [], []
+                for path in cache_paths:
+                    payload = torch.load(path, map_location="cpu")
+                    context = payload.get("context", payload.get("prompt_emb", payload.get("embedding")))
+                    mask = payload.get("context_mask", payload.get("mask", payload.get("attention_mask")))
+                    if context is None or mask is None:
+                        raise KeyError(f"FastWAM text cache missing context/mask tensors: {path}")
+                    contexts.append(context.detach())
+                    masks.append(mask.detach())
+                context = torch.stack(contexts, dim=0).float()
+                mask = torch.stack(masks, dim=0).bool()
+                context[~mask] = 0.0
+                return context, torch.ones_like(mask, dtype=torch.bool)
 
         context = torch.zeros((len(prompts), self.context_len, self.text_dim), dtype=torch.float32)
         context_mask = torch.ones((len(prompts), self.context_len), dtype=torch.bool)

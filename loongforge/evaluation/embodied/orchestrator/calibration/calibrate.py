@@ -24,15 +24,18 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, Iterator, List, Sequence
 
+from loongforge.evaluation.embodied.orchestrator.config import normalise_external_urls
 from loongforge.evaluation.embodied.orchestrator.calibration.config import (
     calibration_key,
     save_calibration,
@@ -95,12 +98,140 @@ def _read_timing(path: Path) -> Dict[str, Any]:
     }
 
 
+def _resident_urls(config: Dict[str, Any]) -> List[str]:
+    """The resident policy servers this sweep reuses (empty when we own them)."""
+    return normalise_external_urls(config)
+
+
+def _resident_timing_paths(config: Dict[str, Any], n_urls: int) -> List[str]:
+    """Where each resident server writes its cumulative timing summary.
+
+    A resident service is started by the operator, so calibration cannot inject
+    ``LOONGFORGE_EVAL_TIMING_PATH`` per sweep point the way it does for a server
+    it owns. ``calibrate.resident_timing_path`` names the file(s) instead: a list
+    with one entry per service, or a single path -- optionally containing
+    ``{index}`` -- for a pool that numbers its files the same way.
+    """
+    raw = (config.get("calibrate") or {}).get("resident_timing_path")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    paths = []
+    for index, item in enumerate(raw):
+        text = str(item).replace("{index}", str(index))
+        if n_urls > 1 and len(raw) == 1 and "{index}" not in str(item):
+            text = f"{text}.server{index}" if index else text
+        paths.append(text)
+    return [path for path in paths if path]
+
+
+def _snapshot_timing(path: Path) -> Dict[str, Any]:
+    """Read one cumulative timing summary (``{}`` when timing is off/absent)."""
+    data = _read_json(path)
+    return data if data.get("count") else {}
+
+
+def _diff_timing(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn two cumulative snapshots into this sweep point's own summary.
+
+    ``count`` and ``mean`` are additive, so the window is recoverable exactly.
+    The percentiles are cumulative and cannot be differenced -- they stay out of
+    the result and the report shows ``n/a``. ``max`` is left out for the same
+    reason: the cumulative maximum is only an upper bound for the window, so
+    reporting it as the point's max would overstate the tail.
+    A non-positive delta means the service restarted (or was swapped) mid-point:
+    the samples cannot be attributed, so report nothing rather than a negative.
+    """
+    c0, c1 = float(before.get("count") or 0), float(after.get("count") or 0)
+    delta = c1 - c0
+    if delta <= 0:
+        return {}
+    m0, m1 = float(before.get("mean") or 0.0), float(after.get("mean") or 0.0)
+    return {"count": int(delta), "mean": (c1 * m1 - c0 * m0) / delta}
+
+
+def _point_timing_files(paths: Sequence[str], index: int, gpu_sim: bool) -> List[Path]:
+    """The timing files one sweep point is responsible for.
+
+    CPU-sim points each own one card, so a point only reads the file of the
+    service it talks to; a GPU-sim point spans the whole pool and reads them all.
+    """
+    if not paths:
+        return []
+    if gpu_sim or len(paths) == 1:
+        return [Path(path) for path in paths]
+    return [Path(paths[index % len(paths)])]
+
+
+@contextmanager
+def _timing_window(
+    paths: Sequence[str], index: int, gpu_sim: bool, out: Path
+) -> Iterator[Dict[str, Any]]:
+    """Snapshot the resident services around one point, then write ``timing.json``.
+
+    ``out`` is the sweep point's own directory (``<root>/N<n>``). The derived
+    file uses the plain name so ``_read_timing`` picks it up through its
+    single-server fallback, which keeps ``_sweep_rows`` and ``report.py``
+    unchanged. Without a configured path (or with timing off) nothing is written
+    and the service-side metrics stay ``n/a``.
+    """
+    files = _point_timing_files(paths, index, gpu_sim)
+    before = {path: _snapshot_timing(path) for path in files} if files else {}
+    summary: Dict[str, Any] = {}
+    try:
+        yield summary
+    finally:
+        if before:
+            after = {path: _snapshot_timing(path) for path in files}
+            count = 0
+            weighted = 0.0
+            for path in files:
+                delta = _diff_timing(before[path], after[path])
+                if not delta:
+                    continue
+                count += delta["count"]
+                weighted += delta["count"] * delta["mean"]
+            if count:
+                summary.update({
+                    "count": count,
+                    "mean": weighted / count,
+                    "servers": len(files),
+                })
+            target = out / "timing.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+
+def _client_timing(out: Path) -> Dict[str, Any]:
+    """Merge the client round-trip samples of one sweep point's units.
+
+    Every unit is its own process, so the samples are already isolated per
+    point and the percentiles are exact -- unlike the resident server's
+    cumulative summary, which can only be differenced for count and mean.
+    """
+    from loongforge.evaluation.embodied.transport.client import merge_client_samples
+
+    # The coordinator writes its units under ``<point>/out/worker_<i>``; the
+    # flatter layout only appears in older dumps.
+    paths = sorted(
+        list(out.glob("out/worker_*/client_timing.json")) + list(out.glob("worker_*/client_timing.json"))
+    )
+    summary = merge_client_samples(paths)
+    if not summary.get("count"):
+        return {}
+    summary["units"] = len(paths)
+    (out / "client_timing.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def _sweep_rows(ns: Sequence[int], root: Path) -> List[Dict[str, Any]]:
     """Collect per-N metrics from each coordinator's result + server timing."""
     rows: List[Dict[str, Any]] = []
     for n in ns:
         result = _read_json(root / f"N{n}" / "out" / "coordinator_result.json")
         timing = _read_timing(root / f"N{n}" / "timing.json")
+        client = _read_json(root / f"N{n}" / "client_timing.json")
         peak = _read_json(root / f"N{n}" / "gpu_peak.json")
         elapsed = result.get("elapsed_sec")
         summary = result.get("summary") or {}
@@ -125,6 +256,11 @@ def _sweep_rows(ns: Sequence[int], root: Path) -> List[Dict[str, Any]]:
             "throughput_ep_per_min": round(episodes / elapsed * 60, 2) if (episodes and elapsed) else None,
             "server_busy_frac": busy,
             "service_mean_ms": round(mean_ms, 1) if mean_ms else None,
+            "client_requests": client.get("count"),
+            "client_rtt_mean_ms": round(client["mean"], 1) if client.get("mean") else None,
+            "client_rtt_p50_ms": round(client["p50"], 1) if client.get("p50") else None,
+            "client_rtt_p95_ms": round(client["p95"], 1) if client.get("p95") else None,
+            "client_rtt_p99_ms": round(client["p99"], 1) if client.get("p99") else None,
             "gpu_peak_mb": peak or None,
         })
     return rows
@@ -158,7 +294,11 @@ def _point_config(
 
     if gpu_sim:
         cfg.pop("coordinator", None)
-        cfg["servers"] = [{"gpus": [int(g) for g in gpus]}]
+        # Keep a template's ``servers`` list: with resident services (and
+        # ``placement: separate``) it names where the services live, which is
+        # exactly what the coordinator needs to pair slots with sim GPUs.
+        if not cfg.get("servers"):
+            cfg["servers"] = [{"gpus": [int(g) for g in gpus]}]
         pool = cfg.setdefault("pools", {}).setdefault("gpu_sim", {})
         pool["n_sims_per_server"] = int(n)
         needed = len(gpus) * int(n)
@@ -239,23 +379,47 @@ def _timing_env(out: Path) -> Dict[str, str]:
 def _run_cpu_sweep(
     config: Dict[str, Any], config_path: str, ns: Sequence[int], gpus: Sequence[int], root: Path
 ) -> List[int]:
-    """One coordinator per N, each on its own GPU, all in parallel."""
+    """One coordinator per N, each pinned to its own GPU, all in parallel."""
+    timing_paths = _resident_timing_paths(config, len(_resident_urls(config)))
     procs = []
-    for index, n in enumerate(ns):
-        _, cfg_path = _point_config(config, n, index, root, gpu_sim=False, gpus=gpus)
-        env = dict(os.environ)
-        env["CUDA_VISIBLE_DEVICES"] = str(gpus[index % len(gpus)])
-        env["LOONGFORGE_COORD_PORT_BASE"] = str(DEFAULT_PORT_BASE + 100 * index)
-        env.update(_timing_env(root / f"N{n}"))
-        log = open(root / f"N{n}.log", "a", buffering=1)
-        procs.append(_launch(cfg_path, env, log))
-    return [p.wait() for p in procs]
+    with ExitStack() as stack:
+        for index, n in enumerate(ns):
+            _, cfg_path = _point_config(config, n, index, root, gpu_sim=False, gpus=gpus)
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(gpus[index % len(gpus)])
+            env["LOONGFORGE_COORD_PORT_BASE"] = str(DEFAULT_PORT_BASE + 100 * index)
+            env.update(_timing_env(root / f"N{n}"))
+            log = open(root / f"N{n}.log", "a", buffering=1)
+            stack.callback(log.close)
+            stack.enter_context(_timing_window(timing_paths, index, False, root / f"N{n}"))
+            procs.append(_launch(cfg_path, env, log))
+        returncodes = [p.wait() for p in procs]
+    return returncodes
+
+
+def _peak_groups(config: Dict[str, Any], gpus: Sequence[int], gpu_sim: bool) -> Dict[str, List[int]]:
+    """Which cards to sample, grouped by what runs on them.
+
+    With ``placement: separate`` the resident model sits on ``servers[].gpus``
+    while the sims own ``gpus``, so the two groups have to be reported apart --
+    a single flat map would not say which card holds the model.
+    """
+    groups = {"sim": [int(g) for g in gpus]}
+    if not gpu_sim:
+        return groups
+    pool = (config.get("pools") or {}).get("gpu_sim") or {}
+    placement = str(pool.get("placement") or config.get("placement") or "co_locate")
+    server_gpus = [int(g) for g in ((config.get("servers") or [{}])[0].get("gpus") or [])]
+    if placement == "separate" and server_gpus:
+        groups["server"] = server_gpus
+    return groups
 
 
 def _run_gpu_sweep(
     config: Dict[str, Any], config_path: str, ns: Sequence[int], gpus: Sequence[int], root: Path
 ) -> List[int]:
     """Every point uses all GPUs (one server per GPU), so points run sequentially."""
+    timing_paths = _resident_timing_paths(config, len(_resident_urls(config)))
     returncodes: List[int] = []
     for index, n in enumerate(ns):
         _, cfg_path = _point_config(config, n, 0, root, gpu_sim=True, gpus=gpus)
@@ -267,10 +431,29 @@ def _run_gpu_sweep(
         env.update(_timing_env(root / f"N{n}"))
         sampler = _GpuPeakSampler(gpus, root / f"N{n}" / "gpu_peak.json")
         sampler.start()
+        extra_samplers = [
+            _GpuPeakSampler(server_gpus, root / f"N{n}" / "gpu_peak_server.json")
+            for name, server_gpus in _peak_groups(config, gpus, True).items()
+            if name != "sim"
+        ]
+        for extra in extra_samplers:
+            extra.start()
         log = open(root / f"N{n}.log", "a", buffering=1)
-        proc = _launch(cfg_path, env, log)
-        returncodes.append(proc.wait())
+        with _timing_window(timing_paths, index, True, root / f"N{n}"):
+            proc = _launch(cfg_path, env, log)
+            returncodes.append(proc.wait())
         sampler.stop()
+        for extra in extra_samplers:
+            extra.stop()
+        groups = _peak_groups(config, gpus, True)
+        if len(groups) > 1:
+            # Fold the per-group files into one nested map so the report can
+            # attribute each peak to the cards that produced it.
+            merged = {
+                name: _read_json(root / f"N{n}" / ("gpu_peak.json" if name == "sim" else f"gpu_peak_{name}.json"))
+                for name in groups
+            }
+            (root / f"N{n}" / "gpu_peak.json").write_text(json.dumps(merged, indent=2), encoding="utf-8")
         log.close()
     return returncodes
 
@@ -281,6 +464,7 @@ def run(
     ns: Sequence[int] = (1, 2, 4, 8, 16),
     gpus: Sequence[int] | None = None,
     out_dir: str = "",
+    sim_gpus: Sequence[int] | None = None,
 ) -> Dict[str, Any]:
     """Run the N sweep, build the report, and cache a fallback calibrated config."""
     root = Path(out_dir or (config.get("calibrate") or {}).get("out_dir") or "/tmp/vla_calibrate")
@@ -294,6 +478,10 @@ def run(
             raise ValueError("GPU-sim calibration needs --gpus or servers[0].gpus")
     else:
         gpu_list = list(range(len(ns)))
+    if sim_gpus:
+        # ``placement: separate``: sims own these cards, the resident services
+        # stay on ``servers[].gpus``. Only the sim cards are sampled/validated.
+        gpu_list = [int(g) for g in sim_gpus]
 
     returncodes = (
         _run_gpu_sweep(config, config_path, ns, gpu_list, root)
@@ -301,6 +489,9 @@ def run(
         else _run_cpu_sweep(config, config_path, ns, gpu_list, root)
     )
 
+    # Client samples first: _sweep_rows reads the merged file back per point.
+    for n in ns:
+        _client_timing(root / f"N{n}")
     rows = _sweep_rows(ns, root)
     pool_name = "gpu_sim" if gpu_sim else "cpu_sim"
     env_facts = dict((config.get("resources") or {}).get(pool_name) or {})
@@ -331,6 +522,13 @@ def run(
         str((config.get("benchmark") or {}).get("suite") or "benchmark"),
         "-".join(str(g) for g in gpu_list) if gpu_sim else str(gpu_list[0]),
     )
+    urls = _resident_urls(config)
+    if urls:
+        # A cached N is only valid for the service that produced it: a resident
+        # pool with different batching or a different checkpoint would score the
+        # same key otherwise.
+        digest = hashlib.sha1("|".join(sorted(urls)).encode("utf-8")).hexdigest()[:8]
+        key = f"{key}@{digest}"
     if n_fallback:
         save_calibration(str(report_dir / "cache.json"), key, calibrated, report)
 
@@ -355,7 +553,13 @@ def main() -> None:
     parser.add_argument(
         "--gpus",
         default="",
-        help="comma-separated GPU indices. CPU-sim: one GPU per N; GPU-sim: the full server GPU set.",
+        help="comma-separated GPU indices. CPU-sim: one GPU per N; GPU-sim: the sim GPU set.",
+    )
+    parser.add_argument(
+        "--sim-gpus",
+        default="",
+        help="GPU-sim only: the cards that host sims when pools.gpu_sim.placement is 'separate' "
+        "(the resident services stay on servers[].gpus).",
     )
     parser.add_argument("--out", default="", help="output directory for the sweep")
     args = parser.parse_args()
@@ -366,7 +570,15 @@ def main() -> None:
     config = load_config(config_path)
     ns = [int(x) for x in args.n.split(",")]
     gpus = [int(x) for x in args.gpus.split(",")] if args.gpus else None
-    print(json.dumps(run(config, config_path, ns, gpus, args.out), ensure_ascii=False, indent=2, default=str))
+    sim_gpus = [int(x) for x in args.sim_gpus.split(",")] if args.sim_gpus else None
+    print(
+        json.dumps(
+            run(config, config_path, ns, gpus, args.out, sim_gpus),
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        )
+    )
 
 
 if __name__ == "__main__":

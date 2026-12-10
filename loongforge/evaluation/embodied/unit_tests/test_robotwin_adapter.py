@@ -31,8 +31,6 @@ from loongforge.evaluation.embodied.payload_builders.pi05 import (
 from loongforge.evaluation.embodied.bridges.robotwin_policy import ModelClient
 from loongforge.evaluation.embodied.orchestrator.runners.robotwin_runner import (
     _build_robotwin_records,
-    _override_eval_policy_for_smoke,
-    _override_step_limit,
     _parse_official_episode_outcomes,
     _robotwin_rate_from_result,
     build_command,
@@ -249,45 +247,84 @@ def test_robotwin_runner_builds_eval_policy_command() -> None:
     assert "adjust_bottle" in command
 
 
-def test_robotwin_step_limit_override_round_trip(tmp_path: pathlib.Path) -> None:
-    """Run test_robotwin_step_limit_override_round_trip."""
+def test_robotwin_worker_script_is_per_unit_and_leaves_the_checkout_alone(tmp_path: pathlib.Path) -> None:
+    """Each unit runs its own patched copy; the shared eval_policy.py is never written."""
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
+
+    robotwin_path = tmp_path / "RoboTwin"
+    script_dir = robotwin_path / "script"
+    script_dir.mkdir(parents=True)
+    original = (
+        _SLOT_SEED_LOOP
+        + "    st_seed = 100000 * (1 + seed)\n"
+        + "    test_num = 100\n"
+        + "    expert_check = True\n"
+        + '    TASK_ENV = class_decorator(args["task_name"])\n'
+    )
+    eval_policy_path = script_dir / "eval_policy.py"
+    eval_policy_path.write_text(original, encoding="utf-8")
+
+    args = argparse.Namespace(
+        robotwin_path=str(robotwin_path),
+        output_dir=str(tmp_path / "worker_7"),
+        ckpt_setting="unit_w7",
+        step_limit_override=None,
+        start_seed_override=100001,
+        test_num_override=4,
+        disable_expert_check=True,
+        sim_cpu_threads=1,
+        episodes_per_task=0,
+        disable_eval_video_log=True,
+        worker_local_files=False,
+    )
+    worker_script = robotwin_runner._worker_eval_script(args)
+
+    assert worker_script == tmp_path / "worker_7" / "worker_files" / "eval_policy_unit_w7.py"
+    text = worker_script.read_text(encoding="utf-8")
+    assert "    st_seed = 100001\n" in text
+    assert "    test_num = 4\n" in text
+    assert "    expert_check = False\n" in text
+    assert "sim CPU thread cap (injected)" in text
+    # The checkout is untouched: no restore step is needed because there is no edit.
+    assert eval_policy_path.read_text(encoding="utf-8") == original
+
+
+def test_robotwin_step_limit_copy_is_per_unit(tmp_path: pathlib.Path) -> None:
+    """The step-limit override lands in the unit's own task_config copy."""
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
+
     robotwin_path = tmp_path / "RoboTwin"
     config_dir = robotwin_path / "task_config"
     config_dir.mkdir(parents=True)
     step_limit_path = config_dir / "_eval_step_limit.yml"
     step_limit_path.write_text("adjust_bottle: 400\n", encoding="utf-8")
 
-    original_text = _override_step_limit(robotwin_path, "adjust_bottle", 5)
+    args = argparse.Namespace(
+        robotwin_path=str(robotwin_path),
+        output_dir=str(tmp_path / "worker_3"),
+        task_name="adjust_bottle",
+        step_limit_override=5,
+        worker_local_files=False,
+    )
+    worker_step_limit = robotwin_runner._write_worker_eval_step_limit(args)
 
-    assert original_text == "adjust_bottle: 400\n"
-    assert "adjust_bottle: 5" in step_limit_path.read_text(encoding="utf-8")
-    step_limit_path.write_text(original_text, encoding="utf-8")
+    assert worker_step_limit == tmp_path / "worker_3" / "worker_files" / "task_config" / "_eval_step_limit.yml"
+    assert "adjust_bottle: 5" in worker_step_limit.read_text(encoding="utf-8")
     assert step_limit_path.read_text(encoding="utf-8") == "adjust_bottle: 400\n"
 
 
-def test_robotwin_eval_policy_override_round_trip(tmp_path: pathlib.Path) -> None:
-    """Run test_robotwin_eval_policy_override_round_trip."""
-    robotwin_path = tmp_path / "RoboTwin"
-    script_dir = robotwin_path / "script"
-    script_dir.mkdir(parents=True)
-    eval_policy_path = script_dir / "eval_policy.py"
-    eval_policy_path.write_text(
-        "    st_seed = 100000 * (1 + seed)\n    test_num = 100\n    expert_check = True\n",
-        encoding="utf-8",
-    )
+def test_robotwin_step_limit_copy_skipped_without_override(tmp_path: pathlib.Path) -> None:
+    """No override in this unit means no copy at all."""
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
 
-    original_text = _override_eval_policy_for_smoke(robotwin_path, 1, True, 100001)
-
-    text = eval_policy_path.read_text(encoding="utf-8")
-    assert original_text == "    st_seed = 100000 * (1 + seed)\n    test_num = 100\n    expert_check = True\n"
-    assert "    st_seed = 100001\n" in text
-    assert "    test_num = 1\n" in text
-    assert "    expert_check = False\n" in text
-    eval_policy_path.write_text(original_text, encoding="utf-8")
-    assert (
-        eval_policy_path.read_text(encoding="utf-8")
-        == "    st_seed = 100000 * (1 + seed)\n    test_num = 100\n    expert_check = True\n"
+    args = argparse.Namespace(
+        robotwin_path=str(tmp_path / "RoboTwin"),
+        output_dir=str(tmp_path / "worker_3"),
+        task_name="adjust_bottle",
+        step_limit_override=None,
+        worker_local_files=False,
     )
+    assert robotwin_runner._write_worker_eval_step_limit(args) is None
 
 
 def test_robotwin_rate_from_result_reads_last_float() -> None:

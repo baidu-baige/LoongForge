@@ -52,6 +52,8 @@ The LIBERO simulator runs in the benchmark environment; the policy server is lau
 
 To run several sim workers per GPU behind a global queue, add `servers:` and `pools:` to the YAML and use the parallel entry (`examples/pi05/eval/run_*_eval_parallel.sh`). Configuration, chunk switches, N calibration and result-alignment caveats: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
 
+To calibrate against an inference service that is already running (one model load for the whole `N` sweep instead of one per point), set `server.external_urls` in the calibration config and start the services yourself — see [parallel evaluation §5.1](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md#51-reusing-a-resident-inference-service).
+
 ## Supported Matrix
 
 | | LIBERO | CALVIN | SimplerEnv (WidowX) | RoboTwin | ManiSkill |

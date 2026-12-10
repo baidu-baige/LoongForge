@@ -25,10 +25,13 @@ Both paths use the same runners and the same output schema, so an existing
 | Key | Default | Effect |
 |---|---|---|
 | `servers[].gpus` | — | GPUs that host one inference service each |
+| `server.external_urls` | unset | Resident services to reuse instead of starting one per GPU, e.g. `[ws://127.0.0.1:6000, ws://127.0.0.1:6020]`. The coordinator then binds no port, starts no watchdog and terminates nothing; the health port is the service port + 1 and an unreachable service fails the run fast. `server.external_url` (single) is the same switch for one service |
 | `pools.gpu_sim.n_sims_per_server` | 1 | Sim workers per GPU (`N`) — **GPU-sim families**: RoboTwin, SimplerEnv, ManiSkill |
 | `pools.cpu_sim.n_sims_per_server` | 1 | Sim workers per GPU (`N`) — **CPU-sim families**: LIBERO, CALVIN |
 | `pools.gpu_sim.placement` | `co_locate` | GPU-sim only. `co_locate`: sims share the GPU with their inference service. `separate`: sims use `sim_gpus`, the service cards stay dedicated |
 | `coordinator.n_workers` | 1 | Fallback `N` when the family's pool section is absent |
+| `coordinator.probe_ping_timeout_sec` | 15 | Watchdog liveness ping budget. A ping queues behind the inferences already in flight, so raise it for large `N` rather than letting a slow service look dead |
+| `coordinator.max_repair_rounds` | 3 | Coverage-repair rounds before the score is reported as partial |
 | `run.unit_timeout_sec` | `max_episodes × timeouts.per_episode_sec` | Wall-clock backstop for one unit. Set it explicitly whenever `per_episode_sec` is large (a sensor-model batch can need 7200 s), otherwise a unit that hangs in native code blocks its slot for tens of hours |
 | `run.repair_episodes_per_chunk` | 1 | Episodes per unit in the repair rounds. A repair runs while most slots are idle, so re-dispatching one big unit makes the tail as long as that unit; `1` turns the missing slots into one-episode units that run side by side. RoboTwin consume shards are narrowed to the slots that produced nothing (`repair_slot`), so episodes that already ran are not replayed wholesale |
 | `benchmark.episodes_per_chunk` | computed: ~4 units per slot (`ceil(E / (4·S))`) | Episodes per eval unit (one worker process) |
@@ -137,8 +140,12 @@ evaluation. Use the calibration entry point:
 
 ```bash
 python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
-    --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7 --out /tmp/calib
+    --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7
 ```
+
+A fill-in template with every field annotated is
+[`examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml);
+`--n` overrides its `calibrate.n`, `--gpus` the serving GPU set.
 
 Read the curve with two metrics:
 
@@ -156,6 +163,84 @@ Benchmark-specific calibration data and the recommended settings for the referen
 environment are in the [LIBERO](benchmarks/libero.md#calibration-results) and
 [RoboTwin](benchmarks/robotwin.md#calibration-results) pages.
 
+### 5.1 Reusing a resident inference service
+
+By default every sweep point starts (and stops) its own inference services, so a model
+load is paid once per `N`. Point the sweep at services that are already running instead
+and that cost disappears:
+
+```bash
+# once, in the policy environment -- one service per serving GPU
+LOONGFORGE_EVAL_TIMING=1 LOONGFORGE_EVAL_TIMING_PATH=/tmp/resident_timing.json \
+LOONGFORGE_EVAL_TIMING_FLUSH_EVERY=1 \
+python -m loongforge.evaluation.embodied.servers.loongforge_server --config resident.yaml
+
+# then, in the benchmark environment
+python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
+    --config calib.yaml --n 6,8,10 --out /tmp/calib
+```
+
+`calib.yaml` carries the pool and, when the services write timing, where to read it:
+
+```yaml
+server:
+  external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]  # one per serving GPU
+calibrate:
+  resident_timing_path: /tmp/resident_timing.json   # a list for a pool
+```
+
+Rules and caveats:
+
+The reference run behind §5's numbers is checked in as
+[`examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml)
+-- 8 resident services, a 5-task `demo_clean` mix at 100 episodes each, and
+`idle_exit` retiring the pool after both sweep points. Paths there are placeholders.
+
+What it produced: N=4 wall 2093 s / sr 0.836, N=6 wall 1539 s / sr 0.830,
+busy 0.52 / 0.53, client rtt p95 3.6 s / 3.0 s. The full 50-task run scores 0.824
+on the same 5-task subset, so the sweep reproduces the baseline within noise.
+
+Rules and caveats:
+
+- The sweep starts no service, binds no port, runs no watchdog and terminates nothing;
+  an unreachable service fails the run immediately (health port = service port + 1).
+- Sweep points still run one at a time per service, and CPU-sim points keep their
+  one-GPU-each layout, so a point only reads the timing file of the service it uses.
+- Server-side metrics come from differencing two cumulative snapshots, so
+  `requests`, `service_mean_ms` and `server_busy_frac` are exact but the server
+  percentiles are not recoverable and read `n/a`.
+- Client round trips are recorded per unit instead, so `client rtt p95` in the report is
+  exact. Size `timeouts.policy_call_ms` from it: a serial server makes the round trip
+  roughly `N × service`, so substituting the service mean would over-size the floor by `N`.
+- GPU-sim with `placement: separate` keeps the model on `servers[].gpus` and the sims on
+  `pools.gpu_sim.sim_gpus` (pass `--sim-gpus`); the VRAM check then validates each group
+  against its own budget (`resources.gpu_sim.server_vram_total_mb` for the serving cards).
+- A cached `N` is keyed by the service URLs as well, so a different pool cannot reuse it.
+- Bind resident services to `127.0.0.1` unless the network is trusted: the RPC and health
+  endpoints have no authentication.
+- Resident services can retire themselves once the sweep is over. Add `idle_exit` to the
+  **same** `server:` section in both the resident and the calibration config:
+
+  ```yaml
+  server:
+    external_urls: [ws://127.0.0.1:6000, ws://127.0.0.1:6020]
+    idle_exit:
+      group: calib-20261201   # one name shared by the whole pool
+      runs: 3                 # sweep points; one marker is published per finished run
+      after_sec: 5            # idle grace after the last marker
+      dir: /tmp/loongforge_idle
+  ```
+
+  Each coordinator publishes one marker in `dir/group/` where it already knows the global
+  queue drained and the coverage gaps closed, and a service retires only when the group has
+  `runs` markers **and** it has had no connection for `after_sec`. A crashed run publishes
+  nothing, so the group stays up. Default (no `idle_exit`) serves until killed.
+- Do **not** size a resident pool with the per-service `--exit-when-idle-sec` /
+  `server.exit_when_idle_sec`: one service running out of clients says nothing about the
+  sweep, and a gap between points longer than the timer takes that service down mid-run
+  (observed: 5 of 8 services retired during a 4-point sweep, and the remaining points
+  failed against the missing ones). Keep it for a single dedicated service, not a pool.
+
 ## 6. Outputs and validation
 
 The coordinated path writes `coordinator_result.json` next to the per-unit outputs:
@@ -167,6 +252,11 @@ The coordinated path writes `coordinator_result.json` next to the per-unit outpu
 | `repair_rounds`, `failed_units` | Coverage repairs (up to 3 rounds) and units still failing |
 | `validation.ok` | `true` only when every planned episode has exactly one record |
 | `validation.infra_failed` | Episodes that failed at the infrastructure level (they did not run) |
+
+The calibration report adds two saturation columns: `inflight/server` (mean requests in
+flight per service, can exceed 1) and `slot wait frac` = that value divided by `N`, i.e.
+the share of a sim slot's time spent waiting for the server. Read the latter for the `N`
+decision; `server_busy_frac` remains in `report.json` as a deprecated alias of the former.
 
 `run.py` exits with code `2` when `validation.ok` is false or a service could not be
 restarted, so a pipeline never reads a partial score as a success.
