@@ -9,7 +9,6 @@ from collections.abc import Callable
 
 import torch
 
-from loongforge.data.constants import TrainingPhase
 from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import (
     TensorWiseOptimizer,
 )
@@ -25,6 +24,7 @@ from loongforge.models.embodied.lingbot_vla_v2.moe_load_balance import (
 from loongforge.models.embodied.lingbot_vla_v2.parameter_policy import (
     LingbotVlaV2ParameterPolicy,
 )
+from loongforge.training import TrainingPhase
 from loongforge.training.embodied.custom.lingbot_vla_v2.batch_enricher import (
     LingbotVlaV2BatchEnricher,
 )

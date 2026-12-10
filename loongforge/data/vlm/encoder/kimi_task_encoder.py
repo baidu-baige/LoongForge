@@ -13,6 +13,7 @@ from megatron.energon import (
     VQASample,
 )
 from loongforge.data import constants
+from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_chat_template
 from loongforge.data.chat_templates.template import HFChatTemplate
 from megatron.energon.task_encoder.base import stateless
@@ -445,7 +446,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
     def encode_captioning(self, sample: CaptioningSample) -> BaseTaskSample:
         """Encode a captioning sample for a Kimi multimodal model."""
         assert (
-            self.args.training_phase == constants.TrainingPhase.PRETRAIN
+            self.args.training_phase == TrainingPhase.PRETRAIN
         ), "Only support PRETRAIN phase"
 
         # Format: <|media_begin|>image<|media_content|><|media_pad|><|media_end|>{caption}<eos>
@@ -478,7 +479,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
 
     def encode_vqa(self, sample: VQASample) -> BaseTaskSample:
         """Encode a VQA sample for a Kimi multimodal model."""
-        if self.args.training_phase == constants.TrainingPhase.PRETRAIN:
+        if self.args.training_phase == TrainingPhase.PRETRAIN:
             if self.args.add_question_in_pretrain:
                 # Replace <image> placeholder with Kimi format
                 text = (sample.context + sample.answers).replace(
@@ -490,7 +491,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
             input_ids, target, imgs, image_grid_thw, attn_mask = self._process(
                 sample.image, text
             )
-        elif self.args.training_phase == constants.TrainingPhase.SFT:
+        elif self.args.training_phase == TrainingPhase.SFT:
             input_ids, target, attn_mask, imgs, image_grid_thw = self.process_sft_vqa(
                 sample.context, sample.answers, sample.image
             )
@@ -602,7 +603,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
 
     def encode_multi_mix_qa(self, sample) -> BaseTaskSample:
         """Encode a mixed image/video QA sample for Kimi SFT."""
-        if self.args.training_phase == constants.TrainingPhase.SFT:
+        if self.args.training_phase == TrainingPhase.SFT:
             num_tiles = []
 
             (
@@ -652,7 +653,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
 
     def encode_multi_vid_qa(self, sample) -> BaseTaskSample:
         """Encode a video QA sample for Kimi SFT."""
-        if self.args.training_phase == constants.TrainingPhase.SFT:
+        if self.args.training_phase == TrainingPhase.SFT:
             (
                 input_ids,
                 target,
@@ -702,7 +703,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
         Overlong samples are dropped via ``_gate_overlong`` (logs a warning
         and returns ``None``).
         """
-        if self.args.training_phase != constants.TrainingPhase.SFT:
+        if self.args.training_phase != TrainingPhase.SFT:
             raise NotImplementedError(
                 f"encode_chat_mix only supports SFT, got {self.args.training_phase}"
             )

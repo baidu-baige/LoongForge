@@ -16,7 +16,7 @@ from transformers import AutoProcessor
 from typing_extensions import override
 
 from loongforge.data.vlm.length_sort_dataset import LengthPoolSortDataset
-from loongforge.data import constants
+from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_chat_template
 
 from .base.task_encoder import (
@@ -90,7 +90,7 @@ class LLavaOv15TaskEncoder(VLMTaskEncoder):
 
     def encode_vqa(self, sample: VQASample) -> BaseTaskSample:
         """Encode pretrain sample in Qwen2VL style."""
-        if self.args.training_phase == constants.TrainingPhase.PRETRAIN:
+        if self.args.training_phase == TrainingPhase.PRETRAIN:
             if self.args.add_question_in_pretrain:
                 text = (sample.context + sample.answers).replace(
                     "<image>", IMAGE_TOKEN_WITH_TAGS
@@ -101,7 +101,7 @@ class LLavaOv15TaskEncoder(VLMTaskEncoder):
             input_ids, target, imgs, image_grid_thw, attn_mask = self._process(
                 sample.image, text
             )
-        elif self.args.training_phase == constants.TrainingPhase.SFT:
+        elif self.args.training_phase == TrainingPhase.SFT:
 
             if len(sample.answers) < 1:
                 raise ValueError("sample.answers < 1!")

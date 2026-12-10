@@ -28,6 +28,7 @@ from loongforge.models.foundation.deepseek_v41.deepseek_v41_processing import (
 )
 from loongforge.models.omni_models.get_position_idx_func import get_position_ids
 from loongforge.data import constants
+from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_model_config
 
 DEEPSEEK_IMAGE_TOKEN = "<｜deepseek_image｜>"
@@ -134,7 +135,7 @@ class DeepseekV41TaskEncoder(BaseTaskEncoder):
         )
 
     def encode_vqa(self, sample: VQASample) -> DeepseekV41TaskSample:
-        if self.args.training_phase == constants.TrainingPhase.PRETRAIN:
+        if self.args.training_phase == TrainingPhase.PRETRAIN:
             if self.args.add_question_in_pretrain:
                 text = self._replace_image_tokens(sample.context + sample.answers)
             else:
@@ -161,13 +162,13 @@ class DeepseekV41TaskEncoder(BaseTaskEncoder):
         )
 
     def encode_chat_mix(self, sample: ChatMixSample) -> DeepseekV41TaskSample:
-        if self.args.training_phase != constants.TrainingPhase.SFT:
+        if self.args.training_phase != TrainingPhase.SFT:
             raise NotImplementedError("DeepSeek-V4.1 chat samples require SFT")
         return self.encode_multi_mix_qa(sample)
 
     def encode_multi_mix_qa(self, sample) -> DeepseekV41TaskSample:
         """Encode multi-mix conversations with native image spans."""
-        pretrain = self.args.training_phase == constants.TrainingPhase.PRETRAIN
+        pretrain = self.args.training_phase == TrainingPhase.PRETRAIN
         messages = list(sample.messages)
         if sample.system:
             messages.insert(0, {"role": constants.DataRoles.SYSTEM, "content": sample.system})

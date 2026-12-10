@@ -128,7 +128,7 @@ from loongforge.models.common.peft.lora import LoRA, VLMLoRA
 from loongforge.models.common.peft.utils import apply_peft_transformation
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from dataclasses import asdict
-from loongforge.data import constants as data_constants
+from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_args
 from loongforge.engines.megatron.utils import global_vars
 from .initialize import initialize_loongforge_megatron
@@ -1912,7 +1912,7 @@ def train_step(
                     if len(val) == 0:
                         loss_reduced[key] = torch.tensor(0.0)
                         continue
-                if args.training_phase == data_constants.TrainingPhase.SFT and not args.legacy_reporting_loss_reduction:
+                if args.training_phase == TrainingPhase.SFT and not args.legacy_reporting_loss_reduction:
                     if args.calculate_per_token_loss:
                         # SFT ChunkPipe: log as ΣS/Σn to align with token-equal-weight gradient
                         val = torch.vstack(val).sum(dim=0)

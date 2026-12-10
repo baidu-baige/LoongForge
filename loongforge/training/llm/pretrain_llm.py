@@ -38,11 +38,11 @@ from megatron.core import parallel_state
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank, get_mtp_ranks
 
 from loongforge.models import catalog as constants
-from loongforge.data import constants as data_constants
 from loongforge.engines.megatron import get_args, get_tokenizer, print_rank_0
 
 
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.models.foundation.llm_model_provider import llm_model_provider
 
@@ -248,7 +248,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
 
 @register_model_trainer(
     model_family=constants.LanguageModelFamilies.names(),
-    training_phase=data_constants.TrainingPhase.PRETRAIN,
+    training_phase=TrainingPhase.PRETRAIN,
     engine=constants.TrainingEngine.MEGATRON,
 )
 def pretrain_llm_trainer(train_args):

@@ -39,6 +39,7 @@ from loongforge.data.llm.sft_data_collator import DataCollatorForSupervisedDatas
 from loongforge.engines.megatron import get_model_config
 
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 
 from loongforge.data.utils import (
@@ -444,7 +445,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
 
 @register_model_trainer(
     model_family=constants.LanguageModelFamilies.names(),
-    training_phase=data_constants.TrainingPhase.SFT,
+    training_phase=TrainingPhase.SFT,
     engine=constants.TrainingEngine.MEGATRON,
 )
 def sft_llm_trainer(train_args):

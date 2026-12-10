@@ -15,7 +15,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from loongforge.data.constants import TrainingPhase
 from loongforge.data.embodied import build_dataloader
 from loongforge.engines.torch.base_trainer import BaseTrainer
 from loongforge.engines.torch.distributed.activation_checkpointing import (
@@ -47,6 +46,7 @@ from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimi
 from loongforge.engines.torch.utils.runtime import resolve_dtype
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.models.embodied import build_model
+from loongforge.training import TrainingPhase
 from loongforge.training.torch_args import (
     TrainingArgs,
     validate_tensor_wise_args,

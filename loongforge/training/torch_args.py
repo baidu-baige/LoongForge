@@ -42,14 +42,14 @@ import torch
 
 from omegaconf import DictConfig, OmegaConf
 
-from loongforge.data.constants import TrainingPhase
 from loongforge.engines.torch.utils.global_vars import (
     set_data_config,
     set_model_config,
     set_training_args,
 )
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine, get_config_path, get_model_spec
-from loongforge.training.cli_utils import (
+from loongforge.training import TrainingPhase
+from loongforge.training.utils import (
     parse_class_names,
     parse_non_negative_int,
     parse_optional_int_list,

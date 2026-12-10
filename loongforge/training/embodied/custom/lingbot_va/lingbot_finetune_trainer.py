@@ -17,8 +17,8 @@ from loongforge.models.embodied.lingbot_va.features import (
     feature_enabled,
 )
 
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
+from loongforge.training import TrainingPhase
 from loongforge.training.embodied.sft import (
     FinetuneTrainer,
 )

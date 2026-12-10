@@ -11,13 +11,13 @@ from typing import List
 from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 
 from loongforge.models import catalog as constants
-from loongforge.data import constants as data_constants
 from loongforge.models.omni_models.omni_model_provider import (
     omni_model_provider,
 )
 
 
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 
 from loongforge.engines.megatron import get_args, get_model_config
@@ -38,7 +38,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
     return embedding_ranks
 
 @register_model_trainer(model_family=constants.VisionLanguageModelFamilies.names(),
-                        training_phase=data_constants.TrainingPhase.SFT,
+                        training_phase=TrainingPhase.SFT,
                         engine=constants.TrainingEngine.MEGATRON)
 def sft_vlm_trainer(train_args):
     """build trainer"""

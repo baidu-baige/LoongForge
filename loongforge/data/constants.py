@@ -41,11 +41,3 @@ class Placeholder(object):
 
     IMAGE = "<image>"
     VIDEO = "<video>"
-
-
-######## training args ########
-class TrainingPhase(object):
-    """Training phase"""
-
-    PRETRAIN = "pretrain"
-    SFT = "sft"

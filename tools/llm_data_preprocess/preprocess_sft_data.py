@@ -20,6 +20,7 @@ from loongforge.data.chat_templates.template import (
 from loongforge.engines.megatron.tokenizer import build_tokenizer
 from loongforge.engines.megatron.utils.runtime import get_default_sft_dataset_config
 from loongforge.data import constants
+from loongforge.training import TrainingPhase
 from loongforge.data.utils import get_dataset_blend_from_list
 
 
@@ -180,7 +181,7 @@ def parse_args():
 
     # some default/dummy values
     args.rank = 0
-    args.training_phase = constants.TrainingPhase.SFT
+    args.training_phase = TrainingPhase.SFT
     args.make_vocab_size_divisible_by = 128
     args.tensor_model_parallel_size = 1
     args.vocab_extra_ids = 0

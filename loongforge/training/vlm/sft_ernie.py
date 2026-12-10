@@ -11,10 +11,10 @@ from megatron.core.enums import ModelType
 from megatron.training import get_timers
 
 from loongforge.engines.megatron import get_args, print_rank_0
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import TrainingEngine, VisionLanguageModelFamilies
 from loongforge.data.vlm.ernie.data_utils import ErnieTensorDataset
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from megatron.core import parallel_state
 from megatron.core import mpu, tensor_parallel

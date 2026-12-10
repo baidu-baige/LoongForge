@@ -22,11 +22,11 @@ from loongforge.data.vlm.dataloader_provider import (
     get_val_dataset,
 )
 from loongforge.data.vlm.encoder.deepseek_v41_task_encoder import DeepseekV41PretrainCollator
-from loongforge.data import constants as data_constants
 from loongforge.engines.megatron import get_args
 from loongforge.models.foundation.llm_model_provider import llm_model_provider
 from loongforge.models import catalog as constants
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.llm import pretrain_llm
 from loongforge.training.llm import sft_llm
 from loongforge.data.utils import build_sft_data_collator
@@ -160,7 +160,7 @@ def _build_trainer(train_args):
             raise ValueError("DeepSeek-V4.1 native sequence packing is not supported")
         train_args.packing_buffer_size = None
         train_args.dataloader_type = "external"
-    text_trainer = sft_llm if train_args.training_phase == data_constants.TrainingPhase.SFT else pretrain_llm
+    text_trainer = sft_llm if train_args.training_phase == TrainingPhase.SFT else pretrain_llm
     return MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=(
@@ -175,7 +175,7 @@ def _build_trainer(train_args):
 
 @register_model_trainer(
     model_family=constants.VisionLanguageModelFamilies.DEEPSEEK_V41,
-    training_phase=data_constants.TrainingPhase.PRETRAIN,
+    training_phase=TrainingPhase.PRETRAIN,
     override=True,
     engine=constants.TrainingEngine.MEGATRON,
 )
@@ -185,7 +185,7 @@ def deepseek_v41_pretrain_trainer(train_args):
 
 @register_model_trainer(
     model_family=constants.VisionLanguageModelFamilies.DEEPSEEK_V41,
-    training_phase=data_constants.TrainingPhase.SFT,
+    training_phase=TrainingPhase.SFT,
     override=True,
     engine=constants.TrainingEngine.MEGATRON,
 )

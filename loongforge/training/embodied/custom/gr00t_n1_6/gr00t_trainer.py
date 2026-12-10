@@ -25,11 +25,11 @@ import torch.distributed as dist
 
 from loongforge.engines.torch.distributed.parallel import wrap_model
 from loongforge.engines.torch.utils.runtime import resolve_dtype
+from loongforge.training import TrainingPhase
 from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.embodied.custom.gr00t_n1_6.per_microbatch_cuda_graph import (
     GrootN1d6PerMicrobatchCudaGraphRunner,
 )
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.training.trainer_builder import register_model_trainer
 

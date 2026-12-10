@@ -24,6 +24,7 @@ from megatron.energon.task_encoder.base import stateless
 from transformers import AutoProcessor
 from transformers.processing_utils import ProcessorMixin
 from loongforge.data import constants
+from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_chat_template
 from qwen_vl_utils.vision_process import smart_nframes, smart_resize
 from torchvision import transforms
@@ -389,7 +390,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
         https://github.com/NVIDIA/Megatron-Energon/blob/develop/src/megatron/energon/flavors/captioning.py
         """
 
-        assert self.args.training_phase == constants.TrainingPhase.PRETRAIN, "Only support PRETRAIN phase"
+        assert self.args.training_phase == TrainingPhase.PRETRAIN, "Only support PRETRAIN phase"
 
         text = (
             IMAGE_TOKEN_WITH_TAGS + sample.caption + self.tokenizer.tokenizer.eos_token
@@ -418,7 +419,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
 
     def encode_vqa(self, sample: VQASample) -> BaseTaskSample:
         """Encode pretrain sample in Qwen2VL style."""
-        if self.args.training_phase == constants.TrainingPhase.PRETRAIN:
+        if self.args.training_phase == TrainingPhase.PRETRAIN:
             if self.args.add_question_in_pretrain:
                 text = (sample.context + sample.answers).replace(
                     "<image>", IMAGE_TOKEN_WITH_TAGS
@@ -427,7 +428,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
                 text = IMAGE_TOKEN_WITH_TAGS + sample.answers
             text = text + self.tokenizer.tokenizer.eos_token
             input_ids, target, imgs, image_grid_thw, attn_mask = self._process(sample.image, text)
-        elif self.args.training_phase == constants.TrainingPhase.SFT:
+        elif self.args.training_phase == TrainingPhase.SFT:
             input_ids, target, attn_mask, imgs, image_grid_thw = self.process_sft_vqa(sample.context, \
                                         sample.answers, sample.image)
         else:
@@ -453,7 +454,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
 
     def encode_multi_vid_qa(self, sample: VQASample) -> BaseTaskSample:
         """Encode sample in Qwen2VL style."""
-        if self.args.training_phase == constants.TrainingPhase.SFT:
+        if self.args.training_phase == TrainingPhase.SFT:
             (
                 input_ids,
                 target,
@@ -500,7 +501,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
 
     def encode_multi_mix_qa(self, sample: MultiMixQASample) -> BaseTaskSample:
         """Encode sample in Qwen2VL style."""
-        if self.args.training_phase == constants.TrainingPhase.SFT:
+        if self.args.training_phase == TrainingPhase.SFT:
             num_tiles = []
 
             (
@@ -556,7 +557,7 @@ class VLMTaskEncoder(BaseTaskEncoder):
 
     def encode_chat_mix(self, sample: ChatMixSample) -> Optional[BaseTaskSample]:
         """Encode chat-format multimodal sample (with optional tool calling)."""
-        if self.args.training_phase != constants.TrainingPhase.SFT:
+        if self.args.training_phase != TrainingPhase.SFT:
             raise NotImplementedError(
                 f"encode_chat_mix only supports SFT, got {self.args.training_phase}"
             )

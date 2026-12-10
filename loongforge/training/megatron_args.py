@@ -22,7 +22,6 @@ from megatron.training.arguments import validate_args
 from megatron.training.utils import warn_rank_0
 from omegaconf import DictConfig
 
-from loongforge.data import constants as data_constants
 from loongforge.data.chat_templates.template import get_support_templates
 from loongforge.engines.megatron import (
     convert_custom_pipeline_to_layout,
@@ -33,6 +32,7 @@ from loongforge.engines.megatron import (
 from loongforge.engines.megatron.tokenizer import get_default_tokenizer
 from loongforge.engines.megatron.utils.model_config import apply_model_config_args
 from loongforge.engines.megatron.utils.runtime import get_default_sft_dataset_config
+from loongforge.training import TrainingPhase
 from loongforge.training.diffusion.args import (
     _align_wan_packing_seq_length,
     _validata_extra_custom_args,
@@ -378,8 +378,8 @@ def _add_run_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     group.add_argument(
         "--training-phase",
         type=str,
-        default=data_constants.TrainingPhase.PRETRAIN,
-        choices=[data_constants.TrainingPhase.PRETRAIN, data_constants.TrainingPhase.SFT],
+        default=TrainingPhase.PRETRAIN,
+        choices=[TrainingPhase.PRETRAIN, TrainingPhase.SFT],
         help="Training phase: 'pretrain' for pre-training, 'sft' for supervised fine-tuning. "
              "Default: pretrain",
     )
@@ -868,7 +868,7 @@ def _validate_extra_tokenizer_args(args):
 
 def _validate_extra_sft_args(args):
     """Validate SFT arguments"""
-    if args.training_phase != data_constants.TrainingPhase.SFT:
+    if args.training_phase != TrainingPhase.SFT:
         return
 
     if args.tokenizer_type != "HFTokenizer":

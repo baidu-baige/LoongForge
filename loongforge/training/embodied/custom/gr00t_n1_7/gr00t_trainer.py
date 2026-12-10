@@ -17,6 +17,7 @@ from torch import nn
 
 from loongforge.engines.torch.distributed.parallel import wrap_model
 from loongforge.engines.torch.distributed.utils import unwrap_model
+from loongforge.training import TrainingPhase
 from loongforge.training.embodied.custom.gr00t_n1_7.full_iteration_cuda_graph import (
     GrootN1d7FullIterationCudaGraphRunner,
 )
@@ -25,7 +26,6 @@ from loongforge.training.embodied.custom.gr00t_n1_7.gr00t_optimizer import (
 )
 from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.engines.torch.utils.runtime import set_seed
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.training.trainer_builder import register_model_trainer
 

@@ -26,10 +26,10 @@ from megatron.core import parallel_state
 from transformers import DataCollatorForSeq2Seq
 
 from loongforge.models import catalog as constants
-from loongforge.data import constants as data_constants
 from loongforge.engines.megatron import get_args, get_model_config
 
 from loongforge.engines.megatron.runner import MegatronTrainer, dump_model_input_example_once
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.data.utils import (
     build_sft_data_collator,
@@ -532,7 +532,7 @@ def get_embedding_ranks(pp_ranks: List[int]):
 
 @register_model_trainer(
     model_family=constants.VisionLanguageModelFamilies.names(),
-    training_phase=data_constants.TrainingPhase.PRETRAIN,
+    training_phase=TrainingPhase.PRETRAIN,
     engine=constants.TrainingEngine.MEGATRON,
 )
 def pretrain_vlm_trainer(train_args):

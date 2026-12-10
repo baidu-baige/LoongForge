@@ -14,7 +14,6 @@ from megatron.core.utils import StragglerDetector
 from megatron.training import get_timers
 
 from loongforge.engines.megatron import get_args, print_rank_0
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import DiffusionModelFamilies, TrainingEngine
 
 from loongforge.data.diffusion.latent_dataset import TensorDataset
@@ -30,6 +29,7 @@ from loongforge.models.diffusion.wan.wan_flow_match import FlowMatchScheduler
 from megatron.core.packed_seq_params import PackedSeqParams
 
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from megatron.core import parallel_state
 import numpy as np

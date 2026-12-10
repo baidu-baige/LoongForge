@@ -12,9 +12,9 @@ import torch
 import torch.distributed as dist
 
 from loongforge.engines.torch.distributed.utils import unwrap_model
+from loongforge.training import TrainingPhase
 from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.engines.torch.utils.runtime import set_seed
-from loongforge.data.constants import TrainingPhase
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
 from loongforge.training.trainer_builder import register_model_trainer
 

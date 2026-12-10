@@ -19,9 +19,9 @@ from megatron.core.utils import StragglerDetector
 from loongforge.engines.megatron import (get_args, get_tokenizer, get_model_config)
 from megatron.core.enums import ModelType
 from loongforge.models import catalog as constants
-from loongforge.data import constants as data_constants
 from loongforge.models.factory import get_model_provider
 from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.data.vlm.encoder.internvl_task_encoder import InternVLTaskEncoder
 from loongforge.data.utils import (
@@ -229,7 +229,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
 
 
 @register_model_trainer(model_family=constants.VisionLanguageModelFamilies.INTERN_VL,
-                        training_phase=data_constants.TrainingPhase.SFT, override=True,
+                        training_phase=TrainingPhase.SFT, override=True,
                         engine=constants.TrainingEngine.MEGATRON)
 def sft_internvl_trainer(train_args):
     """Build trainer"""
