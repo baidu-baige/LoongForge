@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import threading
@@ -46,13 +47,26 @@ class Sam3Segmenter:
         model = build_sam3_image_model(device=device, checkpoint_path=checkpoint, load_from_HF=False)
         self._processor = Sam3Processor(model, device=device, confidence_threshold=0.5)
         self._lock = threading.Lock()
+        self._image_key = None
+        self._image_state = None
 
     def segment(self, image: Image.Image, prompt: str, threshold: float, max_instances: int) -> List[Dict[str, Any]]:
         """Every instance matching ``prompt`` scoring above ``threshold``, best first."""
         torch = self._torch
         with self._lock, torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
             self._processor.confidence_threshold = float(threshold)
-            state = self._processor.set_image(image)
+            image_key = (image.mode, image.size, hashlib.sha256(image.tobytes()).digest())
+            if image_key != self._image_key:
+                # Keep only the most recent frame's image features, never prompt outputs.
+                self._image_state = self._processor.set_image(image)
+                self._image_key = image_key
+            state = {
+                key: value for key, value in self._image_state.items()
+                if key not in ("masks", "masks_logits", "boxes", "scores", "geometric_prompt")
+            }
+            # Sam3Processor.set_text_prompt updates this nested dict with text features.
+            # Copy the dict as well as the state, while sharing the read-only image tensors.
+            state["backbone_out"] = state["backbone_out"].copy()
             state = self._processor.set_text_prompt(prompt=prompt, state=state)
             masks = state["masks"].float().cpu().numpy()  # (N, 1, H, W)
             boxes = state["boxes"].float().cpu().numpy()

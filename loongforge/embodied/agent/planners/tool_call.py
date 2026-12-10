@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 from loongforge.embodied.agent.core.embodiment import Embodiment
 from loongforge.embodied.agent.core.recorder import Recorder
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
@@ -75,11 +76,13 @@ class ToolCallPlanner:
         *,
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
+        segmenter: Optional[SegmenterClient] = None,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
+        self.segmenter = segmenter
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -98,8 +101,9 @@ class ToolCallPlanner:
                 raise ValueError("Hier mode requires a bimanual embodiment")
             factory = partial(factory or HierBimanualToolset, vla_policies=self.vla_policies)
         if factory is not None or is_bimanual:
+            perception_options = {"segmenter": self.segmenter} if self.segmenter is not None else {}
             toolset: Any = (factory or BimanualPoseToolset)(
-                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task)
+                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
             )
         else:
             toolset = PoseToolset(embodiment, initial_obs)

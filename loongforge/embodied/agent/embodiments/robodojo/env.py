@@ -147,6 +147,8 @@ class RoboDojoTaskEnvAdapter:
     arms = ARMS
     cameras = CAMERAS
     environment_notes = ENVIRONMENT_NOTES
+    table_z = rd_cameras.TABLE_Z
+    camera_model = staticmethod(rd_cameras.camera_model)
 
     def __init__(
         self,

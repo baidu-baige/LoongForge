@@ -9,6 +9,7 @@ from typing import Optional
 from uuid import uuid4
 
 from loongforge.embodied.agent.core.embodiment import JointStepEmbodiment
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.tool import tool
 from loongforge.embodied.agent.core.types import Obs, ToolResult
 from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
@@ -28,8 +29,9 @@ class HierBimanualToolset(BimanualPoseToolset):
         replan_every: int = DEFAULT_REPLAN_EVERY,
         enable_depth: bool = False,
         task_name: Optional[str] = None,
+        segmenter: Optional[SegmenterClient] = None,
     ) -> None:
-        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name)
+        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter)
         self._policies = (
             dict(vla_policies) if isinstance(vla_policies, Mapping)
             else {vla_policies.model_type: vla_policies}
@@ -42,7 +44,7 @@ class HierBimanualToolset(BimanualPoseToolset):
 
     def system_prompt(self) -> str:
         names = ", ".join(self._policies)
-        return (
+        prompt = (
             super().system_prompt()
             + "\n\n## HIERARCHICAL VLA DELEGATION (`vla_act` vs `move_eef`)\n\n"
             f"- Available VLA policies: {names} (default: {self._default_policy}).\n"
@@ -61,6 +63,22 @@ class HierBimanualToolset(BimanualPoseToolset):
             "object, (2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you "
             "need a brief arm retraction / clearance adjustment before resuming `vla_act`."
         )
+
+        if self.segmenter is not None:
+            prompt += (
+                "\n- **`locate` is ONLY for `move_eef`, never for `vla_act` or scene inspection**: "
+                "`vla_act` sees all RGB cameras directly and does not use `locate` coordinates. "
+                "Never call `locate` before or between `vla_act` chunks, and never call `locate` "
+                "just to check whether objects are present (inspect the camera images directly). "
+                "As long as `vla_act` is progressing on standard grasping, stacking, folding, "
+                "pouring, sorting, or throwing, keep calling `vla_act` without `locate`.\n"
+                "- **Bounded `locate` before `move_eef`**: Only call `locate` once you have decided "
+                "to execute a direct `move_eef` (for explicit language, memory, or math target "
+                "selection that `vla_act` gets wrong, or recovery after `vla_act` stalls). Query a "
+                'short 1-3 word noun (e.g. "shovel", "blue block"), retry at most once if `found` '
+                "is empty, and immediately execute your action—never chain 3+ `locate` calls in a row."
+            )
+        return prompt
 
     @tool(advances=True)
     def vla_act(
