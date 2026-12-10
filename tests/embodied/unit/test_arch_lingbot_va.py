@@ -207,19 +207,6 @@ def test_interleaved_chunk_mask_semantics():
     assert mask[16, 4]
 
 
-def test_lingbot_fsdp_adapter_recognizes_arch_blocks():
-    """Parallel wrapping stays in the trainer-side LingBot FSDP adapter."""
-    from loongforge.embodied.model.arch.streams.blocks.wan_dit import WanDiTBlock
-    from loongforge.embodied.model.lingbot_va.lingbot_fsdp2_adapter import (
-        lingbot_fsdp_block_types,
-    )
-    from loongforge.embodied.model.lingbot_va.modules.wan_model import (
-        WanTransformerBlock,
-    )
-
-    assert lingbot_fsdp_block_types() == (WanTransformerBlock, WanDiTBlock)
-
-
 def test_fixed_microbatch_rng_makes_step_a_pure_function_of_microbatch(monkeypatch):
     """With the switch on, the step no longer depends on global RNG state.
 

@@ -13,34 +13,8 @@
 
 model:
   dtype: bfloat16
-  patch_size: [1, 2, 2]
-  latent_channels: 48
-  action_dim: 30
-  text_dim: 4096
-  freq_dim: 256
-  hidden_size: 3072
-  num_heads: 24
-  ffn_width: 14336
-  num_layers: 30
-  eps: 1e-6
-  cross_attn_norm: true
-  rope_max_seq_len: 1024
-  num_train_timesteps: 1000
-  video_shift: 5.0
-  # LIBERO uses 0.05 (not 1.0); matches configs/models/embodied/lingbot_va_libero.yaml.
   action_shift: 0.05
-  sigma_min: 0.0
-  extra_one_step: true
-  noisy_cond_prob: 0.5
-  action_noisy_cond_prob: 0.0
-  video_loss_weight: 1.0
-  action_loss_weight: 1.0
-  window_size: 64
-  chunk_size: 4
-  random_window: true
   attention_backend: flex
-  pad_multiple: 128
-  recompute_granularity: null
   pretrained_checkpoint_path: null
 
 data:

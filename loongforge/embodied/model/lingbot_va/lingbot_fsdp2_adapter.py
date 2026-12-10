@@ -21,13 +21,6 @@ from loongforge.embodied.model.lingbot_va.features import feature_enabled
 from loongforge.embodied.model.lingbot_va.modules.wan_model import WanTransformerBlock
 
 
-def lingbot_fsdp_block_types():
-    """Return the equivalent legacy and arch Wan transformer block types."""
-    from loongforge.embodied.model.arch.streams.blocks.wan_dit import WanDiTBlock
-
-    return WanTransformerBlock, WanDiTBlock
-
-
 def _configure_lingbot_checkpoint(model, training_args):
     """Use TE's FP8-aware checkpoint for LingBot's internal block recompute."""
     if not (
@@ -173,7 +166,7 @@ def wrap_lingbot_torch_nested_fsdp2(model, training_args, ctx):
 
     wrapped_blocks = []
     for sub_module in model.modules():
-        if isinstance(sub_module, lingbot_fsdp_block_types()):
+        if isinstance(sub_module, WanTransformerBlock):
             nested_fully_shard(sub_module)
             wrapped_blocks.append(sub_module)
     nested_fully_shard(model)
