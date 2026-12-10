@@ -5,8 +5,8 @@
 # Public open-source entry: X-VLA SimplerEnv WidowX (task-success template).
 # Fill /path/to/... in configs/simplerenv/widowx_stack_cube_smoke.yaml first.
 # Open weight: 2toINF/X-VLA-WidowX. Requires the SimplerEnv absolute EE controller:
-# check/apply per loongforge/evaluation/embodied/docs/benchmarks/simplerenv.md (Step 1)
-# (details in loongforge/evaluation/embodied/docs/patches/simplerenv/xvla.md).
+# check/apply per docs/source/embodied_tutorial/eval_docs/benchmarks/simplerenv.md (Step 1)
+# (details in docs/source/embodied_tutorial/eval_docs/patches/simplerenv/xvla.md).
 
 set -euo pipefail
 

@@ -67,7 +67,8 @@ Or for breaking changes:
    - `tests/` → `tests`
    - `.github/workflows/` → `ci`
    - `examples/`, `scripts/` → `scripts`
-   - `loongforge/models/embodied/` → check model type (`diffusion`/`vla`)
+   - `loongforge/models/embodied/` → `vla`
+   - `loongforge/models/diffusion/` → `diffusion`
 3. Determine type from commit messages and nature of changes
 4. Write a concise description (imperative mood, lowercase start)
 

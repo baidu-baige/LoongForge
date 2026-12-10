@@ -25,7 +25,7 @@ class _BaseFamilies(object):
 
 
 class LanguageModelFamilies(_BaseFamilies):
-    """Language model families."""
+    """Language model families"""
 
     LLAMA = "llama"
     LLAMA2 = "llama2"
@@ -49,7 +49,7 @@ class LanguageModelFamilies(_BaseFamilies):
 
 
 class VisionLanguageModelFamilies(_BaseFamilies):
-    """Vision-language model families."""
+    """Vision language model families"""
 
     DEEPSEEK_V41 = "deepseek_v41"
     QWEN2_VL = "qwen2_vl"

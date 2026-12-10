@@ -5,11 +5,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""FastWAM DataConfig — data-processing parameters (config, from YAML ``data:`` section).
+"""Cosmos3 DataConfig — data-processing parameters (config, from YAML ``data:`` section).
 
 YAML / config relationship
 --------------------------
-- The YAML file (``configs/models/fastwam/fastwam.yaml``, ``data:`` section) is the
+- The YAML file (``configs/models/cosmos3/nano.yaml``, ``data:`` section) is the
   user-facing knob: edit it to override any field for a specific run.
 - This dataclass provides all defaults and is the single source of truth.
   At startup, OmegaConf merges the YAML ``data:`` section on top of a structured
@@ -17,16 +17,16 @@ YAML / config relationship
 
 Usage rules (must follow)
 -------------------------
-1. Always read fields via direct attribute access: ``data_cfg.image_size``.
+1. Always read fields via direct attribute access: ``data_cfg.target_h``.
 2. Never use ``getattr(cfg, "x", default)`` or ``cfg.get("x", default)``.
 3. To add or change a data-processing parameter, edit only this dataclass
    (one authoritative definition).
 
 Shared fields
 -------------
-Fields that the model also needs (``action_dim``, ``action_horizon``,
-``proprio_dim``, etc.) are NOT duplicated here. The data side reads them from
-the ``model_cfg`` instance passed alongside this ``DataConfig``.
+Fields that the model also needs (``max_action_dim``, ``vae_temporal_compression``)
+are NOT duplicated here. The data side reads them from the ``model_cfg``
+instance passed alongside this ``DataConfig``.
 """
 
 from __future__ import annotations

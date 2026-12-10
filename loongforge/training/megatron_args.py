@@ -808,7 +808,7 @@ def _add_extra_bridge_args(parser):
 
 
 def loongforge_extra_train_args_provider(parser: argparse.ArgumentParser):
-    """Register all Megatron training arguments on *parser*."""
+    """Add LoongForge-specific arguments to the argument parser."""
     parser.conflict_handler = "resolve"
     parser = _add_run_args(parser)
     parser = _add_freeze_and_init_args(parser)
