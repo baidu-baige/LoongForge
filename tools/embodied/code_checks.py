@@ -3,7 +3,7 @@
 
 """Source checks for hand-written rules that no installed linter enforces.
 
-Three rules, each of which was found by hand often enough to be worth
+Four rules, each of which was found by hand often enough to be worth
 automating:
 
 1. ``comment_language`` -- Chinese in a comment or a docstring. Chinese inside
@@ -18,6 +18,13 @@ automating:
    lines before a top-level definition. The blank-line rule is computed from
    the AST rather than from a regex over the previous line, because a
    multi-line decorator makes every textual version of that rule wrong.
+4. ``reflection`` -- ``getattr`` and its relatives, ``object.__setattr__``,
+   ``inspect``, ``importlib`` and ``MappingProxyType`` under
+   ``loongforge/embodied/model/arch``. A spec reaches an implementation
+   through declared fields and protocols, so a new reflective site is a
+   design question rather than a style one. The sites that predate the rule
+   are registered in ``REFLECTION_ALLOWED`` by file, enclosing scope and
+   name; line numbers would go stale on every unrelated edit.
 
 Usage::
 
@@ -239,9 +246,139 @@ def code_style(path: str, src: str, *,
     return sorted(out, key=lambda finding: finding.line)
 
 
+REFLECTION_SCOPE = "loongforge/embodied/model/arch/"
+
+_REFLECTIVE_CALLS = frozenset({"getattr", "hasattr", "setattr", "delattr",
+                               "vars", "eval", "exec", "__import__",
+                               "globals", "locals"})
+_REFLECTIVE_ATTRS = frozenset({"__setattr__", "__delattr__", "__dict__",
+                               "MappingProxyType"})
+_REFLECTIVE_MODULES = frozenset({"inspect", "importlib"})
+
+# (path below REFLECTION_SCOPE, enclosing scope, name) -> why it stays.
+_POST_INIT_LOOP = ("a __post_init__ loop over this dataclass's own field "
+                   "names; the names are literals in the same function")
+REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
+    ("builder.py", "<module>", "MappingProxyType"):
+        "read-only outputs and metrics handed to step hooks for one forward",
+    ("builder.py", "WorldModel.__init_subclass__", "vars"):
+        "refuses a subclass that overrides the retired sample_timesteps",
+    ("diffusion/timesteps.py", "BetaDist.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("geometry.py", "GeometrySpec.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("streams/cache.py", "CacheSignature.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("streams/conditions.py", "ConditionSpec.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("streams/routing.py", "KVRoute.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("streams/spec.py", "StreamSpec.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("streams/state.py", "QKV.__post_init__", "getattr"):
+        _POST_INIT_LOOP,
+    ("factory/base.py", "ArchModelBase.__init__", "setattr"):
+        "towers become nn.Module children named by the declared tower_sources",
+    ("factory/base.py", "ArchModelBase.__init__", "getattr"):
+        "reads back a tower registered by the setattr above",
+    ("factory/base.py", "ArchModelBase.train", "getattr"):
+        "reads back a tower registered in __init__",
+    ("factory/base.py", "ArchModelBase.build_towers", "getattr"):
+        "the checkpoint path field named by TowerSource.path_field",
+    ("factory/base.py", "ArchModelBase._sample_at_step", "hasattr"):
+        "accepts both a batch object with to_sample and a plain mapping",
+    ("spec/__init__.py", "<module>", "__getattr__"):
+        "PEP 562 lazy export that breaks the spec <-> world import cycle",
+    ("spec/__init__.py", "__getattr__", "getattr"):
+        "PEP 562 lazy export that breaks the spec <-> world import cycle",
+    ("spec/core.py", "_impl_name", "getattr"):
+        "error-message label for an arbitrary callable, lambdas included",
+    ("spec/overrides.py", "resolve_diffusion", "getattr"):
+        "walks dataclasses.fields() of the provider's diffusion defaults",
+    ("towers.py", "build_wan_vae", "getattr"):
+        "WanVideoVAE wraps the module in .model, WanVideoVAE38 does not",
+}
+
+
+class _ReflectionVisitor(ast.NodeVisitor):
+    """Collect (line, scope, name) for every reflective construct."""
+
+    def __init__(self) -> None:
+        self.scope: list[str] = []
+        self.hits: list[tuple[int, str, str]] = []
+
+    def _hit(self, node: ast.AST, name: str) -> None:
+        self.hits.append((node.lineno, ".".join(self.scope) or "<module>",
+                          name))
+
+    def _scoped(self, node: ast.AST) -> None:
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "__getattr__" and not self.scope):
+            self._hit(node, "__getattr__")
+        self.scope.append(node.name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if (isinstance(node.func, ast.Name)
+                and node.func.id in _REFLECTIVE_CALLS):
+            self._hit(node, node.func.id)
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr in _REFLECTIVE_ATTRS:
+            self._hit(node, node.attr)
+        self.generic_visit(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            root = alias.name.split(".")[0]
+            if root in _REFLECTIVE_MODULES:
+                self._hit(node, root)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        root = (node.module or "").split(".")[0]
+        if root in _REFLECTIVE_MODULES:
+            self._hit(node, root)
+        for alias in node.names:
+            if alias.name in _REFLECTIVE_ATTRS:
+                self._hit(node, alias.name)
+
+
+def reflection(path: str, src: str) -> list[Finding]:
+    """Report reflective constructs in the architecture package.
+
+    Files outside ``REFLECTION_SCOPE`` are skipped, since the tools and the
+    tests reflect over objects legitimately. A registered site is skipped
+    for every occurrence in its scope, so one ``REFLECTION_ALLOWED`` entry
+    covers a loop that repeats the same call.
+
+    Args:
+        path: Path used in the findings and to decide the scope.
+        src: File contents.
+
+    Returns:
+        One finding per unregistered site, in line order.
+    """
+    posix = pathlib.Path(path).as_posix()
+    if REFLECTION_SCOPE not in posix:
+        return []
+    relative = posix.split(REFLECTION_SCOPE, 1)[1]
+    visitor = _ReflectionVisitor()
+    visitor.visit(ast.parse(src, path))
+    return [Finding(path, line, "reflection",
+                    f"{name} in {scope}; use a declared field or protocol, "
+                    f"or register it in REFLECTION_ALLOWED")
+            for line, scope, name in sorted(visitor.hits)
+            if (relative, scope, name) not in REFLECTION_ALLOWED]
+
+
 RULES = {"comment_language": comment_language,
          "unused_imports": unused_imports,
-         "code_style": code_style}
+         "code_style": code_style,
+         "reflection": reflection}
 
 
 def expand(paths: Iterable[str]) -> list[str]:

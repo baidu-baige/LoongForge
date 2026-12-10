@@ -64,9 +64,10 @@ def _block_mask(structural: Tensor, *, block_size: int,
     device = structural.device
     valid = None if key_valid is None else key_valid.to(device)
 
+    # FlexAttention fixes the (b, h, q_idx, kv_idx) signature; the mask is
+    # the same for every head, so h is unused.
     def mask_mod(b: Tensor, h: Tensor, q_idx: Tensor,
                  kv_idx: Tensor) -> Tensor:
-        del h
         keep = structural[q_idx, kv_idx]
         if valid is None:
             return keep

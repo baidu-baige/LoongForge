@@ -140,6 +140,10 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
 def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     """Build the frozen CLIP image encoder feeding the ``clip_image`` slot.
 
+    The tower comes out with the Wan encoding contract already applied
+    (``WanClipEncoderComponent``): a spec that declares this builder as its
+    ``source_encoder`` declares the contract with it.
+
     ``spec`` is unused: nothing about this tower varies with the geometry,
     and the 1280-wide output is already declared by the condition that reads
     it. The parameter exists so every tower builder has the signature
@@ -151,13 +155,16 @@ def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
             leaves the tower randomly initialised.
 
     Returns:
-        A frozen, eval-mode ``WanImageEncoder``.
+        A frozen, eval-mode ``WanClipEncoderComponent``.
     """
-    del spec
     from loongforge.embodied.model.dreamzero.modules.wan_video_image_encoder \
-        import WanImageEncoder
+        import LayerNorm, WanImageEncoder
+
+    from .streams.blocks.wan_clip import WanClipEncoderComponent
 
     weights = _optional_file(path, _CLIP_FILENAME)
     encoder = WanImageEncoder(image_encoder_pretrained_path=weights)
-    _load_into(getattr(encoder, "model", encoder), weights, "CLIP")
-    return encoder.eval().requires_grad_(False)
+    _load_into(encoder.model, weights, "CLIP")
+    component = WanClipEncoderComponent(
+        encoder.model, encoder.transforms.transforms[-1], fp32_norm=LayerNorm)
+    return component.eval().requires_grad_(False)

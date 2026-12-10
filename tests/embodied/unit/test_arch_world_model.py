@@ -38,6 +38,7 @@ from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import RngPolicy, TimestepSampler
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.conditions import InjectionKind
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
@@ -230,8 +231,8 @@ def test_float32_sigma_runs_a_bf16_forward_without_promoting_x_t(spec):
     ``pre_dit`` does: cast to the weights' dtype.
     """
     timesteps = {name: replace(sampler, rng=RngPolicy(sigma_dtype="float32"))
-                 for name, sampler in spec.diffusion.timesteps.items()}
-    spec = replace(spec, diffusion=replace(spec.diffusion, timesteps=timesteps))
+                 for name, sampler in spec.diffusion.timesteps}
+    spec = replace(spec, diffusion=replace(spec.diffusion, timesteps=pairs(timesteps)))
     model = world(spec).to(torch.bfloat16)
     batch = {key: (value.to(torch.bfloat16)
                    if isinstance(value, torch.Tensor) and value.is_floating_point() else value)
@@ -361,11 +362,11 @@ def test_per_axis_noising_raises_instead_of_broadcasting():
     """
     base = tiny_spec("fastwam")
     per_frame = TimestepSampler(
-        distribution=base.diffusion.timesteps["video"].distribution,
+        distribution=base.diffusion.sampler_for("video").distribution,
         broadcast=BroadcastSpec(axes=("frame",)))
     spec = replace(base, diffusion=replace(
         base.diffusion,
-        timesteps={**base.diffusion.timesteps, "video": per_frame}))
+        timesteps=pairs({**dict(base.diffusion.timesteps), "video": per_frame})))
     with pytest.raises(NotImplementedError, match="samples its timestep per axis"):
         world(spec)(fake_batch(spec))
 
@@ -424,7 +425,7 @@ def test_internw0_delta_track_head_raises_at_build_time():
 def _replay(model: WorldModel, batch: dict, draws: tuple[str, str]) -> dict:
     """Draw by hand, stream by stream in the declared key order."""
     out = {}
-    for name, sampler in model.spec.diffusion.timesteps.items():
+    for name, sampler in model.spec.diffusion.timesteps:
         raw = batch[model.spec.stream(name).batch_key]
         for kind in draws:
             out[name, kind] = (torch.randn_like(raw) if kind == "noise" else
@@ -441,8 +442,8 @@ def test_draw_follows_the_declared_order(order):
     """
     spec = tiny_spec("vpp2")
     rng = RngPolicy(order=order)
-    spec = replace(spec, diffusion=replace(spec.diffusion, timesteps={
-        name: replace(sampler, rng=rng) for name, sampler in spec.diffusion.timesteps.items()}))
+    spec = replace(spec, diffusion=replace(spec.diffusion, timesteps=tuple(
+        (name, replace(sampler, rng=rng)) for name, sampler in spec.diffusion.timesteps)))
     model = world(spec)
     batch = fake_batch(spec)
     torch.manual_seed(3)
@@ -452,7 +453,7 @@ def test_draw_follows_the_declared_order(order):
     torch.manual_seed(3)
     swapped = _replay(model, batch, rng.draws[::-1])
     steps = spec.diffusion.schedule.num_train_timesteps
-    for name in spec.diffusion.timesteps:
+    for name in spec.diffusion.timestep_streams:
         sigma, t = rng.quantize(manual[name, "timestep"], num_train_timesteps=steps,
                                 sample_dtype=batch[name].dtype)
         assert torch.equal(draw.noise[name], manual[name, "noise"])
@@ -489,7 +490,7 @@ def test_engine_receives_the_training_timestep_not_sigma():
     draw = model.draw(batch)
     torch.manual_seed(1)
     model(batch)
-    for name in spec.diffusion.timesteps:
+    for name in spec.diffusion.timestep_streams:
         assert torch.equal(seen[name], draw.model_timesteps[name])
     assert bool((seen["video"] == 1000).all())
 
@@ -517,8 +518,8 @@ def test_timestep_weight_on_a_stream_without_timesteps_is_rejected():
     group = base.attention_groups[0]
     streams = tuple(replace(stream, needs_timestep=False, timestep_embed_width=None)
                     if stream.name == "action" else stream for stream in group.streams)
-    timesteps = {name: sampler for name, sampler in base.diffusion.timesteps.items()
-                 if name != "action"}
+    timesteps = tuple((name, sampler) for name, sampler in base.diffusion.timesteps
+                      if name != "action")
     losses = tuple(replace(loss, weight_of=Bsmntw()) if loss.head == "action_flow" else loss
                    for loss in base.losses)
     with pytest.raises(ValueError, match="draws none"):
@@ -578,7 +579,7 @@ def _zero_outputs(runtime: DiffusionRuntime) -> dict:
 
 
 def _video_loss(model: WorldModel, runtime: DiffusionRuntime, outputs: dict) -> torch.Tensor:
-    return model.compute_losses(None, runtime, outputs, step=0)[1]["loss_video_flow"]
+    return model.compute_losses(runtime, outputs, step=0)[1]["loss_video_flow"]
 
 
 def test_clean_prefix_frames_go_in_as_x0_and_stay_out_of_the_loss():
@@ -623,9 +624,9 @@ def test_padded_action_steps_drop_out_except_the_kept_ones():
     keep = torch.tensor([[False, False, True, False], [False] * 4])
     batch = fake_batch(spec, action_is_pad=pad, action_terminal_mask=keep)
     runtime = model.add_noise(batch, model.draw(batch))
-    assert torch.equal(runtime.loss_valid["action"], ~(pad & ~keep))
+    assert torch.equal(runtime.loss_valid_mask["action"], ~(pad & ~keep))
     plain = fake_batch(spec)
-    assert model.add_noise(plain, model.draw(plain)).loss_valid == {}
+    assert model.add_noise(plain, model.draw(plain)).loss_valid_mask == {}
 
 
 def test_all_padded_action_steps_give_a_zero_action_loss():
@@ -636,16 +637,18 @@ def test_all_padded_action_steps_give_a_zero_action_loss():
     assert metrics["loss_action_flow"].item() == 0.0
 
 
-def test_video_frame_padding_drops_the_clean_prefix_column():
-    """``image_is_pad`` folds onto latent frames, then the clean first frame's
-    column goes, as fastwam's video loss does (``mot/fastwam.py:487-499``).
+def test_video_frame_padding_folds_onto_full_length_latent_frames():
+    """``image_is_pad`` folds onto latent frames. ``runtime.loss_valid_mask`` keeps
+    the full length; the clean first frame's column is dropped only in
+    ``_loss_value``, together with prediction and target, as fastwam's video
+    loss does (``mot/fastwam.py:487-499``).
 
     13 pixel frames make 4 latent frames: the first alone, then 4 pixel frames
     each. Padding pixel frames 7-12 pads only latent frame 3, since latent
     frame 2 (pixel frames 5-8) is padding only when all of its frames are.
     """
     base = tiny_spec("fastwam")
-    masks = {"video": LossMaskSpec("image_is_pad", unit="video_frame")}
+    masks = (("video", LossMaskSpec("image_is_pad", unit="video_frame")),)
     spec = replace(base, loss_masks=masks)
     model = world(spec)
     assert (spec.geometry.num_frames, spec.geometry.latent_grid[0]) == (13, 4)
@@ -653,10 +656,11 @@ def test_video_frame_padding_drops_the_clean_prefix_column():
     pad[1, 7:] = True
     batch = fake_batch(spec, image_is_pad=pad)
     runtime = model.add_noise(batch, model.draw(batch))
-    assert runtime.loss_valid["video"].tolist() == [[True, True, True], [True, True, False]]
+    assert runtime.loss_valid_mask["video"].tolist() == [[True, True, True, True],
+                                                    [True, True, True, False]]
 
 
 def test_loss_mask_on_an_unknown_stream_is_rejected():
     base = tiny_spec("vpp2")
     with pytest.raises(ValueError, match="loss_masks names unknown streams"):
-        replace(base, loss_masks={"text": LossMaskSpec("context_mask")})
+        replace(base, loss_masks=(("text", LossMaskSpec("context_mask")),))

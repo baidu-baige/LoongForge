@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.visibility.phases import (
     CONDITION, REAL_VIDEO, Phase, condition_phases, phase_labels)
 
@@ -51,7 +52,7 @@ def layout() -> TokenLayout:
     return TokenLayout(
         segments=(SegmentRange("video", 0, video),
                   SegmentRange("action", video, total)),
-        labels={"frame": frame})
+        labels=pairs({"frame": frame}))
 
 
 def test_the_condition_boundary_is_the_frame_count_and_nothing_else():
@@ -168,7 +169,7 @@ def test_a_layout_without_frames_cannot_be_phased():
     the alternative is labelling every token ``ACTION``, under which every
     phase rule quietly matches nothing.
     """
-    bare = TokenLayout(segments=(SegmentRange("video", 0, 4),), labels={})
+    bare = TokenLayout(segments=(SegmentRange("video", 0, 4),), labels=())
     with pytest.raises(ValueError, match="no 'frame' label"):
         condition_phases(bare, condition_frames=1)
 

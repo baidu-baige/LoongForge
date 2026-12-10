@@ -13,11 +13,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import Tensor
+
+from .pairs import check_pairs, keys_of, pairs, value_of
 
 if TYPE_CHECKING:  # Annotation only: layout must not depend on L0/L2 at runtime
     from .geometry import GeometrySpec
@@ -84,7 +85,8 @@ class TokenLayout:
     Attributes:
         segments: Segments in **actual concat order**, same order as
             ``AttentionGroup.streams`` (C8 checks this).
-        labels: Label name to a [total] tensor, **batch independent**.
+        labels: ``(label name, [total] tensor)`` pairs, **batch independent**;
+            read through ``labels_of`` / ``has_label`` / ``label_names``.
             frame / row / col / is_padding come from L0's
             ``GeometrySpec.build_labels()``; stream_id is appended by each stream
             via ``with_labels``; chunk is attached by the action stream, and
@@ -93,7 +95,7 @@ class TokenLayout:
     """
 
     segments: tuple[SegmentRange, ...]
-    labels: Mapping[str, Tensor]
+    labels: tuple[tuple[str, Tensor], ...]
 
     def __post_init__(self) -> None:
         if not self.segments:
@@ -117,7 +119,8 @@ class TokenLayout:
                     f"overlap)"
                 )
             cursor = seg.stop
-        for key, tensor in self.labels.items():
+        check_pairs("TokenLayout.labels", self.labels, Tensor)
+        for key, tensor in self.labels:
             if tensor.ndim != 1:
                 raise ValueError(
                     f"TokenLayout.labels[{key!r}]: ndim must be 1 (labels "
@@ -130,7 +133,6 @@ class TokenLayout:
                     f"TokenLayout.labels[{key!r}]: length {tensor.shape[0]} "
                     f"!= total {cursor}"
                 )
-        object.__setattr__(self, "labels", MappingProxyType(dict(self.labels)))
 
     # ---- Queries ----
 
@@ -146,7 +148,12 @@ class TokenLayout:
 
     def has_label(self, key: str) -> bool:
         """Whether the label exists; rules use it to degrade when it is absent."""
-        return key in self.labels
+        return key in self.label_names
+
+    @property
+    def label_names(self) -> tuple[str, ...]:
+        """Label names, in the order they were attached."""
+        return keys_of(self.labels)
 
     def labels_of(self, key: str) -> Tensor:
         """Return the [total] tensor of one label (interface I2).
@@ -155,13 +162,12 @@ class TokenLayout:
         expected to check ``has_label`` first. Lane C **must** fail when a
         label is missing instead of guessing the axis from a shape.
         """
-        try:
-            return self.labels[key]
-        except KeyError:
+        if not self.has_label(key):
             raise KeyError(
                 f"TokenLayout has no label {key!r}; existing labels: "
-                f"{sorted(self.labels)}"
-            ) from None
+                f"{sorted(self.label_names)}"
+            )
+        return value_of(self.labels, key)
 
     def range_of(self, stream: str) -> SegmentRange:
         """Return one stream's interval; the only basis for Lane B's split_by_layout."""
@@ -206,14 +212,14 @@ class TokenLayout:
         is allowed the same label has two sources, with the later write winning
         silently.
         """
-        clash = sorted(set(extra) & set(self.labels))
+        clash = sorted(set(extra) & set(self.label_names))
         if clash:
             raise ValueError(
                 f"TokenLayout.with_labels: labels already exist {clash}; "
                 f"one label may have only one source"
             )
         return TokenLayout(segments=self.segments,
-                           labels={**self.labels, **extra})
+                           labels=self.labels + pairs(extra))
 
     def label_views(self) -> tuple[LabelView, LabelView]:
         """Return the (query side, key side) label views handed to ``Predicate``."""
@@ -267,7 +273,7 @@ class TokenLayout:
                                          stop=cursor + counts[name]))
             cursor += counts[name]
         return cls(segments=tuple(segments),
-                   labels=_build_joint_labels(geometry, tuple(segments)))
+                   labels=pairs(_build_joint_labels(geometry, tuple(segments))))
 
 
 @dataclass(frozen=True)

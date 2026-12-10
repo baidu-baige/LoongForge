@@ -17,6 +17,7 @@ import torch
 
 from loongforge.embodied.model.arch.geometry import GeometrySpec
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 
 
 class _Stream:
@@ -149,12 +150,12 @@ def test_segments_must_be_contiguous():
     """
     with pytest.raises(ValueError, match="does not join the previous stop"):
         TokenLayout(segments=(SegmentRange("a", 0, 4),
-                              SegmentRange("b", 5, 9)), labels={})
+                              SegmentRange("b", 5, 9)), labels=())
     with pytest.raises(ValueError, match="duplicate segment name"):
         TokenLayout(segments=(SegmentRange("a", 0, 4),
-                              SegmentRange("a", 4, 8)), labels={})
+                              SegmentRange("a", 4, 8)), labels=())
     with pytest.raises(ValueError, match="must not be empty"):
-        TokenLayout(segments=(), labels={})
+        TokenLayout(segments=(), labels=())
 
 
 def test_labels_reject_batch_dim():
@@ -166,7 +167,7 @@ def test_labels_reject_batch_dim():
     """
     with pytest.raises(ValueError, match="ndim must be 1"):
         TokenLayout(segments=(SegmentRange("a", 0, 4),),
-                    labels={"frame": torch.zeros(2, 4, dtype=torch.long)})
+                    labels=pairs({"frame": torch.zeros(2, 4, dtype=torch.long)}))
 
 
 def test_explicit_token_counts_must_match_geometry():

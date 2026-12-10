@@ -1,17 +1,20 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The three hand-written source rules, enforced instead of remembered.
+"""The four hand-written source rules, enforced instead of remembered.
 
 ``tools/embodied/code_checks.py`` holds the rules; this file points them at the
 architecture package, its tests, and the tools themselves, and asserts zero
-findings. Two of the three encode a standing project decision rather than a
+findings. Three of the four encode a standing project decision rather than a
 style preference:
 
 - comments and docstrings are English, while Chinese inside an error or log
   message is left alone, because tests match on those strings;
 - an import is either used, re-exported through ``__all__``, or marked
-  ``noqa`` to say it is kept for a registration side effect.
+  ``noqa`` to say it is kept for a registration side effect;
+- the architecture package reaches implementations through declared fields
+  and protocols, so a reflective call there is either registered with a
+  reason or a finding.
 
 Half the cases here check the *checkers*. A source check that has quietly
 stopped firing passes every file, which looks exactly like a clean tree, so
@@ -139,6 +142,50 @@ def test_the_line_limit_is_the_argument_and_not_a_constant(tmp_path):
                                  limit=120)
     narrow = code_checks.check([str(source)], rules=["code_style"], limit=79)
     assert [finding.line for finding in narrow] == [1]
+
+
+def test_reflection_fires_inside_the_arch_package_only(tmp_path):
+    """Each construct is a finding under arch; the same file elsewhere is not.
+
+    The registry is keyed by scope, so a registered name still fires when it
+    moves to another function.
+    """
+    src = ("import inspect\n"
+           "from types import MappingProxyType\n\n\n"
+           "def f(x):\n"
+           "    object.__setattr__(x, 'a', 1)\n"
+           "    return getattr(x, 'a')\n\n\n"
+           "def build_wan_vae(vae):\n"
+           "    return getattr(vae, 'model', vae)\n")
+    inside = tmp_path / code_checks.REFLECTION_SCOPE / "towers.py"
+    inside.parent.mkdir(parents=True)
+    inside.write_text(src)
+    outside = tmp_path / "tools" / "towers.py"
+    outside.parent.mkdir()
+    outside.write_text(src)
+    found = code_checks.reflection(str(inside), src)
+    assert [(f.line, f.detail.split(";")[0]) for f in found] == [
+        (1, "inspect in <module>"),
+        (2, "MappingProxyType in <module>"),
+        (6, "__setattr__ in f"),
+        (7, "getattr in f"),
+    ]
+    assert code_checks.reflection(str(outside), src) == []
+
+
+def test_every_registered_reflection_site_still_exists():
+    """A stale entry would silently allow the next site at that scope."""
+    root = REPO_ROOT / code_checks.REFLECTION_SCOPE
+    live = set()
+    for path in code_checks.expand([str(root)]):
+        visitor = code_checks._ReflectionVisitor()
+        visitor.visit(code_checks.ast.parse(
+            pathlib.Path(path).read_text(encoding="utf-8")))
+        relative = pathlib.Path(path).relative_to(root).as_posix()
+        live.update((relative, scope, name)
+                    for _, scope, name in visitor.hits)
+    assert set(code_checks.REFLECTION_ALLOWED) <= live, sorted(
+        set(code_checks.REFLECTION_ALLOWED) - live)
 
 
 def test_an_unknown_rule_name_is_refused_rather_than_skipped():

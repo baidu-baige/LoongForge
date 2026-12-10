@@ -55,6 +55,7 @@ from .spec import HeadSpec
 if TYPE_CHECKING:          # typing only; not imported at runtime, to avoid a
                            # heads <-> spec import cycle
     from ..spec.world import WorldModelSpec
+    from ..streams.conditions import Condition
 
 __all__ = ["IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
            "build_flow_head"]
@@ -172,8 +173,7 @@ class IdentityHead(_HeadBase):
             )
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Any] | None = None) -> Tensor:
-        del conditions
+                conditions: Mapping[str, Condition]) -> Tensor:
         self._check_timestep_embedding(timestep_embedding)
         return self._check_hidden(hidden)
 
@@ -194,8 +194,7 @@ class LinearHead(_HeadBase):
         self.head = nn.Linear(self.input_width, spec.output_width)
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Any] | None = None) -> Tensor:
-        del conditions
+                conditions: Mapping[str, Condition]) -> Tensor:
         self._check_timestep_embedding(timestep_embedding)
         return self.head(self._check_hidden(hidden))
 
@@ -217,8 +216,7 @@ class NormLinearHead(_HeadBase):
         self.head = nn.Linear(self.input_width, spec.output_width)
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Any] | None = None) -> Tensor:
-        del conditions
+                conditions: Mapping[str, Condition]) -> Tensor:
         self._check_timestep_embedding(timestep_embedding)
         return self.head(self.norm(self._check_hidden(hidden)))
 
@@ -266,8 +264,7 @@ class PatchFlowHead(_HeadBase):
             / self.input_width ** 0.5)
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Any] | None = None) -> Tensor:
-        del conditions
+                conditions: Mapping[str, Condition]) -> Tensor:
         timestep_embedding = self._check_timestep_embedding(timestep_embedding)
         assert timestep_embedding is not None            # guaranteed by needs_timestep_embedding=True
         self._check_hidden(hidden)

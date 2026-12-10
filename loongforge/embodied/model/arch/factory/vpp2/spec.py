@@ -25,6 +25,7 @@ from ...heads.flow import build_flow_head
 from ...diffusion.loss import LossMaskSpec, LossSpec, TokenMeanSquaredError
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
+from ...pairs import pairs
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import i2v_channel_block, linear_token_encoder
@@ -267,7 +268,7 @@ def _vpp2(config: Any = None, *,
     # table has no ``video`` entry.
     diffusion_values = resolve_diffusion("vpp2", _Vpp2Diffusion(), diffusion)
     diffusion = DiffusionSpec(
-        timesteps={
+        timesteps=pairs({
             # video: ``train_sampling_strategy: pure_noise``
             # (``train_action.yaml:204``; the code at ``vpp2.py:1608`` pins it
             # to num_train_timesteps), so t is always at the pure-noise end.
@@ -291,7 +292,7 @@ def _vpp2(config: Any = None, *,
             # runs the video stream at inference. YAML sets this shift as
             # ``diffusion.action.shift`` (the table above).
             "action": TimestepSampler(UniformShift(shift=diffusion_values.action.shift), rng=master_rng),
-        },
+        }),
         # Wan's 1000-step training timestep (master ``num_train_timesteps``).
         schedule=RectifiedFlow(num_train_timesteps=1000),
         # ``skip={"video"}`` is the ``HeadSpec(inference=False)`` of the §4.4
@@ -486,9 +487,9 @@ def _vpp2(config: Any = None, *,
         diffusion=diffusion,
         heads=heads,
         losses=losses,
-        loss_masks=loss_masks,
+        loss_masks=pairs(loss_masks),
         conditions=conditions,
-        visibility=_vpp2_visibility(),
+        visibility=pairs(_vpp2_visibility()),
         # ``video_prefix_frames`` enters the mask as the phase label rather
         # than as a token count inside a rule: ``:905``'s prefix is "the
         # condition frames", and naming it that way is what makes the

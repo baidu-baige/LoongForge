@@ -286,7 +286,7 @@ def _run_new(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
     states = {name: model.blocks[name].prepare(
         inputs[name], timestep=timesteps[name], conditions=bus)
         for name in group.stream_names}
-    return (output, model._run_heads(output), states[video_spec.name],
+    return (output, model._run_heads(output, bus), states[video_spec.name],
             states[action_spec.name])
 
 

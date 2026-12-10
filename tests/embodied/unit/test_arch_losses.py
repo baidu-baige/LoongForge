@@ -15,8 +15,8 @@ Covers the four Lane C v2 §1.17 contracts:
      ``loss_<name>_active`` metrics, and preserves autograd gradients on an
      all-False micro-batch so DDP/FSDP never stalls.
   4. ``LossSpec.reducer`` receives unreduced errors alongside per-frame
-     ``[B, F]`` timestep weights, ``valid``, ``active`` and ``layout`` so models
-     can weight before reducing across frames.
+     ``[B, F]`` timestep weights, ``valid_mask``, ``active`` and ``layout`` so
+     models can weight before reducing across frames.
 """
 
 from __future__ import annotations
@@ -38,6 +38,12 @@ from loongforge.embodied.model.arch.diffusion.loss import (
     MeanSquaredError,
     TokenMeanSquaredError,
 )
+from loongforge.embodied.model.arch.loss_proto import (
+    LossGate,
+    ReduceInputs,
+    Reducer,
+    TimestepWeight,
+)
 from loongforge.embodied.model.arch.spec import WorldModelSpec
 from loongforge.embodied.model.arch.streams.spec import StreamSpec
 from tests.embodied.unit.test_arch_blocks import tiny_spec
@@ -47,7 +53,7 @@ from tests.embodied.unit.test_arch_world_model import BATCH, fake_batch, world
 def _non_diffusion_spec(
     *,
     losses: tuple[LossSpec, ...] | None = None,
-    loss_masks: dict[str, LossMaskSpec] | None = None,
+    loss_masks: tuple[tuple[str, LossMaskSpec], ...] | None = None,
 ) -> WorldModelSpec:
     """Turn the shrunk fastwam topology into a pure non-diffusion model."""
     base = tiny_spec("fastwam")
@@ -81,7 +87,7 @@ def _non_diffusion_spec(
             ),
         )
     if loss_masks is None:
-        loss_masks = {"action": LossMaskSpec("action_is_pad")}
+        loss_masks = (("action", LossMaskSpec("action_is_pad")),)
     return WorldModelSpec(
         model_type="non_diffusion_toy",
         geometry=base.geometry,
@@ -179,7 +185,7 @@ def test_target_key_and_per_term_loss_mask_override_stream_mask():
         "video_flow": torch.zeros_like(runtime.targets["video"]),
         "action_flow": pred,
     }
-    loss, metrics = model.compute_losses(None, runtime, outputs, step=0, batch=batch)
+    loss, metrics = model.compute_losses(runtime, outputs, step=0, batch=batch)
     # Every unmasked element has pred=1, teacher=0 -> MSE == 1.0 exactly.
     assert torch.allclose(metrics["loss_aux_action"], torch.tensor(1.0))
     assert torch.allclose(loss, torch.tensor(1.0))
@@ -187,11 +193,11 @@ def test_target_key_and_per_term_loss_mask_override_stream_mask():
     # Missing target_key fails loudly with KeyError naming the key.
     batch_missing = {k: v for k, v in batch.items() if k != "teacher_action"}
     with pytest.raises(KeyError, match="teacher_action"):
-        model.compute_losses(None, runtime, outputs, step=0, batch=batch_missing)
+        model.compute_losses(runtime, outputs, step=0, batch=batch_missing)
 
 
 @dataclass(frozen=True)
-class _TimestepThresholdGate:
+class _TimestepThresholdGate(LossGate):
     """Example model-owned gate: active only where ``t <= threshold`` (e.g. InternW0-Delta t <= 500)."""
 
     stream: str
@@ -201,9 +207,8 @@ class _TimestepThresholdGate:
     def batch_keys(self) -> tuple[str, ...]:
         return ()
 
-    def __call__(self, batch, *, timesteps):
-        del batch
-        return timesteps[self.stream] <= self.threshold
+    def __call__(self, inputs):
+        return inputs.timesteps[self.stream] <= self.threshold
 
 
 def test_batch_gate_and_timestep_gate_preserve_grad_when_all_false():
@@ -234,7 +239,7 @@ def test_batch_gate_and_timestep_gate_preserve_grad_when_all_false():
         "video_flow": torch.zeros_like(runtime.targets["video"]),
         "action_flow": pred,
     }
-    loss, metrics = model.compute_losses(None, runtime, outputs, step=0, batch=batch)
+    loss, metrics = model.compute_losses(runtime, outputs, step=0, batch=batch)
     assert torch.allclose(loss, torch.tensor(4.0))
     assert metrics["loss_action_flow_active"].ndim == 0
     assert not metrics["loss_action_flow_active"].requires_grad
@@ -248,7 +253,7 @@ def test_batch_gate_and_timestep_gate_preserve_grad_when_all_false():
         "action_flow": pred_zero,
     }
     loss_zero, metrics_zero = model.compute_losses(
-        None, runtime, outputs_zero, step=0, batch=batch_none)
+        runtime, outputs_zero, step=0, batch=batch_none)
     assert loss_zero.item() == 0.0
     assert loss_zero.requires_grad
     assert metrics_zero["loss_action_flow_active"].item() == 0.0
@@ -270,32 +275,41 @@ def test_batch_gate_and_timestep_gate_preserve_grad_when_all_false():
         runtime,
         model_timesteps={**runtime.model_timesteps, "action": torch.tensor([200.0, 800.0])},
     )
-    loss_t, metrics_t = t_model.compute_losses(None, runtime_t, outputs, step=0, batch=batch_none)
+    loss_t, metrics_t = t_model.compute_losses(runtime_t, outputs, step=0, batch=batch_none)
     assert torch.allclose(loss_t, torch.tensor(4.0))
     assert torch.allclose(metrics_t["loss_action_flow_active"], torch.tensor(0.5))
 
 
 def test_reducer_receives_unreduced_error_and_per_frame_weights():
-    """``LossSpec.reducer`` multiplies per-frame ``[B, F]`` weights before collapsing frames."""
+    """``LossSpec.reducer`` multiplies per-frame ``[B, F]`` weights before collapsing frames.
+
+    The example reducer honours ``valid_mask`` (per frame) and ``active`` (per
+    sample) rather than dropping them, as the ``Reducer`` contract requires.
+    """
     seen: dict[str, object] = {}
 
-    def per_frame_reducer(error, *, weight=None, valid=None, active=None, layout=None):
-        seen["error_shape"] = tuple(error.shape)
-        seen["weight_shape"] = None if weight is None else tuple(weight.shape)
-        seen["has_layout"] = layout is not None
-        # error is [B, C, F, H, W]; collapse non-frame axes then multiply [B, F] weight.
-        per_frame = error.mean(dim=(1, 3, 4))
-        assert weight is not None
-        return (per_frame * weight).mean()
+    class _PerFrameReducer(Reducer):
+        def __call__(self, objective, inputs):
+            error = objective.unreduced(inputs.prediction, inputs.target)
+            seen["error_shape"] = tuple(error.shape)
+            seen["weight_shape"] = None if inputs.weight is None else tuple(inputs.weight.shape)
+            seen["has_layout"] = inputs.layout is not None
+            # error is [B, C, F, H, W]; collapse non-frame axes then multiply [B, F] weight.
+            per_frame = error.mean(dim=(1, 3, 4))
+            assert inputs.weight is not None
+            per_frame = per_frame * inputs.weight
+            counted = (torch.ones_like(per_frame) if inputs.valid_mask is None
+                       else inputs.valid_mask.to(per_frame.dtype))
+            per_sample = (per_frame * counted).sum(dim=1) / counted.sum(dim=1).clamp(min=1.0)
+            if inputs.active is None:
+                return per_sample.mean()
+            active = inputs.active.to(per_sample.dtype)
+            return (per_sample * active).sum() / active.sum().clamp(min=1.0)
 
     @dataclass(frozen=True)
-    class _PerFrameWeight:
-        def check(self, sampler, *, loss: str) -> None:
-            del sampler, loss
-
-        def __call__(self, t, *, sampler, num_train_timesteps: int):
-            del sampler, num_train_timesteps
-            return t
+    class _PerFrameWeight(TimestepWeight):
+        def __call__(self, inputs):
+            return inputs.t
 
     base = tiny_spec("vpp2")
     losses = (
@@ -305,7 +319,7 @@ def test_reducer_receives_unreduced_error_and_per_frame_weights():
             objective=MeanSquaredError(),
             broadcast=BroadcastSpec(axes=("frame",)),
             weight_of=_PerFrameWeight(),
-            reducer=per_frame_reducer,
+            reducer=_PerFrameReducer(),
         ),
         LossSpec(name="action_flow", head="action_flow", enabled=False),
     )
@@ -328,12 +342,25 @@ def test_reducer_receives_unreduced_error_and_per_frame_weights():
         "video_flow": pred,
         "action_flow": torch.zeros_like(runtime.targets["action"]),
     }
-    loss, _ = model.compute_losses(None, runtime, outputs, step=0, batch=batch)
+    loss, _ = model.compute_losses(runtime, outputs, step=0, batch=batch)
     expected = torch.tensor([(f + 1) ** 3 for f in range(frames)], dtype=torch.float32).mean()
     assert seen["error_shape"] == tuple(target.shape)
     assert seen["weight_shape"] == (BATCH, frames)
     assert seen["has_layout"] is True
     assert torch.allclose(loss, expected)
+
+    reducer = _PerFrameReducer()
+    error = torch.zeros(BATCH, 1, 3, 1, 1)
+    error[1] = 3.0
+    ones = torch.ones(BATCH, 3)
+    only_first = reducer(MeanSquaredError(), ReduceInputs(
+        prediction=error, target=torch.zeros_like(error), weight=ones,
+        active=torch.tensor([True, False])))
+    assert only_first.item() == 0.0
+    first_frame = reducer(MeanSquaredError(), ReduceInputs(
+        prediction=error, target=torch.zeros_like(error), weight=ones * torch.tensor([1.0, 2.0, 4.0]),
+        valid_mask=torch.tensor([[True, False, False], [True, False, False]])))
+    assert first_frame.item() == pytest.approx(9.0 / 2)
 
 
 def test_shell_collects_mask_gate_and_target_keys():
