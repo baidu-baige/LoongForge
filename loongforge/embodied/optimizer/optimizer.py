@@ -9,6 +9,7 @@ from collections.abc import MutableMapping
 import torch
 import torch.nn as nn
 from torch.distributed.optim import ZeroRedundancyOptimizer
+from loongforge.embodied.fp8_config import fp8_weight_enabled
 from loongforge.embodied.distributed.utils import is_rank_zero, unwrap_model
 from loongforge.embodied.optimizer.lr_scheduler import build_param_groups
 from loongforge.embodied.optimizer.dmuon import build_dmuon_optimizer
@@ -139,10 +140,62 @@ class _FP32MasterStateProxy(MutableMapping):
         return len(self._master_state)
 
 
+def _master_init_from(param, native_master=False, *, native_dtype=None):
+    """Seed masters from the exact source, never the rounded FP8 grid.
+
+    Native dtype is resolved from training configuration, not checkpoint dtype.
+    The conversion-time stash is consumed and freed after initialization.
+    """
+    stash = getattr(param, "_pretrained_hp", None)
+    src = stash if stash is not None else param.detach()
+    if native_master:
+        dtype = native_dtype if native_dtype is not None else param.dtype
+    else:
+        dtype = torch.float32
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"Master weights require a high-precision floating dtype, got {dtype}.")
+    master = src.detach().to(dtype=dtype).clone()
+    if stash is not None:
+        del param._pretrained_hp
+    return master
+
+
+def _is_fp8_param(param) -> bool:
+    """Recognize TE quantized tensors as well as native float8 storage."""
+    return "Float8" in type(param).__name__ or "float8" in str(getattr(param, "dtype", ""))
+
+
+def _cast_masters_to_fp8(pairs) -> None:
+    """Batch TE master writeback when available; otherwise quantize by copy."""
+    if not pairs:
+        return
+    cast = None
+    if torch.distributed.is_available() and torch.distributed.is_initialized() and all(
+        hasattr(p, "_get_quantizer") for p, _ in pairs
+    ):
+        try:
+            from transformer_engine.pytorch.tensor.utils import cast_master_weights_to_fp8 as cast
+        except ImportError:
+            cast = None
+    if cast is None:
+        for param, master in pairs:
+            param.copy_(master.to(dtype=param.dtype))
+        return
+    cast(
+        [p for p, _ in pairs],
+        [m.detach().view(-1) for _, m in pairs],
+        [0] * len(pairs),
+        torch.distributed.group.WORLD,
+    )
+
+
 class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
     """Local optimizer adapter that updates a ZeRO shard through fp32 masters."""
 
     _base_optimizer_cls = None
+    _native_master = False
+    _native_dtype = None
+    _fp8_only = False
 
     def __init__(self, params, **kwargs):
         if self._base_optimizer_cls is None:
@@ -160,7 +213,13 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
         master_group = {key: value for key, value in group.items() if key != "params"}
         master_params = []
         for param in _as_param_list(group["params"]):
-            master = nn.Parameter(param.detach().float().clone(), requires_grad=param.requires_grad)
+            if self._fp8_only and not _is_fp8_param(param):
+                master_params.append(param)
+                continue
+            master = nn.Parameter(
+                _master_init_from(param, self._native_master, native_dtype=self._native_dtype),
+                requires_grad=param.requires_grad,
+            )
             master_params.append(master)
             self._owned_pairs.append((param, master))
             self._model_to_master[param] = master
@@ -198,18 +257,29 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
             )
 
         for param, master in self._owned_pairs:
-            if param.grad is None:
+            grad = param.grad
+            if grad is None:
                 master.grad = None
+                continue
+            if self._fp8_only and grad.dtype == master.dtype:
+                master.grad = grad.detach()
                 continue
             if master.grad is None:
                 master.grad = torch.empty_like(master)
-            master.grad.copy_(param.grad.detach().to(dtype=master.dtype))
+            master.grad.copy_(grad.detach().to(dtype=master.dtype))
 
         result = self._optimizer.step()
         with torch.no_grad():
+            self._write_back_params()
+        return result
+
+    def _write_back_params(self):
+        """Derive live parameters from updated masters."""
+        if self._fp8_only:
+            _cast_masters_to_fp8(self._owned_pairs)
+        else:
             for param, master in self._owned_pairs:
                 param.copy_(master.to(dtype=param.dtype))
-        return result
 
     def add_param_group(self, param_group):
         """Add a new parameter group, mirrored into the fp32 master optimizer."""
@@ -235,16 +305,29 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
             ],
         }
 
-    def load_local_checkpoint_state_dict(self, state_dict):
-        """Restore rank-local optimizer state and fp32 master weights."""
+    def load_local_checkpoint_state_dict(self, state_dict, sync_params=False):
+        """Restore optimizer and masters, optionally re-deriving live weights."""
         master_params = state_dict["master_params"]
         if len(master_params) != len(self._owned_pairs):
             raise ValueError(
-                f"Expected {len(self._owned_pairs)} fp32 master parameters, "
-                f"got {len(master_params)}."
+                f"Expected {len(self._owned_pairs)} master parameters, got "
+                f"{len(master_params)}. Checkpoints written before masters were "
+                "limited to FP8 parameters hold one master per parameter and "
+                "cannot be resumed with this layout."
             )
 
         self._optimizer.load_state_dict(state_dict["optimizer"])
+        migrated_dtypes = {
+            (str(saved.dtype), str(master.dtype))
+            for saved, (_, master) in zip(master_params, self._owned_pairs)
+            if saved.dtype != master.dtype
+        }
+        if migrated_dtypes:
+            logger.warning(
+                "Restoring master weights with dtype conversion %s. This is a "
+                "precision migration, not a bitwise continuation; native follows --dtype.",
+                sorted(migrated_dtypes),
+            )
         with torch.no_grad():
             for saved_master, (_, master) in zip(master_params, self._owned_pairs):
                 if saved_master.shape != master.shape:
@@ -253,14 +336,21 @@ class _FP32MasterOptimizerAdapter(torch.optim.Optimizer):
                         f"expected {tuple(master.shape)}, got {tuple(saved_master.shape)}."
                     )
                 master.copy_(saved_master)
+            if sync_params:
+                self._write_back_params()
         self._refresh_public_optimizer_state()
 
 
-def _make_fp32_master_optimizer_class(optimizer_cls):
+def _make_fp32_master_optimizer_class(
+    optimizer_cls, native_master=False, fp8_only=False, *, native_dtype=None
+):
     """Build a local optimizer class for ZeroRedundancyOptimizer."""
 
     class _FP32MasterOptimizer(_FP32MasterOptimizerAdapter):
         _base_optimizer_cls = optimizer_cls
+        _native_master = native_master
+        _native_dtype = native_dtype
+        _fp8_only = fp8_only
 
     name = getattr(optimizer_cls, "__name__", optimizer_cls.__class__.__name__)
     _FP32MasterOptimizer.__name__ = f"FP32Master{name}"
@@ -312,6 +402,15 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
     """
 
     optimizer_name = training_args.optimizer
+    # Guard before Muon/DMuon early returns, even if callers skip validation.
+    if optimizer_name.lower() in ("muon", "dmuon") and (
+        fp8_weight_enabled(training_args)
+        or any(_is_fp8_param(p) for p in model.parameters() if p.requires_grad)
+    ):
+        raise ValueError(
+            f"FP8 primary weights do not support stock --optimizer {optimizer_name.lower()}: "
+            "this path has no shared master-weight guard."
+        )
     if optimizer_name.lower() == "muon":
         return _build_plain_muon_optimizer(model, training_args)
     if optimizer_name.lower() == "dmuon":
@@ -346,6 +445,15 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
         logger.info("Using %s optimizer", optimizer_name)
 
     use_zero = training_args.zero_optimizer
+
+    fp8_weight = fp8_weight_enabled(training_args)
+    has_fp8_params = _has_fp8_params(groups)
+    # Frozen FP8 storage is valid: GR00T keeps its converted backbone frozen and
+    # updates the BF16 action head. Only trainable FP8 weights need master copies.
+    if has_fp8_params and not fp8_weight:
+        raise RuntimeError("Trainable FP8 parameters found without --fp8-weight 1.")
+    if has_fp8_params and use_zero:
+        raise ValueError("--fp8-param 1 does not support --zero-optimizer.")
 
     dtype_stats = {}
     for group in groups:
@@ -428,8 +536,49 @@ def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
     elif training_args.zero_master_param_dtype != "none":
         logger.warning("--zero-master-param-dtype ignored: --zero-optimizer is not set.")
 
+    if has_fp8_params:
+        from loongforge.embodied.train.training_args import parse_dtype_from_str
+
+        native_master = training_args.fp8_weight_master_dtype == "native"
+        native_dtype = parse_dtype_from_str(training_args.dtype) if native_master else None
+        if (
+            native_dtype == torch.float16
+            and optimizer_cls in (torch.optim.AdamW, torch.optim.Adam)
+            and training_args.adam_eps < 2 ** -24
+        ):
+            raise ValueError(
+                "FP16 native master weights with Adam/AdamW require --adam-eps >= 1e-7 "
+                "to avoid an epsilon that rounds to zero; alternatively use "
+                "--fp8-weight-master-dtype fp32."
+            )
+        # Native covers FP8 only; preserve existing all-parameter FP32 coverage.
+        master_cls = _make_fp32_master_optimizer_class(
+            optimizer_cls, native_master=native_master, fp8_only=native_master,
+            native_dtype=native_dtype,
+        )
+        logger.info(
+            "FP8 weights: wrapping %s with %s master params (non-ZeRO path; "
+            "fp8_weight_master_dtype=%s; training_dtype=%s; coverage=%s).",
+            optimizer_name,
+            str(native_dtype) if native_master else "torch.float32",
+            training_args.fp8_weight_master_dtype,
+            training_args.dtype,
+            "FP8-only" if native_master else "all-parameters",
+        )
+        return master_cls(groups, **kwargs)
+
     optimizer = optimizer_cls(groups, **kwargs)
     return optimizer
+
+
+def _has_fp8_params(groups) -> bool:
+    """True if any trainable parameter has FP8 storage."""
+    return any(
+        _is_fp8_param(param)
+        for group in groups
+        for param in group.get("params", [])
+        if getattr(param, "requires_grad", False)
+    )
 
 
 def _as_param_list(params) -> list[nn.Parameter]:

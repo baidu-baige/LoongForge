@@ -326,7 +326,7 @@ class FinetuneTrainer(BaseTrainer):
                         path,
                     )
             else:
-                load_pretrained(self.model, path, self.ctx)
+                load_pretrained(self.model, path, self.ctx, strict=True)
         self.completed_steps = step
         self.current_epoch = epoch
         self.logger.log_resume(step)

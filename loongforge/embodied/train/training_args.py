@@ -1274,6 +1274,62 @@ class _FP8Args:
         },
     )
 
+    fp8_weight: int = field(
+        default=0,
+        metadata={
+            "choices": [0, 1],
+            "help": "Legacy alias for primary FP8 weight storage. 1 requires "
+                    "--fp8 --fp8-backend te --fp8-recipe blockwise; 0 keeps "
+                    "high-precision weights and quantizes only inside GEMMs.",
+        },
+    )
+    fp8_param: Optional[int] = field(
+        default=None,
+        metadata={
+            "choices": [0, 1],
+            "help": "Canonical primary FP8 storage option. Overrides --fp8-weight "
+                    "when given, including explicit 0.",
+        },
+    )
+    fp8_recipe: Optional[str] = field(
+        default=None,
+        metadata={
+            "choices": ["blockwise", "tensorwise", "current", "delayed", "mxfp8"],
+            "help": "Canonical FP8 recipe; overrides the backend's legacy recipe "
+                    "option. current is a legacy alias for tensorwise. "
+                    "TorchAO supports tensorwise only.",
+        },
+    )
+    fp8_format: Optional[str] = field(
+        default=None,
+        metadata={
+            "choices": ["e4m3", "hybrid"],
+            "help": "Megatron command-parity metadata; does not override "
+                    "--fp8-te-format or primary E4M3 storage.",
+        },
+    )
+    fp8_param_gather: bool = field(
+        default=False,
+        metadata={"help": "Command-parity flag; embodied weights are unsharded "
+                          "and do not use parameter gathering."},
+    )
+    fp8_wgrad: bool = field(
+        default=False,
+        metadata={"help": "Command-parity flag; does not change the backend's "
+                          "weight-gradient precision policy."},
+    )
+    fp8_weight_master_dtype: str = field(
+        default="native",
+        metadata={
+            "choices": ["native", "fp32"],
+            "help": "Master dtype for --fp8-param 1. native follows --dtype, "
+                    "independent of checkpoint/source dtype, and covers FP8 "
+                    "weights only; fp32 covers all trainable parameters. "
+                    "Masters start from exact preserved source values. "
+                    "Optimizer state precision follows the optimizer backend.",
+        },
+    )
+
     # TransformerEngine-only recipe and scaling parameters.
     fp8_te_recipe: str = field(
         default="blockwise",
@@ -1362,10 +1418,9 @@ class _FP8Args:
     fp8_torchao_recipe: str = field(
         default="tensorwise",
         metadata={
-            "choices": ["tensorwise", "rowwise", "rowwise_with_gw_hp"],
-            "help": "TorchAO Float8Linear recipe. Tensorwise is fastest; "
-                    "rowwise improves outlier handling; rowwise_with_gw_hp "
-                    "keeps grad-weight GEMM in high precision.",
+            "choices": ["tensorwise"],
+            "help": "Legacy TorchAO recipe option. Supports tensorwise only; "
+                    "prefer --fp8-recipe tensorwise.",
         },
     )
     fp8_torchao_pad_inner_dim: bool = field(

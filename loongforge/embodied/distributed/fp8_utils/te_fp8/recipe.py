@@ -14,6 +14,9 @@ from __future__ import annotations
 import inspect
 import logging
 from contextlib import contextmanager, nullcontext
+from dataclasses import is_dataclass, replace
+
+from loongforge.embodied.fp8_config import fp8_recipe_name, normalize_fp8_recipe
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +26,7 @@ logger = logging.getLogger(__name__)
 # microscaling recipe and intentionally has no recipe-specific CLI knobs here.
 _RECIPE_CLASSES = {
     "blockwise": "Float8BlockScaling",
-    "current": "Float8CurrentScaling",
+    "tensorwise": "Float8CurrentScaling",
     "delayed": "DelayedScaling",
     "mxfp8": "MXFP8BlockScaling",
 }
@@ -78,7 +81,7 @@ def _recipe_kwargs(recipe_name: str, recipe_args, te_recipe) -> dict:
             amax_compute_algo=recipe_args.fp8_te_amax_compute_algo,
             reduce_amax=recipe_args.fp8_te_reduce_amax,
         )
-    elif recipe_name == "current":
+    elif recipe_name == "tensorwise":
         kwargs["use_power_2_scales"] = (
             recipe_args.fp8_te_current_use_power_2_scales
         )
@@ -101,6 +104,7 @@ def build_fp8_recipe(recipe_name: str, recipe_args=None):
     normally the complete ``TrainingArgs`` object; only fields supported by the
     selected recipe are forwarded.
     """
+    recipe_name = normalize_fp8_recipe(recipe_name)
     try:
         class_name = _RECIPE_CLASSES[recipe_name]
     except KeyError:
@@ -128,7 +132,20 @@ def build_fp8_recipe(recipe_name: str, recipe_args=None):
             f"{class_name} parameters not supported by this installed build: "
             f"{unsupported}. Upgrade TransformerEngine or unset the option."
         )
-    return recipe_cls(**recipe_kwargs)
+    recipe = recipe_cls(**recipe_kwargs)
+    if recipe_name == "blockwise":
+        # Shared by initialization, eager autocast and GR00T graph recipes.
+        use_f32_scales = bool(getattr(recipe, "use_f32_scales", False))
+        for name in ("fp8_quant_fwd_inp", "fp8_quant_fwd_weight", "fp8_quant_bwd_grad"):
+            qparams = getattr(recipe, name, None)
+            if qparams is None or not hasattr(qparams, "power_2_scale"):
+                continue
+            if is_dataclass(qparams):
+                qparams = replace(qparams, power_2_scale=not use_f32_scales)
+            else:
+                qparams.power_2_scale = not use_f32_scales
+            setattr(recipe, name, qparams)
+    return recipe
 
 
 @contextmanager
@@ -156,7 +173,7 @@ def resolve_fp8_autocast_ctx(training_args, fp8_group=None):
     if not getattr(training_args, "fp8", False):
         return nullcontext()
     return fp8_autocast_ctx(
-        training_args.fp8_te_recipe,
+        fp8_recipe_name(training_args),
         fp8_group=fp8_group,
         recipe_args=training_args,
     )

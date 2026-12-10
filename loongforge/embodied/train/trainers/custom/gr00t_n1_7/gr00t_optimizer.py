@@ -18,6 +18,7 @@ import torch
 
 from loongforge.embodied.optimizer.lr_scheduler import build_param_groups
 from loongforge.embodied.optimizer.optimizer import build_optimizer as build_generic_optimizer
+from loongforge.embodied.fp8_config import fp8_weight_enabled
 
 try:
     from transformer_engine.pytorch.optimizers import FusedAdam as _TEFusedAdam
@@ -218,6 +219,13 @@ class GrootTorchCapturableAdamW(torch.optim.Optimizer):
 
 def build_groot_optimizer(model, training_args, *, capturable: bool = True):
     """Build GR00T's precision-compatible eager or capturable optimizer."""
+    if fp8_weight_enabled(training_args):
+        if capturable:
+            raise ValueError(
+                "GR00T FP8 primary weights require --cuda-graph-impl none "
+                "to use the shared master-weight optimizer."
+            )
+        return build_generic_optimizer(model, training_args)
     if training_args.optimizer == "AdamW" and capturable:
         groups = build_param_groups(model, training_args)
         lr_tensor = torch.tensor(

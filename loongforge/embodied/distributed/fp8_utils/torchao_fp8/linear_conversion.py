@@ -10,6 +10,7 @@ from dataclasses import replace
 
 import torch.nn as nn
 
+from loongforge.embodied.fp8_config import fp8_recipe_name, fp8_weight_enabled
 from ..selection import FP8_GEMM_ALIGNMENT, resolve_linear_selection
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 def build_torchao_config(training_args):
     """Build ``Float8LinearConfig`` for the selected TorchAO recipe."""
+    if fp8_weight_enabled(training_args):
+        raise ValueError(
+            "TorchAO online FP8 requires --fp8-param 0; "
+            "FP8 primary storage is unsupported by this backend."
+        )
     try:
         from torchao.float8.config import Float8LinearConfig
     except ImportError as exc:
@@ -25,7 +31,7 @@ def build_torchao_config(training_args):
         ) from exc
 
     config = Float8LinearConfig.from_recipe_name(
-        training_args.fp8_torchao_recipe
+        fp8_recipe_name(training_args)
     )
     return replace(
         config,
