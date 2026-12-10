@@ -379,9 +379,12 @@ def test_hier_locate_cache_invalidates_after_vla_and_prompt_has_routing_rules():
     delegation = tools.system_prompt().split("## HIERARCHICAL VLA DELEGATION", 1)[1]
     assert "locate" not in plain_delegation and delegation.startswith(plain_delegation)
     for text in (
-        "Default to calling `vla_act` directly", "do not call `locate` on turn 1 unless `move_eef` is needed",
-        "Call `locate` before `move_eef`", "language, memory", "reasoning", "stalls or targets the wrong object",
-        "`second_camera` for stacked or elevated", "Re-call `locate` after any motion", "never reuse stale coordinates",
+        "`locate` is ONLY for `move_eef`, never for `vla_act` or scene inspection",
+        "Never call `locate` before or between `vla_act` chunks",
+        "never call `locate` just to check whether objects are present",
+        "keep calling `vla_act` without `locate`", "Only call `locate` once you have decided",
+        "language, memory, or math target selection", "recovery after `vla_act` stalls",
+        "short 1-3 word noun", "retry at most once", "never chain 3+ `locate` calls in a row",
     ):
         assert text in delegation
     tools.locate("red block")

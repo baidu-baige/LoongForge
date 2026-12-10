@@ -562,7 +562,12 @@ def test_locate_rgb_table_geometry_and_known_height(rgb_locate_tools):
     exposed = {t.name: t for t in tools.tools()}
     assert not exposed["locate"].advances and "pixel_to_world" not in exposed
     prompt = tools.system_prompt()
-    for text in ("SAM3", "0 environment steps", "z = 0.765 m", "same world frame", "second_camera", "Re-call"):
+    for text in (
+        "When computing a direct `move_eef` target", "0 env steps", "1-3 word noun phrase",
+        "`second_camera` only for stacked or elevated tabletop objects", "within ~0.30 m above the table",
+        "never for an object held high in the air", "table-sized box (> 0.5 m)",
+        "retry at most once with a simpler noun", "Re-measure after an object moves",
+    ):
         assert text in prompt
 
 

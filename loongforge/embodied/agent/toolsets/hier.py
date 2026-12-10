@@ -66,13 +66,17 @@ class HierBimanualToolset(BimanualPoseToolset):
 
         if self.segmenter is not None:
             prompt += (
-                "\n- Default to calling `vla_act` directly on standard manipulation tasks; do not call "
-                "`locate` on turn 1 unless `move_eef` is needed.\n"
-                "- Call `locate` before `move_eef` when selecting specific targets by language, memory, "
-                "or reasoning, or recovering/staging after `vla_act` stalls or targets the wrong object. "
-                "Pass `second_camera` for stacked or elevated objects.\n"
-                "- Re-call `locate` after any motion that may have shifted the target object; "
-                "never reuse stale coordinates."
+                "\n- **`locate` is ONLY for `move_eef`, never for `vla_act` or scene inspection**: "
+                "`vla_act` sees all RGB cameras directly and does not use `locate` coordinates. "
+                "Never call `locate` before or between `vla_act` chunks, and never call `locate` "
+                "just to check whether objects are present (inspect the camera images directly). "
+                "As long as `vla_act` is progressing on standard grasping, stacking, folding, "
+                "pouring, sorting, or throwing, keep calling `vla_act` without `locate`.\n"
+                "- **Bounded `locate` before `move_eef`**: Only call `locate` once you have decided "
+                "to execute a direct `move_eef` (for explicit language, memory, or math target "
+                "selection that `vla_act` gets wrong, or recovery after `vla_act` stalls). Query a "
+                'short 1-3 word noun (e.g. "shovel", "blue block"), retry at most once if `found` '
+                "is empty, and immediately execute your action—never chain 3+ `locate` calls in a row."
             )
         return prompt
 

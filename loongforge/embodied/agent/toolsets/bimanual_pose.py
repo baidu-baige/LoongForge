@@ -139,18 +139,19 @@ class BimanualPoseToolset:
         instruction = self.obs.detailed_instruction or self.obs.instruction
         if self.segmenter is not None:
             perception_note = (
-                'Call `locate(text, camera="cam_head", second_camera=None)` to measure 3D object coordinates '
-                "in metres in the same world frame that `move_eef` takes, using SAM3 segmentation and "
-                "camera geometry. It consumes 0 environment steps. With RGB only, single-camera "
-                "`locate` measures objects resting on the table (z = 0.765 m); pass `second_camera` "
-                '(e.g. "cam_left_wrist" or "cam_right_wrist" when that wrist sees the object) to '
-                "triangulate elevated or stacked objects off the table. Re-call `locate` after moving "
-                "an object; previous coordinates are stale."
+                "When computing a direct `move_eef` target on a tabletop object, you can call "
+                '`locate(text, camera="cam_head", second_camera=None)` (0 env steps) with a short '
+                '1-3 word noun phrase (e.g. "blue block", "shovel") to measure its 3D world '
+                "coordinates in metres instead of guessing from RGB; pass `second_camera` only for "
+                "stacked or elevated tabletop objects (within ~0.30 m above the table, never for an "
+                "object held high in the air). If `locate` returns empty `found` or a table-sized box "
+                "(> 0.5 m), retry at most once with a simpler noun, then act without further `locate` "
+                "calls. Re-measure after an object moves."
             )
             if self.enable_depth:
                 perception_note += (
-                    " Single-camera `locate` uses metric depth when available. You can also call "
-                    "`pixel_to_world` with [row, col] pixels to locate a visible surface point."
+                    " Single-camera `locate` uses metric depth when available; `pixel_to_world` is "
+                    "also available for [row, col] surface pixels."
                 )
         elif self.enable_depth:
             perception_note = (
@@ -232,13 +233,17 @@ class BimanualPoseToolset:
         object_height_m: Optional[float] = None,
         threshold: float = 0.3,
     ) -> ToolResult:
-        """Measure objects in metres in move_eef's world frame without advancing the environment.
+        """Measure visible tabletop objects in metres in move_eef's world frame (0 env steps).
+
+        Use only before planning a direct move_eef target, with a short 1-3 word visual noun
+        phrase (e.g. "blue block", "shovel"). If `found` is empty, retry at most once with a
+        simpler noun and then act directly; do not chain repeated `locate` queries.
 
         Args:
-            text: Object description for SAM3, e.g. "red block".
+            text: Short visual noun phrase for SAM3, e.g. "red block" or "dustbin".
             camera: Camera that sees the object.
-            second_camera: Another camera seeing the object, for elevated or stacked objects without depth.
-            object_height_m: Optional height above the table for single-view RGB measurement.
+            second_camera: Second camera seeing a stacked/elevated tabletop object (up to ~0.30 m above table) when RGB-only.
+            object_height_m: Optional height above the table (metres) for single-view RGB measurement.
             threshold: Minimum segmentation confidence, finite and in (0, 1].
         """
         if text is not None and not isinstance(text, str):
