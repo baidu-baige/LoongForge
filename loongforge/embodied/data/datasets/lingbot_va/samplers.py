@@ -148,6 +148,7 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
         self.epoch = int(state_dict.get("epoch", 0))
 
 
+@register_sampler_builder("legacy_lingbot_va")
 @register_sampler_builder("lingbot_va")
 def build_lingbot_va_distributed_sampler(context: SamplerBuilderContext):
     """Return the accepted rank-balanced sampler when enabled."""

@@ -3,15 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ═══════════════════════════════════════════════════════════════
-# run_lingbot_va_libero_fsdp_finetune.sh - LingBot-VA LIBERO-Long post-training
+# run_legacy_lingbot_va_libero_fsdp_finetune.sh - LingBot-VA LIBERO-Long post-training
 # with baseline-aligned data semantics.
 #
 # Set all data and checkpoint paths to existing local files; this script runs offline.
 #
 # Usage:
-#   bash run_lingbot_va_libero_fsdp_finetune.sh
-#   TRAIN_ITERS=50 bash run_lingbot_va_libero_fsdp_finetune.sh   # override via env
-#   bash run_lingbot_va_libero_fsdp_finetune.sh --train-iters 50 # override a training param (flag form)
+#   bash run_legacy_lingbot_va_libero_fsdp_finetune.sh
+#   TRAIN_ITERS=50 bash run_legacy_lingbot_va_libero_fsdp_finetune.sh   # override via env
+#   bash run_legacy_lingbot_va_libero_fsdp_finetune.sh --train-iters 50 # override a training param (flag form)
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -59,7 +59,7 @@ export LINGBOT_VA_FIXED_MICROBATCH_RNG=${LINGBOT_VA_FIXED_MICROBATCH_RNG:-0}  # 
 export LINGBOT_SAMPLE_ORDER_EXPORT_DIR=${LINGBOT_SAMPLE_ORDER_EXPORT_DIR:-}
 
 # ── Model config ──────────────────────────────────────────────
-MODEL_NAME=${MODEL_NAME:-"lingbot_va_libero"}
+MODEL_NAME=${MODEL_NAME:-"legacy_lingbot_va_libero"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )

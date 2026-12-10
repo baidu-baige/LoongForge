@@ -11,5 +11,8 @@ shell owns. ``factory/<model_name>/`` then adds only its registry key, its
 """
 
 from .dual_stream_wan import DualStreamWanBase, DualStreamWanConfig
+from .single_stream import (SingleStreamBase, SingleStreamConfig,
+                            SingleStreamCore, SingleStreamSpec)
 
-__all__ = ["DualStreamWanBase", "DualStreamWanConfig"]
+__all__ = ["DualStreamWanBase", "DualStreamWanConfig", "SingleStreamBase",
+           "SingleStreamConfig", "SingleStreamCore", "SingleStreamSpec"]
