@@ -38,8 +38,6 @@ from importlib import import_module
 from importlib.util import find_spec
 from typing import Any, List, Optional, Union, get_args, get_origin
 
-import torch
-
 from omegaconf import DictConfig, OmegaConf
 
 from loongforge.engines.torch.utils.global_vars import (
@@ -51,6 +49,7 @@ from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine, get
 from loongforge.training import TrainingPhase
 from loongforge.training.utils import (
     parse_class_names,
+    parse_module_key_patterns,
     parse_non_negative_int,
     parse_optional_int_list,
     parse_positive_int,
@@ -112,51 +111,6 @@ def parse_reshard_after_forward_map(raw_map: str):
             raise argparse.ArgumentTypeError("empty class name in reshard map")
         class_to_reshard[class_name] = parse_reshard_after_forward(reshard_value)
     return class_to_reshard
-
-
-def parse_module_key_patterns(
-    value: str | list[str] | None,
-    *,
-    option_name: str,
-) -> list[str]:
-    """Parse comma-separated qualified module-key patterns.
-
-    Accepts a raw CLI string or an already-split list so the same helper can
-    serve both argparse ``type=`` and the later wrap-time re-parse.
-    """
-    if isinstance(value, (list, tuple)):
-        value = ",".join(value)
-    normalized_patterns = (value or "").strip()
-    if not normalized_patterns:
-        return []
-
-    patterns = [
-        pattern.strip()
-        for pattern in normalized_patterns.split(",")
-        if pattern.strip()
-    ]
-    if any(
-        any(not segment for segment in pattern.split("."))
-        for pattern in patterns
-    ):
-        raise ValueError(f"{option_name} cannot contain empty segments")
-    return patterns
-
-def parse_dtype_from_str(dtype_name: str) -> torch.dtype:
-    """Map a canonical FSDP CLI dtype name to ``torch.dtype``."""
-    DTYPE_MAP_BY_STR = {
-        "fp32": torch.float32,
-        "float32": torch.float32,
-        "bf16": torch.bfloat16,
-        "bfloat16": torch.bfloat16,
-        "fp16": torch.float16,
-        "float16": torch.float16,
-    }
-
-    try:
-        return DTYPE_MAP_BY_STR[dtype_name]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported FSDP dtype {dtype_name!r}") from exc
 
 
 # ---------------------------------------------------------------------------

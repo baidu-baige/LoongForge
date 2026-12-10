@@ -9,6 +9,8 @@ from fnmatch import fnmatchcase
 
 import torch.nn as nn
 
+from loongforge.training.utils import parse_module_key_patterns
+
 logger = logging.getLogger(__name__)
 
 
@@ -19,8 +21,6 @@ def apply_activation_checkpointing(
     fp8_backend: str | None = None,
 ) -> None:
     """Checkpoint the modules selected by the patterns, minus those the skip patterns match."""
-    from loongforge.training.torch_args import parse_module_key_patterns
-
     module_patterns = parse_module_key_patterns(
         raw_module_patterns,
         option_name="activation checkpoint module patterns",

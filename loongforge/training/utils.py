@@ -33,6 +33,35 @@ def parse_class_names(value: str) -> list[str]:
     return [name.strip() for name in (value or "").split(",") if name.strip()]
 
 
+def parse_module_key_patterns(
+    value: str | list[str] | None,
+    *,
+    option_name: str,
+) -> list[str]:
+    """Parse comma-separated qualified module-key patterns.
+
+    Accepts a raw CLI string or an already-split list so the same helper can
+    serve both argparse ``type=`` and the later wrap-time re-parse.
+    """
+    if isinstance(value, (list, tuple)):
+        value = ",".join(value)
+    normalized_patterns = (value or "").strip()
+    if not normalized_patterns:
+        return []
+
+    patterns = [
+        pattern.strip()
+        for pattern in normalized_patterns.split(",")
+        if pattern.strip()
+    ]
+    if any(
+        any(not segment for segment in pattern.split("."))
+        for pattern in patterns
+    ):
+        raise ValueError(f"{option_name} cannot contain empty segments")
+    return patterns
+
+
 def parse_optional_int_list(raw_value: str | None) -> list[int] | None:
     """Parse a comma-separated string of integers into ``list[int]``.
 

@@ -129,6 +129,22 @@ class CpuOffloadManager:
         self._reload_events.clear()
 
 
+_cpu_offload_manager: Optional[CpuOffloadManager] = None
+
+
+def get_cpu_offload_manager() -> CpuOffloadManager:
+    """Return the global CpuOffloadManager singleton (lazy-initialized)."""
+    global _cpu_offload_manager
+    if _cpu_offload_manager is None:
+        from loongforge.engines.megatron import get_args
+
+        args = get_args()
+        _cpu_offload_manager = CpuOffloadManager(
+            enabled=args.full_hetero_dp_cpu_offload
+        )
+    return _cpu_offload_manager
+
+
 # ---------------------------------------------------------------------------
 # Convenience helpers for working with lists of tensors
 # ---------------------------------------------------------------------------

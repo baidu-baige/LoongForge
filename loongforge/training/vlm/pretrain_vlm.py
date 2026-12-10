@@ -208,21 +208,8 @@ visual_pos_masks_list = []
 deepstack_visual_embeds_list = []
 deepstack_grad_list = []
 
-_cpu_offload_manager = None
 _encoder_data_iterator = None
 
-
-def get_cpu_offload_manager():
-    """Return the global CpuOffloadManager singleton (lazy-initialized)."""
-    global _cpu_offload_manager
-    if _cpu_offload_manager is None:
-        from loongforge.engines.megatron.full_hetero_cpu_offload import CpuOffloadManager
-
-        args = get_args()
-        _cpu_offload_manager = CpuOffloadManager(
-            enabled=args.full_hetero_dp_cpu_offload
-        )
-    return _cpu_offload_manager
 
 def get_encoder_data_iterator():
     """Return the encoder data iterator for full_hetero_dp mode."""
@@ -292,6 +279,8 @@ def set_count(count=0):
 
 def clear_full_hetero_info(count=0):
     """Clear full hetero info."""
+    from loongforge.engines.megatron.full_hetero_cpu_offload import get_cpu_offload_manager
+
     set_count(count)
     clear_embedding_list()
     clear_grad_list()

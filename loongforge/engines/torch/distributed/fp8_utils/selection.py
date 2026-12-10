@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import torch.nn as nn
 
+from loongforge.training.utils import parse_module_key_patterns
+
 from ..utils import is_module_path_matching_pattern
 
 FP8_GEMM_ALIGNMENT = 16
@@ -18,8 +20,6 @@ def resolve_linear_selection(
     raw_skip_modules: str | list[str] | None,
 ) -> tuple[list[str], set[str]]:
     """Resolve FP8 subtree and skip patterns against exact ``nn.Linear`` keys."""
-    from loongforge.training.torch_args import parse_module_key_patterns
-
     module_patterns = parse_module_key_patterns(
         raw_module_patterns,
         option_name="fp8 module patterns",

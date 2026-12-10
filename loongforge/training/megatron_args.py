@@ -23,6 +23,7 @@ from megatron.training.utils import warn_rank_0
 from omegaconf import DictConfig
 
 from loongforge.data.chat_templates.template import get_support_templates
+from loongforge.data.llm.sft_dataset_config import get_default_sft_dataset_config
 from loongforge.engines.megatron import (
     convert_custom_pipeline_to_layout,
     get_device_arch_version,
@@ -31,7 +32,6 @@ from loongforge.engines.megatron import (
 )
 from loongforge.engines.megatron.tokenizer import get_default_tokenizer
 from loongforge.engines.megatron.utils.model_config import apply_model_config_args
-from loongforge.engines.megatron.utils.runtime import get_default_sft_dataset_config
 from loongforge.training import TrainingPhase
 from loongforge.training.diffusion.args import (
     _align_wan_packing_seq_length,

@@ -1653,8 +1653,10 @@ def train_step(
 
         # Offload gathered embeddings to CPU (only rank 0 holds them)
         if args.full_hetero_dp_cpu_offload:
-            from loongforge.training.vlm.pretrain_vlm import get_cpu_offload_manager
-            from loongforge.engines.megatron.full_hetero_cpu_offload import offload_list_items
+            from loongforge.engines.megatron.full_hetero_cpu_offload import (
+                get_cpu_offload_manager,
+                offload_list_items,
+            )
 
             _offload_mgr = get_cpu_offload_manager()
             _local_rank_for_offload = torch.distributed.get_rank(mpu.get_model_parallel_group())
@@ -1741,7 +1743,7 @@ def train_step(
 
         # Reload offloaded grads from CPU before reshaping
         if args.full_hetero_dp_cpu_offload:
-            from loongforge.training.vlm.pretrain_vlm import get_cpu_offload_manager
+            from loongforge.engines.megatron.full_hetero_cpu_offload import get_cpu_offload_manager
 
             _reload_mgr = get_cpu_offload_manager()
             _reload_mgr.wait_all_offloads()

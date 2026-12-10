@@ -452,10 +452,11 @@ class OmniCombinationModel(BaseMegatronModule):
                     deepstack_visual_embeds.append(tmp_deepstack_visual_embeds)
 
         if self.add_encoder and mpu.is_pipeline_first_stage() and enable_full_hetero_dp:
+            from loongforge.engines.megatron.full_hetero_cpu_offload import get_cpu_offload_manager
             from loongforge.training.vlm.pretrain_vlm import (
                 get_grad_list, get_embedding_list,
                 get_visual_pos_masks_list, get_deepstack_visual_embeds_list,
-                get_deepstack_grad_list, get_cpu_offload_manager,
+                get_deepstack_grad_list,
             )
             from loongforge.engines.megatron.initialize import get_model_size
             group = mpu.get_tensor_model_parallel_group()

@@ -337,10 +337,11 @@ class PreProcessNode(ScheduleNode):
             elif model.add_encoder and mpu.is_pipeline_first_stage()  and self.enable_full_hetero_dp:
                 from loongforge.engines.megatron.initialize import get_model_size
                 if mpu.is_pipeline_first_stage():
+                    from loongforge.engines.megatron.full_hetero_cpu_offload import get_cpu_offload_manager
                     from loongforge.training.vlm.pretrain_vlm import (
                         get_grad_list, get_embedding_list,
                         get_visual_pos_masks_list, get_deepstack_visual_embeds_list,
-                        get_deepstack_grad_list, get_cpu_offload_manager,
+                        get_deepstack_grad_list,
                     )
 
                     group = mpu.get_tensor_model_parallel_group()

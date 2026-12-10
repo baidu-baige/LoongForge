@@ -8,12 +8,9 @@
 
 import os
 import torch
-from pathlib import Path
 from typing import Optional
 from importlib.metadata import version
 from packaging.version import Version as PkgVersion
-
-DEFAULT_DATASET_CONFIG = "sft_dataset_config.yaml"
 
 try:
     _torch_version = PkgVersion(torch.__version__)
@@ -41,21 +38,6 @@ def build_transformer_config(args, config_class=None):
 
     config = core_transformer_config_from_args(args, config_class=config_class)
     return config
-
-
-def get_default_sft_dataset_config() -> Optional[str]:
-    """get default sft dataset config"""
-    config_dir = Path(__file__).parents[4] / "configs" / "data"
-    candidates = [
-        config_dir / DEFAULT_DATASET_CONFIG,
-        config_dir / "sft_dataset_config.yml",
-    ]
-
-    for candidate in candidates:
-        if candidate.exists():
-            return str(candidate)
-
-    return None
 
 
 def get_te_version():
