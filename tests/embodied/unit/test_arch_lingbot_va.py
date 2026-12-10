@@ -15,9 +15,6 @@ import torch
 from omegaconf import OmegaConf
 
 from loongforge.embodied.model.arch.factory import (
-    LINGBOT_VA_DROP,
-    LINGBOT_VA_OPTIONAL_DROP,
-    LINGBOT_VA_RENAME_RULES,
     LingbotVaConfig,
     LingbotVaModel,
     SingleStreamCore,

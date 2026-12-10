@@ -46,7 +46,6 @@ from ...streams.blocks.wan_dit import (
     assemble_freqs_3d,
     assemble_freqs_action_fractional,
     modulate,
-    rope_apply,
     rope_freqs_3d,
     sinusoidal_embedding,
 )

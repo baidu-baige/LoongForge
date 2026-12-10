@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
@@ -26,6 +26,9 @@ from torch.nn import functional as F
 from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
 from ..loss_proto import LossGate, LossObjective, Reducer, TimestepWeight
 from .timesteps import Constant, TimestepSampler, UniformShift
+
+if TYPE_CHECKING:
+    from ..layout import TokenLayout
 
 __all__ = [
     "BatchGate",
