@@ -395,7 +395,7 @@ def restrict_to_streams(layout: TokenLayout, plan: AttentionPlan,
         cursor += seg.length
     sub_layout = TokenLayout(
         segments=tuple(segments),
-        labels={key: value[index] for key, value in layout.labels.items()},
+        labels=tuple((key, value[index]) for key, value in layout.labels),
     )
     structural = plan.structural
     if structural is not None:
@@ -492,7 +492,7 @@ class SplitStreamAttention:
                           tuple[TokenLayout, Tensor]] = {}
 
     def handles_layer(self, layer_id: int) -> bool:
-        del layer_id
+        """Every joint layer; ``layer_id`` is unused."""
         return True
 
     def _prepare_mask(self, active: tuple[str, ...], plan: AttentionPlan,
@@ -531,7 +531,7 @@ class SplitStreamAttention:
     def run_attention(self, layer_id: int, qkvs: Mapping[str, QKV],
                       plan: AttentionPlan, layout: TokenLayout
                       ) -> dict[str, Tensor]:
-        del layer_id
+        """Attend each active stream's queries; ``layer_id`` is unused."""
         active = tuple(n for n in layout.stream_names if n in qkvs)
         first = qkvs[active[0]].q
         if len({b.q.shape[2] for b in qkvs.values()}) != 1:

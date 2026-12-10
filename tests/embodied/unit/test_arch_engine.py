@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.streams.conditions import ConditionBus
 from loongforge.embodied.model.arch.streams.engine import (
@@ -116,7 +117,7 @@ def joint_layout(*, video: int = VIDEO_TOKENS,
     return TokenLayout(
         segments=(SegmentRange("video", 0, video),
                   SegmentRange("action", video, video + action)),
-        labels={"stream_id": torch.tensor([0] * video + [1] * action)})
+        labels=pairs({"stream_id": torch.tensor([0] * video + [1] * action)}))
 
 
 def two_streams(*, num_layers: int = 3, action_extra: dict | None = None):
@@ -264,7 +265,7 @@ def test_single_stream_is_an_n_equals_one_degeneration():
     group = AttentionGroup(streams=(only,), num_layers=2)
     assert group.routes == ()
     layout = TokenLayout(segments=(SegmentRange("video", 0, VIDEO_TOKENS),),
-                         labels={})
+                         labels=())
     trace: list = []
     modules = {"video": _ToyStream(only, trace=trace, seed=3)}
     gen = torch.Generator().manual_seed(11)
@@ -424,7 +425,7 @@ def test_prepare_eats_a_raw_tensor_and_tokenizes_it():
     only = spec("video", num_layers=2)
     group = AttentionGroup(streams=(only,), num_layers=2)
     layout = TokenLayout(segments=(SegmentRange("video", 0, VIDEO_TOKENS),),
-                         labels={})
+                         labels=())
     trace: list = []
 
     class _Patchifying(_ToyStream):
@@ -489,7 +490,7 @@ def test_run_validates_stream_sets_and_segment_order():
         segments=(SegmentRange("action", 0, ACTION_TOKENS),
                   SegmentRange("video", ACTION_TOKENS,
                                ACTION_TOKENS + VIDEO_TOKENS)),
-        labels={})
+        labels=())
     with pytest.raises(ValueError, match="C8"):
         run(engine, group, swapped, modules, states)
 
@@ -502,7 +503,7 @@ def test_dead_layer_is_rejected():
                    participating_layers=(0, 1))
     group = AttentionGroup(streams=(strided,), num_layers=3)
     layout = TokenLayout(segments=(SegmentRange("video", 0, VIDEO_TOKENS),),
-                         labels={})
+                         labels=())
     trace: list = []
     modules = {"video": _ToyStream(strided, trace=trace, seed=1)}
     states = {"video": torch.zeros(BATCH, VIDEO_TOKENS, 16)}

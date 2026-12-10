@@ -99,7 +99,7 @@ def condition_phases(layout: TokenLayout, *, condition_frames: int,
     if not layout.has_label("frame"):
         raise ValueError(
             "condition_phases: layout has no 'frame' label, so video phases "
-            f"cannot be derived; existing labels: {sorted(layout.labels)}"
+            f"cannot be derived; existing labels: {sorted(layout.label_names)}"
         )
 
     video = layout.segments[0]

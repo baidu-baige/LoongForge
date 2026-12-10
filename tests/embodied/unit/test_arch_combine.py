@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.visibility.combine import (
     ALWAYS_VISIBLE, Visibility, from_predicate)
 from loongforge.embodied.model.arch.visibility.rules import (
@@ -25,8 +26,8 @@ def layout() -> TokenLayout:
     """Six tokens: 4 video then 2 action, over two frames."""
     return TokenLayout(
         segments=(SegmentRange("video", 0, 4), SegmentRange("action", 4, 6)),
-        labels={"stream_id": torch.tensor([0, 0, 0, 0, 1, 1]),
-                "frame": torch.tensor([0, 0, 1, 1, 0, 1])})
+        labels=pairs({"stream_id": torch.tensor([0, 0, 0, 0, 1, 1]),
+                "frame": torch.tensor([0, 0, 1, 1, 0, 1])}))
 
 
 def test_and_or_invert_are_elementwise():

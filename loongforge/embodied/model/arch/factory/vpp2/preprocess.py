@@ -46,7 +46,7 @@ def _logical_frames(model, sample) -> None:
 
 
 def _fast_path(model) -> bool:
-    return bool(getattr(model.config, "action_only_first_frame_fast_path", False))
+    return model.config.action_only_first_frame_fast_path
 
 
 def vpp2_target_latents(model, sample, video):

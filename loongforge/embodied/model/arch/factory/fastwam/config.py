@@ -41,15 +41,13 @@ class FastwamConfig(DualStreamWanConfig):
     def provider_kwargs(self) -> dict:
         """Forward the three provider arguments, keeping ``proprio_dim=None``.
 
-        ``ArchModelConfig.provider_kwargs`` drops every ``None``, which would
-        turn ``proprio_dim=None`` into the provider's default 8 and build a
-        proprio encoder the checkpoint has no weights for. ``inference_steps``
-        and ``action_width`` follow the base rule instead: an unset one keeps
-        the provider's own default as its single source.
+        Dropping ``proprio_dim=None`` would turn it into the provider's default
+        8 and build a proprio encoder the checkpoint has no weights for.
+        ``inference_steps`` and ``action_width`` are dropped when unset instead,
+        so the provider's own default stays their single source.
         """
-        kwargs: dict = {"proprio_dim": self.proprio_dim}
-        for name in ("inference_steps", "action_width"):
-            value = getattr(self, name)
-            if value is not None:
-                kwargs[name] = value
-        return kwargs
+        optional = {"inference_steps": self.inference_steps,
+                    "action_width": self.action_width}
+        return {"proprio_dim": self.proprio_dim,
+                **{name: value for name, value in optional.items()
+                   if value is not None}}

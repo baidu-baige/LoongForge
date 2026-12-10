@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.streams.registry import (
     StreamRegistry, plan_from_legacy_mask)
 
@@ -26,7 +27,7 @@ def layout() -> TokenLayout:
     """Six tokens: four video then two action, with a stream_id label."""
     return TokenLayout(
         segments=(SegmentRange("video", 0, 4), SegmentRange("action", 4, 6)),
-        labels={"stream_id": torch.tensor([0, 0, 0, 0, 1, 1])})
+        labels=pairs({"stream_id": torch.tensor([0, 0, 0, 0, 1, 1])}))
 
 
 def test_registry_rejects_duplicate_names():

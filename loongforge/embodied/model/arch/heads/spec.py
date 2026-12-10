@@ -5,8 +5,8 @@
 
 The signature follows ``docs/design/mot_layer_interfaces.zh-CN.md`` §5.6, and
 which fields are configurable follows ``mot_spec_config.zh-CN.md`` §3.7:
-**of the seven fields only ``weight`` may be overridden from YAML**; the rest
-describe topology and algorithm, which YAML does not get to touch (R5).
+**only ``weight`` may be overridden from YAML**; the other fields describe
+topology and algorithm, which YAML does not get to touch (R5).
 """
 
 from __future__ import annotations
@@ -27,6 +27,12 @@ class HeadSpec:
     ``source`` is a ``HiddenStateRef`` rather than a stream-name string: a head
     may consume an intermediate layer (several auxiliary heads of InternW0-Δ do),
     and a stream name cannot express a layer index.
+
+    ``conditions`` names the ``ConditionSpec`` entries the head reads; the head
+    receives exactly those and nothing else, so a head never consumes a
+    condition nobody declared for it. A named condition must be enabled and,
+    like every condition, must target at least one stream: a condition that
+    only a head reads cannot be declared yet.
     """
 
     name: str                           # Head name; also the metrics/output key
@@ -40,8 +46,18 @@ class HeadSpec:
     # expressed by needs_timestep_embedding=False, not by handing over an empty table
     needs_timestep_embedding: bool = False        # Whether the head modulates on timestep
     weight: float = 1.0                 # must stay 1.0 (L4/V8); use LossSpec.weight
+    conditions: tuple[str, ...] = ()    # ConditionSpec names passed to forward
 
     def __post_init__(self) -> None:
+        if not isinstance(self.conditions, tuple) or not all(
+                isinstance(name, str) and name for name in self.conditions):
+            raise TypeError(
+                f"HeadSpec({self.name!r}).conditions must be a tuple of "
+                f"non-empty condition names, got {self.conditions!r}")
+        if len(set(self.conditions)) != len(self.conditions):
+            raise ValueError(
+                f"HeadSpec({self.name!r}).conditions has duplicates: "
+                f"{list(self.conditions)}")
         if self.output_width <= 0:
             raise ValueError(
                 f"HeadSpec({self.name!r}).output_width must be positive, "

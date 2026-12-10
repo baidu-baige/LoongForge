@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.visibility.mask import (
     KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask, Scenario)
 from loongforge.embodied.model.arch.visibility.rules import (
@@ -61,7 +62,7 @@ def layout(total: int = TOTAL) -> TokenLayout:
     return TokenLayout(
         segments=(SegmentRange("video", 0, VIDEO),
                   SegmentRange("action", VIDEO, total)),
-        labels={"stream_id": stream, "frame": frame})
+        labels=pairs({"stream_id": stream, "frame": frame}))
 
 
 def plan(**extra) -> AttentionPlan:
