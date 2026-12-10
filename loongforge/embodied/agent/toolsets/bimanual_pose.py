@@ -14,6 +14,7 @@ Aligns with RoboDojo's official direct-EEF agent surface (``GPT_6_Astra_Direct_E
 
 from __future__ import annotations
 
+from numbers import Real
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -21,6 +22,7 @@ from pydantic import Field
 
 from loongforge.embodied.agent.core import perception
 from loongforge.embodied.agent.core.embodiment import BimanualEmbodiment
+from loongforge.embodied.agent.core.segmenter import Instance, SegmenterClient, SegmenterUnavailable
 from loongforge.embodied.agent.core.tool import collect_tools, tool
 from loongforge.embodied.agent.core.types import ArmTarget, MoveResult, Obs, ToolResult
 from loongforge.embodied.agent.embodiments.robodojo import pose as rd_pose
@@ -117,11 +119,14 @@ class BimanualPoseToolset:
         *,
         enable_depth: bool = False,
         task_name: Optional[str] = None,
+        segmenter: Optional[SegmenterClient] = None,
     ) -> None:
         self.embodiment = embodiment
         self.obs = obs
         self.enable_depth = bool(enable_depth)
         self.task_name = task_name or getattr(embodiment, "task_name", None)
+        self.segmenter = segmenter
+        self._segment_cache: Dict[Any, Any] = {}
         self.finished: Optional[str] = None
         self._give_up_warned = False
         self._arms = tuple(getattr(embodiment, "arms", rd_pose.ARMS))
@@ -132,7 +137,22 @@ class BimanualPoseToolset:
         """System prompt with embodiment facts, dimension bounds, task instruction and optional task recipe."""
         notes = getattr(self.embodiment, "environment_notes", "")
         instruction = self.obs.detailed_instruction or self.obs.instruction
-        if self.enable_depth:
+        if self.segmenter is not None:
+            perception_note = (
+                'Call `locate(text, camera="cam_head", second_camera=None)` to measure 3D object coordinates '
+                "in metres in the same world frame that `move_eef` takes, using SAM3 segmentation and "
+                "camera geometry. It consumes 0 environment steps. With RGB only, single-camera "
+                "`locate` measures objects resting on the table (z = 0.765 m); pass `second_camera` "
+                '(e.g. "cam_left_wrist" or "cam_right_wrist" when that wrist sees the object) to '
+                "triangulate elevated or stacked objects off the table. Re-call `locate` after moving "
+                "an object; previous coordinates are stale."
+            )
+            if self.enable_depth:
+                perception_note += (
+                    " Single-camera `locate` uses metric depth when available. You can also call "
+                    "`pixel_to_world` with [row, col] pixels to locate a visible surface point."
+                )
+        elif self.enable_depth:
             perception_note = (
                 "To locate a visible surface point in 3D, pick [row, col] pixels in any camera frame "
                 "and call `pixel_to_world`."
@@ -167,11 +187,136 @@ class BimanualPoseToolset:
         return format_bimanual_state_text(obs, arrival_text=arrival)
 
     def tools(self):
-        """Tools bound to this episode (omits ``pixel_to_world`` when RGB-only)."""
-        all_tools = collect_tools(self)
-        if not self.enable_depth:
-            return [t for t in all_tools if t.name != "pixel_to_world"]
-        return all_tools
+        """Tools bound to this episode, with perception enabled only when configured."""
+        return [
+            t for t in collect_tools(self)
+            if (t.name != "pixel_to_world" or self.enable_depth)
+            and (t.name != "locate" or self.segmenter is not None)
+        ]
+
+    def _camera_model(self, camera: str) -> Tuple[np.ndarray, np.ndarray]:
+        frame = self.obs.cameras[camera]
+        if frame.intrinsic is not None and frame.cam2world is not None:
+            return frame.intrinsic, frame.cam2world
+        cal = getattr(self.embodiment, "camera_model", None)
+        model = cal(camera, self.obs) if cal is not None else None
+        if model is None:
+            raise ValueError(f"no camera model for {camera!r}")
+        return model
+
+    def _table_z(self) -> float:
+        table_z = getattr(self.embodiment, "table_z", None)
+        if table_z is None:
+            raise ValueError("the table height is unknown for this embodiment")
+        return float(table_z)
+
+    def _segment_cached(self, query: str, camera: str, threshold: float) -> List[Instance] | Dict[str, str]:
+        if self._segment_cache.get("obs") is not self.obs:
+            self._segment_cache = {"obs": self.obs}
+        key = (query, camera, threshold)
+        if key not in self._segment_cache:
+            try:
+                self._segment_cache[key] = self.segmenter.segment(
+                    self.obs.cameras[camera].rgb, query, threshold=threshold
+                )
+            except SegmenterUnavailable as exc:
+                return {"error": f"segmentation service unavailable: {exc}"}
+        return self._segment_cache[key]
+
+    @tool
+    def locate(
+        self,
+        text: str,
+        camera: str = "cam_head",
+        second_camera: Optional[str] = None,
+        object_height_m: Optional[float] = None,
+        threshold: float = 0.3,
+    ) -> ToolResult:
+        """Measure objects in metres in move_eef's world frame without advancing the environment.
+
+        Args:
+            text: Object description for SAM3, e.g. "red block".
+            camera: Camera that sees the object.
+            second_camera: Another camera seeing the object, for elevated or stacked objects without depth.
+            object_height_m: Optional height above the table for single-view RGB measurement.
+            threshold: Minimum segmentation confidence, finite and in (0, 1].
+        """
+        if text is not None and not isinstance(text, str):
+            return ToolResult({"error": "text must be a nonempty string"})
+        query = (text or "").strip()
+        if not query:
+            return ToolResult({"error": "text must be a nonempty string"})
+        if (
+            isinstance(threshold, bool) or not isinstance(threshold, Real)
+            or not np.isfinite(threshold) or not 0.0 < threshold <= 1.0
+        ):
+            return ToolResult({"error": "threshold must be finite and in (0, 1]"})
+        if object_height_m is not None and (
+            isinstance(object_height_m, bool) or not isinstance(object_height_m, Real)
+            or not np.isfinite(object_height_m) or object_height_m < 0.0
+        ):
+            return ToolResult({"error": "object_height_m must be a finite nonnegative number"})
+        for cam in [camera] + ([] if second_camera is None else [second_camera]):
+            if not isinstance(cam, str) or cam not in self.obs.cameras:
+                return ToolResult({"error": f"unknown camera {cam!r}", "cameras": list(self.obs.cameras)})
+        if second_camera == camera:
+            return ToolResult({"error": "second_camera must differ from camera"})
+        if self.segmenter is None:
+            return ToolResult({"error": "segmentation service is not configured"})
+
+        frame = self.obs.cameras[camera]
+        try:
+            if second_camera is not None or frame.depth is None:
+                model_a = self._camera_model(camera)
+                table_z = self._table_z()
+            if second_camera is not None:
+                model_b = self._camera_model(second_camera)
+        except ValueError as exc:
+            return ToolResult({"error": str(exc)})
+
+        first = self._segment_cached(query, camera, float(threshold))
+        if isinstance(first, dict):
+            return ToolResult(first)
+        if second_camera is not None:
+            second = self._segment_cached(query, second_camera, float(threshold))
+            if isinstance(second, dict):
+                return ToolResult(second)
+            matched = perception.measure_masks_two_views(
+                [i.mask for i in first], model_a, [i.mask for i in second], model_b, table_z
+            )
+            return ToolResult({
+                "query": query,
+                "mode": "two_view_rgb",
+                "cameras": [camera, second_camera],
+                "found": [
+                    {
+                        "score": round(first[item["index_a"]].score, 3),
+                        **{key: item[key] for key in ("center", "top_z", "size", "height", "gap_mm")},
+                    }
+                    for item in matched
+                ],
+            })
+
+        found = []
+        for inst in first:
+            if frame.depth is not None:
+                measured = perception.measure_mask(frame, inst.mask)
+            else:
+                measured = perception.measure_mask_on_table(
+                    inst.mask, *model_a, table_z,
+                    None if object_height_m is None else float(object_height_m),
+                )
+            if measured is not None:
+                found.append({
+                    "score": round(inst.score, 3),
+                    **{key: measured[key] for key in ("center", "top_z", "size")},
+                })
+        return ToolResult({
+            "query": query,
+            "mode": "depth" if frame.depth is not None else "table_plane_rgb",
+            "camera": camera,
+            "found": found,
+        })
 
     def _after_motion(
         self, result: MoveResult, requested: Dict[str, Tuple[np.ndarray, np.ndarray]]

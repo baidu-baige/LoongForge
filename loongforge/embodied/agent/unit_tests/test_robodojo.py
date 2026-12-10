@@ -486,3 +486,263 @@ def test_standalone_reset_replays_layout_after_invalid_joint_telemetry(caplog):
     env.reward_manager.init_state.assert_called_once()
     assert "reset attempt 1 has invalid arm joints" in caplog.text
     assert "-10950.0" in caplog.text
+
+
+@pytest.mark.parametrize("enable_depth", [False, True])
+def test_bimanual_without_segmenter_preserves_prompt_and_tools(enable_depth):
+    from loongforge.embodied.agent.toolsets.bimanual_pose import SYSTEM_PROMPT
+
+    robot = FakeBimanualEmbodiment(enable_depth=enable_depth)
+    obs = robot.reset(EpisodeSpec("robodojo", "unknown_task", 0))
+    tools = BimanualPoseToolset(robot, obs, enable_depth=enable_depth, task_name="unknown_task")
+    note = (
+        "To locate a visible surface point in 3D, pick [row, col] pixels in any camera frame "
+        "and call `pixel_to_world`."
+        if enable_depth else
+        "Cartesian targets must be estimated from RGB camera images and proprioception; "
+        "no depth or world-coordinate query is available."
+    )
+    expected = (
+        SYSTEM_PROMPT.replace("{environment}", robot.environment_notes)
+        .replace("{labels}", ", ".join(rd_pose.dimension_labels(robot.arms)))
+        .replace("{bounds}", rd_pose.bounds_summary(robot.arms))
+        .replace("{perception_note}", note)
+        .replace("{instruction}", obs.detailed_instruction)
+    )
+    assert tools.system_prompt() == expected
+    assert [t.name for t in tools.tools()] == (
+        ["move_eef", "pixel_to_world", "give_up"] if enable_depth else ["move_eef", "give_up"]
+    )
+    assert "error" in tools.locate("red block").data
+
+
+@pytest.fixture
+def rgb_locate_tools():
+    from dataclasses import replace
+
+    from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
+
+    robot = FakeBimanualEmbodiment()
+    robot.table_z = rd_cameras.TABLE_Z
+    robot.camera_model = rd_cameras.camera_model
+    robot.reset(EpisodeSpec("robodojo", "unknown_task", 0))
+    # The left wrist is staged so that both cameras see the table and the stack's top.
+    robot.poses["left"] = np.array([-0.15, 0.10, 1.10])
+    obs = robot.observe()
+    obs = replace(obs, cameras={
+        name: CameraFrame(np.full((480, 640, 3), index, np.uint8))
+        for index, name in enumerate(robot.cameras)
+    })
+    return BimanualPoseToolset(robot, obs, segmenter=Mock())
+
+
+def test_locate_rgb_table_geometry_and_known_height(rgb_locate_tools):
+    from loongforge.embodied.agent.core.segmenter import Instance
+    from loongforge.embodied.agent.embodiments.robodojo.cameras import TABLE_Z
+    from loongforge.embodied.agent.unit_tests.test_rsi import _cone_points, _render_mask
+
+    tools = rgb_locate_tools
+    model = tools.embodiment.camera_model("cam_head", tools.obs)
+    mask = _render_mask(_cone_points((0.15, 0.02), 0.03, 0.03, 0.08), *model)
+    tools.segmenter.segment.return_value = [Instance(0.91234, [], mask)]
+    result = tools.locate("  red block  ").data
+    assert set(result) == {"query", "mode", "camera", "found"}
+    assert (result["query"], result["mode"], result["camera"]) == ("red block", "table_plane_rgb", "cam_head")
+    found, = result["found"]
+    assert set(found) == {"score", "center", "top_z", "size"} and found["score"] == 0.912
+    np.testing.assert_allclose(found["center"], [0.15, 0.02, TABLE_Z + 0.04], atol=0.006)
+    assert found["top_z"] == pytest.approx(TABLE_Z + 0.08, abs=0.01)
+    np.testing.assert_allclose(found["size"], [0.06, 0.06, 0.08], atol=0.01)
+    known = tools.locate("red block", object_height_m=0.08).data["found"][0]
+    assert known["top_z"] == pytest.approx(TABLE_Z + 0.08)
+    assert known["center"][2] == pytest.approx(TABLE_Z + 0.04)
+    tools.segmenter.segment.assert_called_once()  # height changes geometry, not segmentation
+    assert tools.segmenter.segment.call_args.args[0] is tools.obs.cameras["cam_head"].rgb
+    assert tools.obs.steps == 0 and not tools.embodiment.moves
+    exposed = {t.name: t for t in tools.tools()}
+    assert not exposed["locate"].advances and "pixel_to_world" not in exposed
+    prompt = tools.system_prompt()
+    for text in ("SAM3", "0 environment steps", "z = 0.765 m", "same world frame", "second_camera", "Re-call"):
+        assert text in prompt
+
+
+def test_locate_two_cameras_recovers_stack_height(rgb_locate_tools):
+    from loongforge.embodied.agent.core.segmenter import Instance
+    from loongforge.embodied.agent.embodiments.robodojo.cameras import TABLE_Z
+    from loongforge.embodied.agent.unit_tests.test_rsi import _cone_points, _render_mask
+
+    tools = rgb_locate_tools
+    points = _cone_points((0.0, 0.05), 0.03, 0.03, 0.12)
+    masks = {
+        name: _render_mask(points, *tools.embodiment.camera_model(name, tools.obs))
+        for name in ("cam_head", "cam_left_wrist")
+    }
+    tools.segmenter.segment.side_effect = [
+        [Instance(0.93456, [], masks["cam_head"])], [Instance(0.8, [], masks["cam_left_wrist"])],
+    ]
+    result = tools.locate("stacked block", second_camera="cam_left_wrist").data
+    assert result["query"] == "stacked block" and result["mode"] == "two_view_rgb"
+    assert result["cameras"] == ["cam_head", "cam_left_wrist"]
+    found, = result["found"]
+    assert set(found) == {"score", "center", "top_z", "size", "height", "gap_mm"}
+    assert found["score"] == 0.935 and found["center"][2] > TABLE_Z
+    np.testing.assert_allclose(found["center"], [0.0, 0.05, TABLE_Z + 0.06], atol=0.006)
+    assert found["top_z"] == pytest.approx(TABLE_Z + 0.12, abs=0.008)
+    assert found["height"] == pytest.approx(0.12, abs=0.008) and found["gap_mm"] < 3
+    assert tools.segmenter.segment.call_count == 2
+    assert tools.obs.steps == 0
+
+
+def test_locate_depth_measures_metric_surface_and_skips_unusable_masks(rgb_locate_tools):
+    from dataclasses import replace
+
+    from loongforge.embodied.agent.core.segmenter import Instance
+
+    tools = rgb_locate_tools
+    rgb = np.zeros((64, 64, 3), np.uint8)
+    transform = CAM2WORLD.copy()
+    transform[:3, 3] = [0.1, 0.2, 1.765]
+    depth = np.full((64, 64), 0.95)
+    mask = np.zeros((64, 64), bool)
+    mask[22:43, 22:43] = True
+    depth[22, 22:25] = [0, np.nan, np.inf]
+    frame = CameraFrame(rgb, depth, K, transform)
+    tools.obs = replace(tools.obs, cameras={"cam_head": frame})
+    tools.enable_depth = True
+    tools.embodiment.table_z = None  # depth measurement does not require a table plane
+    tools.segmenter.segment.return_value = [Instance(0.9, [], mask), Instance(0.8, [], np.zeros_like(mask))]
+    result = tools.locate("red block", object_height_m=0.5).data
+    assert result["mode"] == "depth" and len(result["found"]) == 1
+    found = result["found"][0]
+    np.testing.assert_allclose(found["center"], [0.1, 0.2, 0.815], atol=0.001)
+    assert found["top_z"] == pytest.approx(0.815)
+    np.testing.assert_allclose(found["size"], [0.19, 0.19, 0.0], atol=0.001)
+    assert {"pixel_to_world", "locate"} <= {t.name for t in tools.tools()}
+    assert "metric depth" in tools.system_prompt() and "`pixel_to_world`" in tools.system_prompt()
+
+
+def test_locate_cache_keys_and_invalidation_after_move(rgb_locate_tools):
+    tools = rgb_locate_tools
+    tools.segmenter.segment.return_value = []
+    initial = tools.obs
+    assert tools.locate("red block").data["found"] == []
+    tools.locate(" red block ")
+    assert tools.segmenter.segment.call_count == 1
+    tools.locate("blue block")
+    tools.locate("red block", threshold=1)
+    tools.locate("red block", camera="cam_left_wrist")
+    assert tools.segmenter.segment.call_count == 4
+    assert tools.obs is initial and tools.obs.steps == 0
+    tools.move_eef({"right_z": 0.95}, note="reposition")
+    assert tools.obs is not initial and tools.obs.steps == 10
+    tools.locate("red block")
+    assert tools.segmenter.segment.call_count == 5
+    assert set(tools._segment_cache) == {"obs", ("red block", "cam_head", 0.3)}
+
+
+@pytest.mark.parametrize("overrides,match", [
+    ({"camera": "missing"}, "unknown camera"),
+    ({"camera": []}, "unknown camera"),
+    ({"second_camera": "missing"}, "unknown camera"),
+    ({"second_camera": "cam_head"}, "must differ"),
+    ({"text": "  "}, "nonempty"),
+    ({"text": None}, "nonempty"),
+    ({"text": 3}, "nonempty"),
+    *[({"threshold": value}, "threshold") for value in (0, -0.1, 1.1, float("nan"), float("inf"), True, "bad", None)],
+    *[({"object_height_m": value}, "object_height_m") for value in (-0.1, float("nan"), float("inf"), True, "bad")],
+])
+def test_locate_invalid_arguments_are_structured_errors(rgb_locate_tools, overrides, match):
+    tools = rgb_locate_tools
+    result = tools.locate(**{"text": "red block", **overrides})
+    assert match in result.data["error"]
+    if "camera" in overrides or ("second_camera" in overrides and overrides["second_camera"] == "missing"):
+        assert result.data["cameras"] == list(tools.obs.cameras)
+    tools.segmenter.segment.assert_not_called()
+    assert tools.obs.steps == 0
+
+
+@pytest.mark.parametrize("second_camera,missing", [
+    (None, "head"), (None, "table"), ("cam_left_wrist", "head"),
+    ("cam_left_wrist", "wrist"), ("cam_left_wrist", "table"),
+])
+def test_locate_missing_geometry_returns_error(rgb_locate_tools, second_camera, missing):
+    tools = rgb_locate_tools
+    camera_model = tools.embodiment.camera_model
+    if missing == "table":
+        tools.embodiment.table_z = None
+    else:
+        name = "cam_head" if missing == "head" else "cam_left_wrist"
+        tools.embodiment.camera_model = lambda cam, obs: None if cam == name else camera_model(cam, obs)
+    assert "error" in tools.locate("red block", second_camera=second_camera).data
+    tools.segmenter.segment.assert_not_called()
+
+
+def test_locate_prefers_frame_calibration_and_falls_back_if_incomplete(rgb_locate_tools):
+    from dataclasses import replace
+
+    tools = rgb_locate_tools
+    original = tools.obs.cameras["cam_head"]
+    intrinsic, transform = tools.embodiment.camera_model("cam_head", tools.obs)
+    tools.embodiment.camera_model = Mock(return_value=(intrinsic, transform))
+    tools.segmenter.segment.return_value = []
+    tools.obs = replace(tools.obs, cameras={"cam_head": CameraFrame(original.rgb, None, intrinsic, transform)})
+    assert tools.locate("red block", object_height_m=0).data["found"] == []
+    tools.embodiment.camera_model.assert_not_called()
+    tools.obs = replace(tools.obs, cameras={"cam_head": CameraFrame(original.rgb, None, intrinsic, None)})
+    assert tools.locate("red block").data["found"] == []
+    tools.embodiment.camera_model.assert_called_once_with("cam_head", tools.obs)
+
+
+@pytest.mark.parametrize("second_camera", [None, "cam_left_wrist"])
+def test_locate_service_outage_is_retried(rgb_locate_tools, second_camera):
+    from loongforge.embodied.agent.core.segmenter import SegmenterUnavailable
+
+    tools = rgb_locate_tools
+    responses = [SegmenterUnavailable("timed out"), []]
+    if second_camera:
+        responses.insert(0, [])  # first view succeeds, second view times out
+    tools.segmenter.segment.side_effect = responses
+    result = tools.locate("red block", second_camera=second_camera)
+    assert result.data == {"error": "segmentation service unavailable: timed out"}
+    assert tools.locate("red block", second_camera=second_camera).data["found"] == []
+    assert tools.segmenter.segment.call_count == len(responses)
+
+
+def test_xpolicylab_adapter_exposes_rgb_calibration():
+    from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
+    from loongforge.embodied.agent.embodiments.robodojo.env import RoboDojoTaskEnvAdapter
+
+    adapter = RoboDojoTaskEnvAdapter(SimpleNamespace())
+    obs = FakeBimanualEmbodiment().reset(EpisodeSpec("robodojo", "unknown_task", 0))
+    assert adapter.table_z == RoboDojoEmbodiment.table_z == rd_cameras.TABLE_Z
+    for camera in obs.cameras:
+        actual = adapter.camera_model(camera, obs)
+        expected = rd_cameras.camera_model(camera, obs)
+        for a, e in zip(actual, expected):
+            np.testing.assert_array_equal(a, e)
+
+
+@pytest.mark.parametrize("settings,expected", [
+    ({}, None), ({"LOONGFORGE_SAM3_ENDPOINT": "http://program-only:8791"}, None),
+    ({"LOONGFORGE_AGENT_SAM3_ENDPOINT": "   "}, None),
+    ({"LOONGFORGE_AGENT_SAM3_ENDPOINT": " http://localhost:8791 "}, "http://localhost:8791"),
+    (None, "http://localhost:8792"),
+])
+def test_xpolicylab_sam3_requires_explicit_opt_in(monkeypatch, tmp_path, settings, expected):
+    from loongforge.embodied.agent.core.types import EpisodeResult
+    from loongforge.embodied.agent.embodiments.robodojo import xpolicylab
+
+    monkeypatch.setenv("LOONGFORGE_AGENT_SAM3_ENDPOINT", "http://localhost:8792")
+    segmenter = Mock()
+    constructor = Mock(return_value=segmenter)
+    planner = Mock()
+    planner.return_value.run.return_value = EpisodeResult(EpisodeSpec("robodojo", "task", 0), False, "finish", 0, 0)
+    monkeypatch.setattr(xpolicylab, "SegmenterClient", constructor)
+    monkeypatch.setattr(xpolicylab, "ToolCallPlanner", planner)
+    xpolicylab.eval_one_episode(SimpleNamespace(task_name="task"), llm=Mock(), out_dir=tmp_path, env=settings)
+    if expected:
+        constructor.assert_called_once_with(expected)
+        assert planner.call_args.kwargs["segmenter"] is segmenter
+    else:
+        constructor.assert_not_called()
+        assert "segmenter" not in planner.call_args.kwargs

@@ -300,3 +300,184 @@ def test_vla_act_passthrough_verbatim_instruction_and_chunk_budget_guidance():
     res_ws = tools.vla_act(instruction="   ", max_steps=1)
     assert res_ws.data["instruction"] == obs.instruction
     assert len(captured) == 2
+
+
+@pytest.mark.parametrize("motion", ["move_eef", "vla_act"])
+def test_hier_locate_then_motion_preserves_budget_frames_and_raw_sys1_rgb(tmp_path, motion):
+    from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
+    from loongforge.embodied.agent.unit_tests.test_rsi import FakeSegmenter
+
+    robot = JointRobot(success_at=1)
+    robot.table_z = rd_cameras.TABLE_Z
+    robot.camera_model = rd_cameras.camera_model
+    segmenter = FakeSegmenter()
+    infer = Mock(return_value={"actions": chunk()})
+
+    class LocateThenMoveLLM(ScriptedLLM):
+        def chat(self, messages, tools=None):
+            if not self.sent:
+                schema = {t["function"]["name"]: t["function"] for t in tools}
+                assert {"locate", "move_eef", "vla_act"} <= schema.keys()
+                assert schema["locate"]["parameters"]["required"] == ["text"]
+                self.replies.append({"tool_calls": [call("locate", text="red block", object_height_m=0)]})
+            else:
+                # Read-only locate adds only its assistant call and tool reply, not new camera frames.
+                assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool"]
+                assert robot.steps == 0 and robot.moves == []
+                result = json.loads(messages[-1]["content"])
+                assert result["mode"] == "table_plane_rgb"
+                center = result["found"][0]["center"]
+                if motion == "move_eef":
+                    self.replies.append({"tool_calls": [call(
+                        "move_eef", targets={**dict(zip(("left_x", "left_y", "left_z"), center)), "left_gripper": 0},
+                        note="grasp the measured red target",
+                    )]})
+                else:
+                    self.replies.append({"tool_calls": [call(
+                        "vla_act", instruction=f"Pick the red block at world coordinates {center}", max_steps=1,
+                    )]})
+            return super().chat(messages, tools)
+
+    llm = LocateThenMoveLLM([])
+    recorder = Recorder(tmp_path)
+    result = ToolCallPlanner(
+        llm, max_turns=1, vla_policies=VLAPolicyClient(infer=infer), segmenter=segmenter,
+    ).run(robot, SPEC, recorder)
+    # With one motion turn allowed, locate must leave that whole turn available.
+    assert result.success and result.end_reason == "success" and result.llm_turns == 2
+    assert result.steps == (10 if motion == "move_eef" else 1)
+    assert result.extra["mode"] == "hier" and result.extra["tool_calls"] == 2
+    transcript = [json.loads(line) for line in (tmp_path / "transcript.jsonl").read_text().splitlines()]
+    assert [entry["role"] for entry in transcript[:4]] == ["system", "user", "assistant", "tool"]
+    trace = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text().splitlines()]
+    assert [entry["tool"] for entry in trace] == ["locate", motion]
+    initial_images = [p["image"] for p in llm.sent[0][1]["content"] if p["type"] == "image"]
+    if motion == "vla_act":
+        infer.assert_called_once()
+        for actual, expected in zip(infer.call_args.kwargs["images"], initial_images):
+            np.testing.assert_array_equal(actual, expected)
+        assert [image[0, 0, 0] for image in infer.call_args.kwargs["images"]] == [0, 1, 2]
+    else:
+        infer.assert_not_called()
+        measured = json.loads(llm.sent[1][-1]["content"])["found"][0]["center"]
+        np.testing.assert_allclose(robot.moves[0]["left"].pos, measured)
+
+
+def test_hier_locate_cache_invalidates_after_vla_and_prompt_has_routing_rules():
+    from loongforge.embodied.agent.embodiments.robodojo import cameras as rd_cameras
+
+    robot = JointRobot()
+    robot.table_z = rd_cameras.TABLE_Z
+    robot.camera_model = rd_cameras.camera_model
+    obs = robot.reset(SPEC)
+    policy = VLAPolicyClient(infer=Mock(return_value={"actions": chunk()}))
+    plain = HierBimanualToolset(robot, obs, vla_policies=policy)
+    segmenter = Mock()
+    segmenter.segment.return_value = []
+    tools = HierBimanualToolset(robot, obs, vla_policies=policy, segmenter=segmenter)
+    plain_delegation = plain.system_prompt().split("## HIERARCHICAL VLA DELEGATION", 1)[1]
+    delegation = tools.system_prompt().split("## HIERARCHICAL VLA DELEGATION", 1)[1]
+    assert "locate" not in plain_delegation and delegation.startswith(plain_delegation)
+    for text in (
+        "Default to calling `vla_act` directly", "do not call `locate` on turn 1 unless `move_eef` is needed",
+        "Call `locate` before `move_eef`", "language, memory", "reasoning", "stalls or targets the wrong object",
+        "`second_camera` for stacked or elevated", "Re-call `locate` after any motion", "never reuse stale coordinates",
+    ):
+        assert text in delegation
+    tools.locate("red block")
+    tools.locate("red block")
+    assert segmenter.segment.call_count == 1
+    assert tools.vla_act(max_steps=1).data["executed_steps"] == 1
+    assert tools.obs is not obs
+    tools.locate("red block")
+    assert segmenter.segment.call_count == 2
+    assert segmenter.segment.call_args.args[0] is tools.obs.cameras["cam_head"].rgb
+
+
+def test_custom_toolset_factory_without_segmenter_parameter_still_works(tmp_path):
+    from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
+
+    def factory(embodiment, obs, *, enable_depth, task_name):
+        return BimanualPoseToolset(embodiment, obs, enable_depth=enable_depth, task_name=task_name)
+
+    llm = ScriptedLLM([{"tool_calls": [call("move_eef", targets={"left_z": 0.78, "left_gripper": 0}, note="grasp")]}])
+    result = ToolCallPlanner(llm, toolset_factory=factory).run(JointRobot(), SPEC, Recorder(tmp_path))
+    assert result.success
+
+
+@pytest.mark.parametrize("mode", ["pose", "hier"])
+@pytest.mark.parametrize("endpoint", [None, "http://localhost:8791"])
+def test_benchmark_forwards_optional_sam3_endpoint(monkeypatch, tmp_path, mode, endpoint):
+    captured = []
+    monkeypatch.setattr(run, "main", lambda argv: captured.append(run.build_parser().parse_args(argv)))
+    argv = ["run", "--out", str(tmp_path), "--mode", mode,
+            "--vla-endpoint", "ws://localhost:1234", "--vla-type", "fastwam", "--replan-every", "5"]
+    if endpoint:
+        argv += ["--sam3-endpoint", endpoint]
+    assert benchmark_robodojo.main(argv) == 0
+    args, = captured
+    assert args.sam3_endpoint == endpoint and args.mode == mode
+    if mode == "hier":
+        assert (args.vla_endpoint, args.vla_type, args.replan_every) == ("ws://localhost:1234", "fastwam", 5)
+
+
+@pytest.mark.parametrize("mode", ["pose", "hier"])
+def test_run_sam3_health_failure_precedes_simulator_startup(monkeypatch, tmp_path, mode):
+    segmenter = Mock(endpoint="http://localhost:8791")
+    segmenter.healthy.return_value = False
+    constructor = Mock(return_value=segmenter)
+    build = Mock()
+    monkeypatch.setattr(run, "SegmenterClient", constructor)
+    monkeypatch.setattr(run, "build_embodiment", build)
+    with pytest.raises(SystemExit, match="error: SAM3 service unreachable at http://localhost:8791"):
+        run.main(["--out", str(tmp_path / "run"), "--mode", mode, "--embodiment", "robodojo",
+                  "--vla-endpoint", "ws://localhost:1234", "--sam3-endpoint", "http://localhost:8791"])
+    constructor.assert_called_once_with("http://localhost:8791")
+    segmenter.healthy.assert_called_once_with()
+    build.assert_not_called()
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("mode", ["pose", "hier", "program", "pose_delta"])
+@pytest.mark.parametrize("endpoint", [None, "http://localhost:8791"])
+def test_run_sam3_configuration_reaches_planner(monkeypatch, tmp_path, mode, endpoint):
+    from loongforge.embodied.agent.core.types import EpisodeResult
+    from loongforge.embodied.agent.planners import program
+    from loongforge.embodied.agent import vla
+
+    segmenter = Mock()
+    segmenter.healthy.return_value = True
+    constructor = Mock(return_value=segmenter)
+    planner = Mock()
+    planner.return_value.run.return_value = EpisodeResult(SPEC, True, "success", 1, 1)
+    robot = Mock()
+    policy = Mock()
+    monkeypatch.setattr(run, "SegmenterClient", constructor)
+    monkeypatch.setattr(run, "build_embodiment", Mock(return_value=robot))
+    monkeypatch.setattr(run, "resolve_specs", lambda args: [SPEC])
+    monkeypatch.setattr(run, "LLMClient", Mock())
+    monkeypatch.setattr(vla, "VLAPolicyClient", Mock(return_value=policy))
+    if mode == "program":
+        monkeypatch.setattr(program, "ProgramPlanner", planner)
+    else:
+        monkeypatch.setitem(run.PLANNERS, mode, planner)
+    argv = ["--out", str(tmp_path), "--mode", mode, "--embodiment", "robodojo", "--model", "fake-model",
+            "--vla-endpoint", "ws://localhost:1234", "--program", "unused.py"]
+    if endpoint:
+        argv += ["--sam3-endpoint", endpoint]
+    run.main(argv)
+    configured = endpoint is not None and mode in ("pose", "hier", "program")
+    if configured:
+        constructor.assert_called_once_with(endpoint)
+        assert planner.call_args.kwargs["segmenter"] is segmenter
+    else:
+        constructor.assert_not_called()
+        assert planner.call_args.kwargs.get("segmenter") is None
+    assert segmenter.healthy.call_count == int(configured and mode in ("pose", "hier"))
+    if mode == "hier":
+        assert planner.call_args.kwargs["vla_policies"] is policy
+        factory = planner.call_args.kwargs["toolset_factory"]
+        toolset = factory(JointRobot(), JointRobot().reset(SPEC), vla_policies=policy, segmenter=segmenter)
+        assert toolset.segmenter is segmenter
+        policy.close.assert_called_once()
+    robot.close.assert_called_once()

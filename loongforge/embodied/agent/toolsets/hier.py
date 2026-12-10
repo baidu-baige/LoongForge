@@ -9,6 +9,7 @@ from typing import Optional
 from uuid import uuid4
 
 from loongforge.embodied.agent.core.embodiment import JointStepEmbodiment
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.tool import tool
 from loongforge.embodied.agent.core.types import Obs, ToolResult
 from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
@@ -28,8 +29,9 @@ class HierBimanualToolset(BimanualPoseToolset):
         replan_every: int = DEFAULT_REPLAN_EVERY,
         enable_depth: bool = False,
         task_name: Optional[str] = None,
+        segmenter: Optional[SegmenterClient] = None,
     ) -> None:
-        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name)
+        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter)
         self._policies = (
             dict(vla_policies) if isinstance(vla_policies, Mapping)
             else {vla_policies.model_type: vla_policies}
@@ -42,7 +44,7 @@ class HierBimanualToolset(BimanualPoseToolset):
 
     def system_prompt(self) -> str:
         names = ", ".join(self._policies)
-        return (
+        prompt = (
             super().system_prompt()
             + "\n\n## HIERARCHICAL VLA DELEGATION (`vla_act` vs `move_eef`)\n\n"
             f"- Available VLA policies: {names} (default: {self._default_policy}).\n"
@@ -61,6 +63,18 @@ class HierBimanualToolset(BimanualPoseToolset):
             "object, (2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you "
             "need a brief arm retraction / clearance adjustment before resuming `vla_act`."
         )
+
+        if self.segmenter is not None:
+            prompt += (
+                "\n- Default to calling `vla_act` directly on standard manipulation tasks; do not call "
+                "`locate` on turn 1 unless `move_eef` is needed.\n"
+                "- Call `locate` before `move_eef` when selecting specific targets by language, memory, "
+                "or reasoning, or recovering/staging after `vla_act` stalls or targets the wrong object. "
+                "Pass `second_camera` for stacked or elevated objects.\n"
+                "- Re-call `locate` after any motion that may have shifted the target object; "
+                "never reuse stale coordinates."
+            )
+        return prompt
 
     @tool(advances=True)
     def vla_act(

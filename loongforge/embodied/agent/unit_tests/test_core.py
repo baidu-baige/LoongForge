@@ -95,3 +95,120 @@ def test_pixel_world_roundtrip() -> None:
 def test_pixel_to_world_needs_depth() -> None:
     with pytest.raises(ValueError):
         perception.pixel_to_world(CameraFrame(np.zeros((4, 4, 3), np.uint8)), [[0, 0]])
+
+
+def test_measure_mask_is_reexported_and_rejects_unusable_depth():
+    from loongforge.embodied.agent.toolsets.code import measure_mask
+
+    assert measure_mask is perception.measure_mask
+    rgb = np.zeros((64, 64, 3), np.uint8)
+    mask = np.zeros((64, 64), bool)
+    mask[22:43, 22:43] = True
+    depth = np.full((64, 64), 0.8)
+    # Sparse background depth must not stretch the measured extent.
+    depth[22, 22] = 10.0
+    result = measure_mask(CameraFrame(rgb, depth, K, CAM2WORLD), mask)
+    np.testing.assert_allclose(result["center"], [0, 0, 0.2], atol=1e-4)
+    np.testing.assert_allclose(result["size"], [0.16, 0.16, 0], atol=1e-4)
+    for frame in (
+        CameraFrame(rgb), CameraFrame(rgb, depth, None, CAM2WORLD), CameraFrame(rgb, depth, K, None),
+        CameraFrame(rgb, np.full((64, 64), np.nan), K, CAM2WORLD),
+        CameraFrame(rgb, np.zeros((64, 64)), K, CAM2WORLD),
+    ):
+        assert measure_mask(frame, mask) is None
+    assert measure_mask(CameraFrame(rgb, depth, K, CAM2WORLD), np.zeros_like(mask)) is None
+    small_mask = np.zeros_like(mask)
+    small_mask[:3, :3] = True
+    assert measure_mask(CameraFrame(rgb, depth, K, CAM2WORLD), small_mask) is None
+
+
+def test_sam3_image_cache_reuses_features_without_cross_prompt_mutation(monkeypatch):
+    import base64
+    import io
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from PIL import Image
+
+    from loongforge.embodied.agent.services.sam3_server import Sam3Segmenter
+
+    class Tensor:
+        def __init__(self, values):
+            self.values = np.asarray(values)
+
+        def float(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.values
+
+    class Processor:
+        def __init__(self, model, device, confidence_threshold):
+            self.confidence_threshold = confidence_threshold
+            self.images = []
+            self.prompts = []
+
+        def set_image(self, image):
+            assert self.lock.locked()
+            state = {
+                "original_height": image.height, "original_width": image.width,
+                "backbone_out": {"vision_features": object()},
+            }
+            self.images.append(state)
+            return state
+
+        def set_text_prompt(self, *, prompt, state):
+            assert self.lock.locked()
+            cached = self.images[-1]
+            assert state is not cached and state["backbone_out"] is not cached["backbone_out"]
+            assert state["backbone_out"]["vision_features"] is cached["backbone_out"]["vision_features"]
+            assert set(state) == {"original_height", "original_width", "backbone_out"}
+            assert set(state["backbone_out"]) == {"vision_features"}
+            # Match the real processor's nested update and top-level output assignments.
+            state["backbone_out"].update(language_features=prompt, language_mask=prompt, language_embeds=prompt)
+            state["geometric_prompt"] = object()
+            self.prompts.append((prompt, self.confidence_threshold))
+            h, w = state["original_height"], state["original_width"]
+            state.update(
+                masks=Tensor(np.ones((1, 1, h, w))), boxes=Tensor([[0, 0, w, h]]),
+                scores=Tensor([0.8 if prompt == "blue block" else 0.9]), masks_logits=object(),
+            )
+            return state
+
+    model = object()
+    builder = Mock(return_value=model)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        inference_mode=nullcontext, autocast=lambda *a, **k: nullcontext(), bfloat16=object(),
+    ))
+    for name in ("sam3", "sam3.model"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sam3.model.sam3_image_processor", SimpleNamespace(Sam3Processor=Processor))
+    monkeypatch.setitem(sys.modules, "sam3.model_builder", SimpleNamespace(build_sam3_image_model=builder))
+    segmenter = Sam3Segmenter("fake-checkpoint")
+    processor = segmenter._processor
+    processor.lock = segmenter._lock
+    builder.assert_called_once_with(device="cuda", checkpoint_path="fake-checkpoint", load_from_HF=False)
+    rgb = np.zeros((4, 6, 3), np.uint8)
+    blue = segmenter.segment(Image.fromarray(rgb), "blue block", 0.3, 8)
+    yellow = segmenter.segment(Image.fromarray(rgb.copy()), "yellow block", 0.5, 8)
+    assert len(processor.images) == 1  # different PIL objects with identical bytes hit the cache
+    assert blue[0]["score"] == 0.8 and yellow[0]["score"] == 0.9
+    assert processor.prompts == [("blue block", 0.3), ("yellow block", 0.5)]
+    decoded = Image.open(io.BytesIO(base64.b64decode(yellow[0]["mask"])))
+    assert decoded.size == (6, 4) and np.asarray(decoded).all()
+    rgb[0, 0, 0] = 1
+    segmenter.segment(Image.fromarray(rgb), "blue block", 0.3, 8)
+    assert len(processor.images) == 2
+    # Dimensions are part of the key, even if the raw bytes happen to be identical.
+    segmenter.segment(Image.fromarray(rgb.reshape(6, 4, 3)), "blue block", 0.3, 8)
+    assert len(processor.images) == 3
+    segmenter.segment(Image.fromarray(np.zeros((4, 6, 3), np.uint8)), "blue block", 0.3, 8)
+    assert len(processor.images) == 4  # only the latest image is retained
+    for cached in processor.images:
+        assert set(cached) == {"original_height", "original_width", "backbone_out"}
+        assert set(cached["backbone_out"]) == {"vision_features"}
