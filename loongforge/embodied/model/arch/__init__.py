@@ -39,11 +39,12 @@ from .layout import LabelView, SegmentRange, TokenLayout
 from .diffusion.loss import (BatchGate, CosineDistance, LossMaskSpec, LossSpec,
                              MeanSquaredError, TokenMeanSquaredError,
                              UniformWeight, WeightRamp)
-from .loss_proto import LossGate, LossMask, LossObjective, Reducer, TargetBuilder, TimestepWeight
+from .loss_proto import (LossGate, LossMask, LossObjective, Reducer,
+                         ReducerContext, TargetBuilder, TimestepWeight)
 
 __all__ = [
     "BroadcastSpec", "DEFAULT_PER_SAMPLE", "GeometrySpec", "TokenLayout", "SegmentRange", "LabelView",
     "BatchGate", "LossMaskSpec", "CosineDistance", "LossGate", "LossMask",
-    "LossObjective", "LossSpec", "MeanSquaredError", "Reducer",
+    "LossObjective", "LossSpec", "MeanSquaredError", "Reducer", "ReducerContext",
     "TargetBuilder", "TimestepWeight", "TokenMeanSquaredError", "UniformWeight", "WeightRamp",
 ]

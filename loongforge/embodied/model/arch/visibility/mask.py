@@ -26,12 +26,14 @@ from ..layout import SegmentRange, TokenLayout
 from .combine import Visibility
 
 if TYPE_CHECKING:
+    from ..geometry import GeometrySpec
     from ..spec.world import WorldModelSpec
 
 __all__ = [
     "AttentionMaskBuilder", "AttentionMasks", "AttentionPlan", "Capability",
     "Scenario", "CompiledMask", "LayerAttentionOverride", "KNOWN_BACKENDS",
-    "latent_canvas_valid", "patch_canvas_valid",
+    "fold_causal_frame_padding", "latent_canvas_valid", "mask_columns",
+    "patch_canvas_valid", "video_canvas_valid", "video_token_masks",
 ]
 
 KNOWN_BACKENDS = ("dense", "sdpa", "flex", "varlen")
@@ -523,6 +525,65 @@ class AttentionMasks:
     key_valid: Tensor | None = None
     query_valid: Mapping[str, Tensor] = field(default_factory=dict)
 
+    @classmethod
+    def from_stream_masks(
+        cls,
+        layout: TokenLayout,
+        key_valid_by_stream: Mapping[str, Tensor] | None = None,
+        query_valid: Mapping[str, Tensor] | None = None,
+    ) -> AttentionMasks:
+        """Assemble per-stream key masks in ``layout.segments`` order and validate shapes/dtypes."""
+        keys = dict(key_valid_by_stream or {})
+        queries = dict(query_valid or {})
+        if not keys and not queries:
+            return cls()
+        batch_size: int | None = None
+        key_valid: Tensor | None = None
+        if keys:
+            unknown = sorted(set(keys) - set(layout.stream_names))
+            if unknown:
+                raise ValueError(
+                    f"AttentionMasks.from_stream_masks got unknown streams {unknown}; "
+                    f"expected {list(layout.stream_names)}"
+                )
+            ordered: list[Tensor] = []
+            for seg in layout.segments:
+                mask = keys.get(seg.stream)
+                if mask is None:
+                    raise KeyError(
+                        f"AttentionMasks.from_stream_masks missing stream {seg.stream!r}; "
+                        f"expected {list(layout.stream_names)}"
+                    )
+                if mask.dtype is not torch.bool:
+                    raise ValueError(
+                        f"stream {seg.stream!r} key_valid must be bool, got {mask.dtype}"
+                    )
+                if mask.ndim != 2 or mask.shape[1] != seg.length:
+                    raise ValueError(
+                        f"stream {seg.stream!r} key_valid must have shape [B,{seg.length}], "
+                        f"got {tuple(mask.shape)}"
+                    )
+                batch_size = mask.shape[0] if batch_size is None else batch_size
+                if mask.shape[0] != batch_size:
+                    raise ValueError(f"stream {seg.stream!r} key_valid batch size mismatch")
+                ordered.append(mask)
+            key_valid = torch.cat(ordered, dim=1)
+        for name, mask in queries.items():
+            seg = layout.range_of(name)
+            if mask.dtype is not torch.bool:
+                raise ValueError(
+                    f"stream {name!r} query_valid must be bool, got {mask.dtype}"
+                )
+            if mask.ndim != 2 or mask.shape[1] != seg.length:
+                raise ValueError(
+                    f"stream {name!r} query_valid must have shape [B,{seg.length}], "
+                    f"got {tuple(mask.shape)}"
+                )
+            batch_size = mask.shape[0] if batch_size is None else batch_size
+            if mask.shape[0] != batch_size:
+                raise ValueError(f"stream {name!r} query_valid batch size mismatch")
+        return cls(key_valid=key_valid, query_valid=queries)
+
 
 class AttentionMaskBuilder(Protocol):
     """Builds per-batch attention key/query validity masks for one forward pass."""
@@ -572,3 +633,86 @@ def patch_canvas_valid(
             stride=patch_size,
         ).squeeze(1) >= 1.0 - 1e-6
     ).flatten(1)
+
+
+def mask_columns(mask: object, ref: Tensor, *, key: str, stream: str) -> Tensor:
+    """Validate a ``[B, N]`` mask against ``ref`` and move it to bool on ``ref.device``."""
+    if not isinstance(mask, Tensor) or mask.ndim != 2 or mask.shape[0] != ref.shape[0]:
+        shape = tuple(mask.shape) if isinstance(mask, Tensor) else type(mask).__name__
+        raise ValueError(
+            f"stream {stream!r}: batch[{key!r}] must be a [B={ref.shape[0]}, N] "
+            f"mask, got {shape}"
+        )
+    return mask.to(device=ref.device, dtype=torch.bool)
+
+
+def fold_causal_frame_padding(
+    pad: object,
+    ref: Tensor,
+    *,
+    key: str,
+    stream: str,
+    latent_frames: int,
+    temporal_stride: int,
+) -> Tensor | None:
+    """Fold pixel-frame padding ``[B, 1 + stride * (F - 1)]`` onto ``[B, F]`` latent frames."""
+    if pad is None:
+        return None
+    columns = mask_columns(pad, ref, key=key, stream=stream)
+    if latent_frames < 1 or temporal_stride < 1 or columns.shape[1] != (
+        1 + temporal_stride * (latent_frames - 1)
+    ):
+        raise ValueError(
+            f"stream {stream!r}: batch[{key!r}] has {columns.shape[1]} pixel-frame "
+            f"columns, which do not fold onto {latent_frames} latent frames with VAE "
+            f"temporal stride {temporal_stride} "
+            f"(that needs 1 + {temporal_stride} x ({latent_frames} - 1))"
+        )
+    tail = columns[:, 1:].reshape(ref.shape[0], latent_frames - 1, temporal_stride).all(dim=2)
+    return torch.cat((columns[:, :1], tail), dim=1)
+
+
+def video_canvas_valid(
+    batch: Mapping[str, Any],
+    ref: Tensor,
+    *,
+    spatial_size: tuple[int, int] | None = None,
+    key: str = "video_spatial_valid_mask",
+) -> Tensor | None:
+    """Project a pixel canvas validity mask to broadcastable ``[B, 1, 1, H, W]``."""
+    spatial = latent_canvas_valid(batch, ref, spatial_size=spatial_size, key=key)
+    return None if spatial is None else spatial[:, None, None]
+
+
+def video_token_masks(
+    geometry: GeometrySpec,
+    frame_valid: Tensor,
+    *,
+    token_valid: Tensor | None = None,
+    appended_frames: int = 0,
+) -> tuple[Tensor, Tensor | None]:
+    """Expand per-frame ``[B, F]`` and optional per-patch ``[B, P]`` masks to video tokens."""
+    if frame_valid.ndim != 2 or frame_valid.shape[1] != geometry.latent_grid[0]:
+        raise ValueError(
+            f"frame_valid must have shape [B,{geometry.latent_grid[0]}], "
+            f"got {tuple(frame_valid.shape)}"
+        )
+    if appended_frames < 0:
+        raise ValueError(f"appended_frames must be non-negative, got {appended_frames}")
+    batch_size = frame_valid.shape[0]
+    count = geometry.tokens_per_frame
+    align = geometry.padded_seq_len - geometry.video_seq_len
+    video_keys = F.pad(frame_valid.repeat_interleave(count, dim=1), (0, align), value=False)
+    if appended_frames:
+        tail = frame_valid.new_ones((batch_size, appended_frames * count))
+        video_keys = torch.cat((video_keys, tail), dim=1)
+    if token_valid is None:
+        return video_keys, None
+    if token_valid.ndim != 2 or tuple(token_valid.shape) != (batch_size, count):
+        raise ValueError(
+            f"token_valid must have shape [B,{count}], got {tuple(token_valid.shape)}"
+        )
+    video_queries = F.pad(token_valid.repeat(1, frame_valid.shape[1]), (0, align), value=False)
+    if appended_frames:
+        video_queries = torch.cat((video_queries, token_valid.repeat(1, appended_frames)), dim=1)
+    return video_keys & video_queries, video_queries

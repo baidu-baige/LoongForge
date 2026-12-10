@@ -59,6 +59,7 @@ from loongforge.embodied.model.arch.diffusion.loss import (
     PooledMaskedMean,
     validate_pool_order,
 )
+from loongforge.embodied.model.arch.loss_proto import ReducerContext
 from loongforge.embodied.model.arch.streams.engine import (
     EngineOutput,
     JointAttentionEngine,
@@ -856,9 +857,9 @@ def test_runtime_rejects_rgb_padding_for_aggregate_instead_of_window(core):
         core.add_noise(batch, draw)
 
 
-def _action_loss(prediction, target, weight, **kwargs):
+def _action_loss(prediction, target, weight, *, batch=None, group=None):
     error = MeanSquaredError().unreduced(prediction, target)
-    return PooledMaskedMean()(error, weight=weight, **kwargs)
+    return PooledMaskedMean()(error, weight=weight, context=ReducerContext(group=group, batch=batch))
 
 
 class _DistributedLossProbe(nn.Module):
@@ -872,11 +873,17 @@ class _DistributedLossProbe(nn.Module):
 
     def forward(self, video, action, target, valid, weight, batch):
         video_loss = MaskedMean(distributed=True)(
-            (self.coefficients[0] * video - target).square(), valid=valid, group=self.group,
+            (self.coefficients[0] * video - target).square(),
+            valid=valid,
+            context=ReducerContext(group=self.group),
+        )
+        action_batch = (
+            batch
+            if self.expected_pool_count is None
+            else {**batch, "action_loss_pool_count": self.expected_pool_count}
         )
         action_loss = _action_loss(
-            self.coefficients[1] * action, target, weight, batch=batch, group=self.group,
-            expected_pool_count=self.expected_pool_count,
+            self.coefficients[1] * action, target, weight, batch=action_batch, group=self.group,
         )
         return torch.stack((video_loss, action_loss))
 

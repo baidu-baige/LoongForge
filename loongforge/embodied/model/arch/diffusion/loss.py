@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -26,10 +26,26 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
-from ..loss_proto import LossGate, LossMask, LossObjective, Reducer, TargetBuilder, TimestepWeight
+from ..loss_proto import (
+    LossGate,
+    LossMask,
+    LossObjective,
+    Reducer,
+    ReducerContext,
+    TargetBuilder,
+    TimestepWeight,
+)
+from ..visibility.mask import (
+    fold_causal_frame_padding,
+    latent_canvas_valid,
+    mask_columns,
+    patch_canvas_valid,
+    video_canvas_valid,
+)
 from .timesteps import Constant, TimestepSampler, UniformShift
 
 if TYPE_CHECKING:
+    from ..geometry import GeometrySpec
     from ..heads.hidden_ref import HiddenStateRef
     from ..layout import TokenLayout
     from ..spec.world import WorldModelSpec
@@ -47,6 +63,7 @@ __all__ = [
     "TimestepThresholdGate",
     "TokenMeanSquaredError",
     "UniformWeight",
+    "VideoLossMask",
     "WeightRamp",
     "sum_detached_loss_statistics",
     "unfold_frame_delta",
@@ -239,9 +256,10 @@ class MaskedMean:
     def __call__(
         self, error: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
         active: Tensor | None = None, layout: TokenLayout | None = None,
-        group: dist.ProcessGroup | None = None, **_context: Any,
+        context: ReducerContext | None = None,
     ) -> Tensor:
         del layout
+        group = None if context is None else context.group
         if valid is None:
             valid = torch.ones_like(error, dtype=torch.bool)
         if error.shape != valid.shape:
@@ -456,15 +474,18 @@ class LossMaskSpec:
                 f"{'video [B, C, F, H, W]' if self.unit == 'video_frame' else 'tensor'}, "
                 f"but the raw tensor is {tuple(raw.shape)}")
         units = int(raw.shape[self.axis])
-        pad = self._columns(pad, self.pad_key, raw, stream=stream)
         if self.unit == "video_frame":
-            pad = self._fold_frames(pad, units, temporal_stride, stream=stream)
-        elif pad.shape[1] != units:
+            return fold_causal_frame_padding(
+                pad, raw, key=self.pad_key, stream=stream,
+                latent_frames=units, temporal_stride=temporal_stride,
+            )
+        pad = mask_columns(pad, raw, key=self.pad_key, stream=stream)
+        if pad.shape[1] != units:
             raise ValueError(
                 f"stream {stream!r}: batch[{self.pad_key!r}] has {pad.shape[1]} "
                 f"columns, the raw tensor {units} units on axis {self.axis}")
         if keep is not None:
-            keep = self._columns(keep, self.keep_key, raw, stream=stream)
+            keep = mask_columns(keep, raw, key=self.keep_key, stream=stream)
             if keep.shape != pad.shape:
                 raise ValueError(
                     f"stream {stream!r}: batch[{self.keep_key!r}] is "
@@ -472,32 +493,16 @@ class LossMaskSpec:
             pad = pad & ~keep
         return pad
 
-    @staticmethod
-    def _columns(mask: Any, key: str, raw: Tensor, *, stream: str) -> Tensor:
-        if not isinstance(mask, Tensor) or mask.ndim != 2 or mask.shape[0] != raw.shape[0]:
-            shape = tuple(mask.shape) if isinstance(mask, Tensor) else type(mask).__name__
-            raise ValueError(
-                f"stream {stream!r}: batch[{key!r}] must be a [B={raw.shape[0]}, N] "
-                f"mask, got {shape}")
-        return mask.to(device=raw.device, dtype=torch.bool)
-
-    def _fold_frames(self, pad: Tensor, frames: int, stride: int, *, stream: str) -> Tensor:
-        columns = int(pad.shape[1])
-        if stride < 1 or columns != 1 + stride * (frames - 1):
-            raise ValueError(
-                f"stream {stream!r}: batch[{self.pad_key!r}] has {columns} pixel-frame "
-                f"columns, which do not fold onto {frames} latent frames with VAE "
-                f"temporal stride {stride} (that needs 1 + {stride} x ({frames} - 1))")
-        tail = pad[:, 1:].reshape(pad.shape[0], frames - 1, stride).all(dim=2)
-        return torch.cat([pad[:, :1], tail], dim=1)
-
     def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
               temporal_stride: int = 1) -> Tensor | None:
-        """Return a bool valid mask for ``raw``, or ``None`` when no mask key is present.
+        """Compute the bool loss-validity mask for ``raw``, or ``None`` when unmasked.
 
-        When ``valid_key`` or ``dim_pad_key`` is configured, combines cell validity
-        ``[B, T, D]``, step padding ``[B, T]``, and dimension padding ``[B, D]``
-        into a ``[B, T, D]`` mask; otherwise returns ``~self.padded(...)``.
+        This resolves L3 loss masks (not input preprocessing or value validation):
+        only tensor shapes are checked to prevent silent broadcasting, with no
+        host synchronization. When ``valid_key`` or ``dim_pad_key`` is configured,
+        combines cell validity ``[B, T, D]``, step padding ``[B, T]``, and
+        dimension padding ``[B, D]`` into a ``[B, T, D]`` mask; otherwise returns
+        ``~self.padded(...)``.
         """
         if self.valid_key is None and self.dim_pad_key is None:
             padded = self.padded(batch, raw, stream=stream, temporal_stride=temporal_stride)
@@ -532,6 +537,109 @@ class LossMaskSpec:
         if dim_pad is not None:
             mask &= ~dim_pad.unsqueeze(1)
         return mask
+
+
+@dataclass(frozen=True)
+class VideoLossMask:
+    """Per-term L3 video loss mask combining causal frame padding and optional canvas validity.
+
+    Attributes:
+        geometry: Model geometry fixing latent grid, spatial patch size and tokens per frame.
+        frame_pad_key: Batch key for ``[B, 1 + stride * (window_frames - 1)]`` pixel-frame padding.
+        window_frames: Latent frame count covered by ``frame_pad_key``; defaults to
+            ``geometry.latent_grid[0]``.
+        frame_range: Half-open slice ``(start, stop)`` selecting supervised frames from the window.
+        canvas_key: Optional batch key for ``[B, H_px, W_px]`` spatial canvas validity.
+        output: ``"latent"`` returns ``[B, C, F, H, W]``; ``"patch"`` returns frame-major ``[B, F * P]``.
+    """
+
+    geometry: GeometrySpec
+    frame_pad_key: str = "image_is_pad"
+    window_frames: int | None = None
+    frame_range: tuple[int | None, int | None] = (None, None)
+    canvas_key: str | None = "video_spatial_valid_mask"
+    output: Literal["latent", "patch"] = "latent"
+
+    def __post_init__(self) -> None:
+        if not self.frame_pad_key or self.canvas_key == "":
+            raise ValueError("VideoLossMask keys must be non-empty when given")
+        if self.canvas_key == self.frame_pad_key:
+            raise ValueError(f"VideoLossMask keys must be distinct, got {self.frame_pad_key!r}")
+        resolved_frames = (
+            self.geometry.latent_grid[0] if self.window_frames is None else self.window_frames
+        )
+        if isinstance(resolved_frames, bool) or not isinstance(resolved_frames, int) or resolved_frames < 1:
+            raise ValueError(
+                f"VideoLossMask.window_frames must be positive, got {resolved_frames!r}"
+            )
+        if not isinstance(self.frame_range, tuple) or len(self.frame_range) != 2:
+            raise ValueError(
+                f"VideoLossMask.frame_range must be a (start, stop) tuple, got {self.frame_range!r}"
+            )
+        start, stop, _ = slice(*self.frame_range).indices(resolved_frames)
+        if start >= stop:
+            raise ValueError("VideoLossMask.frame_range selects no frames")
+        if self.output not in ("latent", "patch"):
+            raise ValueError(f"Unknown VideoLossMask output: {self.output!r}")
+        if self.output == "patch" and self.geometry.patch_size[0] != 1:
+            raise ValueError("VideoLossMask patch output requires patch_size[0] == 1")
+        object.__setattr__(self, "window_frames", resolved_frames)
+
+    @property
+    def batch_keys(self) -> tuple[str, ...]:
+        return (
+            (self.frame_pad_key,)
+            if self.canvas_key is None
+            else (self.frame_pad_key, self.canvas_key)
+        )
+
+    def valid(
+        self,
+        batch: Mapping[str, Any],
+        raw: Tensor,
+        *,
+        stream: str,
+        temporal_stride: int = 1,
+    ) -> Tensor:
+        """Compute bool validity mask for ``raw`` over the configured frame slice and canvas."""
+        assert self.window_frames is not None
+        padded = fold_causal_frame_padding(
+            batch.get(self.frame_pad_key), raw, key=self.frame_pad_key, stream=stream,
+            latent_frames=self.window_frames, temporal_stride=temporal_stride,
+        )
+        frame_valid = (
+            raw.new_ones((raw.shape[0], self.window_frames), dtype=torch.bool)
+            if padded is None else ~padded
+        )[:, slice(*self.frame_range)]
+        _, h, w = self.geometry.latent_grid
+        frames = frame_valid.shape[1]
+        if self.output == "latent":
+            if raw.ndim != 5 or raw.shape[2:] != (frames, h, w):
+                raise ValueError(
+                    f"{stream}: latent loss mask expects [B,C,{frames},{h},{w}], "
+                    f"got {tuple(raw.shape)}"
+                )
+            valid = frame_valid[:, None, :, None, None].expand_as(raw)
+            spatial = (
+                None if self.canvas_key is None
+                else video_canvas_valid(batch, raw, spatial_size=(h, w), key=self.canvas_key)
+            )
+            return valid if spatial is None else valid & spatial
+
+        tokens_per_frame = self.geometry.tokens_per_frame
+        if raw.ndim < 2 or raw.shape[1] != frames * tokens_per_frame:
+            raise ValueError(
+                f"{stream}: patch loss mask expects [B,{frames * tokens_per_frame},...], "
+                f"got {tuple(raw.shape)}"
+            )
+        valid = frame_valid[:, :, None].expand(-1, -1, tokens_per_frame)
+        spatial = (
+            None if self.canvas_key is None
+            else latent_canvas_valid(batch, raw, spatial_size=(h, w), key=self.canvas_key)
+        )
+        if spatial is not None:
+            valid = valid & patch_canvas_valid(spatial, self.geometry.patch_size[1:])[:, None, :]
+        return valid.flatten(1)
 
 
 @dataclass(frozen=True)
@@ -570,23 +678,23 @@ class PooledMaskedMean:
     def __call__(
         self, raw: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
         active: Tensor | None = None, layout: TokenLayout | None = None,
-        batch: Mapping[str, Any] | None = None, group: dist.ProcessGroup | None = None,
-        expected_pool_count: int | None = None, **_context: Any,
+        context: ReducerContext | None = None,
     ) -> Tensor:
         del layout
         if raw.ndim != 3:
             raise ValueError("PooledMaskedMean error must have shape [B,T,D]")
         if active is not None:
             raise ValueError("PooledMaskedMean expects pool membership to describe every sample")
-        batch = {} if batch is None else batch
-        if expected_pool_count is None:
-            raw_pool_count = batch.get(self.pool_count_key)
-            if raw_pool_count is not None:
-                if isinstance(raw_pool_count, bool) or not isinstance(raw_pool_count, int) or raw_pool_count < 0:
-                    raise ValueError(
-                        f"{self.pool_count_key} must be a non-negative integer, got {raw_pool_count!r}"
-                    )
-                expected_pool_count = raw_pool_count
+        batch = {} if context is None or context.batch is None else context.batch
+        group = None if context is None else context.group
+        expected_pool_count: int | None = None
+        raw_pool_count = batch.get(self.pool_count_key)
+        if raw_pool_count is not None:
+            if isinstance(raw_pool_count, bool) or not isinstance(raw_pool_count, int) or raw_pool_count < 0:
+                raise ValueError(
+                    f"{self.pool_count_key} must be a non-negative integer, got {raw_pool_count!r}"
+                )
+            expected_pool_count = raw_pool_count
         if valid is None:
             resolved = self.mask.valid(batch, raw, stream=self.mask.pad_key)
             valid = torch.ones_like(raw, dtype=torch.bool) if resolved is None else resolved

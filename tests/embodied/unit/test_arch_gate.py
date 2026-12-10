@@ -1241,3 +1241,54 @@ def test_internw0_cli_validates_the_declared_vlm_source(monkeypatch, tmp_path, o
     else:
         with pytest.raises(error, match=message):
             _parse_internw0_libero_recipe(monkeypatch, *overrides)
+
+
+def test_internw0_tower_sources_inherit_family_and_prefer_vae_weight_path():
+    """InternW0 derives ``tower_sources`` from ``DualStreamWanBase`` and prefers ``vae_weight_path``."""
+    assert InternW0DeltaArchModel.tower_sources["image_encoder"] == DualStreamWanBase.tower_sources["image_encoder"]
+    assert InternW0DeltaArchModel.tower_sources["vae"].stream == "video"
+    seen: dict[str, object] = {}
+
+    def fake_vae(*, spec, path="", require_weights=False, strict=False):
+        seen["path"] = path
+        seen["require_weights"] = require_weights
+        seen["strict"] = strict
+        vae = StubVAE(spec)
+        vae.mean = torch.zeros(1)
+        vae.std = torch.ones(1)
+        return vae
+
+    spec = replace_video_stream(tiny_spec("internw0_delta"), source_encoder=Spec(fake_vae))
+    InternW0DeltaArchModel.build_towers(
+        InternW0DeltaConfig(model_id="/fallback", vae_weight_path="/explicit", require_vae_weights=True), spec,
+    )
+    assert seen == {"path": "/explicit", "require_weights": True, "strict": True}
+    InternW0DeltaArchModel.build_towers(InternW0DeltaConfig(model_id="/fallback"), spec)
+    assert seen == {"path": "/fallback", "require_weights": False, "strict": False}
+
+
+@pytest.mark.parametrize("overrides,message", (
+    (("data.native_posttrain_recipe=null", "data.native_pretrain=true"),
+     "native pretraining requires online VLM"),
+    (("data.native_posttrain_recipe=robotwin", "data.norm_stats_path=/stats.json"),
+     "native posttrain augmentation requires online VLM"),
+    (("model.model_type=vpp2",),
+     "InternW0 schema requires model.model_type='internw0_delta'"),
+))
+def test_schema_validator_rejects_conflicts_before_setting_globals(monkeypatch, overrides, message):
+    """Schema-bound validation runs before global config singletons are populated."""
+    called: list[str] = []
+    recipe = get_config_path("internw0_delta")
+    monkeypatch.setattr(sys, "argv", [
+        "train", "--model-name", "internw0_delta", "--config-file", str(recipe), *overrides,
+    ])
+    for setter in ("set_training_args", "set_model_config", "set_data_config"):
+        monkeypatch.setattr(train_parser, setter, lambda _, name=setter: called.append(name))
+    with pytest.raises(ValueError, match=message):
+        train_parser.parse_train_args()
+    assert called == []
+
+    assert get_model_schema("vpp2").validator is None
+    monkeypatch.setattr(sys, "argv", ["train", "--model-name", "vpp2"])
+    _, vpp2_model_cfg, _ = train_parser.parse_train_args()
+    assert vpp2_model_cfg.model_type == "vpp2" and len(called) == 3

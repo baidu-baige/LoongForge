@@ -19,11 +19,9 @@ lanes, not at a missing algorithm.
 
 from __future__ import annotations
 
-import inspect
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import Any
 
@@ -36,6 +34,7 @@ from .diffusion.spec import DiffusionSpec, StreamNoisingSpec
 from .diffusion.loss import LossSpec
 from .heads.spec import HeadSpec
 from .layout import LabelView, TokenLayout
+from .loss_proto import ReducerContext
 from .spec.core import build
 from .spec.world import WorldModelSpec
 from .streams.conditions import ConditionBus, ConditionSpec
@@ -196,34 +195,6 @@ def join_stream_visibility(declared: Mapping[str, Visibility]
         scoped = declared[name].restrict(where=query_in_stream(name))
         joint = scoped if joint is None else joint & scoped
     return joint
-
-
-_REDUCER_EXTRA_KEYS = ("group", "batch")
-
-
-@lru_cache(maxsize=128)
-def _inspect_reducer_extras(target: Any) -> tuple[str, ...]:
-    params = inspect.signature(target).parameters
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-        return _REDUCER_EXTRA_KEYS
-    return tuple(name for name in _REDUCER_EXTRA_KEYS if name in params)
-
-
-def _reducer_extra_keys(reducer: Any) -> tuple[str, ...]:
-    """Return which optional context kwargs (``group``, ``batch``) ``reducer`` accepts."""
-    target = (
-        type(reducer).__call__
-        if not (inspect.isfunction(reducer) or inspect.ismethod(reducer) or isinstance(reducer, partial))
-        and callable(reducer)
-        else reducer
-    )
-    try:
-        return _inspect_reducer_extras(target)
-    except TypeError:
-        params = inspect.signature(reducer).parameters
-        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return _REDUCER_EXTRA_KEYS
-        return tuple(name for name in _REDUCER_EXTRA_KEYS if name in params)
 
 
 @dataclass
@@ -1100,21 +1071,6 @@ class WorldModel(nn.Module):
                 f"expected [B={prediction.shape[0]}]")
         return active.to(device=prediction.device, dtype=torch.bool)
 
-    def _call_reducer(self, reducer: Any, error: Tensor, *,
-                      weight: Tensor | None, valid: Tensor | None,
-                      active: Tensor | None, batch: Mapping[str, Any] | None) -> Tensor:
-        """Invoke a ``Reducer``, forwarding optional DP/batch context when accepted."""
-        kwargs: dict[str, Any] = {
-            "weight": weight, "valid": valid, "active": active, "layout": self.layout,
-        }
-        extras = {
-            "group": self.loss_process_group,
-            "batch": batch,
-        }
-        for name in _reducer_extra_keys(reducer):
-            kwargs[name] = extras[name]
-        return reducer(error, **kwargs)
-
     def _loss_value(self, loss: LossSpec, runtime: DiffusionRuntime,
                     outputs: Mapping[str, Tensor], *,
                     batch: Mapping[str, Any] | None = None,
@@ -1165,8 +1121,11 @@ class WorldModel(nn.Module):
             unreduced_fn = getattr(loss.objective, "unreduced", None)
             error = (unreduced_fn(prediction, target) if callable(unreduced_fn)
                      else loss.objective(prediction, target, valid=valid))
-            reduced = self._call_reducer(
-                loss.reducer, error, weight=weight, valid=valid, active=active, batch=batch)
+            context = ReducerContext(group=self.loss_process_group, batch=batch)
+            reduced = loss.reducer(
+                error, weight=weight, valid=valid, active=active,
+                layout=self.layout, context=context,
+            )
             if active is not None:
                 reduced = reduced + 0.0 * prediction.reshape(-1)[:1].sum().float()
             return reduced

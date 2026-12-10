@@ -128,7 +128,11 @@ class ConditionBus:
     query_valid: dict[str, Tensor] = field(default_factory=dict)
 
     def query_valid_for(self, stream: str) -> Tensor | None:
-        """Return the optional ``[B, L]`` query validity mask for ``stream``."""
+        """Look up the optional per-batch ``[B, L]`` query-validity mask for ``stream``.
+
+        Pure lookup (no validation). Consuming streams mask invalid query rows once
+        bound in ``prepare`` rather than validating per layer.
+        """
         return self.query_valid.get(stream)
 
     def add(self, condition: Condition) -> None:

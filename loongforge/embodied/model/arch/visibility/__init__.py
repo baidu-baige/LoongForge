@@ -8,8 +8,9 @@ from __future__ import annotations
 from .combine import ALWAYS_VISIBLE, Predicate, Visibility, from_predicate
 from .mask import (
     AttentionMaskBuilder, AttentionMasks, AttentionPlan, Capability,
-    CompiledMask, LayerAttentionOverride, Scenario, latent_canvas_valid,
-    patch_canvas_valid,
+    CompiledMask, LayerAttentionOverride, Scenario, fold_causal_frame_padding,
+    latent_canvas_valid, mask_columns, patch_canvas_valid, video_canvas_valid,
+    video_token_masks,
 )
 from .presets import PRESETS, get_preset, preset
 from .phases import (
@@ -29,7 +30,8 @@ __all__ = [
     # mask
     "AttentionMaskBuilder", "AttentionMasks", "AttentionPlan", "Capability",
     "Scenario", "CompiledMask", "LayerAttentionOverride",
-    "latent_canvas_valid", "patch_canvas_valid",
+    "fold_causal_frame_padding", "latent_canvas_valid", "mask_columns",
+    "patch_canvas_valid", "video_canvas_valid", "video_token_masks",
     # presets
     "PRESETS", "preset", "get_preset",
     # phases

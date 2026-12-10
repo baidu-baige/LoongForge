@@ -16,13 +16,14 @@ from .timesteps import (
 from .loss import (BatchGate, Bsmntw, CosineDistance, FrameDeltaTarget,
                    LossMaskSpec, LossSpec, MaskedMean, MeanSquaredError,
                    PooledMaskedMean, TimestepThresholdGate,
-                   TokenMeanSquaredError, UniformWeight, WeightRamp,
-                   sum_detached_loss_statistics, unfold_frame_delta,
-                   validate_pool_order)
+                   TokenMeanSquaredError, UniformWeight, VideoLossMask,
+                   WeightRamp, sum_detached_loss_statistics,
+                   unfold_frame_delta, validate_pool_order)
 
 __all__ = [
     # loss specs and implementations (protocols: arch/loss_proto.py)
-    "LossSpec", "LossMaskSpec", "WeightRamp", "BatchGate", "FrameDeltaTarget",
+    "LossSpec", "LossMaskSpec", "VideoLossMask", "WeightRamp", "BatchGate",
+    "FrameDeltaTarget",
     "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
     "UniformWeight", "Bsmntw",
     "MaskedMean", "PooledMaskedMean", "TimestepThresholdGate",

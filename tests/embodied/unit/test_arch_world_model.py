@@ -37,7 +37,7 @@ from loongforge.embodied.model.arch.builder import (
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
-from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
+from loongforge.embodied.model.arch.diffusion.spec import DiffusionSpec, StreamNoisingSpec
 from loongforge.embodied.model.arch.diffusion.timesteps import RngPolicy, TimestepSampler
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.conditions import InjectionKind
@@ -720,3 +720,34 @@ def test_world_model_attention_masks_populates_runtime_masks():
     assert runtime.key_valid is not None and runtime.key_valid.shape == (BATCH, model.layout.total)
     assert "video" in runtime.query_valid
     assert runtime.loss_valid == {}
+
+
+def test_diffusion_spec_validates_samplers_freezes_snapshot_and_preserves_order():
+    """``DiffusionSpec`` validates ``TimestepSampler`` values, freezes maps and preserves RNG order."""
+    base = tiny_spec("fastwam")
+    with pytest.raises(TypeError, match=r"DiffusionSpec\.timesteps\['video'\] must be a TimestepSampler"):
+        DiffusionSpec(timesteps={"video": "not-a-sampler"})  # type: ignore[dict-item]
+
+    source = dict(base.diffusion.timesteps)
+    diff = replace(base.diffusion, timesteps=source)
+    source["extra"] = source["video"]
+    assert "extra" not in diff.timesteps
+    with pytest.raises(TypeError):
+        diff.timesteps["extra"] = source["video"]  # type: ignore[index]
+
+    reversed_samplers = dict(reversed(list(base.diffusion.timesteps.items())))
+    rev_spec = replace(base, diffusion=replace(base.diffusion, timesteps=reversed_samplers))
+    model = world(rev_spec)
+    batch = fake_batch(rev_spec)
+    torch.manual_seed(17)
+    draw = model.draw(batch)
+    torch.manual_seed(17)
+    manual = _replay(model, batch, ("noise", "timestep"))
+    steps = rev_spec.diffusion.schedule.num_train_timesteps
+    for name in reversed_samplers:
+        sigma, t = rev_spec.diffusion.sampler_for(name).rng.quantize(
+            manual[name, "timestep"], num_train_timesteps=steps, sample_dtype=batch[name].dtype,
+        )
+        assert torch.equal(draw.noise[name], manual[name, "noise"])
+        assert torch.equal(draw.sigma[name], sigma)
+        assert torch.equal(draw.model_timesteps[name], t)

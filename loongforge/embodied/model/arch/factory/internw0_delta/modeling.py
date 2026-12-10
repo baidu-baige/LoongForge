@@ -11,6 +11,8 @@ live in ``preprocess.py``; and checkpoint remapping lives in ``transfer.py``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from loongforge.embodied.model.registry import register_model
 
 from ...streams.engine import JointAttentionEngine
@@ -40,14 +42,14 @@ class InternW0DeltaArchModel(DualStreamWanBase):
         "engine_options": {"compiled_flex": True, "flex_dense_fallback": True},
     }
     tower_sources = {
-        "vae": TowerSource(
-            stream="video",
+        **DualStreamWanBase.tower_sources,
+        "vae": replace(
+            DualStreamWanBase.tower_sources["vae"],
             path_field="vae_weight_path",
             fallback_path_field="model_id",
             require_weights_field="require_vae_weights",
             post_build=cast_wan_vae_scale,
         ),
-        "image_encoder": TowerSource(condition="clip_image", required=False),
         "vlm": TowerSource(
             condition="vlm",
             required=False,

@@ -777,3 +777,37 @@ def test_disabled_appended_condition_leaves_the_slot_alone(spec):
     state = module.prepare(fake_inputs(off)["video"],
                            timestep=torch.rand(BATCH), conditions=fake_bus(off))
     assert state.extras["cross_kv"]["text"].shape[1] == CONTEXT_LEN
+
+
+def test_stream_query_valid_masks_invalid_rows_and_rejects_wrong_shapes():
+    """``_attach_query_valid`` masks invalid query rows (including delta tail) and guards ``[B, L]``."""
+    spec = tiny_spec("internw0_delta")
+    video_module = build_streams(spec)["video"]
+    inputs = fake_inputs(spec)
+    bus = fake_bus(spec)
+    t = torch.rand(BATCH)
+    length = spec.build_layout().range_of("video").length
+
+    unmasked = video_module.prepare(inputs["video"], timestep=t, conditions=bus)
+    assert "query_valid" not in unmasked.extras
+
+    valid = torch.ones(BATCH, length, dtype=torch.bool)
+    valid[0, 0] = False
+    valid[1, -1] = False  # inside appended delta query tail
+    masked_bus = ConditionBus(conditions=dict(bus.conditions), query_valid={"video": valid})
+    masked = video_module.prepare(inputs["video"], timestep=t, conditions=masked_bus)
+    assert not masked.hidden[0, 0].any() and not masked.hidden[1, -1].any()
+    assert torch.equal(masked.hidden[0, 1:], unmasked.hidden[0, 1:])
+
+    broadcast_bus = ConditionBus(
+        conditions=dict(bus.conditions), query_valid={"video": torch.ones(1, length, dtype=torch.bool)},
+    )
+    with pytest.raises(ValueError, match="query_valid must have shape"):
+        video_module.prepare(inputs["video"], timestep=t, conditions=broadcast_bus)
+
+    short_bus = ConditionBus(
+        conditions=dict(bus.conditions),
+        query_valid={"video": torch.ones(BATCH, length - spec.geometry.tokens_per_frame, dtype=torch.bool)},
+    )
+    with pytest.raises(ValueError, match="query_valid must have shape"):
+        video_module.prepare(inputs["video"], timestep=t, conditions=short_bus)

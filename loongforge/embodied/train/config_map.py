@@ -8,9 +8,10 @@ MODEL_SCHEMA is the single place that binds a model name to:
   - the two typed config classes that the YAML sections are merged into.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Type
+from typing import Any, Type
 
 from loongforge.embodied.model.pi05.model_configuration_pi05 import Pi05ModelConfig
 from loongforge.embodied.model.vlda.model_configuration_vlda import VLDAModelConfig
@@ -54,6 +55,7 @@ from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 i
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
     InternW0DataConfig,
+    validate_internw0_training_data,
 )
 
 from loongforge.embodied.model.arch.factory import (
@@ -70,11 +72,12 @@ _CONFIGS_DIR = (
 
 @dataclass(frozen=True)
 class ModelSchema:
-    """Binding of a model name to its YAML file and typed config classes."""
+    """Binding of a model name to its YAML file, typed configs, and optional cross-validator."""
 
     yaml_file: str
     model_config_cls: Type
     data_config_cls: Type
+    validator: Callable[[Any, Any], None] | None = None
 
 
 MODEL_SCHEMA = {
@@ -131,7 +134,10 @@ MODEL_SCHEMA = {
         "arch/fastwam.yaml", FastwamConfig, FastWAMDataConfig
     ),
     "internw0_delta": ModelSchema(
-        "arch/internw0_delta.yaml", InternW0DeltaConfig, InternW0DataConfig
+        "arch/internw0_delta.yaml",
+        InternW0DeltaConfig,
+        InternW0DataConfig,
+        validator=validate_internw0_training_data,
     ),
 }
 

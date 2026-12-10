@@ -383,9 +383,3 @@ def validate(training_args, model_cfg, data_cfg):
     # ── Model config sanity ──
     if not model_cfg.model_type:
         raise ValueError("ModelConfig.model_type must be set (from YAML model.model_type).")
-    if model_cfg.model_type == "internw0_delta":
-        from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
-            validate_internw0_training_data,
-        )
-
-        validate_internw0_training_data(model_cfg, data_cfg)

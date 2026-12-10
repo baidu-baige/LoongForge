@@ -15,16 +15,22 @@ implement a protocol without an import cycle.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from torch import Tensor
 
 if TYPE_CHECKING:
+    import torch.distributed as dist
+
     from .diffusion.timesteps import TimestepSampler
     from .layout import TokenLayout
     from .spec.world import WorldModelSpec
 
-__all__ = ["LossGate", "LossMask", "LossObjective", "Reducer", "TargetBuilder", "TimestepWeight"]
+__all__ = [
+    "LossGate", "LossMask", "LossObjective", "Reducer", "ReducerContext",
+    "TargetBuilder", "TimestepWeight",
+]
 
 
 class LossObjective(Protocol):
@@ -53,6 +59,14 @@ class LossObjective(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class ReducerContext:
+    """Per-step DP group and encoded batch forwarded uniformly to every ``Reducer``."""
+
+    group: dist.ProcessGroup | None = None
+    batch: Mapping[str, Any] | None = None
+
+
 class Reducer(Protocol):
     """Reduces an uncollapsed error tensor to a 0-D scalar term (Lane C v2 §1.5).
 
@@ -66,7 +80,7 @@ class Reducer(Protocol):
                  valid: Tensor | None = None,
                  active: Tensor | None = None,
                  layout: TokenLayout | None = None,
-                 **context: Any) -> Tensor:
+                 context: ReducerContext | None = None) -> Tensor:
         """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
         ...
 
@@ -85,7 +99,11 @@ class LossMask(Protocol):
 
     def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
               temporal_stride: int = 1) -> Tensor | None:
-        """Return a bool validity mask for ``raw``, or ``None`` when unmasked."""
+        """Compute a bool validity mask aligned with ``raw`` (True counts), or ``None`` when unmasked.
+
+        Only reads batch mask flags and aligns them to ``raw``'s shape/device; shape checks
+        prevent silent broadcasting and never inspect tensor values or mutate inputs.
+        """
         ...
 
 

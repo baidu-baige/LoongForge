@@ -14,10 +14,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from math import prod
-from typing import Any, Literal
+from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
 from ...diffusion.loss import (
@@ -30,6 +29,7 @@ from ...diffusion.loss import (
     PooledMaskedMean,
     TimestepThresholdGate,
     TokenMeanSquaredError,
+    VideoLossMask,
 )
 from ...diffusion.schedule import RectifiedFlow
 from ...diffusion.spec import DiffusionSpec, StreamNoisingSpec
@@ -50,7 +50,15 @@ from ...streams.encoders import TypedTokenEncoder, linear_token_encoder
 from ...streams.engine import AttentionGroup
 from ...streams.spec import TokenTimestep
 from ...visibility.combine import Visibility
-from ...visibility.mask import AttentionMasks, latent_canvas_valid, patch_canvas_valid
+from ...visibility.mask import (
+    AttentionMasks,
+    fold_causal_frame_padding,
+    latent_canvas_valid,
+    mask_columns,
+    patch_canvas_valid,
+    video_canvas_valid,
+    video_token_masks,
+)
 from ...visibility.phases import CONDITION, REAL_VIDEO, Phase, phase_labels
 from ...visibility.rules import frame_causal, label_edge, same_stream
 from ..families.dual_stream_wan_stream_specs import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
@@ -63,7 +71,6 @@ SEMANTIC_TEACHER_LAYER = 20
 _INTERNW0_DELTA_STREAM_SCALARS: dict[str, int] = {}
 """InternW0-Delta's two streams match the family defaults field by field."""
 
-_VIDEO_FRAME_MASK = LossMaskSpec("image_is_pad", unit="video_frame")
 _ACTION_CELL_MASK = LossMaskSpec(
     "action_is_pad", valid_key="action_mask", dim_pad_key="action_dim_is_pad",
 )
@@ -76,89 +83,14 @@ _ATTENTION_MASK_KEYS = (
 )
 
 
-def _video_canvas_mask(batch: Mapping[str, Any], video: Tensor) -> Tensor | None:
-    """Project the pixel canvas validity mask to a broadcastable ``[B,1,1,H,W]`` mask."""
-    spatial = latent_canvas_valid(batch, video)
-    return None if spatial is None else spatial[:, None, None]
-
-
-def _action_cell_valid(batch: Mapping[str, Any], action: Tensor) -> Tensor | None:
-    """Resolve combined ``[B,T,D]`` action cell validity, or ``None`` when unmasked."""
-    return _ACTION_CELL_MASK.valid(batch, action, stream="action")
-
-
-def _internw0_future_valid(
-    batch: Mapping[str, Any],
-    *,
-    batch_size: int,
-    future_frames: int,
-    temporal_stride: int,
-    device: torch.device,
-) -> Tensor:
-    """Fold pixel-level ``image_is_pad`` onto future latent frames ``[B, future_frames]``."""
-    window = torch.empty((batch_size, 1, future_frames + 1, 1, 1), device=device)
-    padded = _VIDEO_FRAME_MASK.padded(
-        batch, window, stream="video", temporal_stride=temporal_stride,
-    )
-    if padded is None:
-        return torch.ones((batch_size, future_frames), dtype=torch.bool, device=device)
-    return ~padded[:, 1:]
-
-
-@dataclass(frozen=True)
-class _InternW0VideoLossMask:
-    """Per-term L3 loss mask combining ``image_is_pad`` and ``video_spatial_valid_mask``."""
-
-    mode: Literal["video", "future_delta", "semantic_future"]
-    future_frames: int
-    latent_hw: tuple[int, int]
-    patch_size: tuple[int, int]
-    batch_keys: tuple[str, ...] = ("image_is_pad", "video_spatial_valid_mask")
-
-    def valid(
-        self,
-        batch: Mapping[str, Any],
-        raw: Tensor,
-        *,
-        stream: str,
-        temporal_stride: int = 1,
-    ) -> Tensor:
-        del stream
-        future_valid = _internw0_future_valid(
-            batch,
-            batch_size=raw.shape[0],
-            future_frames=self.future_frames,
-            temporal_stride=temporal_stride,
-            device=raw.device,
-        )
-        if self.mode == "video":
-            spatial = latent_canvas_valid(batch, raw)
-            valid = future_valid[:, None, :, None, None].expand_as(raw)
-            return valid if spatial is None else valid & spatial[:, None, None]
-        spatial = latent_canvas_valid(batch, raw, spatial_size=self.latent_hw)
-        token_valid = None if spatial is None else patch_canvas_valid(spatial, self.patch_size)
-        tokens_per_frame = (
-            (self.latent_hw[0] // self.patch_size[0])
-            * (self.latent_hw[1] // self.patch_size[1])
-        )
-        delta_valid = future_valid[:, :, None].expand(-1, -1, tokens_per_frame)
-        if token_valid is not None:
-            delta_valid = delta_valid & token_valid[:, None]
-        if self.mode == "future_delta":
-            return delta_valid.flatten(1)
-        return delta_valid[:, -1]
-
-
 def _internw0_attention_masks(
     batch: Mapping[str, Any],
     spec: WorldModelSpec,
     layout: TokenLayout,
     clean_streams: Mapping[str, Tensor],
 ) -> AttentionMasks:
-    """Build InternW0-Delta per-batch L1 attention key and query validity masks."""
-    del layout
-    video = clean_streams["video"]
-    action = clean_streams["action"]
+    """Combine InternW0-Delta memory/window/action pad flags into L1 attention masks."""
+    video, action = clean_streams["video"], clean_streams["action"]
     geometry = spec.geometry
 
     spatial = latent_canvas_valid(batch, video)
@@ -172,54 +104,46 @@ def _internw0_attention_masks(
         return AttentionMasks()
 
     size = video.shape[0]
-    valid = torch.ones((size, 1), device=video.device, dtype=torch.bool)
-    memory_valid = []
+    ones = torch.ones((size, 1), device=video.device, dtype=torch.bool)
+    memory_valid: list[Tensor] = []
     for name in ("memory_video_anchor_is_pad", "memory_video_recent_is_pad"):
         pad = batch.get(name)
         if isinstance(pad, Tensor) and pad.shape == (size,):
             pad = pad.unsqueeze(1)
         if pad is not None and (not isinstance(pad, Tensor) or pad.shape != (size, 1)):
             raise ValueError(f"{name} must have shape [B] or [B,1]")
-        memory_valid.append(valid if pad is None else ~pad.to(valid))
-    image_pad = batch.get("image_is_pad")
-    current = valid if image_pad is None else ~image_pad[:, :1].to(valid)
-    future_valid = _internw0_future_valid(
-        batch,
-        batch_size=size,
-        future_frames=video.shape[2] - INTERNW0_CONDITION_FRAMES,
+        memory_valid.append(ones if pad is None else ~pad.to(ones))
+    window_frames = video.shape[2] - len(memory_valid)
+    window_pad = fold_causal_frame_padding(
+        batch.get("image_is_pad"),
+        video,
+        key="image_is_pad",
+        stream="video",
+        latent_frames=window_frames,
         temporal_stride=geometry.vae_temporal_stride,
-        device=video.device,
     )
-    count = geometry.tokens_per_frame
-    align = geometry.padded_seq_len - geometry.video_seq_len
-    frames = torch.cat((*memory_valid, current, future_valid), dim=1)
-    video_keys = torch.cat((
-        F.pad(frames.repeat_interleave(count, dim=1), (0, align), value=False),
-        valid.expand(-1, count),
-    ), dim=1)
-    query_valid: dict[str, Tensor] = {}
-    if token_valid is not None:
-        video_queries = torch.cat((
-            F.pad(token_valid.repeat(1, frames.shape[1]), (0, align), value=False),
-            token_valid,
-        ), dim=1)
-        video_keys = video_keys & video_queries
-        query_valid = {"video": video_queries}
+    window_valid = ones.expand(-1, window_frames) if window_pad is None else ~window_pad
+    frames = torch.cat((*memory_valid, window_valid), dim=1)
+    video_keys, video_queries = video_token_masks(
+        geometry, frames, token_valid=token_valid, appended_frames=1,
+    )
     if batch.get("action_mask") is not None:
-        resolved_action = _action_cell_valid(batch, action)
+        resolved_action = _ACTION_CELL_MASK.valid(batch, action, stream="action")
         action_keys = (
-            valid.expand(-1, action.shape[1])
+            ones.expand(-1, action.shape[1])
             if resolved_action is None else resolved_action.any(dim=-1)
         )
     else:
         step_pad = batch.get("action_is_pad")
         action_keys = (
-            valid.expand(-1, action.shape[1])
-            if step_pad is None else ~step_pad.to(valid)
+            ones.expand(-1, action.shape[1])
+            if step_pad is None
+            else ~mask_columns(step_pad, action, key="action_is_pad", stream="action")
         )
-    return AttentionMasks(
-        key_valid=torch.cat((video_keys, action_keys), dim=1),
-        query_valid=query_valid,
+    return AttentionMasks.from_stream_masks(
+        layout,
+        {"video": video_keys, "action": action_keys},
+        query_valid={} if video_queries is None else {"video": video_queries},
     )
 
 
@@ -227,16 +151,6 @@ def delta_token_slice(geometry: GeometrySpec) -> slice:
     """Return the static one-frame query range after the real video range."""
     start = geometry.padded_seq_len
     return slice(start, start + geometry.tokens_per_frame)
-
-
-def _append_delta_tokens(layout: TokenLayout, *, count: int) -> TokenLayout:
-    """Extend the video segment with one labelled delta-query frame."""
-    return layout.append_stream_tokens(
-        "video",
-        count,
-        label_overrides={"phase": Phase.DELTA, "frame": -1},
-        copy_from_prefix=True,
-    )
 
 
 def _internw0_delta_visibility() -> dict[str, Visibility]:
@@ -337,8 +251,13 @@ def _internw0_delta(config: Any = None, *,
         solver=EulerSampler(),
         noise_levels=(0.0, 1.0),
         stream_noising={
-            "video": StreamNoisingSpec(frame_start=2, value_mask=_video_canvas_mask),
-            "action": StreamNoisingSpec(value_mask=_action_cell_valid),
+            "video": StreamNoisingSpec(
+                frame_start=2,
+                value_mask=partial(video_canvas_valid, key="video_spatial_valid_mask"),
+            ),
+            "action": StreamNoisingSpec(
+                value_mask=partial(_ACTION_CELL_MASK.valid, stream="action"),
+            ),
         },
     )
 
@@ -349,16 +268,17 @@ def _internw0_delta(config: Any = None, *,
     delta_patch_width = geometry.latent_channels * prod(geometry.patch_size)
     teacher_end = geometry.video_seq_len
     teacher_start = teacher_end - geometry.tokens_per_frame
+    window_frames = future_frames + 1
 
-    latent_hw = geometry.latent_grid[1:]
-    spatial_patch = geometry.patch_size[1:]
     losses = (
         LossSpec(
             name="video_flow",
             head="video_flow",
             weight=0.5,
             weight_of=Bsmntw(),
-            loss_mask=_InternW0VideoLossMask("video", future_frames, latent_hw, spatial_patch),
+            loss_mask=VideoLossMask(
+                geometry, window_frames=window_frames, frame_range=(1, None), output="latent",
+            ),
             reducer=MaskedMean(distributed=True),
         ),
         LossSpec(
@@ -375,15 +295,19 @@ def _internw0_delta(config: Any = None, *,
             weight=0.5,
             objective=TokenMeanSquaredError(axis=1),
             target_fn=FrameDeltaTarget(stream="video", frame_start=2),
-            loss_mask=_InternW0VideoLossMask("future_delta", future_frames, latent_hw, spatial_patch),
+            loss_mask=VideoLossMask(
+                geometry, window_frames=window_frames, frame_range=(1, None), output="patch",
+            ),
             reducer=MaskedMean(distributed=True),
         ),
         LossSpec(
             name="semantic_future",
             head="semantic_future",
-            objective=CosineDistance(eps=1e-6),
             weight=0.1,
-            loss_mask=_InternW0VideoLossMask("semantic_future", future_frames, latent_hw, spatial_patch),
+            objective=CosineDistance(eps=1e-6),
+            loss_mask=VideoLossMask(
+                geometry, window_frames=window_frames, frame_range=(-1, None), output="patch",
+            ),
             reducer=MaskedMean(distributed=True),
             gate=TimestepThresholdGate("video", 0.5 * diffusion.schedule.num_train_timesteps),
             prediction_range=(delta_tokens.start, delta_tokens.stop),
@@ -452,7 +376,13 @@ def _internw0_delta(config: Any = None, *,
         conditions=conditions,
         visibility=_internw0_delta_visibility(),
         token_labels=phase_labels(condition_frames=condition_frames, anchor_frames=1),
-        layout_transform=partial(_append_delta_tokens, count=geometry.tokens_per_frame),
+        layout_transform=partial(
+            TokenLayout.append_stream_tokens,
+            stream="video",
+            count=geometry.tokens_per_frame,
+            label_overrides={"phase": Phase.DELTA, "frame": -1},
+            copy_from_prefix=True,
+        ),
         attention_masks=_internw0_attention_masks,
         attention_backend="flex",
         attention_block_size=128,

@@ -168,14 +168,13 @@ class InternW0DataConfig:
         return self.action_loss_pool_families or (DEFAULT_ACTION_LOSS_POOL,)
 
 
-def validate_internw0_training_data(model_cfg: Any, data_cfg: Any) -> None:
-    """Validate InternW0 feature sources against the selected training recipe."""
-    from omegaconf import OmegaConf
-
-    if OmegaConf.is_config(model_cfg):
-        model_cfg = OmegaConf.to_object(model_cfg)
-    if OmegaConf.is_config(data_cfg):
-        data_cfg = OmegaConf.to_object(data_cfg)
+def validate_internw0_training_data(model_cfg: Any, data_cfg: InternW0DataConfig) -> None:
+    """Validate typed InternW0 model/data configs after dataclass instantiation."""
+    if getattr(model_cfg, "model_type", None) != "internw0_delta":
+        raise ValueError(
+            "InternW0 schema requires model.model_type='internw0_delta', "
+            f"got {getattr(model_cfg, 'model_type', None)!r}"
+        )
 
     has_visual_cache = data_cfg.require_vae_cache or data_cfg.vae_cache_dir or data_cfg.vlm_cache_dir
     if data_cfg.libero_augmentation and has_visual_cache:

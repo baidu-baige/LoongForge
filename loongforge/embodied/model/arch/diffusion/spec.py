@@ -115,16 +115,22 @@ class DiffusionSpec:
                 f"DiffusionSpec.noise_levels must be non-negative: "
                 f"{self.noise_levels}"
             )
-        for stream, policy in self.stream_noising.items():
+        samplers = dict(self.timesteps)
+        policies = dict(self.stream_noising)
+        for stream, sampler in samplers.items():
+            if not isinstance(sampler, TimestepSampler):
+                raise TypeError(
+                    f"DiffusionSpec.timesteps[{stream!r}] must be a "
+                    f"TimestepSampler, got {type(sampler).__name__}"
+                )
+        for stream, policy in policies.items():
             if not isinstance(policy, StreamNoisingSpec):
                 raise TypeError(
                     f"DiffusionSpec.stream_noising[{stream!r}] must be a "
                     f"StreamNoisingSpec, got {type(policy).__name__}"
                 )
-        object.__setattr__(self, "timesteps",
-                           MappingProxyType(dict(self.timesteps)))
-        object.__setattr__(self, "stream_noising",
-                           MappingProxyType(dict(self.stream_noising)))
+        object.__setattr__(self, "timesteps", MappingProxyType(samplers))
+        object.__setattr__(self, "stream_noising", MappingProxyType(policies))
 
     @property
     def is_iterative(self) -> bool:

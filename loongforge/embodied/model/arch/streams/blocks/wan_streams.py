@@ -411,7 +411,12 @@ class WanDiTStream(nn.Module):
 
     def _attach_query_valid(self, state: StreamState,
                             conditions: ConditionBus | None) -> StreamState:
-        """Bind optional ``[B, L]`` query-validity mask from ``ConditionBus``."""
+        """Bind optional ``[B, L]`` query-validity mask once at stream entry.
+
+        Validates shape against ``state.hidden`` once to prevent silent broadcasting
+        (e.g. ``[1, L]`` or missing appended tail tokens); transformer layers only
+        apply the cached bool mask via ``_masked_state``.
+        """
         if conditions is None:
             return state
         value = conditions.query_valid_for(self.spec.name)
