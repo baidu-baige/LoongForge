@@ -3,7 +3,7 @@
 
 """Bimanual pose tools with optional delegation to a named VLA policy."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Optional
 from uuid import uuid4
@@ -39,6 +39,11 @@ class HierBimanualToolset(BimanualPoseToolset):
         self._default_policy = next(iter(self._policies))
         self._episode_id = uuid4().hex
         self._executor = VLASkillExecutor(embodiment, replan_every=replan_every)
+        self._on_chunk: Optional[Callable[[int, str], None]] = None
+
+    def set_chunk_callback(self, callback: Optional[Callable[[int, str], None]]) -> None:
+        """Register an optional hook invoked before each VLA RPC chunk."""
+        self._on_chunk = callback
 
     def system_prompt(self) -> str:
         names = ", ".join(self._policies)
@@ -87,6 +92,7 @@ class HierBimanualToolset(BimanualPoseToolset):
             result, self.obs = self._executor.run(
                 self._policies[name], self.obs, resolved_instruction, max_steps,
                 episode_id=self._episode_id, policy=name, depth=self.enable_depth,
+                on_chunk=self._on_chunk,
             )
         except VLAPolicyError as exc:
             result = VLAResult.from_observations(

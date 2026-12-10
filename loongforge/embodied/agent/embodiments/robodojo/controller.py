@@ -12,7 +12,7 @@ and sequences gripper opening/closing after arm arrival.
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -93,6 +93,7 @@ class RoboDojoController:
         *,
         env_idx: int = 0,
         held_grippers: Optional[Mapping[str, float]] = None,
+        on_step: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> MoveResult:
         """Plan every named arm together, then step ``task_env.take_action`` until arrival or budget."""
         if budget <= 0:
@@ -188,6 +189,8 @@ class RoboDojoController:
                 action[f"{arm}_ee_joint_state"] = [g]
 
             task_env.take_action(action)
+            if on_step is not None:
+                on_step(action)
             executed += 1
             if self._episode_done(task_env, env_idx):
                 outcome = "success" if self._episode_success(task_env, env_idx) else "budget"
