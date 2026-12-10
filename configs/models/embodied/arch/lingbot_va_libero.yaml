@@ -1,0 +1,61 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# LingBot-VA (LIBERO) on the single-stream arch stack.
+#
+# Launch:
+#   torchrun ... loongforge/embodied/train.py \
+#       --model-name lingbot_va_libero \
+#       --dataset-strategy lingbot_va ...
+#
+# ``model_type`` is owned by ``LingbotVaConfig`` (``"lingbot_va"``) and is
+# deliberately omitted here. Legacy ``lingbot_va_libero`` stays untouched.
+
+model:
+  dtype: bfloat16
+  patch_size: [1, 2, 2]
+  latent_channels: 48
+  action_dim: 30
+  text_dim: 4096
+  freq_dim: 256
+  hidden_size: 3072
+  num_heads: 24
+  ffn_width: 14336
+  num_layers: 30
+  eps: 1e-6
+  cross_attn_norm: true
+  rope_max_seq_len: 1024
+  num_train_timesteps: 1000
+  video_shift: 5.0
+  # LIBERO uses 0.05 (not 1.0); matches configs/models/embodied/lingbot_va_libero.yaml.
+  action_shift: 0.05
+  sigma_min: 0.0
+  extra_one_step: true
+  noisy_cond_prob: 0.5
+  action_noisy_cond_prob: 0.0
+  video_loss_weight: 1.0
+  action_loss_weight: 1.0
+  window_size: 64
+  chunk_size: 4
+  random_window: true
+  attention_backend: flex
+  pad_multiple: 128
+  recompute_granularity: null
+  pretrained_checkpoint_path: null
+
+data:
+  dataset_path: null
+  empty_emb_path: null
+  obs_cam_keys: [observation.images.agentview_rgb, observation.images.eye_in_hand_rgb]
+  inverse_used_action_channel_ids: [0,1,2,3,4,5,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]
+  norm_q01: [-0.6589285731315613,-0.84375,-0.9375,-0.12107142806053162,-0.15964286029338837,-0.26571428775787354,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  norm_q99: [0.8999999761581421,0.8544642925262451,0.9375,0.17142857611179352,0.1842857152223587,0.34392857551574707,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  cfg_prob: 0.1
+  env_type: none
+  revision: v2.1
+  video_backend: pyav
+  action_dim: 30
+  latent_dir_name: latents
+  metadata_filename: info.json
+  allow_missing_lerobot: false
+  pad_to_multiple: 1

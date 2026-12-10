@@ -18,9 +18,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+import torch
 from torch import Tensor
 
-__all__ = ["NoiseSchedule", "ConstantSigma", "RectifiedFlow"]
+__all__ = ["NoiseSchedule", "ConstantSigma", "DiscreteFlowMatchTable",
+           "RectifiedFlow"]
 
 
 class NoiseSchedule(Protocol):
@@ -126,3 +128,89 @@ class ConstantSigma:
 
     def sigma(self, t: Tensor) -> Tensor:
         return t.new_full(t.shape, self.sigma_value)
+
+
+class DiscreteFlowMatchTable:
+    """Precomputed discrete shifted-flow schedule table (LingBot-VA style).
+
+    Builds ``num_train_timesteps`` shifted sigmas from ``linspace(sigma_max,
+    sigma_min, count)`` (dropping the final endpoint when ``extra_one_step`` is
+    True), scales to ``timesteps = sigmas * num_train_timesteps``, and computes
+    the bell-shaped ``linear_timesteps_weights`` over that discrete grid.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_train_timesteps: int = 1000,
+        shift: float = 5.0,
+        sigma_max: float = 1.0,
+        sigma_min: float = 0.0,
+        extra_one_step: bool = True,
+    ) -> None:
+        _check_num_train_timesteps("DiscreteFlowMatchTable", num_train_timesteps)
+        if shift <= 0:
+            raise ValueError(f"DiscreteFlowMatchTable.shift must be positive, got {shift}")
+        self.num_train_timesteps = num_train_timesteps
+        self.shift = float(shift)
+        self.sigma_max = float(sigma_max)
+        self.sigma_min = float(sigma_min)
+        self.extra_one_step = bool(extra_one_step)
+
+        count = num_train_timesteps + 1 if self.extra_one_step else num_train_timesteps
+        sigmas = torch.linspace(self.sigma_max, self.sigma_min, count)
+        if self.extra_one_step:
+            sigmas = sigmas[:-1]
+        self.sigmas = self.shift * sigmas / (1.0 + (self.shift - 1.0) * sigmas)
+        self.timesteps = self.sigmas * float(num_train_timesteps)
+        x = self.timesteps
+        weights = torch.exp(
+            -2.0 * ((x - num_train_timesteps / 2.0) / num_train_timesteps) ** 2
+        )
+        weights = weights - weights.min()
+        self.weights = weights * (num_train_timesteps / weights.sum())
+        self._cache: dict[tuple[str, str, torch.dtype | None], Tensor] = {}
+
+    def _cached(self, name: str, source: Tensor, device: torch.device,
+                dtype: torch.dtype | None = None) -> Tensor:
+        key = (name, str(device), dtype)
+        hit = self._cache.get(key)
+        if hit is None:
+            hit = source.to(device=device, dtype=dtype)
+            self._cache[key] = hit
+        return hit
+
+    def sample_ids(
+        self,
+        count: int,
+        *,
+        min_boundary: float = 0.0,
+        max_boundary: float = 1.0,
+        generator: torch.Generator | None = None,
+    ) -> Tensor:
+        """Draw ``count`` discrete grid indices in ``[0, num_train_timesteps)``."""
+        values = torch.rand(count, generator=generator)
+        values = values * (max_boundary - min_boundary) + min_boundary
+        return (values * self.num_train_timesteps).clamp(
+            0, self.num_train_timesteps - 1
+        ).long()
+
+    def sigmas_for_ids(self, sample: Tensor, ids: Tensor, *,
+                       t_dim: int = 2) -> Tensor:
+        """Look up broadcastable sigmas for ``ids`` along ``t_dim``."""
+        shape = [1] * sample.ndim
+        shape[t_dim] = ids.numel()
+        table = self._cached("sigmas", self.sigmas, sample.device, sample.dtype)
+        return table[ids].view(shape)
+
+    def timesteps_for_ids(self, ids: Tensor) -> Tensor:
+        """Look up training timesteps for ``ids``."""
+        table = self._cached("timesteps", self.timesteps, ids.device,
+                             self.timesteps.dtype)
+        return table[ids]
+
+    def weights_for_ids(self, ids: Tensor) -> Tensor:
+        """Look up per-timestep training weights for ``ids``."""
+        table = self._cached("weights", self.weights, ids.device,
+                             self.weights.dtype)
+        return table[ids]

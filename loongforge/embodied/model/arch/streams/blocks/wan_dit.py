@@ -34,8 +34,9 @@ from ..state import QKV
 
 __all__ = [
     "FP32LayerNorm", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
-    "WanDiTBlock", "assemble_freqs_3d", "modulate", "rope_apply",
-    "rope_freqs_1d", "rope_freqs_3d", "sinusoidal_embedding",
+    "WanDiTBlock", "assemble_freqs_3d", "assemble_freqs_action_fractional",
+    "modulate", "rope_apply", "rope_freqs_1d", "rope_freqs_3d",
+    "sinusoidal_embedding",
 ]
 
 
@@ -172,6 +173,65 @@ def assemble_freqs_3d(parts: Sequence[Tensor],
         parts[1][:h].view(1, h, 1, -1).expand(t, h, w, -1),
         parts[2][:w].view(1, 1, w, -1).expand(t, h, w, -1),
     ], dim=-1).reshape(t * h * w, 1, -1)
+
+
+def assemble_freqs_action_fractional(
+    dim: int,
+    frames: int,
+    substeps: int,
+    width: int = 1,
+    *,
+    theta: float = 10000.0,
+    device: torch.device | None = None,
+) -> Tensor:
+    """Build 3-axis complex RoPE frequencies for fractional-frame action tokens.
+
+    Shares the 3-axis frequency split with ``rope_freqs_3d`` (on ``dim=128``:
+    ``44 / 42 / 42``), places action sub-steps at fractional frame coordinates
+    ``frame + (1..substeps) / (substeps + 1)``, and pins both spatial axes to
+    ``-1``. The negative spatial coordinate yields a non-zero phase
+    ``exp(-i * freq)`` rather than ``1 + 0j`` and must not be omitted.
+
+    Args:
+        dim: Per-head rotary width (must match the video stream's ``head_dim``).
+        frames: Number of latent frames.
+        substeps: Action sub-steps per latent frame (height axis of the 5-D
+            action grid ``[B, C, F, H, W]``).
+        width: Width axis of the action grid (1 for LingBot-VA).
+        theta: Base of the geometric frequency progression.
+        device: Target device for the returned tensor.
+
+    Returns:
+        ``[frames * substeps * width, 1, dim / 2]`` complex64 frequency table.
+    """
+    sixth = dim // 6
+    dims = (dim - 4 * sixth, 2 * sixth, 2 * sixth)
+    if any(d <= 0 or d % 2 != 0 for d in dims):
+        raise ValueError(
+            f"assemble_freqs_action_fractional: invalid head_dim={dim} "
+            f"(axis widths {dims})"
+        )
+    bases = [
+        1.0 / (theta ** (torch.arange(0, d, 2, dtype=torch.float64,
+                                      device=device)[:d // 2] / d))
+        for d in dims
+    ]
+    frame_grid, height_grid, width_grid = torch.meshgrid(
+        torch.arange(frames, device=device, dtype=torch.float64),
+        torch.arange(substeps, device=device, dtype=torch.float64),
+        torch.arange(width, device=device, dtype=torch.float64),
+        indexing="ij",
+    )
+    offsets = (torch.arange(1, substeps + 1, device=device,
+                            dtype=torch.float64) / float(substeps + 1))
+    frame_coords = (frame_grid + offsets.view(1, -1, 1)).flatten()
+    neg_one = torch.full_like(frame_coords, -1.0)
+    angles = torch.cat([
+        frame_coords[:, None] * bases[0],
+        neg_one[:, None] * bases[1],
+        neg_one[:, None] * bases[2],
+    ], dim=-1).float()
+    return torch.polar(torch.ones_like(angles), angles).unsqueeze(1)
 
 
 def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:

@@ -130,6 +130,11 @@ def remap_state_dict(state_dict: Mapping[str, Any], rules: RenameRules, *,
         for pattern, replacement in rules:
             new_key, count = re.subn(pattern, replacement, key, count=1)
             if count:
+                if not new_key:
+                    # A rule may deliberately erase a key entirely (e.g. TE
+                    # RMSNorm's ``_extra_state`` suffix), which is a declared
+                    # discard, not a mapping to an empty name.
+                    break
                 if new_key in out:
                     raise ValueError(
                         f"remap collision: {key!r} and {sources[new_key]!r} "

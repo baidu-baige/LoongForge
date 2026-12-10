@@ -37,6 +37,7 @@ __all__ = [
     "LossObjective",
     "LossSpec",
     "MeanSquaredError",
+    "PerFrameMaskedReducer",
     "Reducer",
     "TimestepWeight",
     "TokenMeanSquaredError",
@@ -542,3 +543,54 @@ class LossSpec:
         if self.ramp is None:
             return self.weight
         return self.ramp.scale(step)
+
+
+@dataclass(frozen=True)
+class PerFrameMaskedReducer:
+    """Per-``(batch, frame)`` weighted masked mean reducer for 5-D tensors.
+
+    Matches LingBot-VA's ``_baseline_loss_reduction``: multiplies an unreduced
+    5-D error ``[B, C, F, H, W]`` by per-frame weights ``[B, F]`` and an
+    optional elementwise mask ``[B, C, F, H, W]``, sums over ``(C, H, W)`` per
+    ``(b, f)`` unit, divides each unit by ``valid_count + eps``, and averages
+    across all ``B * F`` units.
+
+    Attributes:
+        eps: Denominator floor added to each ``(b, f)`` valid count.
+    """
+
+    eps: float = 1e-6
+
+    def __call__(self, error: Tensor, *,
+                 weight: Tensor | None = None,
+                 valid: Tensor | None = None,
+                 active: Tensor | None = None,
+                 layout: TokenLayout | None = None) -> Tensor:
+        """Reduce ``[B, C, F, H, W]`` error to a 0-D scalar tensor."""
+        del active, layout
+        if error.ndim != 5:
+            raise ValueError(
+                f"PerFrameMaskedReducer expects 5-D [B, C, F, H, W] error, "
+                f"got {tuple(error.shape)}"
+            )
+        loss = error.float()
+        if weight is not None:
+            if weight.ndim != 2 or tuple(weight.shape) != (error.shape[0], error.shape[2]):
+                raise ValueError(
+                    f"PerFrameMaskedReducer weight must be [B={error.shape[0]}, "
+                    f"F={error.shape[2]}], got {tuple(weight.shape)}"
+                )
+            loss = loss * weight.to(device=loss.device, dtype=loss.dtype)[:, None, :, None, None]
+        if valid is not None:
+            mask = valid.to(device=loss.device, dtype=loss.dtype)
+            loss = loss * mask
+            flat_mask = mask.permute(0, 2, 3, 4, 1).flatten(0, 1).flatten(1)
+            denom = flat_mask.sum(dim=1)
+        else:
+            flat_loss_shape = (
+                error.shape[0] * error.shape[2],
+                error.shape[1] * error.shape[3] * error.shape[4],
+            )
+            denom = loss.new_full((flat_loss_shape[0],), float(flat_loss_shape[1]))
+        flat_loss = loss.permute(0, 2, 3, 4, 1).flatten(0, 1).flatten(1)
+        return (flat_loss.sum(dim=1) / (denom + self.eps)).mean()

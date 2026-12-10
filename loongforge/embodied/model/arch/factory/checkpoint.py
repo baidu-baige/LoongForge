@@ -29,12 +29,17 @@ so its ``load_pretrained`` / ``from_pretrained`` win the MRO.
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
 import torch
 
-__all__ = ["SplitCheckpointMixin"]
+from .base import RenameRules, remap_state_dict
+
+__all__ = ["SplitCheckpointMixin", "load_sharded_safetensors_remapped"]
 logger = logging.getLogger(__name__)
 
 
@@ -133,3 +138,153 @@ class SplitCheckpointMixin:
         if device is not None:
             self.to(device)
         return step if type(step) is int else None
+
+
+def _resolve_safetensors_dir(path: str) -> Path:
+    root = Path(path).expanduser().resolve()
+    transformer = root / "transformer"
+    return transformer if transformer.is_dir() else root
+
+
+def _read_safetensors_index(directory: Path) -> Tuple[Path, Dict[str, str]]:
+    indexes = sorted(directory.glob("*.safetensors.index.json"))
+    if len(indexes) != 1:
+        raise FileNotFoundError(
+            f"Expected one sharded safetensors index in {directory}, "
+            f"found {len(indexes)}"
+        )
+    with indexes[0].open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+    weight_map = payload.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Invalid or empty weight_map in {indexes[0]}")
+    return indexes[0], weight_map
+
+
+def load_sharded_safetensors_remapped(
+    module: torch.nn.Module,
+    path: str,
+    rules: RenameRules,
+    *,
+    drop: Iterable[str] = (),
+    optional_drop: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Stream a sharded safetensors directory into ``module`` via ``rules``.
+
+    Applies the same strict key-mapping discipline as ``remap_state_dict``
+    without materializing a full 20 GB state dict in host RAM:
+
+    1. Remap every key in the index ``weight_map`` up front using
+       ``remap_state_dict`` (with ``drop`` plus whichever ``optional_drop``
+       prefixes are present), catching unmapped keys, collisions, and stale
+       mandatory drops before touching shard tensors.
+    2. Stream each shard via ``safetensors.safe_open`` and copy every mapped
+       tensor directly into ``module``'s matching parameter/buffer, checking
+       shapes strictly.
+    3. Raise ``RuntimeError`` on any missing, unexpected, or shape-mismatched
+       tensor so a warm start can never silently leave weights uninitialized.
+
+    Args:
+        module: Target ``nn.Module`` (typically ``model.core``).
+        path: Directory containing ``*.safetensors.index.json`` or a parent
+            directory with a ``transformer/`` subfolder.
+        rules: Ordered ``(pattern, replacement)`` rules passed to
+            ``remap_state_dict``.
+        drop: Mandatory key prefixes to discard (must match at least one key).
+        optional_drop: Key prefixes discarded when present, ignored when absent
+            (e.g. legacy redundant keys that only some checkpoints carry).
+
+    Returns:
+        Report dict with ``checkpoint``, ``index``, ``loaded_count``, and
+        ``dropped_optional``.
+    """
+    from safetensors import safe_open
+
+    directory = _resolve_safetensors_dir(path)
+    index_path, weight_map = _read_safetensors_index(directory)
+
+    active_optional = tuple(
+        prefix for prefix in optional_drop
+        if any(key.startswith(prefix) for key in weight_map)
+    )
+    # TE RMSNorm's ``_extra_state`` suffix has no counterpart in pure-PyTorch
+    # arch RMSNorm modules; drop those keys before remapping.
+    key_placeholders = {
+        key: key for key in weight_map if not key.endswith("._extra_state")
+    }
+    # ``remapped`` maps target_name -> source_name.
+    remapped = remap_state_dict(
+        key_placeholders, rules, drop=tuple(drop) + active_optional
+    )
+    source_to_target = {src: dst for dst, src in remapped.items()}
+
+    persistent_names = set(module.state_dict().keys())
+    expected = {
+        name: tensor
+        for name, tensor in {
+            **dict(module.named_parameters()),
+            **dict(module.named_buffers()),
+        }.items()
+        if name in persistent_names
+    }
+
+    unexpected = sorted(set(remapped) - set(expected))
+    missing_from_index = sorted(set(expected) - set(remapped))
+    if unexpected or missing_from_index:
+        raise RuntimeError(
+            f"Sharded safetensors checkpoint mismatch against {type(module).__name__}: "
+            f"missing={missing_from_index[:20]} (total {len(missing_from_index)}), "
+            f"unexpected={unexpected[:20]} (total {len(unexpected)})"
+        )
+
+    shard_sources: Dict[str, list[str]] = defaultdict(list)
+    for src, shard_name in weight_map.items():
+        if src in source_to_target:
+            shard_sources[shard_name].append(src)
+
+    loaded: set[str] = set()
+    shape_mismatch: list[Dict[str, Any]] = []
+    with torch.no_grad():
+        for shard_name, src_names in sorted(shard_sources.items()):
+            shard_path = directory / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(
+                    f"Checkpoint shard listed by index is missing: {shard_path}"
+                )
+            with safe_open(str(shard_path), framework="pt", device="cpu") as shard:
+                for src in src_names:
+                    dst = source_to_target[src]
+                    target_tensor = expected[dst]
+                    tensor = shard.get_tensor(src)
+                    if tuple(tensor.shape) != tuple(target_tensor.shape):
+                        shape_mismatch.append({
+                            "source": src,
+                            "target": dst,
+                            "checkpoint": list(tensor.shape),
+                            "model": list(target_tensor.shape),
+                        })
+                        del tensor
+                        continue
+                    target_tensor.copy_(
+                        tensor.to(device=target_tensor.device,
+                                  dtype=target_tensor.dtype)
+                    )
+                    loaded.add(dst)
+                    del tensor
+
+    missing = sorted(set(expected) - loaded)
+    if missing or shape_mismatch:
+        raise RuntimeError(
+            f"Sharded safetensors load failed for {type(module).__name__}: "
+            f"missing={missing[:20]}, shape_mismatch={shape_mismatch[:20]}"
+        )
+    logger.info(
+        "[arch] streamed %d tensors from %s (optional_dropped=%s)",
+        len(loaded), directory, list(active_optional),
+    )
+    return {
+        "checkpoint": str(directory),
+        "index": str(index_path),
+        "loaded_count": len(loaded),
+        "dropped_optional": list(active_optional),
+    }
