@@ -4,38 +4,44 @@
 """Parser arguments."""
 
 import argparse
+import functools
 import os
 from copy import deepcopy
 
 import torch.nn.functional as F
-import functools
-
 from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 from megatron.training.arguments import add_megatron_arguments, moe_freq_type
 from megatron.training.checkpointing import load_args_from_checkpoint
 from omegaconf import DictConfig, OmegaConf
 
-from loongforge.models.utils import build_model_config
+from loongforge.engines.megatron.get_loss_func import default_loss_func, loss_func_internvl
+from loongforge.engines.megatron.utils.global_vars import (
+    get_hydra_config,
+    set_args_dict,
+    set_hydra_config,
+    set_model_config,
+)
+from loongforge.engines.megatron.utils.model_config import (
+    build_model_config,
+    get_model_config_node,
+    is_composed_vlm_config,
+)
+from loongforge.engines.megatron.utils.runtime import get_config_from_file
+from loongforge.models import catalog as constants
+from loongforge.models.catalog import get_config_from_model_name
+from loongforge.models.omni_models.get_position_idx_func import (
+    get_mrope_index,
+    get_position_ids,
+    get_rope_index_internvl,
+    get_rope_index_qwen3vl,
+)
 from loongforge.training.megatron_args import (
     loongforge_extra_train_args_provider,
     validate_custom_model_args,
     validate_loongforge_extra_args,
     validate_megatron_args,
 )
-from loongforge.engines.megatron.get_loss_func import (default_loss_func,
-                                                    loss_func_internvl)
-from loongforge.models.omni_models.get_position_idx_func import (get_mrope_index,
-                                                            get_position_ids,
-                                                            get_rope_index_internvl,
-                                                            get_rope_index_qwen3vl)
-from loongforge.models import catalog as constants
-from loongforge.models.catalog import get_config_from_model_name
-from loongforge.engines.megatron.utils.global_vars import (get_hydra_config,
-                                                  set_args_dict,
-                                                  set_hydra_config,
-                                                  set_model_config)
-from loongforge.engines.megatron.utils.runtime import get_config_from_file
 
 
 def register_custom_resolvers():
@@ -50,7 +56,7 @@ def register_custom_resolvers():
     POSITION_IDX_FUNC_MAP = {
         "position_ids": get_position_ids,
         "mrope_ids": get_mrope_index,
-        "rope_ids_internvl": get_rope_index_internvl, 
+        "rope_ids_internvl": get_rope_index_internvl,
         "rope_ids_qwen3vl": get_rope_index_qwen3vl
     }
     LOSS_FUNC_MAP = {
@@ -164,8 +170,6 @@ def parse_arguments(
         )
         load_args_from_checkpoint(args)
 
-    hydra_cfg = None
-
     # mapping those parameters that can't be parsed
     register_custom_resolvers()
 
@@ -177,78 +181,44 @@ def parse_arguments(
     else:
         raise ValueError("Either --model-name or --config-file must be specified.")
 
-    if args.config_path and args.config_name:
-        hydra_cfg = load_and_merge_config(
-            args.config_path, args.config_name, hydra_overrides
-        )
+    hydra_cfg = load_and_merge_config(args.config_path, args.config_name, hydra_overrides)
+    model_config = get_model_config_node(hydra_cfg)
+    args.model_family = model_config.model_type
 
-    if hasattr(hydra_cfg, "model_type") and hydra_cfg.model_type in constants.get_all_model_families():
-        model_config = hydra_cfg
-        model_type = hydra_cfg.model_type
-    else:
-        if not hasattr(hydra_cfg, "model"):
-            raise ValueError("Invalid model configuration structure")
-        model_config = hydra_cfg.model
-        model_type = hydra_cfg.model.model_type
+    def validate(model_args: argparse.Namespace, config: DictConfig, name: str = "foundation") -> None:
+        if validate_extra_args_provider is not None:
+            validate_extra_args_provider(model_args, config)
+        vars(model_args).update(args_defaults)
+        assert model_args.yaml_cfg is None, "yaml_cfg is not supported in LoongForge yet"
+        if "foundation" in name:
+            validate_megatron_args(model_args)
+        else:
+            validate_custom_model_args(name, model_args, config)
 
-    # TODO: remove this in the future
-    args.model_family = model_type
-    
-    if model_type in constants.VisionLanguageModelFamilies.names() and "_target_" not in model_config:
+    if is_composed_vlm_config(model_config):
         args_dict = {}
-        for name, config_values in model_config.items():
-            # exclude those non-iterable config values
-            if not (isinstance(config_values, (dict, DictConfig)) and "_target_" in config_values):
+        for name, component in model_config.items():
+            if name == "peft_config" or not isinstance(component, DictConfig) or "_target_" not in component:
                 continue
-            # Validate arguments.
-            args_deepcopy = deepcopy(args)
-            if validate_extra_args_provider is not None:
-                validate_extra_args_provider(args_deepcopy, config_values)
+            component_args = deepcopy(args)
+            validate(component_args, component, name)
+            args_dict[name] = component_args
 
-            for key in args_defaults:
-                # just overwrite the args with defaults
-                setattr(args_deepcopy, key, args_defaults[key])
-
-            assert args_deepcopy.yaml_cfg is None, "yaml_cfg is not supported in LoongForge yet"
-
-            # TODO: any better way to do this?
-            # set default model values for projector so that it can be validated by megatron
-            if "foundation" in name:
-                validate_megatron_args(args_deepcopy)
-            else:
-                validate_custom_model_args(name, args_deepcopy)
-
-            args_dict[name] = args_deepcopy
-        
         if "foundation" not in args_dict:
             raise ValueError("args_dict does not contain 'foundation'")
         args = args_dict["foundation"]
-        
-        # set global args dict
         set_args_dict(args_dict)
-
-    elif model_type in constants.get_all_model_families():
-        # Validate arguments.
-        if validate_extra_args_provider is not None:
-            validate_extra_args_provider(args, hydra_cfg)
-
-        for key in args_defaults:
-            # just overwrite the args with defaults
-            setattr(args, key, args_defaults[key])
-
-        assert args.yaml_cfg is None, "yaml_cfg is not supported in LoongForge yet"
-        validate_megatron_args(args)
+    elif args.model_family in constants.get_all_model_families():
+        validate(args, hydra_cfg)
     else:
-        raise ValueError(f"Unsupported model type: {model_type}")
+        raise ValueError(f"Unsupported model type: {args.model_family}")
 
     return args, hydra_cfg
 
 
-def parse_args_from_config(args):
-    """parse args from config"""
-    config = get_hydra_config()
-    model_cfgs = build_model_config(args, config)
-    set_model_config(model_cfgs)
+def parse_args_from_config(args: argparse.Namespace) -> None:
+    """Build and store the model configuration after argument validation."""
+    set_model_config(build_model_config(args, get_hydra_config()))
     _register_selective_fp8_decision()
 
 
@@ -278,6 +248,4 @@ def parse_train_args(args_defaults={}):
         parse_unknown_args=True,
     )
     set_hydra_config(hydra_cfg)
-    # Apply data/model config to args early so downstream init sees hydrated values
-
     return args

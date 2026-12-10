@@ -19,6 +19,7 @@ from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.arguments import validate_args
 from megatron.training.utils import warn_rank_0
+from omegaconf import DictConfig
 
 from loongforge.data import constants as data_constants
 from loongforge.data.chat_templates.template import get_support_templates
@@ -29,6 +30,7 @@ from loongforge.engines.megatron import (
     print_rank_0,
 )
 from loongforge.engines.megatron.tokenizer import get_default_tokenizer
+from loongforge.engines.megatron.utils.model_config import apply_model_config_args
 from loongforge.engines.megatron.utils.runtime import get_default_sft_dataset_config
 from loongforge.training.diffusion.args import (
     _align_wan_packing_seq_length,
@@ -824,9 +826,11 @@ def loongforge_extra_train_args_provider(parser: argparse.ArgumentParser):
     return parser
 
 
-def validate_loongforge_extra_args(args, config):
-    """ "Validate LoongForge extra arguments"""
-    _validate_extra_model_args(args, config)
+def validate_loongforge_extra_args(args: argparse.Namespace, config: DictConfig) -> None:
+    """Validate LoongForge training arguments against the Hydra configuration."""
+    apply_model_config_args(args, config)
+    _validate_vlm_model_args(args)
+    _validate_llm_model_args(args)
     _validate_extra_tokenizer_args(args)
     _validate_extra_sft_args(args)
     _validate_extra_training_args(args)
@@ -843,45 +847,6 @@ def validate_megatron_args(args):
     _align_wan_packing_seq_length(args)
     _validate_legacy_pipeline_args(args)
     validate_args(args)
-
-
-# YAML fields may use a different argparse destination.
-_YAML_KEY_ALIASES = {
-    "fp8_param": "fp8_param_gather",
-}
-
-
-def _validate_extra_model_args(args, config):
-    """Setup model config based on the given model name."""
-    if config is not None:
-        # Collect dataclass field names from the config _target_ class (if resolvable)
-        # to allow YAML-only fields through even when not in argparse namespace.
-        _config_class_fields = set()
-        _target = config.get('_target_') if hasattr(config, 'get') else getattr(config, '_target_', None)
-        if _target:
-            try:
-                import dataclasses as _dc
-                _mod_path, _cls_name = _target.rsplit('.', 1)
-                _mod = importlib.import_module(_mod_path)
-                _cls = getattr(_mod, _cls_name)
-                if _dc.is_dataclass(_cls):
-                    _config_class_fields = {f.name for f in _dc.fields(_cls)}
-            except Exception:
-                pass
-
-        for key in config:
-            attr = _YAML_KEY_ALIASES.get(key, key)
-            if hasattr(args, attr) or attr in _config_class_fields:
-                setattr(args, attr, config[key])
-                suffix = f" (from YAML '{key}')" if attr != key else ""
-                print_rank_0(f"  {attr} = {config[key]}{suffix}", args.rank)
-
-        print_rank_0(
-            "---------------- End of configuration ----------------", args.rank
-        )
-
-    _validate_vlm_model_args(args)
-    _validate_llm_model_args(args)
 
 
 def _validate_extra_tokenizer_args(args):
@@ -1217,19 +1182,14 @@ def _validate_legacy_pipeline_args(args):
             args.num_virtual_stages_per_pipeline_rank = None
 
 
-def validate_custom_model_args(name, args):
-    """Validate non foundational model arguments"""
-    _validate_custom_model_args(name, args)
-
-
 def _check_arg_is_not_none(args, arg):
     """Check if an argument is not None."""
     assert getattr(args, arg) is not None, '{} argument is None'.format(arg)
 
 
 # Adapted from megatron/training/arguments.py
-def _validate_custom_model_args(name, args, defaults={}):
-    """Validate non foundational model arguments"""
+def validate_custom_model_args(name: str, args: argparse.Namespace, component_config: DictConfig) -> None:
+    """Validate non-foundation model arguments."""
     if args.custom_pipeline_recompute_layers is not None:
         assert args.recompute_granularity == "full", \
             "recompute-granularity should be full, when custom-pipeline-recompute-layers is set."
@@ -1345,20 +1305,6 @@ def _validate_custom_model_args(name, args, defaults={}):
     if "a2a+p2p" in args.cp_comm_type:
         assert args.hierarchical_context_parallel_sizes is not None, \
         "--hierarchical-context-parallel-sizes must be set when a2a+p2p is used in cp comm"
-
-    # Set input defaults.
-    for key in defaults:
-        # For default to be valid, it should not be provided in the
-        # arguments that are passed to the program. We check this by
-        # ensuring the arg is set to None.
-        if getattr(args, key, None) is not None:
-            if args.rank == 0:
-                print('WARNING: overriding default arguments for {key}:{v} \
-                       with {key}:{v2}'.format(key=key, v=defaults[key],
-                                               v2=getattr(args, key)),
-                                               flush=True)
-        else:
-            setattr(args, key, defaults[key])
 
     if args.data_path is not None and args.split is None:
         legacy_default_split_value = '969, 30, 1'
@@ -1802,7 +1748,7 @@ def _validate_custom_model_args(name, args, defaults={}):
         args.bias_gelu_fusion = False
 
     # Keep the 'add bias' args in sync; add_qkv_bias is more targeted.
-    if args.add_bias_linear:
+    if args.add_bias_linear and "add_qkv_bias" not in component_config:
         args.add_qkv_bias = True
 
     if args.decoupled_lr is not None or args.decoupled_min_lr is not None:
@@ -1816,7 +1762,9 @@ def _validate_custom_model_args(name, args, defaults={}):
         raise RuntimeError('--rotary-interleaved does not work with rope_fusion.')
     if args.rotary_interleaved and args.use_legacy_models:
         raise RuntimeError('--rotary-interleaved is not supported in legacy models.')
-    if args.position_embedding_type != 'rope':
+    if args.position_embedding_type != 'rope' and not (
+        args.position_embedding_type == 'none' and component_config.get("apply_rope_fusion") is True
+    ):
         args.apply_rope_fusion = False
 
     # Would just need to add 'NoPE' as a position_embedding_type to support this, but for now
