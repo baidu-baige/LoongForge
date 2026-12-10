@@ -14,7 +14,7 @@
 | `configs/models/` | 模型默认 YAML 配置目录，包含 `model:` / `data:` 两个顶层配置段 |
 | `loongforge/train.py` | 训练入口，负责解析配置、构建 Trainer 并启动训练 |
 | `loongforge/training/torch_args.py` 与 `loongforge/training/embodied/args.py` | 通用训练参数定义文件，负责生成 shell CLI |
-| `loongforge/models/catalog.py` | 模型配置路由表，将 `--model-name` 绑定到 YAML、`ModelConfig` 与 `DataConfig` |
+| `loongforge/models/catalog.py` | 按模型名查找模型族和默认 YAML |
 | `loongforge/models/embodied/` | 模型组网、模型注册 |
 | `loongforge/data/embodied/` | 数据处理相关功能 |
 
@@ -137,7 +137,7 @@ model.forward(batch)
 
 支持以下能力：
 
-- 通过 `--model-name` 选择预注册模型，自动绑定 YAML、`ModelConfig` 与 `DataConfig`
+- 通过 `--model-name` 选择已注册模型。解析器从默认 YAML 路径的一级目录确定 Python 包，再加载模型配置类和数据配置类。
 - 通过 `--config-file` 指定默认 YAML，使用自定义配置文件
 - 通过 `--tokenizer-path` 指定 tokenizer 路径（本地路径或 HF repo id）
 

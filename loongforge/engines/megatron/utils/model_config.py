@@ -57,26 +57,32 @@ def _model_field_names(model: DictConfig) -> set[str]:
     return {name for name in model if not name.startswith("_")}
 
 
-def _model_options(config: DictConfig) -> tuple[DictConfig, dict[str, tuple[DictConfig, str]]]:
-    """Select each option's source without resolving shadowed Hydra interpolations."""
-    model = get_model_config_node(config) if "model" in config else config
+def _model_options(config: DictConfig, model: DictConfig) -> dict[str, tuple[DictConfig, str]]:
+    """Select the most specific source without resolving shadowed interpolations."""
     sources = {}
-    layers = (config,) if model is config else (config, model)
+    layers = (model,) if model is config else (model, config)
     for layer in layers:
-        keys = layer.keys()
-        for key in keys:
+        for key in layer:
             name = _MODEL_ARG_ALIASES.get(key, key)
-            if key == name or name not in keys:
+            if name not in sources:
                 sources[name] = (layer, key)
-    return model, sources
+                continue
+            source, previous_key = sources[name]
+            if source is layer and layer[key] != layer[previous_key]:
+                raise ValueError(f"Conflicting model options '{previous_key}' and '{key}'. Use '{name}' only.")
+    return sources
 
 
-def apply_model_config_args(args: Namespace, config: DictConfig) -> None:
-    """Apply the composed YAML before Megatron validates the namespace."""
-    model, sources = _model_options(config)
-    names = vars(args).keys() | _model_field_names(model)
-    for name, (layer, key) in sources.items():
-        if name not in names:
+def apply_model_config_args(args: Namespace, config: DictConfig, *, inherited_by: DictConfig | None = None) -> None:
+    """Apply YAML options, omitting component-owned keys when inheriting root settings."""
+    names = vars(args).keys()
+    if inherited_by is None:
+        model = get_model_config_node(config) if "model" in config else config
+        names = names | _model_field_names(model)
+    else:
+        model = inherited_by
+    for name, (layer, key) in _model_options(config, model).items():
+        if name not in names or (inherited_by is not None and layer is not config):
             continue
         value = layer[key]
         if isinstance(value, ListConfig):
@@ -84,11 +90,12 @@ def apply_model_config_args(args: Namespace, config: DictConfig) -> None:
         setattr(args, name, value)
         suffix = f" (from YAML '{key}')" if name != key else ""
         print_rank_0(f"  {name} = {value}{suffix}", args.rank)
-    print_rank_0("---------------- End of configuration ----------------", args.rank)
+    if inherited_by is None:
+        print_rank_0("---------------- End of configuration ----------------", args.rank)
 
 
-def _instantiate_transformer_config(args: Namespace, config: DictConfig) -> TransformerConfig:
-    model, sources = _model_options(config)
+def _instantiate_transformer_config(args: Namespace, config: DictConfig, model: DictConfig) -> TransformerConfig:
+    sources = _model_options(config, model)
     core = MLATransformerConfig if args.multi_latent_attention else TransformerConfig
     validated = vars(args)
     names = core.__dataclass_fields__.keys() | (_model_field_names(model) & sources.keys())
@@ -149,7 +156,7 @@ def build_model_config(args: Namespace, config: DictConfig | None) -> Transforme
 
     if is_composed_vlm_config(model_config):
         components = {
-            name: _instantiate_transformer_config(component_args, model_config[name])
+            name: _instantiate_transformer_config(component_args, config, model_config[name])
             for name, component_args in get_args_dict().items()
         }
     elif model_type in constants.DiffusionModelFamilies.names():
@@ -163,7 +170,7 @@ def build_model_config(args: Namespace, config: DictConfig | None) -> Transforme
                 "Model config missing '_target_' field.\n"
                 "This field is required for llm or custom model types.\n"
             )
-        return _instantiate_transformer_config(args, config)
+        return _instantiate_transformer_config(args, config, model_config)
     else:
         raise ValueError(f"Unsupported model type: {model_type}")
 

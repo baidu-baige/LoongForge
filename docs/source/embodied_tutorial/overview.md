@@ -14,7 +14,7 @@ This chapter describes the directory layout and launch script convention under e
 | `configs/models/` | Default YAML configs per model, containing two top-level sections: `model:` and `data:` |
 | `loongforge/train.py` | Training entry point; parses config, builds the Trainer, and starts training |
 | `loongforge/training/torch_args.py` and `loongforge/training/embodied/args.py` | Definition files for common training arguments; generates the shell CLI |
-| `loongforge/models/catalog.py` | Model config routing table; binds `--model-name` to a YAML, `ModelConfig`, and `DataConfig` |
+| `loongforge/models/catalog.py` | Maps each public model name to its family and default YAML |
 | `loongforge/models/embodied/` | Model architecture and model registration |
 | `loongforge/data/embodied/` | Data processing components |
 
@@ -138,7 +138,7 @@ The training configuration module parses shell arguments and YAML files, and pro
 
 Supported capabilities:
 
-- Select a pre-registered model with `--model-name`; the corresponding YAML, `ModelConfig`, and `DataConfig` are bound automatically
+- Select a registered model with `--model-name`. The first directory in its catalog YAML path identifies the Python packages that define the model and data configs.
 - Point to a custom default YAML with `--config-file`
 - Specify the tokenizer path (local path or HF repo id) with `--tokenizer-path`
 

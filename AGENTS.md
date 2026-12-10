@@ -60,7 +60,7 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
 ### Engine dispatch & training runtime
 
 - **Entrypoint & catalog:** `loongforge/train.py` resolves the target engine via `models/catalog.py:get_model_spec()` and runs `build_model_trainer(engine).train()`. `loongforge/models/catalog.py` maintains `MODEL_CONFIG_REGISTRY` and model-family constants, grouping YAML paths by engine, model family, and model name.
-- **Argument parsing:** `loongforge/engines/megatron/parser.py` merges Megatron CLI flags with Hydra YAML configs, while `loongforge/training/megatron_args.py` handles LoongForge flags and validation (with task-specific flags under `training/llm/`, `training/vlm/`, and `training/diffusion/`). For Torch, `loongforge/training/torch_args.py` loads family config classes and merges CLI and YAML inputs into `TrainingArgs` (runtime), `ModelConfig` (architecture), and `DataConfig` (preprocessing).
+- **Argument parsing:** `loongforge/engines/megatron/parser.py` merges Megatron CLI flags with Hydra YAML configs, while `loongforge/training/megatron_args.py` handles LoongForge flags and validation (with task-specific flags under `training/llm/`, `training/vlm/`, and `training/diffusion/`). Hydra overrides edit their target YAML node. Component settings take precedence over shared training settings, which take precedence over ordinary CLI flags. Two spellings of the same option in one node must agree. For Torch, `loongforge/training/torch_args.py` loads family config classes and merges CLI and YAML inputs into `TrainingArgs` (runtime), `ModelConfig` (architecture), and `DataConfig` (preprocessing).
 - **Config selection flags:** `--model-name` selects the engine and default YAML. Megatron also allows passing `--config-file` standalone without `--model-name`, whereas Torch requires `--model-name` to resolve config classes and uses `--config-file` strictly as an override.
 - **Trainer registration:** `loongforge/training/trainer_builder.py` loads the active engine's parser and recipes. `register_model_trainer(model_family, training_phase, engine=...)` registers recipes or trainer classes in `TRAINERS_BY_ENGINE`, dispatched by `(engine, model_family, training_phase)`.
 - **Recipes & execution loops:** `loongforge/engines/megatron/` and `loongforge/engines/torch/` implement distributed execution, precision, optimizers, training loops, and checkpointing.
@@ -83,7 +83,7 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
 
 1. **Identify owners:** Map out the model, data, training, configuration, and example owners, reusing an existing provider, recipe, or trainer whenever it fits.
 2. **Register & bind:** Add the required config/provider or Torch model registration, model YAML, catalog binding, and launch scripts. Keep the catalog family, YAML `model_type`, and trainer registration aligned.
-3. **Torch family conventions:** Name both packages `<family>`, defining `<Family>ModelConfig` in `model_configuration_<family>.py` and `<Family>DataConfig` in `transforms/data_configuration_<family>.py`. The parser matches `<Family>` case-insensitively after stripping underscores.
+3. **Torch family conventions:** Register only the YAML path under the Torch family in `MODEL_CONFIG_REGISTRY`. The first directory in that path names the Python package under both `models/embodied/` and `data/embodied/`. Define the model dataclass in `model_configuration_<package>.py` (also supports `modeling_configuration_<package>.py`), with a `model_type` default matching the catalog family. Define one data dataclass in `data_configuration_<package>.py` at the data package root or under `transforms/`. All variants of a family share these classes.
 4. **Register embodied regression (if applicable):** Add every new embodied training script to `tests/embodied/config/scripts.yaml` and commit chip-specific baselines under `tests/embodied/baseline/<chip>/<name>.json`.
 
 ## Coding style & security
@@ -136,7 +136,7 @@ python3 .github/scripts/sensitive_scan.py --paths <changed-files>
 
 ### Integration & regression suites
 
-Select tests based on observable behavior and the smallest effective layer, reusing nearby tests and helpers while checking affected entry points and consumers. Runtime, distributed, GPU, simulator, checkpoint, and numerical changes require corresponding runtime execution evidence.
+Check existing tests for the affected entry points and consumers first. If an existing test would catch the regression, run it and skip adding another. When coverage is missing, extend the closest existing test or add a case at the smallest layer that exercises the behavior. Runtime, distributed, GPU, simulator, checkpoint, and numerical changes require corresponding runtime execution evidence.
 
 - **LLM/VLM E2E (`tests/llm_vlm/`):** Driven by the YAML framework in `tests/llm_vlm/main.py`. Provision required datasets, Hugging Face base models, and converted checkpoints first (see `tests/llm_vlm/README.md`), then run:
   ```bash

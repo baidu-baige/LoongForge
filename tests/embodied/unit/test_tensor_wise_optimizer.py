@@ -581,12 +581,14 @@ def _worker_finetune_train_step(rank: int, tensor_wise: bool, overlap: bool, cli
         (False, False, 0.1),
         (True, False, 0.1),
         (True, True, 0.0),
+        (True, True, 0.1),
     ],
     ids=[
         "ddp-unclipped",
         "ddp-clipped",
         "tensor-wise-serial-clipped",
         "tensor-wise-overlap-unclipped",
+        "tensor-wise-overlap-clipped",
     ],
 )
 def test_finetune_train_step_matches_reference(tensor_wise: bool, overlap: bool, clip: float) -> None:
@@ -896,8 +898,6 @@ def _training_args(**overrides: bool | int | str) -> TrainingArgs:
 @pytest.mark.parametrize(
     "overrides",
     [
-        dict(),
-        dict(optimizer="muon"),
         dict(save_interval=10, save_training_state=True),
         dict(use_tensor_wise_optimizer=False, optimizer="AdamW", ddp_bucket_cap_mb=25, zero_optimizer=True),
         dict(use_tensor_wise_optimizer=False, optimizer="muon", ddp_bucket_cap_mb=25),
@@ -930,25 +930,18 @@ def test_finetune_trainer_rejects_unsupported_options(overrides: dict[str, bool 
         FinetuneTrainer(_training_args(**overrides), SimpleNamespace(model_type="pi05"), None)
 
 
-@pytest.mark.parametrize("tensor_wise", [False, True], ids=["ddp", "tensor-wise"])
-def test_muon_validation_accepts_ddp(tensor_wise: bool) -> None:
-    validate_muon_args(_training_args(use_tensor_wise_optimizer=tensor_wise, optimizer="muon"))
-    validate_muon_args(_training_args(use_tensor_wise_optimizer=tensor_wise, distributed_strategy="fsdp"))
-
-
-@pytest.mark.parametrize("tensor_wise", [False, True], ids=["ddp", "tensor-wise"])
 @pytest.mark.parametrize(
     "overrides, match",
     [
-        (dict(distributed_strategy="fsdp"), "add --distributed-strategy ddp"),
+        (dict(use_tensor_wise_optimizer=False, distributed_strategy="fsdp"), "add --distributed-strategy ddp"),
         (dict(zero_optimizer=True), "incompatible with --zero-optimizer"),
         (dict(lr_group="model.vlm=1e-5"), "--lr-group is not supported"),
     ],
 )
 def test_muon_validation_rejects_unsupported_combinations(
-    tensor_wise: bool, overrides: dict[str, bool | int | str], match: str,
+    overrides: dict[str, bool | int | str], match: str,
 ) -> None:
-    training_args = _training_args(use_tensor_wise_optimizer=tensor_wise, optimizer="muon", **overrides)
+    training_args = _training_args(optimizer="muon", **overrides)
     with pytest.raises(ValueError, match=re.escape(match)):
         validate_muon_args(training_args)
 

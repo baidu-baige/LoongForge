@@ -35,6 +35,7 @@ import os
 from dataclasses import dataclass, field
 from functools import partial
 from importlib import import_module
+from importlib.util import find_spec
 from typing import Any, List, Optional, Union, get_args, get_origin
 
 import torch
@@ -2219,14 +2220,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 
-def _import_config_class(module_path: str, class_name: str) -> type:
-    """Load a config class using a case-insensitive name match."""
-    config_module = import_module(module_path)
-    normalized_class_name = class_name.casefold()
-    for export_name, exported_value in vars(config_module).items():
-        if export_name.casefold() == normalized_class_name and isinstance(exported_value, type):
-            return exported_value
-    raise AttributeError(f"Config class {class_name!r} not found in {module_path!r}")
+def _load_config_class(primary_module: str, alternate_module: str, *, model_family: str | None = None) -> type:
+    """Select the data schema or the model schema whose model_type defaults to the catalog family."""
+    module = import_module(primary_module if find_spec(primary_module) is not None else alternate_module)
+    candidates = {
+        cls
+        for cls in vars(module).values()
+        if isinstance(cls, type) and cls.__module__ == module.__name__ and dataclasses.is_dataclass(cls)
+    }
+    if model_family is not None:
+        candidates = {
+            cls
+            for cls in candidates
+            if any(field.name == "model_type" and field.default == model_family for field in dataclasses.fields(cls))
+        }
+    if len(candidates) != 1:
+        expected = "data config" if model_family is None else f"model config for {model_family!r}"
+        names = sorted(cls.__name__ for cls in candidates)
+        raise ValueError(f"Expected one {expected} in {module.__name__}, found {names}.")
+    return candidates.pop()
 
 
 def parse_train_args():
@@ -2260,42 +2272,27 @@ def parse_train_args():
     if model_spec.engine != TrainingEngine.TORCH:
         raise ValueError(f"Model {model_name!r} does not use Torch config types")
     model_family = model_spec.model_family
-    package_name, class_prefix = {
-        EmbodiedModelFamilies.GR00T_N1_6: ("gr00t_n1_6", "GrootN1d6"),
-        EmbodiedModelFamilies.GR00T_N1_7: ("gr00t_n1_7", "GrootN1d7"),
-    }.get(model_family, (model_family, model_family.replace("_", "")))
-
-    model_module_prefix = "model_configuration"
-    if model_family in (EmbodiedModelFamilies.COSMOS3, EmbodiedModelFamilies.FASTWAM, EmbodiedModelFamilies.VPP2):
-        model_module_prefix = "modeling_configuration"
-    model_class_suffix = "ModelConfig"
-    if model_family in (EmbodiedModelFamilies.DREAMZERO, EmbodiedModelFamilies.GR00T_N1_7):
-        model_class_suffix = "Config"
-
+    package_name = model_spec.yaml_file.partition("/")[0]
+    model_package = f"loongforge.models.embodied.{package_name}"
     data_package = f"loongforge.data.embodied.{package_name}"
-    if model_family == EmbodiedModelFamilies.COSMOS3:
-        data_class_suffix = "DroidConfig"
-    else:
-        data_package += ".transforms"
-        data_class_suffix = "DataConfig"
-
-    model_config_class = _import_config_class(
-        f"loongforge.models.embodied.{package_name}.{model_module_prefix}_{package_name}",
-        f"{class_prefix}{model_class_suffix}",
+    model_class = _load_config_class(
+        f"{model_package}.model_configuration_{package_name}",
+        f"{model_package}.modeling_configuration_{package_name}",
+        model_family=model_family,
     )
-    data_config_class = _import_config_class(
+    data_class = _load_config_class(
         f"{data_package}.data_configuration_{package_name}",
-        f"{class_prefix}{data_class_suffix}",
+        f"{data_package}.transforms.data_configuration_{package_name}",
     )
     yaml_cfg = OmegaConf.load(config_path)
 
     # ── 3. ModelConfig / DataConfig: structured schema ← YAML section ──
     model_dc = OmegaConf.merge(
-        OmegaConf.structured(model_config_class),
+        OmegaConf.structured(model_class),
         yaml_cfg.get("model", {}),
     )
     data_dc = OmegaConf.merge(
-        OmegaConf.structured(data_config_class),
+        OmegaConf.structured(data_class),
         yaml_cfg.get("data", {}),
     )
 
@@ -2313,11 +2310,12 @@ def parse_train_args():
         if "data" in ov:
             data_dc = OmegaConf.merge(data_dc, ov.data)
 
-    if (
-        "use_tensor_wise_optimizer" not in raw_dict
-        and model_dc.model_type
-        and model_dc.model_type.lower() == EmbodiedModelFamilies.LINGBOT_VLA_V2
-    ):
+    if model_dc.model_type != model_family:
+        raise ValueError(
+            f"--model-name {model_name!r} selects model family {model_family!r}, "
+            f"but model.model_type is {model_dc.model_type!r}."
+        )
+    if model_family == EmbodiedModelFamilies.LINGBOT_VLA_V2 and "use_tensor_wise_optimizer" not in raw_dict:
         training_dc = OmegaConf.merge(training_dc, {"use_tensor_wise_optimizer": True})
 
     # ── 5. Validate (DictConfig stage) ──

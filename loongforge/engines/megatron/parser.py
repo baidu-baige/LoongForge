@@ -6,6 +6,7 @@
 import argparse
 import functools
 import os
+from collections import ChainMap
 from copy import deepcopy
 
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ from loongforge.engines.megatron.utils.global_vars import (
     set_model_config,
 )
 from loongforge.engines.megatron.utils.model_config import (
+    apply_model_config_args,
     build_model_config,
     get_model_config_node,
     is_composed_vlm_config,
@@ -193,7 +195,7 @@ def parse_arguments(
         if "foundation" in name:
             validate_megatron_args(model_args)
         else:
-            validate_custom_model_args(name, model_args, config)
+            validate_custom_model_args(name, model_args, ChainMap(config, hydra_cfg))
 
     if is_composed_vlm_config(model_config):
         args_dict = {}
@@ -201,6 +203,7 @@ def parse_arguments(
             if name == "peft_config" or not isinstance(component, DictConfig) or "_target_" not in component:
                 continue
             component_args = deepcopy(args)
+            apply_model_config_args(component_args, hydra_cfg, inherited_by=component)
             validate(component_args, component, name)
             args_dict[name] = component_args
 

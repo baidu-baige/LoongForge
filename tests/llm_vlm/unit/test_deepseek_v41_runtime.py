@@ -225,43 +225,6 @@ def test_hyper_connection_keeps_fp32_projection_under_autocast():
         torch.testing.assert_close(getattr(actual, key), getattr(expected, key), rtol=0, atol=0)
 
 
-def test_native_vlm_and_composed_vlm_config_dispatch(monkeypatch):
-    from argparse import ArgumentParser
-
-    from megatron.training.arguments import add_megatron_arguments
-    from omegaconf import OmegaConf
-
-    from loongforge.engines.megatron.utils import model_config
-
-    args = add_megatron_arguments(ArgumentParser()).parse_args([])
-    args.params_dtype = torch.float32
-    monkeypatch.setattr(model_config, "instantiate", lambda config: SimpleNamespace(**config))
-    native = OmegaConf.create(
-        {
-            "_target_": "loongforge.models.foundation.deepseek_v41.DeepseekV41Config",
-            "model_type": "deepseek_v41",
-            "vision_config": {"num_hidden_layers": 32},
-        }
-    )
-    actual = model_config.build_model_config(args, native)
-    assert actual.model_type == "deepseek_v41"
-    assert actual.vision_config["num_hidden_layers"] == 32
-
-    args.hidden_size = 32
-    composed = OmegaConf.create(
-        {
-            "model": {
-                "model_type": "qwen3_vl",
-                "foundation": {"_target_": "loongforge.models.foundation.Qwen3Config", "hidden_size": 64},
-            }
-        }
-    )
-    monkeypatch.setattr(model_config, "get_args_dict", lambda: {"foundation": args})
-    actual = model_config.build_model_config(args, composed)
-    assert actual.model_type == "qwen3_vl"
-    assert actual.foundation.hidden_size == 32
-
-
 def test_native_image_fusion_keeps_sequence_and_batch_axes():
     embedding = torch.nn.Embedding(100, 3)
     model = SimpleNamespace(

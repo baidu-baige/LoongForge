@@ -13,6 +13,7 @@ import argparse
 import importlib
 import os
 import warnings
+from collections.abc import Mapping
 
 import torch
 from megatron.core.rerun_state_machine import RerunStateMachine
@@ -1188,7 +1189,7 @@ def _check_arg_is_not_none(args, arg):
 
 
 # Adapted from megatron/training/arguments.py
-def validate_custom_model_args(name: str, args: argparse.Namespace, component_config: DictConfig) -> None:
+def validate_custom_model_args(name: str, args: argparse.Namespace, component_config: Mapping) -> None:
     """Validate non-foundation model arguments."""
     if args.custom_pipeline_recompute_layers is not None:
         assert args.recompute_granularity == "full", \

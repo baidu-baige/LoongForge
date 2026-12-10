@@ -18,7 +18,7 @@ from packaging.version import Version
 
 from loongforge.engines.megatron import parser
 from loongforge.engines.megatron.utils import global_vars
-from loongforge.models.catalog import get_config_path
+from loongforge.models.catalog import get_config_from_model_name, get_config_path
 from loongforge.models.common.peft.lora_config import VLMLoraConfig
 from loongforge.models.common.vlm_model_config import VLMModelConfig
 from loongforge.models.encoder.internvl_vision_models.intern_vision_attention import InternSelfAttention
@@ -55,7 +55,6 @@ def parse_training_config(
 @pytest.mark.parametrize(
     ("flags", "hidden_dropout"),
     [
-        ((), 0.0),
         (("--hidden-dropout", "0.2"), 0.0),
         (("--hidden-dropout", "0.2", "hidden_dropout=0.15"), 0.15),
         (("~hidden_dropout", "--hidden-dropout", "0.2"), 0.2),
@@ -116,11 +115,13 @@ def test_null_moe_ffn_size_uses_model_ffn_size(monkeypatch: pytest.MonkeyPatch) 
 def test_deepseek_yaml_does_not_reenable_sequence_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
     """At TP=1 the raw DeepSeek YAML used to undo Megatron's sequence parallel fallback."""
     args, config = parse_training_config(
-        monkeypatch, "--model-name", "deepseek-v4.1-flash", "--bf16", "--moe-token-dispatcher-type", "alltoall"
+        monkeypatch, "--model-name", "deepseek-v4.1-flash", "--bf16", "--moe-token-dispatcher-type", "alltoall",
+        "vision_config.num_hidden_layers=2",
     )
 
     assert global_vars.get_hydra_config().sequence_parallel is True
     assert isinstance(config, DeepseekV41Config)
+    assert config.vision_config["num_hidden_layers"] == 2
     assert args.sequence_parallel is config.sequence_parallel is False
     assert config.layernorm_epsilon == 1e-20
 
@@ -196,19 +197,41 @@ def test_composed_vlm_config_loads_lora_and_uses_component_arguments(monkeypatch
     """VLM Transformer components use separate arguments and LoRA uses its own YAML."""
     args, config = parse_training_config(
         monkeypatch, "--model-name", "qwen2.5-vl-3b-lora", "--max-position-embeddings", "128",
+        "+micro_batch_size=2", "+hidden_dropout=0.4", "+add_qkv_bias=false",
         "model.foundation.hidden_dropout=0.15", "model.image_encoder.hidden_dropout=0.25",
         "model.image_encoder.apply_rope_fusion=false", "+model.image_encoder.sequence_parallel=true",
         "model.peft_config.dropout=0.3",
     )
 
     assert isinstance(config, VLMModelConfig)
+    assert all(component.micro_batch_size == 2 for component in global_vars.get_args_dict().values())
     assert config.foundation.hidden_dropout == args.hidden_dropout == 0.15
     assert config.image_encoder.hidden_dropout == 0.25
+    assert config.image_projector.hidden_dropout == 0.4
+    assert config.image_projector.add_qkv_bias is False
+    assert config.image_encoder.add_qkv_bias is True
     assert config.image_encoder.num_query_groups == 16
     assert config.image_encoder.sequence_parallel is False
     assert isinstance(config.peft_config, VLMLoraConfig)
     assert config.peft_config.apply_to_foundation is True
     assert config.peft_config.dropout == 0.3
+
+
+def test_flat_vlm_inherits_training_options_without_copying_lora(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A flat VLM owns its LoRA config while its components inherit the shared batch size."""
+    parser.register_custom_resolvers()
+    config_dir, config_name = get_config_from_model_name("qwen2.5-vl-3b-lora")
+    model = parser.load_and_merge_config(config_dir, config_name, []).model
+    filename = tmp_path / "vlm.yaml"
+    OmegaConf.save(model, filename)
+
+    args, config = parse_training_config(
+        monkeypatch, "--config-file", str(filename), "--max-position-embeddings", "128", "+micro_batch_size=2",
+    )
+    assert args.micro_batch_size == 2
+    assert isinstance(config.peft_config, VLMLoraConfig)
+    assert config.foundation.peft_config is None
+    assert config.image_encoder.peft_config is None
 
 
 def test_image_encoder_keeps_validated_parallel_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -267,10 +290,13 @@ def test_nested_fp8_alias_uses_model_scope(monkeypatch: pytest.MonkeyPatch, tmp_
 
 def test_composed_vlm_keeps_visual_rope_fusion(monkeypatch: pytest.MonkeyPatch) -> None:
     """Vision RoPE is applied by the vision layers when text RoPE is disabled."""
-    _, config = parse_training_config(
-        monkeypatch, "--model-name", "qwen2.5-vl-3b", "--max-position-embeddings", "128",
+    args, config = parse_training_config(
+        monkeypatch, "--model-name", "qwen3-vl-30b-a3b", "--max-position-embeddings", "128",
+        "--moe-token-dispatcher-type", "alltoall", "+model.foundation.sequence_parallel=true",
     )
 
+    assert config.model_type == "qwen3_vl"
+    assert args.sequence_parallel is config.foundation.sequence_parallel is False
     assert config.image_encoder.apply_rope_fusion is True
 
 
@@ -302,7 +328,22 @@ def test_disabled_moe_expert_alias_keeps_validated_value(monkeypatch: pytest.Mon
     """A YAML alias cannot restore an expert count that validation disabled."""
     parsed_args, config = parse_training_config(
         monkeypatch, "--model-name", "qwen2.5-7b", "--max-position-embeddings", "128",
-        "num_experts=0", "+num_moe_experts=64",
+        "num_experts=0", "+num_moe_experts=0",
     )
 
     assert parsed_args.num_experts is config.num_moe_experts is None
+
+
+@pytest.mark.parametrize("expert_option", ["num_experts=64", "+num_moe_experts=64"])
+def test_hydra_expert_count_override(monkeypatch: pytest.MonkeyPatch, expert_option: str) -> None:
+    """A requested expert count must take effect or fail before model construction."""
+    flags = (
+        "--model-name", "qwen3-30b-a3b", "--max-position-embeddings", "128",
+        "--moe-token-dispatcher-type", "alltoall",
+    )
+    if expert_option.startswith("+"):
+        with pytest.raises(ValueError, match="Conflicting model options.*Use 'num_experts' only"):
+            parse_training_config(monkeypatch, *flags, expert_option)
+    else:
+        args, config = parse_training_config(monkeypatch, *flags, expert_option)
+        assert args.num_experts == config.num_moe_experts == 64

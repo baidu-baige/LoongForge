@@ -49,7 +49,7 @@ def _torch():
 # Each engine parses its own arguments, loads its recipes, and returns the lookup key.
 ENGINES = {TrainingEngine.MEGATRON: _megatron, TrainingEngine.TORCH: _torch}
 # Trainers selected by engine, model family, and training phase.
-TRAINERS_BY_ENGINE = {TrainingEngine.MEGATRON: {}, TrainingEngine.TORCH: {}}
+TRAINERS_BY_ENGINE = {engine: {} for engine in ENGINES}
 
 
 def register_model_trainer(

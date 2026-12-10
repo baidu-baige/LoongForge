@@ -3,12 +3,9 @@
 
 """Training entry dispatch tests."""
 
-import argparse
-import io
 import re
 import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,125 +14,51 @@ from unittest.mock import Mock, patch
 import pytest
 
 from loongforge import train
+from loongforge.models import catalog
 from loongforge.training import trainer_builder
 
 
-@pytest.mark.parametrize(("argv", "engine"), [
-    (["train.py", "--model-name", "GR00T-N1-6"], "torch"),
-    (["train.py", "--model-name", "pi05", "--config-file", "custom.yaml"], "torch"),
-    (["train.py", "--model-name", "qwen3-8b"], "megatron"),
-    (["train.py", "--config-file", "model.yaml"], "megatron"),
-    (["train.py"], "megatron"),
-    (["train.py", "--help"], "megatron"),
-    (["train.py", "--model-name", "unknown"], None),
-])
-def test_model_name_selects_the_default_engine(argv, engine):
-    trainer = Mock()
-    with (
-        patch.object(sys, "argv", argv),
-        patch.object(train, "build_model_trainer", return_value=trainer) as build,
-    ):
-        if engine is None:
-            with pytest.raises(KeyError, match="Unknown model_name"):
-                train.main()
-            build.assert_not_called()
-            return
-        train.main()
-    build.assert_called_once_with(engine)
-    trainer.train.assert_called_once_with()
-
-
-def _builder_that_parses(parsed, engines):
-    """Emulate an engine parser: record the engine, then parse the argv."""
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--model-name")
-
-    def build(engine):
-        engines.append(engine)
-        parsed.append(parser.parse_known_args())
-        return Mock()
-
-    return build
-
-
 class TrainingEntryTests(unittest.TestCase):
-    def test_help_and_missing_values_reach_the_engine_parser(self):
+    def test_model_name_selects_engine_and_forwards_original_arguments(self):
         cases = (
-            (["--help", "--model-name"], "megatron", 0),
-            (["--help", "--model-name", "pi05"], "megatron", 0),
-            (["--model-name", "pi05", "--help", "--model-name"], "torch", 0),
-            (["--model-name", "pi05", "--help", "--model-name", "qwen3-8b"], "torch", 0),
-            (["--model-name", "qwen3-8b", "-h", "--model-name", "pi05"], "megatron", 0),
-            (["--model-n", "pi05", "--help", "--model-name"], "megatron", 0),
-            (["--model-name"], "megatron", 2),
+            (["--model-name", "GR00T-N1-6"], "torch"),
+            (["--model-name", "pi05", "--config-file", "custom.yaml"], "torch"),
+            (["--model-name", "qwen3-8b"], "megatron"),
+            (["--config-file", "model.yaml"], "megatron"),
+            ([], "megatron"),
+            (["--help", "--model-name", "pi05"], "megatron"),
+            (["--model-name", "pi05", "-h", "--model-name", "qwen3-8b"], "torch"),
+            (["--model-name"], "megatron"),
+            (["--model-n", "pi05"], "megatron"),
+            (["--model-name", "qwen3-8b", "--model-name", "pi05"], "torch"),
+            (["--model-name", "pi05", "--", "--model-name", "qwen3-8b"], "torch"),
         )
-        for argv, engine, exit_code in cases:
-            with self.subTest(argv=argv):
-                engines, parsed = [], []
-                with (
-                    patch.object(sys, "argv", ["train.py", *argv]),
-                    patch.object(
-                        train,
-                        "build_model_trainer",
-                        side_effect=_builder_that_parses(parsed, engines),
-                    ),
-                    redirect_stdout(io.StringIO()),
-                    redirect_stderr(io.StringIO()),
-                    self.assertRaises(SystemExit) as result,
-                ):
-                    train.main()
-                self.assertEqual(result.exception.code, exit_code)
-                self.assertEqual(engines, [engine])
+        for flags, engine in cases:
+            with self.subTest(flags=flags):
+                def build(selected_engine: str) -> Mock:
+                    self.assertEqual(selected_engine, engine)
+                    self.assertEqual(sys.argv, ["train.py", *flags])
+                    return trainer
 
-    def test_exact_model_name_controls_routing(self):
-        cases = (
-            (["--model-n", "pi05"], "megatron", None, ["--model-n", "pi05"]),
-            (["--model=pi05"], "megatron", None, ["--model=pi05"]),
-            (["--model-n", "qwen3-8b"], "megatron", None, ["--model-n", "qwen3-8b"]),
-            (["--model-name", "qwen3-8b", "--model-n", "pi05"],
-             "megatron", "qwen3-8b", ["--model-n", "pi05"]),
-            (["--model-name", "pi05", "--model-n", "qwen3-8b"],
-             "torch", "pi05", ["--model-n", "qwen3-8b"]),
-            (["--model-name", "pi05", "--model-name", "qwen3-8b"],
-             "megatron", "qwen3-8b", []),
-            (["--model-name", "qwen3-8b", "--model-name", "pi05"],
-             "torch", "pi05", []),
-            (["--model-name", "pi05", "--", "--model-name", "qwen3-8b"],
-             "torch", "pi05", ["--", "--model-name", "qwen3-8b"]),
-        )
-        for argv, engine, model_name, unknown in cases:
-            with self.subTest(argv=argv):
-                engines, parsed = [], []
-                with (
-                    patch.object(sys, "argv", ["train.py", *argv]),
-                    patch.object(
-                        train,
-                        "build_model_trainer",
-                        side_effect=_builder_that_parses(parsed, engines),
-                    ),
-                ):
-                    self.assertIsNone(train.main())
-                    self.assertEqual(sys.argv, ["train.py", *argv])
-                self.assertEqual(engines, [engine])
-                self.assertEqual(parsed[0][0].model_name, model_name)
-                self.assertEqual(parsed[0][1], unknown)
+                trainer = Mock()
+                with patch.object(sys, "argv", ["train.py", *flags]), patch.object(train, "build_model_trainer", build):
+                    train.main()
+                trainer.train.assert_called_once_with()
+
+    def test_unknown_model_stops_before_trainer_construction(self):
+        with (
+            patch.object(sys, "argv", ["train.py", "--model-name", "unknown"]),
+            patch.object(train, "build_model_trainer") as build,
+            self.assertRaisesRegex(KeyError, "Unknown model_name"),
+        ):
+            train.main()
+        build.assert_not_called()
 
     def _parse_torch_args(self, argv):
         pytest.importorskip("torch")
         from loongforge.training.torch_args import build_arg_parser
 
         return build_arg_parser().parse_args(argv)
-
-    def test_torch_parser_defaults_to_sft_phase(self):
-        pytest.importorskip("torch")
-        from dataclasses import fields
-
-        from loongforge.training.torch_args import TrainingArgs
-
-        phases = {f.name: f for f in fields(TrainingArgs)}
-        self.assertEqual(phases["training_phase"].default, "sft")
-        # CLI defaults are SUPPRESS, so an unset phase falls back to the dataclass default.
-        self.assertFalse(hasattr(self._parse_torch_args([]), "training_phase"))
 
     def test_torch_parser_accepts_an_explicit_phase(self):
         self.assertEqual(
@@ -159,6 +82,33 @@ def torch_training_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(global_vars, "_EMBODIED_DATA_CONFIG", None)
 
 
+@pytest.mark.parametrize(("family", "model_class", "data_class", "data_field"), [
+    ("xvla", "XvlaModelConfig", "XvlaDataConfig", "num_image_views"),
+    ("cosmos3", "Cosmos3ModelConfig", "Cosmos3DroidConfig", "action_chunk_length"),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_variant_requires_only_a_catalog_yaml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, family: str, model_class: str, data_class: str, data_field: str,
+) -> None:
+    """New variants use their family schemas even when the YAML is in a subdirectory."""
+    if family == "cosmos3":
+        pytest.importorskip("lerobot")
+    from loongforge.training.torch_args import parse_train_args
+
+    filename = tmp_path / family / "variants" / "small.yaml"
+    filename.parent.mkdir(parents=True)
+    filename.write_text(f"model:\n  model_type: {family}\ndata:\n  {data_field}: 2\n", encoding="utf-8")
+    monkeypatch.setattr(catalog, "_CONFIGS_DIR", tmp_path)
+    variants = catalog.MODEL_CONFIG_REGISTRY[catalog.TrainingEngine.TORCH][family]
+    monkeypatch.setitem(variants, "small_variant", filename.relative_to(tmp_path).as_posix())
+    monkeypatch.setattr(sys, "argv", ["train.py", "--model-name", "small_variant", "--no-save-training-state"])
+
+    _, model, data = parse_train_args()
+    assert (type(model).__name__, type(data).__name__) == (model_class, data_class)
+    assert model.model_type == family
+    assert getattr(data, data_field) == 2
+
+
 @pytest.mark.parametrize(("model_name", "options", "optimizer", "enabled"), [
     ("pi05", (), "AdamW", False),
     ("pi05", (), "muon", False),
@@ -179,8 +129,6 @@ def test_torch_parser_resolves_tensor_wise_options(
     optimizer: str,
     enabled: bool,
 ) -> None:
-    if model_name == "fastwam":
-        pytest.importorskip("lerobot")
     from loongforge.engines.torch.utils.global_vars import get_training_args
     from loongforge.training.torch_args import parse_train_args
 
@@ -190,6 +138,7 @@ def test_torch_parser_resolves_tensor_wise_options(
     ])
     training_args, _, _ = parse_train_args()
     assert training_args.use_tensor_wise_optimizer is enabled
+    assert training_args.training_phase == "sft"
     assert training_args.distributed_strategy == "ddp"
     assert training_args.optimizer == optimizer
     assert get_training_args() is training_args
@@ -197,17 +146,9 @@ def test_torch_parser_resolves_tensor_wise_options(
         training_args.use_tensor_wise_optimizer = not enabled
 
 
-@pytest.mark.parametrize(("override", "model_type", "enabled"), [
-    ((), "lingbot_vla_v2", True),
-    (("model.model_type=pi05",), "pi05", False),
-])
 @pytest.mark.usefixtures("torch_training_config")
-def test_tensor_wise_default_uses_resolved_model_type(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    override: tuple[str, ...],
-    model_type: str,
-    enabled: bool,
+def test_torch_family_validation_uses_final_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from loongforge.training.torch_args import parse_train_args
 
@@ -215,11 +156,28 @@ def test_tensor_wise_default_uses_resolved_model_type(
     config.write_text("model:\n  model_type: lingbot_vla_v2\n", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", [
         "train.py", "--model-name", "pi05", "--config-file", str(config),
-        "--distributed-strategy", "ddp", "--no-save-training-state", *override,
+        "--distributed-strategy", "ddp", "--no-save-training-state", "model.model_type=pi05",
     ])
     training_args, model_config, _ = parse_train_args()
-    assert model_config.model_type == model_type
-    assert training_args.use_tensor_wise_optimizer is enabled
+    assert model_config.model_type == "pi05"
+    assert not training_args.use_tensor_wise_optimizer
+
+
+@pytest.mark.parametrize(("yaml_family", "overrides"), [
+    ("lingbot_vla_v2", ()),
+    ("pi05", ("model.model_type=lingbot_vla_v2",)),
+])
+def test_torch_rejects_mismatched_model_family(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, yaml_family: str, overrides: tuple[str, ...],
+) -> None:
+    """A Pi05 config cannot be used to construct a LingBot model."""
+    from loongforge.training.torch_args import parse_train_args
+
+    config = tmp_path / "model.yaml"
+    config.write_text(f"model:\n  model_type: {yaml_family}\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["train.py", "--model-name", "pi05", "--config-file", str(config), *overrides])
+    with pytest.raises(ValueError, match="--model-name 'pi05'.*model.model_type is 'lingbot_vla_v2'"):
+        parse_train_args()
 
 
 @pytest.mark.parametrize(("model_name", "options", "trainer_name"), [
@@ -298,43 +256,16 @@ def test_torch_builder_rejects_tensor_wise_conflicts_during_parsing(
     set_training_args.assert_not_called()
 
 
-@pytest.mark.parametrize("option", ["--trainer-type"])
 def test_torch_builder_treats_old_trainer_option_as_unknown(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    option: str,
 ) -> None:
     pytest.importorskip("torch")
-    monkeypatch.setattr(sys, "argv", ["train.py", "--model-name", "pi05", option, "TensorWiseTrainer"])
+    monkeypatch.setattr(sys, "argv", ["train.py", "--model-name", "pi05", "--trainer-type", "TensorWiseTrainer"])
     with pytest.raises(SystemExit) as error:
         trainer_builder.build_model_trainer("torch")
     assert error.value.code == 2
-    assert f"unrecognized arguments: {option}" in capsys.readouterr().err
-
-
-@pytest.fixture
-def torch_engine(monkeypatch):
-    """An engine adapter that returns a fixed lookup key."""
-    key = {}
-
-    def adapter():
-        return key["family"], key["phase"], key["configs"]
-
-    monkeypatch.setitem(trainer_builder.ENGINES, "torch", adapter)
-    monkeypatch.setitem(trainer_builder.TRAINERS_BY_ENGINE, "torch", {})
-    return key
-
-
-def register(family, phase, name, recipe=None):
-    def _register(fn):
-        return trainer_builder.register_model_trainer(
-            family, phase, fn, engine="torch"
-        )
-
-    fn = recipe or Mock(name=name)
-    fn.__name__ = name
-    _register(fn)
-    return fn
+    assert "unrecognized arguments: --trainer-type" in capsys.readouterr().err
 
 
 def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
@@ -358,9 +289,9 @@ def test_builder_uses_the_registered_phase_of_the_selected_engine(monkeypatch):
     ("unregistered", "pretrain", "Not found trainer for family: unregistered"),
     ("phase_demo", "pretrain", "Loongforge not support pretrain phase for family phase_demo"),
 ])
-def test_unregistered_family_or_phase_is_rejected(torch_engine, family, phase, message):
-    register("phase_demo", "sft", "phase_recipe")
-    torch_engine.update(family=family, phase=phase, configs=())
+def test_unregistered_family_or_phase_is_rejected(monkeypatch, family, phase, message):
+    monkeypatch.setitem(trainer_builder.TRAINERS_BY_ENGINE, "torch", {"phase_demo": {"sft": Mock()}})
+    monkeypatch.setitem(trainer_builder.ENGINES, "torch", lambda: (family, phase, ()))
     with pytest.raises(ValueError, match=message):
         trainer_builder.build_model_trainer("torch")
 

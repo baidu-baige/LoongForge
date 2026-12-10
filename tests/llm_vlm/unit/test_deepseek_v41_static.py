@@ -1,16 +1,13 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-from importlib import import_module
 from pathlib import Path
 
 import yaml
 
+from loongforge.models.catalog import get_config_from_model_name
+
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def _load_config_map():
-    return import_module("loongforge.models.catalog")
 
 
 def test_deepseek_v41_schedule_and_model_names():
@@ -47,8 +44,7 @@ def test_deepseek_v41_examples_use_full_parameter_optimizer_defaults():
         assert "--moe-router-bias-update-rate 0\n" in text
         assert "--moe-token-dispatcher-type alltoall" in text
 
-    config_map = _load_config_map()
-    config_path, _ = config_map.get_config_from_model_name("deepseek-v4.1-flash")
+    config_path, _ = get_config_from_model_name("deepseek-v4.1-flash")
     assert config_path.endswith("configs/models/deepseek4.1")
 
 
