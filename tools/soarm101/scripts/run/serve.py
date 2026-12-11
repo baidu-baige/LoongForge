@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Serve Pi0.5 over loopback RPC via LoongForge's native PolicyServer.
+"""Serve an SO-ARM101 policy over loopback RPC via LoongForge's native PolicyServer.
 
 Use --site (the default) for an installed MPS model or --config for a native
 LoongForge CUDA eval configuration. Both modes share the same RPC server.
@@ -48,6 +48,19 @@ def verify_install(install_dir: Path, expected_digest: str) -> None:
 
 
 def load_mps(model: dict) -> dict:
+    import yaml
+
+    source = yaml.safe_load((model["install_dir"] / "serve_source.yaml").read_text())
+    model_type = source["model"]["model_type"]
+    if model.get("model_type", model_type) != model_type:
+        raise ValueError("Site model_type differs from the installed model configuration")
+    loaders = {"pi05": load_mps_pi05}
+    if model_type not in loaders:
+        raise ValueError(f"No MPS installer adapter for {model_type!r}; supported: {', '.join(loaders)}")
+    return loaders[model_type](model, source)
+
+
+def load_mps_pi05(model: dict, source_config: dict) -> dict:
     device = model["device"]
     install_dir = model["install_dir"]
     if os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK") == "1":
@@ -59,7 +72,6 @@ def load_mps(model: dict) -> dict:
 
     import torch
     import transformers
-    import yaml
     if not torch.backends.mps.is_available():
         raise RuntimeError("MPS unavailable")
     from loongforge.models.embodied.pi05.modeling_pi05 import PI05Policy
@@ -68,7 +80,6 @@ def load_mps(model: dict) -> dict:
 
     verify_install(install_dir, model["checkpoint_sha256"])
 
-    source_config = yaml.safe_load((install_dir / "serve_source.yaml").read_text())
     server_cfg = source_config["server"]
     cfg = Pi05ModelConfig(**source_config["model"])
     if (cfg.action_dim != 6 or cfg.state_dim != 6 or cfg.action_horizon != model["action_horizon"]
@@ -118,7 +129,7 @@ def load_mps(model: dict) -> dict:
     prefix = f"loongforge-pi05-{model['name'].removeprefix('pi05_')}"
     stats = str(install_dir / "dataset_statistics.json")
     metadata = dict(
-        framework="loongforge", model_type="pi05", model_device=device, random_init=False,
+        framework="loongforge", model_type=cfg.model_type, model_device=device, random_init=False,
         ckpt_path=str(install_dir / "checkpoint"), action_dim=cfg.action_dim,
         action_horizon=cfg.action_horizon, checkpoint_sha256=model["checkpoint_sha256"],
         dataset_statistics_path=stats, tokenizer_path=policy._tokenizer_path,
@@ -130,22 +141,8 @@ def load_mps(model: dict) -> dict:
                 action_dim=cfg.action_dim, request_id_prefix=prefix)
 
 
-def load_cuda(config: Path) -> tuple[dict, int]:
-    from loongforge.evaluation.embodied.servers.eval_server_config import parse_eval_server_config
-
-    server, model = parse_eval_server_config(str(config))
-    if server.device != "cuda" and not server.device.startswith("cuda:"):
-        raise ValueError("--config expects a CUDA device; for MPS use --site")
-    if server.model_type != "pi05" or server.random_init or not server.ckpt_path:
-        raise ValueError("This launcher requires a real Pi05 checkpoint")
-    if server.use_bf16:
-        raise ValueError("Pi05 CUDA serving requires use_bf16: false to preserve native per-layer dtypes")
-    if model.get("action_dim") != 6 or model.get("state_dim") != 6:
-        raise ValueError("SO101 serving requires six action/state dimensions")
-    checkpoint = Path(server.ckpt_path).expanduser()
+def validate_pi05_cuda_processor(server, checkpoint: Path) -> int:
     processor = json.loads((checkpoint / "processor_config.json").read_text())["processor_kwargs"]
-    import torch
-    from loongforge.evaluation.embodied.factories.registry import build_model_spec
     from loongforge.models.embodied.pi05.modeling_pi05 import DEFAULT_IMAGE_SIZE
 
     views = processor.get("num_images")
@@ -164,16 +161,41 @@ def load_cuda(config: Path) -> tuple[dict, int]:
     if any(processor.get(key) != value for key, value in expected.items()):
         raise ValueError("Checkpoint preprocessing differs from native serving configuration")
 
+    return views
+
+
+def load_cuda(config: Path) -> tuple[dict, int]:
+    from loongforge.evaluation.embodied.servers.eval_server_config import parse_eval_server_config
+
+    server, model = parse_eval_server_config(str(config))
+    if server.device != "cuda" and not server.device.startswith("cuda:"):
+        raise ValueError("--config expects a CUDA device; for MPS use --site")
+    if server.random_init or not server.ckpt_path:
+        raise ValueError("This launcher requires a real checkpoint")
+    if server.model_type == "pi05" and server.use_bf16:
+        raise ValueError("Pi05 CUDA serving requires use_bf16: false to preserve native per-layer dtypes")
+    if model.get("action_dim") != 6 or model.get("state_dim") != 6:
+        raise ValueError("SO101 serving requires six action/state dimensions")
+    checkpoint = Path(server.ckpt_path).expanduser()
+    import torch
+    from loongforge.evaluation.embodied.factories.registry import build_model_spec
+
+    views = validate_pi05_cuda_processor(server, checkpoint) if server.model_type == "pi05" else None
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
     with (checkpoint / "model.safetensors").open("rb") as weights:
         digest = hashlib.file_digest(weights, "sha256").hexdigest()
     spec = build_model_spec(server, model)
     torch.cuda.empty_cache()
-    metadata = {**spec.metadata, "model_device": server.device, "num_images": views, "checkpoint_sha256": digest}
+    if spec.metadata.get("action_dim") != 6:
+        raise ValueError("Registered model must report six action dimensions")
+    metadata = {**spec.metadata, "model_type": server.model_type, "model_device": server.device,
+                "checkpoint_sha256": digest}
+    if views is not None:
+        metadata["num_images"] = views
     return dict(model=spec.model, metadata=metadata,
                 dataset_statistics_path=server.dataset_statistics_path,
-                action_dim=6, request_id_prefix="loongforge-pi05"), server.port
+                action_dim=6, request_id_prefix=f"loongforge-{server.model_type}"), server.port
 
 
 def main() -> None:

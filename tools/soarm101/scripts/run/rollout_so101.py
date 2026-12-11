@@ -153,9 +153,11 @@ def capture(cfg):
 
 def endpoint(client, site):
     meta = client.metadata
-    expected = dict(model_type='pi05', model_device=site['model']['device'],
+    expected = dict(model_device=site['model']['device'],
                     checkpoint_sha256=site['model']['checkpoint_sha256'],
                     action_dim=6, action_horizon=site['model']['action_horizon'], random_init=False)
+    if 'model_type' in site['model']:
+        expected['model_type'] = site['model']['model_type']
     require(all(meta.get(k) == v for k, v in expected.items()), 'Wrong local model/service')
     if 'num_images' in meta:
         require(meta['num_images'] == len(camera_names(site['robot'])), 'Camera count differs from checkpoint')

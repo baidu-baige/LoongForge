@@ -2,7 +2,7 @@
 
 English | [简体中文](README_ZH.md)
 
-This tool connects LoongForge's Pi0.5 inference service to LeRobot's SO-ARM101 rollout. LoongForge loads the model and returns actions over RPC. LeRobot reads camera frames and joint state, executes actions, and handles calibration and data collection. The Pick30 workflow is for picking up a cube with two cameras, not for deploying arbitrary checkpoints.
+This tool connects LoongForge's inference service to LeRobot's SO-ARM101 rollout. LoongForge loads the model and returns actions over RPC. LeRobot reads camera frames and joint state, executes actions, and handles calibration and data collection. The Pick30 workflow is for picking up a cube with two cameras, not for deploying arbitrary checkpoints.
 
 ![SO-ARM101 picking up a cube](assets/pick30-demo.gif)
 
@@ -73,7 +73,9 @@ model:
 limits: {}
 ```
 
-**CUDA:** Create a YAML using LoongForge's [native eval examples](../../examples/pi05/eval/configs/) as a reference. Fill `model` from the Pi0.5 training configuration and `server` with the checkpoint, tokenizer, training dataset statistics, CUDA device, and port available in the container. Set `use_bf16: false` to preserve native per-layer dtypes, and match the normalization settings in the checkpoint's `processor_config.json`. LeRobot calibration and recording do not generate this CUDA file.
+**CUDA:** Create a YAML using LoongForge's [native eval examples](../../examples/pi05/eval/configs/) as a reference. Fill `model` (including `model_type`) from the training configuration and `server` with the checkpoint, tokenizer, training dataset statistics, CUDA device, and port available in the container. For Pi0.5, set `use_bf16: false` to preserve native per-layer dtypes, and match the normalization settings in the checkpoint's `processor_config.json`. LeRobot calibration and recording do not generate this CUDA file.
+
+Mac MPS currently has an installed-model loader for Pi0.5 only. CUDA selects models through the native LoongForge registry; checkpoints must satisfy the SO-ARM101 six-dimensional absolute joint-action contract. Other models have not been validated on hardware.
 
 ## 3. Start the inference service
 

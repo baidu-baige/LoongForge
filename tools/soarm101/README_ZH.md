@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-本工具把 LoongForge 的 Pi0.5 推理服务接入 LeRobot 的 SO-ARM101 rollout。LoongForge 加载模型并通过 RPC 返回动作；LeRobot 读取相机和关节状态，执行动作，也负责校准和数采。Pick30 流程用于双相机方块抓取，不是任意 checkpoint 的通用部署配置。
+本工具把 LoongForge 推理服务接入 LeRobot 的 SO-ARM101 rollout。LoongForge 加载模型并通过 RPC 返回动作；LeRobot 读取相机和关节状态，执行动作，也负责校准和数采。Pick30 流程用于双相机方块抓取，不是任意 checkpoint 的通用部署配置。
 
 ![SO-ARM101 抓取方块演示](assets/pick30-demo.gif)
 
@@ -73,7 +73,9 @@ model:
 limits: {}
 ```
 
-**CUDA：**根据 LoongForge 的[原生评测配置示例](../../examples/pi05/eval/configs/)自行创建 YAML。`model` 使用训练配置中的 Pi0.5 模型参数；`server` 指向容器内的 checkpoint、tokenizer 和训练使用的数据统计，并填入 CUDA 设备及端口。设置 `use_bf16: false` 以保留原生分层 dtype，归一化设置需与 checkpoint 的 `processor_config.json` 一致。CUDA 配置不是 LeRobot 校准或数采的输出。
+**CUDA：**根据 LoongForge 的[原生评测配置示例](../../examples/pi05/eval/configs/)自行创建 YAML。`model` 使用训练配置中的模型参数（含 `model_type`）；`server` 指向容器内的 checkpoint、tokenizer 和训练使用的数据统计，并填入 CUDA 设备及端口。Pi0.5 需设置 `use_bf16: false` 以保留原生分层 dtype，归一化设置需与 checkpoint 的 `processor_config.json` 一致。CUDA 配置不是 LeRobot 校准或数采的输出。
+
+Mac MPS 目前只实现了 Pi0.5 安装包加载器。CUDA 由 LoongForge 原生注册表选择模型；只支持符合 SO-ARM101 六维绝对关节动作契约的 checkpoint，其他模型未做真机验证。
 
 ## 3. 启动推理服务
 

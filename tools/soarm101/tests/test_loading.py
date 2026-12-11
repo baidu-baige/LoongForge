@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from policy_config_example import example_config
 from test_rpc import unverified_config
@@ -71,6 +71,20 @@ class LoadingTests(unittest.TestCase):
         site["robot"]["camera_order"] = ["hand", "hand"]
         with self.assertRaisesRegex(ValueError, "camera_order"):
             rollout["site_config"](site)
+
+    def test_rollout_endpoint_accepts_configured_model_family(self) -> None:
+        rollout = runpy.run_path(str(TOOL_ROOT / "scripts/run/rollout_so101.py"))
+        site = {"model": {"checkpoint_sha256": "c" * 64, "device": "cuda", "action_horizon": 8}, "service": {}}
+        client = Mock(metadata={"model_type": "synthetic", "checkpoint_sha256": "c" * 64,
+                                "model_device": "cuda", "action_horizon": 8, "action_dim": 6,
+                                "random_init": False})
+        client.ping.return_value = {"ok": True}
+        rollout["endpoint"](client, site)
+        site["model"]["model_type"] = "synthetic"
+        rollout["endpoint"](client, site)
+        site["model"]["model_type"] = "wrong-model"
+        with self.assertRaisesRegex(ValueError, "Wrong local model"):
+            rollout["endpoint"](client, site)
 
     def test_fresh_process_automatic_discovery(self) -> None:
         # No manual plugin import or registry edits: exercise installed-distribution discovery.
