@@ -78,7 +78,7 @@ examples/pi05/eval/run_libero_eval.sh
 
 ```bash
 cd /path/to/LoongForge
-# 编辑 configs/libero/libero_weight_object_smoke.yaml 中的 /path/to/...
+# 编辑 examples/xvla/eval/configs/libero/libero_weight_object_smoke.yaml 中的 /path/to/...
 examples/xvla/eval/run_libero_eval.sh
 ```
 

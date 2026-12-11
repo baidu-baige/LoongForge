@@ -14,7 +14,7 @@ _SPEC.loader.exec_module(summarize)
 def _result(**overrides):
     base = {
         "model_name": "pi05_ddp",
-        "script": "/repo/examples/embodied/pi05/run.sh",
+        "script": "/repo/examples/pi05/finetuning/run_pi05_ddp_finetune.sh",
         "passed": True,
         "failed_metrics": [],
         "warnings": [],
