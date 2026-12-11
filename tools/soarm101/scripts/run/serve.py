@@ -33,7 +33,7 @@ def load_site(path: Path) -> dict:
 def verify_install(install_dir: Path, expected_digest: str) -> None:
     install = json.loads((install_dir / "install_manifest.json").read_text())
     if install.get("checkpoint_sha256") != expected_digest:
-        raise ValueError("site.yaml checkpoint digest does not match the installed model")
+        raise ValueError("Site configuration checkpoint digest does not match the installed model")
     files = json.loads((install_dir / "manifest.json").read_text())["files"]
     for relative, meta in sorted(files.items()):
         source = (install_dir / relative).resolve()
@@ -114,6 +114,7 @@ def load_mps(model: dict) -> dict:
     policy.model.to(device)
     policy.eval()
 
+    # Preserve the configured model-name prefix for existing clients.
     prefix = f"loongforge-pi05-{model['name'].removeprefix('pi05_')}"
     stats = str(install_dir / "dataset_statistics.json")
     metadata = dict(
@@ -141,25 +142,38 @@ def load_cuda(config: Path) -> tuple[dict, int]:
         raise ValueError("Pi05 CUDA serving requires use_bf16: false to preserve native per-layer dtypes")
     if model.get("action_dim") != 6 or model.get("state_dim") != 6:
         raise ValueError("SO101 serving requires six action/state dimensions")
-    processor = json.loads((Path(server.ckpt_path) / "processor_config.json").read_text())["processor_kwargs"]
+    checkpoint = Path(server.ckpt_path).expanduser()
+    processor = json.loads((checkpoint / "processor_config.json").read_text())["processor_kwargs"]
+    import torch
+    from loongforge.evaluation.embodied.factories.registry import build_model_spec
+    from loongforge.models.embodied.pi05.modeling_pi05 import DEFAULT_IMAGE_SIZE
+
+    views = processor.get("num_images")
+    # The bridge sends only real images, in checkpoint order; no padding mask.
+    if type(views) is not int or views <= 0 or processor.get("image_mask") != [True] * views:
+        raise ValueError("Checkpoint requires unsupported camera padding or an invalid view count")
     expected = {
-        "image_size": 224, "image_resize_strategy": "resize_with_pad",
+        "image_size": DEFAULT_IMAGE_SIZE,
+        "image_resize_strategy": "resize_with_pad",
         "image_normalize_mode": server.eval_image_normalize_mode,
         "normalization_mode": server.eval_normalization_mode,
-        "num_images": 2, "image_mask": [True, True], "max_token_len": 200,
+        # Native PI05Policy.predict_action tokenizes to this fixed length.
+        "max_token_len": 200,
         "use_aloha_pi_delta_actions": False,
     }
     if any(processor.get(key) != value for key, value in expected.items()):
         raise ValueError("Checkpoint preprocessing differs from native serving configuration")
 
-    import torch
-    from loongforge.evaluation.embodied.factories.registry import build_model_spec
-
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable")
+    with (checkpoint / "model.safetensors").open("rb") as weights:
+        digest = hashlib.file_digest(weights, "sha256").hexdigest()
     spec = build_model_spec(server, model)
     torch.cuda.empty_cache()
-    return dict(model=spec.model, metadata=spec.metadata,
+    metadata = {**spec.metadata, "model_device": server.device, "num_images": views, "checkpoint_sha256": digest}
+    return dict(model=spec.model, metadata=metadata,
                 dataset_statistics_path=server.dataset_statistics_path,
-                action_dim=6, request_id_prefix="loongforge-pi05-pick30"), server.port
+                action_dim=6, request_id_prefix="loongforge-pi05"), server.port
 
 
 def main() -> None:

@@ -9,6 +9,7 @@ import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from policy_config_example import example_config
+from test_rpc import unverified_config
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
 CONTROL_AVAILABLE = importlib.util.find_spec("lerobot") is not None
@@ -45,6 +47,30 @@ class LoadingTests(unittest.TestCase):
     def load_policy(self):
         config = self.load_config()
         return get_policy_class(config.type).from_pretrained(self.config_path, config=config)
+
+    def test_rollout_builds_policy_without_a_template(self) -> None:
+        rollout = runpy.run_path(str(TOOL_ROOT / "scripts/run/rollout_so101.py"))
+        site = {
+            "service": {"host": "127.0.0.1", "port": 12345, "reset_timeout_s": 1.5},
+            "model": {"checkpoint_sha256": "b" * 64},
+            "robot": {
+                "cameras": {"bench": {"width": 640, "height": 360}, "hand": {"width": 320, "height": 240}},
+                "camera_order": ["hand", "bench"],
+            },
+        }
+        policy, caps = rollout["site_config"](site)
+        self.assertIsNone(caps)
+        self.assertEqual(policy["camera_keys"], ["observation.images.hand", "observation.images.bench"])
+        self.assertEqual(policy["input_features"]["observation.images.hand"]["shape"], [3, 240, 320])
+        self.assertEqual(policy["input_features"]["observation.images.bench"]["shape"], [3, 360, 640])
+        self.assertEqual(policy["port"], 12345)
+        self.assertEqual(policy["request_timeout_s"], 1.5)
+        self.assertFalse(policy["use_infer_timeout"])
+        (self.config_path / "config.json").write_text(json.dumps(policy), encoding="utf-8")
+        self.assertEqual(self.load_config().contract_dict(), policy)
+        site["robot"]["camera_order"] = ["hand", "hand"]
+        with self.assertRaisesRegex(ValueError, "camera_order"):
+            rollout["site_config"](site)
 
     def test_fresh_process_automatic_discovery(self) -> None:
         # No manual plugin import or registry edits: exercise installed-distribution discovery.
@@ -132,13 +158,12 @@ print('PASS: native third-party discovery')
             self.assertIn("request_timeout_s", str(raised.exception.__cause__))
 
     def test_invalid_features_and_device(self) -> None:
-        config_class = PreTrainedConfig.get_choice_class("loongforge")
         with self.assertRaisesRegex(ValueError, "device=cpu"):
-            config_class(device="cuda")
+            unverified_config(device="cuda")
         with self.assertRaisesRegex(ValueError, "ACTION"):
-            config_class(output_features={"action": PolicyFeature(FeatureType.ACTION, (7,))})
+            unverified_config(output_features={"action": PolicyFeature(FeatureType.ACTION, (7,))})
         with self.assertRaisesRegex(ValueError, "normalization"):
-            config_class(normalization_mapping={"ACTION": NormalizationMode.MEAN_STD})
+            unverified_config(normalization_mapping={"ACTION": NormalizationMode.MEAN_STD})
 
     def test_not_deployment_ready(self) -> None:
         with self.assertRaisesRegex(ValueError, "unconfirmed action limit"):
@@ -153,11 +178,10 @@ print('PASS: native third-party discovery')
         config.validate_deployment_contract()
 
     def test_local_model_modes_and_remote_code_rejected(self) -> None:
-        config_class = PreTrainedConfig.get_choice_class("loongforge")
         for option in ({"use_amp": True}, {"use_peft": True}, {"push_to_hub": True},
                        {"dtype": "float32"}, {"trust_remote_code": True}):
             with self.subTest(option=option), self.assertRaises(ValueError):
-                config_class(**option)
+                unverified_config(**option)
         with self.assertRaisesRegex(ValueError, "trust_remote_code"):
             get_policy_class("loongforge").from_pretrained(self.config_path, trust_remote_code=True)
 

@@ -13,13 +13,6 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTr
 from .contract import ACTION_NAMES, validate_config
 
 
-def _input_features() -> dict[str, PolicyFeature]:
-    return {
-        "observation.state": PolicyFeature(FeatureType.STATE, (6,)),
-        "observation.images.front": PolicyFeature(FeatureType.VISUAL, (3, 480, 640)),
-    }
-
-
 def _action_limits() -> dict[str, list[float] | None]:
     return {name: [0.0, 100.0] if name == "gripper.pos" else None for name in ACTION_NAMES}
 
@@ -29,7 +22,7 @@ def _action_limits() -> dict[str, list[float] | None]:
 class LoongForgeConfig(PreTrainedConfig):
     device: str | None = "cpu"
     push_to_hub: bool = False
-    input_features: dict[str, PolicyFeature] | None = field(default_factory=_input_features)
+    input_features: dict[str, PolicyFeature] | None = None
     output_features: dict[str, PolicyFeature] | None = field(
         default_factory=lambda: {"action": PolicyFeature(FeatureType.ACTION, (6,))},
     )
@@ -37,11 +30,11 @@ class LoongForgeConfig(PreTrainedConfig):
         default_factory=lambda: {key: NormalizationMode.IDENTITY for key in ("STATE", "VISUAL", "ACTION")},
     )
     host: str = "127.0.0.1"
-    port: int = 10093
+    port: int | None = None
     connect_timeout_s: float = 5.0
     request_timeout_s: float = 2.0
     use_infer_timeout: bool = True  # Only infer can opt out; reset always uses request_timeout_s.
-    camera_keys: list[str] = field(default_factory=lambda: ["observation.images.front"])
+    camera_keys: list[str] = field(default_factory=list)
     action_feature_names: list[str] = field(default_factory=lambda: list(ACTION_NAMES))
     joint_unit: str = "degrees"
     gripper_range: list[float] = field(default_factory=lambda: [0.0, 100.0])

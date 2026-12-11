@@ -31,10 +31,20 @@ if CONTROL_AVAILABLE:
     from lerobot_policy_loongforge.modeling_loongforge import LoongForgePolicy
 
 
+def unverified_config(**kwargs):
+    return LoongForgeConfig(**({
+        "port": 10093,
+        "camera_keys": ["observation.images.front"],
+        "input_features": {
+            "observation.state": PolicyFeature(FeatureType.STATE, (6,)),
+            "observation.images.front": PolicyFeature(FeatureType.VISUAL, (3, 8, 16)),
+        },
+    } | kwargs))
+
+
 def synthetic_config(**kwargs):
     """All limits and checkpoint flag below are synthetic test declarations only."""
-    config = LoongForgeConfig(**kwargs)
-    config.input_features["observation.images.front"] = PolicyFeature(FeatureType.VISUAL, (3, 8, 16))
+    config = unverified_config(**kwargs)
     for name in config.action_feature_names[:-1]:
         config.action_limits[name] = [-90.0, 90.0]
     config.checkpoint_contract_verified = True
@@ -325,7 +335,7 @@ class PolicyRpcTests(unittest.TestCase):
                                   ({'random_init': True}, 'mismatch'), ({'action_dim': 7}, 'mismatch')]:
             fake = FakePolicy()
             with self.subTest(changes=changes), LoopbackServer(fake, metadata=meta | changes) as server:
-                cfg = LoongForgeConfig(port=server.port, expected_checkpoint_sha256=digest)
+                cfg = unverified_config(port=server.port, expected_checkpoint_sha256=digest)
                 policy = LoongForgePolicy(cfg)
                 try:
                     batch, _ = native_batch(cfg)
@@ -350,7 +360,7 @@ class PolicyRpcTests(unittest.TestCase):
 
     def test_unverified_config_rejected_before_network(self):
         with patch("lerobot_policy_loongforge.modeling_loongforge.PolicyClient") as factory:
-            policy = LoongForgePolicy(LoongForgeConfig())
+            policy = LoongForgePolicy(unverified_config())
             with self.assertRaisesRegex(ValueError, "unconfirmed action limit"):
                 policy.select_action({})
             self.assertTrue(policy._closed)

@@ -30,16 +30,50 @@ uv sync --project tools/soarm101 --extra control --python 3.13 --no-python-downl
 
 LeRobot is pinned to the commit in [pyproject.toml](pyproject.toml). LoongForge is installed in editable mode from the current checkout; see [compatibility.json](compatibility.json) for the compatibility baseline. Other dependencies are resolved within their declared version ranges, and the generated `uv.lock` is not committed. Installing the control client does not install models, download weights, or connect to the arm.
 
-## 2. Prepare the configuration and model
+## 2. Prepare site and model configuration
 
-Provision the site files and model artifacts under `outputs/soarm101/` separately; they are not shipped with this tool.
+Prepare your own configuration and artifacts; they are not shipped with the tool. The default site file is `outputs/soarm101/configs/site.yaml`; use `--site` to select another file. Populate its sections from these sources:
 
-| Setup | What to prepare |
+| Site fields | Source |
 |---|---|
-| **Mac MPS inference and local control** | In `site.yaml`, check the `service` address, the model directory, digest, and task under `model`, the serial port, cameras, and calibration directory under `robot`, and the `limits` settings. Prepare the model directory separately with the checkpoint, tokenizer, dataset statistics, source configuration, install manifests, and required `runtime_deps`. Relative paths for `model.install_dir` and `robot.calibration_dir` are resolved against the parent of the directory containing the site YAML (`outputs/soarm101/` by default). |
-| **Linux / Pod CUDA inference** | In a container with an existing LoongForge CUDA environment, edit `serve_pi05_pick30.yaml` so the checkpoint, tokenizer, dataset statistics, and CUDA device refer to resources available inside the container. This setup does not use the Mac `.venv` or model install directory. |
+| `robot` | Use the device discovery and native calibration commands below for the serial port, follower ID, calibration directory, and cameras. Use the same `robot` settings for recording, then check camera names and dimensions in the dataset's `meta/info.json` features. `camera_order` must match the training view order; if omitted, the tool uses the order declared under `cameras`. |
+| `model` | Use the installed checkpoint and training configuration for `name`, `install_dir`, `device: mps`, `checkpoint_sha256`, `action_dim`, and `action_horizon`. Use the training task text for `task` and check `fps` against `meta/info.json`. The Mac model directory needs the checkpoint, tokenizer, dataset statistics, `serve_source.yaml`, install manifests, and `runtime_deps`. |
+| `service`, `limits` | Set `host: 127.0.0.1` and a free local port. Optionally set `connect_timeout_s`, `preview_timeout_s`, and `reset_timeout_s`; actual rollout inference has no reply deadline. Set joint action bounds and `max_relative_target` only after operator verification; calibration does not produce these safety settings. |
 
-For a physical rollout on Mac, use a calibrated SO101 follower and match the checkpoint's two camera inputs (`front` and `wrist`) and six-axis joint order. Verify the camera indices and actual resolutions. Do not change resolutions or limits just to bypass an error.
+Relative `model.install_dir` and `robot.calibration_dir` paths resolve against the parent of the directory containing the site YAML. The bridge policy configuration is built from the site settings; there is no separately maintained policy JSON.
+
+Use this site YAML structure. Replace every placeholder and add a `cameras` entry for each training view.
+
+```yaml
+service:
+  host: 127.0.0.1
+  port: <local RPC port>
+robot:
+  type: so101_follower
+  use_degrees: true
+  id: <follower calibration ID>
+  port: <follower serial port>
+  calibration_dir: <follower calibration directory>
+  cameras:
+    <training view name>:
+      type: opencv
+      index_or_path: <camera index or path>
+      width: <recorded width>
+      height: <recorded height>
+      fps: <camera FPS>
+model:
+  name: <model name>
+  install_dir: <installed model directory>
+  device: mps
+  checkpoint_sha256: <installed checkpoint SHA-256>
+  task: <training instruction>
+  fps: <recording FPS>
+  action_dim: 6
+  action_horizon: <trained action horizon>
+limits: {}
+```
+
+**CUDA:** Create a YAML using LoongForge's [native eval examples](../../examples/pi05/eval/configs/) as a reference. Fill `model` from the Pi0.5 training configuration and `server` with the checkpoint, tokenizer, training dataset statistics, CUDA device, and port available in the container. Set `use_bf16: false` to preserve native per-layer dtypes, and match the normalization settings in the checkpoint's `processor_config.json`. LeRobot calibration and recording do not generate this CUDA file.
 
 ## 3. Start the inference service
 
@@ -49,13 +83,13 @@ Both environments use [`scripts/run/serve.py`](scripts/run/serve.py). Run the co
 # Mac MPS: reads outputs/soarm101/configs/site.yaml by default
 tools/soarm101/.venv/bin/python -IB tools/soarm101/scripts/run/serve.py
 
-# Linux / Pod CUDA: use the container's Python and native eval configuration
-PYTHONPATH="$PWD" CUDA_VISIBLE_DEVICES=0 python3 -B \
+# Linux / Pod CUDA: set CUDA_EVAL_CONFIG to your eval YAML; use the container's Python and native eval configuration
+PYTHONPATH="$PWD" python3 -B \
   tools/soarm101/scripts/run/serve.py \
-  --config outputs/soarm101/configs/serve_pi05_pick30.yaml
+  --config "$CUDA_EVAL_CONFIG"
 ```
 
-Wait for `PolicyServer listening` before continuing. The examples use port `10094` on Mac and `10093` on CUDA. On Mac, use `--site PATH` to select a custom site configuration. `--site` and `--config` are mutually exclusive. The Pod command starts a service inside the Pod; it does not make the service directly reachable from the Mac. The next section assumes the inference service and the robot are both local to the Mac.
+Wait for `PolicyServer listening` before continuing. Check the listening port from your configuration. On Mac, use `--site PATH` to select a custom site configuration. `--site` and `--config` are mutually exclusive. The Pod command starts a service inside the Pod; it does not make the service directly reachable from the Mac. The next section assumes the inference service and the robot are both local to the Mac.
 
 ## 4. Preview and run a physical rollout
 
@@ -74,23 +108,28 @@ If the Mac service uses a custom site configuration, pass the same `--site PATH`
 
 **Before typing `MOVE`:** Verify calibration, joint limits, a clear workspace, and an independent way to stop the arm. LeRobot's native robot connection writes motor settings and enables torque. Leaving limits unset does not verify the robot's physical range. `move` starts one rollout with no time limit and no automatic success detection. Press `Ctrl-C` to request a normal stop. **`Ctrl-C` is not an emergency stop** and may not interrupt a pending RPC.
 
-## 5. Calibrate and record demonstrations
+## 5. Calibrate and record: where the settings come from
 
-Use LeRobot's native commands for calibration and recording. Before recalibrating, check the available arguments: use `--teleop.*` for the leader and `--robot.*` for the follower. Make sure the calibration files are saved where the recording or rollout configuration expects them.
-
-```bash
-tools/soarm101/.venv/bin/python -IB -m lerobot.scripts.lerobot_calibrate --help
-```
-
-Before recording, check the leader and follower ports, IDs, calibration directories, and camera settings. Keep `dataset.push_to_hub: false` to save data locally only:
+Use LeRobot to discover the serial ports and cameras. Reuse existing calibration when available; run `lerobot_calibrate` below only to create or update it. Calibration connects to the arm and writes calibration data interactively; stay at the robot. Set the shell variables to your actual serial port, device ID, and calibration directory before running the command.
 
 ```bash
-HF_LEROBOT_HOME="$PWD/outputs/soarm101/datasets" \
-  tools/soarm101/.venv/bin/python -IB -m lerobot.scripts.lerobot_record \
-  --config_path=outputs/soarm101/configs/record_cube_pick30.yaml
+tools/soarm101/.venv/bin/lerobot-find-port
+tools/soarm101/.venv/bin/lerobot-find-cameras opencv
+tools/soarm101/.venv/bin/python -IB -m lerobot.scripts.lerobot_calibrate \
+  --robot.type=so101_follower --robot.port="$FOLLOWER_PORT" \
+  --robot.id="$FOLLOWER_ID" --robot.calibration_dir="$FOLLOWER_CAL_DIR"
 ```
 
-To record a single trial, use `record_cube_smoke.json` in the same directory. For manually segmented recording, use `record_cube_manual.yaml`. The bridge does not train models.
+The follower calibration is written to `$FOLLOWER_CAL_DIR/$FOLLOWER_ID.json`. Use that same ID and directory under `robot` in the site YAML. For the leader use `--teleop.type=so101_leader` and the corresponding `--teleop.*` options.
+
+LeRobot does not generate a recording YAML. Use `lerobot-record --help` to write your own: reuse the follower, calibration, and camera settings under `robot` (omit the bridge-only `camera_order`); put leader settings under `teleop`; set `repo_id`, `root`, `single_task`, frame rate, and episode count under `dataset`, with `push_to_hub: false` to keep data local. Set `RECORD_CONFIG` to that file and run:
+
+```bash
+tools/soarm101/.venv/bin/python -IB -m lerobot.scripts.lerobot_record \
+  --config_path="$RECORD_CONFIG"
+```
+
+After recording, use `meta/info.json` under `dataset.root` to check frame rate, camera names, and dimensions. Keep the training view order and processor configuration with the checkpoint. The bridge does not train models.
 
 ## Layout and troubleshooting
 

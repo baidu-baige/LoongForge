@@ -39,24 +39,49 @@ def load_site(path):
     return site
 
 
-def policy_template(site):
-    policy = json.loads((Path(site['_root']) / 'configs/policies/loongforge_pick30_policy/config.json').read_text())
-    policy.update(
-        host=site['service']['host'], port=site['service']['port'],
-        expected_checkpoint_sha256=site['model']['checkpoint_sha256'],
-        # The local model may compute past any small deadline on first call;
-        # infer has no reply timeout, reset keeps a bounded one.
-        use_infer_timeout=False, request_timeout_s=3.0,
-    )
-    return policy
+def camera_names(cfg):
+    names = cfg.get('camera_order', list(cfg['cameras']))
+    require(isinstance(names, list) and bool(names) and len(names) == len(cfg['cameras'])
+            and set(names) == set(cfg['cameras']), 'robot.camera_order must list each configured camera once')
+    return names
+
+
+def service_timeouts(site):
+    from lerobot_policy_loongforge.contract import finite_number
+
+    service = site['service']
+    values = tuple(service.get(key, default) for key, default in (
+        ('connect_timeout_s', 5.0), ('preview_timeout_s', 180.0), ('reset_timeout_s', 3.0),
+    ))
+    require(all(finite_number(value) and value > 0 for value in values), 'Service timeouts must be positive and finite')
+    return values
 
 
 def site_config(site):
-    from lerobot_policy_loongforge.contract import validate_config
-    policy = policy_template(site)
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot_policy_loongforge.configuration_loongforge import LoongForgeConfig
+
+    robot = site['robot']
+    names = camera_names(robot)
+    cameras = robot['cameras']
+    keys = [f'observation.images.{name}' for name in names]
+    features = {'observation.state': PolicyFeature(FeatureType.STATE, (len(JOINTS),))}
+    for name, key in zip(names, keys):
+        camera = cameras[name]
+        features[key] = PolicyFeature(FeatureType.VISUAL, (3, camera['height'], camera['width']))
+    service = site['service']
+    connect_timeout, _, reset_timeout = service_timeouts(site)
+    model = site['model']
+    require(bool(model['checkpoint_sha256']), 'A checkpoint SHA-256 digest is required for rollout')
+    config = LoongForgeConfig(
+        input_features=features, camera_keys=keys, host=service['host'], port=service['port'],
+        connect_timeout_s=connect_timeout, request_timeout_s=reset_timeout, use_infer_timeout=False,
+        expected_checkpoint_sha256=model['checkpoint_sha256'],
+    )
     limits = site.get('limits') or {}
-    policy['action_limits'].update(limits.get('action_limits') or {})
-    validate_config(policy, deployment_ready=True)
+    config.action_limits.update(limits.get('action_limits') or {})
+    config.validate_deployment_contract()
+    policy = config.contract_dict()
     caps = limits.get('max_relative_target')
     # A six-null dict means unspecified (LeRobot default), not six zeros.
     if isinstance(caps, dict) and set(caps) == set(JOINTS) and all(v is None for v in caps.values()):
@@ -79,8 +104,12 @@ def native_cap_args(cap):
 
 def robot_settings(site):
     cfg = dict(site['robot'])
-    require(cfg['type'] == 'so101_follower' and cfg['id'] == 'cube_follower' and cfg['use_degrees'] is True
-            and list(cfg['cameras']) == ['front', 'wrist'], 'Unexpected SO101 hardware configuration')
+    require(cfg['type'] == 'so101_follower' and cfg['use_degrees'] is True, 'Expected SO101 in degree mode')
+    ident = cfg['id']
+    require(isinstance(ident, str) and bool(ident.strip()) and Path(ident).name == ident
+            and ident not in ('.', '..'), 'robot.id must be a single calibration file stem')
+    camera_names(cfg)
+    require(all(cam.get('type') == 'opencv' for cam in cfg['cameras'].values()), 'Only OpenCV cameras are supported')
     require(Path(cfg['port']).is_char_device(), 'Follower serial port not present: ' + cfg['port'])
     cal = json.loads((Path(cfg['calibration_dir']) / (cfg['id'] + '.json')).read_text())
     require(set(cal) == set(JOINTS) and all(cal[k]['id'] == i for i, k in enumerate(JOINTS, 1)),
@@ -112,11 +141,13 @@ def capture(cfg):
             stack.callback(cam.disconnect)
         obs = arm.get_observation()
         state = np.array([obs[k + '.pos'] for k in JOINTS], dtype=np.float32)
-        images = [obs[k].copy() for k in ('front', 'wrist')]
+        names = camera_names(cfg)
+        images = [obs[k].copy() for k in names]
     require(np.isfinite(state).all() and 0 <= state[-1] <= 100, 'Invalid joint observation')
-    front = cfg['cameras']['front']
-    require(all(a.shape == (front['height'], front['width'], 3) and a.dtype == np.uint8 for a in images),
-            'Unexpected camera image')
+    for name, image in zip(names, images):
+        camera = cfg['cameras'][name]
+        require(image.shape == (camera['height'], camera['width'], 3) and image.dtype == np.uint8,
+                f'Unexpected camera image: {name}')
     return state, images
 
 
@@ -126,13 +157,14 @@ def endpoint(client, site):
                     checkpoint_sha256=site['model']['checkpoint_sha256'],
                     action_dim=6, action_horizon=site['model']['action_horizon'], random_init=False)
     require(all(meta.get(k) == v for k, v in expected.items()), 'Wrong local model/service')
-    require(client.ping(timeout=5).get('ok') is True, 'Local service ping failed')
+    if 'num_images' in meta:
+        require(meta['num_images'] == len(camera_names(site['robot'])), 'Camera count differs from checkpoint')
+    require(client.ping(timeout=service_timeouts(site)[0]).get('ok') is True, 'Local service ping failed')
 
 
 def predict(client, state, images, site):
     import numpy as np
     model = site['model']
-    prefix = f"loongforge-pi05-{model['name'].removeprefix('pi05_')}"
     episode = 'shadow-' + uuid4().hex
     # Inspect one whole chunk; no cache and no action dispatch. This episode is never reused for movement.
     # The preview is the designated cold-start warmup: budget well past observed
@@ -140,11 +172,12 @@ def predict(client, state, images, site):
     # reported, not mistaken for a dead service.
     reply = client.request('infer', dict(images=images, state=state, instructions=[model['task']],
                            episode_id=episode, episode_step=0, return_action_chunk=True,
-                           disable_action_cache=True), timeout=180)
+                           disable_action_cache=True), timeout=service_timeouts(site)[1])
     require(reply.get('ok') is True and reply.get('type') == 'inference_result',
             f"Inference failed: {reply.get('error')}")
     data = reply['data']
-    require(data['request_id'] == f'{prefix}-{episode}-0', 'Wrong prediction identity')
+    request_id = data.get('request_id')
+    require(isinstance(request_id, str) and request_id.endswith(f'-{episode}-0'), 'Wrong prediction identity')
     chunk = data['actions']
     require(isinstance(chunk, np.ndarray) and chunk.shape == (model['action_horizon'], 6)
             and chunk.dtype == np.float32
@@ -195,7 +228,7 @@ def main():
     if moving:
         cap_args = native_cap_args(caps)
     from loongforge.evaluation.embodied.transport.client import PolicyClient
-    with closing(PolicyClient(site['service']['host'], site['service']['port'], timeout=5)) as client:
+    with closing(PolicyClient(site['service']['host'], site['service']['port'], timeout=service_timeouts(site)[0])) as client:
         endpoint(client, site)
         state, images = capture(cfg)
         chunk = predict(client, state, images, site)
@@ -211,7 +244,7 @@ def main():
     print('Next: NEW predictions, not replay of this preview. Native connect writes motor settings and '
           'enables torque. Disconnect requests torque off. Keep arm supported, space clear, and an '
           'independent stop at hand. No time limit or automatic success detection. Press Ctrl-C when the '
-          'cube is picked up. Ctrl-C requests a stop; it may not interrupt a pending inference. '
+          'task is complete. Ctrl-C requests a stop; it may not interrupt a pending inference. '
           'Abort on an unexpected calibration prompt.')
     if input('At the arm, ready to stop, type MOVE to start: ') != 'MOVE':
         raise SystemExit('Cancelled before motion')
