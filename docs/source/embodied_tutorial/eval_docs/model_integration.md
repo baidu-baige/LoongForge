@@ -195,8 +195,8 @@ env_actions = decoder(raw_chunk, ctx)                       # __call__(actions[H
 No GPU / weights needed; use this to validate the eval helpers before fully loading the model:
 
 ```bash
-cd /workspace/LoongForge-VLA
-PYTHONPATH=/workspace/LoongForge-VLA python - <<'PY'
+cd /workspace/LoongForge
+PYTHONPATH=/workspace/LoongForge python - <<'PY'
 import numpy as np
 from loongforge.evaluation.embodied.servers.predict_action_interface import (
     call_predict_action,

@@ -1381,10 +1381,10 @@ def build_argparser() -> argparse.ArgumentParser:
     """Run build_argparser."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="")
-    parser.add_argument("--loongforge-root", default=os.environ.get("LOONGFORGE_ROOT", "/workspace/LoongForge-VLA"))
+    parser.add_argument("--loongforge-root", default=os.environ.get("LOONGFORGE_ROOT", "/workspace/LoongForge"))
     parser.add_argument(
         "--eval-root",
-        default=os.environ.get("EVAL_ROOT", "/workspace/LoongForge-VLA/loongforge/evaluation/embodied"),
+        default=os.environ.get("EVAL_ROOT", "/workspace/LoongForge/loongforge/evaluation/embodied"),
     )
     parser.add_argument("--robotwin-path", default=os.environ.get("ROBOTWIN_PATH", "/workspace/RoboTwin"))
     parser.add_argument("--robotwin-python", default=os.environ.get("ROBOTWIN_PYTHON", sys.executable))
@@ -1421,7 +1421,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-sec", type=float, default=None)
     parser.add_argument(
         "--output-dir",
-        default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied/reports/manual/robotwin/official_eval",
+        default="/workspace/LoongForge/loongforge/evaluation/embodied/reports/manual/robotwin/official_eval",
     )
     parser.add_argument("--keep-config", action="store_true")
     parser.add_argument("--worker-local-files", action="store_true")

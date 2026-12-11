@@ -1,6 +1,6 @@
-# LoongForge-VLA Offline Evaluation — User Guide
+# LoongForge Offline Evaluation — User Guide
 
-LoongForge-VLA offline evaluation runs a policy against a simulation benchmark from a single YAML config. You point the CLI at one `--config <yaml>` file; it launches the benchmark simulator and an independent model server, runs the rollout, and writes results.
+LoongForge offline evaluation runs a policy against a simulation benchmark from a single YAML config. You point the CLI at one `--config <yaml>` file; it launches the benchmark simulator and an independent model server, runs the rollout, and writes results.
 
 ---
 
@@ -44,10 +44,10 @@ The example below runs LIBERO with pi05:
       ckpt_path: /path/to/pi05_libero_finetuned_v044
       dataset_statistics_path: /path/to/pi05_libero_finetuned_v044/dataset_statistics.json
       tokenizer_path: /path/to/paligemma-3b-pt-224
-      loongforge_root: /path/to/LoongForge-VLA
+      loongforge_root: /path/to/LoongForge
       log: /path/to/.../policy_server.log
     env:
-      eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+      eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
       libero_config_path: /path/to/libero_config
       ld_library_path: /path/to/nvidia_lib
     run:
@@ -109,7 +109,7 @@ server:
   dataset_statistics_path: /path/to/dataset_statistics.json
   tokenizer_path: /path/to/paligemma-3b-pt-224
   use_bf16: false
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
   random_init: false         # true = run with random weights (connectivity check)
 
 run:

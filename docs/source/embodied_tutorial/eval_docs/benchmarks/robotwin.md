@@ -33,7 +33,7 @@ The official evaluator video logging launches `ffmpeg` directly — link the `im
 Run from inside the **benchmark** environment. The run scripts and eval YAMLs ship with `/path/to/...` placeholders — fill them in before running:
 
 ```bash
-cd /path/to/LoongForge-VLA
+cd /path/to/LoongForge
 examples/pi05/eval/run_robotwin_eval.sh    # pi05, action_bridge: pi05_aloha_14d
 examples/xvla/eval/run_robotwin_eval.sh    # xvla, action_bridge: ee6d_dual
 examples/lingbot_va/eval/run_robotwin_eval.sh    # LingBot-VA, action_bridge: lingbot_va_ee_quat_16d (default config: robotwin_50tasks.yaml)

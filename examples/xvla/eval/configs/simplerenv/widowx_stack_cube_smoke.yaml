@@ -52,7 +52,7 @@ server:
   port: 13213
   health_port: 13214
   python: /path/to/loongforge/bin/python
-  log: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/xvla/simplerenv/widowx_stack_cube_smoke/policy_server.log
+  log: /path/to/LoongForge/loongforge/evaluation/embodied/reports/xvla/simplerenv/widowx_stack_cube_smoke/policy_server.log
   start_timeout_sec: 2400
   random_init: false
   ckpt_path: /path/to/X-VLA-WidowX
@@ -60,17 +60,17 @@ server:
   tokenizer_path: /path/to/X-VLA-WidowX
   dataset_statistics_path: ""
   use_bf16: false
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   simplerenv_root: /path/to/SimplerEnv
   ld_library_path: /path/to/nvidia_lib
   nvidia_lib_dir: /path/to/nvidia_lib
   nvidia_icd_json: /path/to/nvidia_icd.json
 
 run:
-  output_dir: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/xvla/simplerenv/widowx_stack_cube_smoke
+  output_dir: /path/to/LoongForge/loongforge/evaluation/embodied/reports/xvla/simplerenv/widowx_stack_cube_smoke
   seed: 7
   episode_idx: 0
   obj_episode_id: 0

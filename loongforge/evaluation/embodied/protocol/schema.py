@@ -3,7 +3,7 @@
 
 """Canonical protocol types for VLA offline evaluation.
 
-The protocol is framework-agnostic: LoongForge-VLA, OpenVLA, Octo, pi0, or any custom
+The protocol is framework-agnostic: LoongForge, OpenVLA, Octo, pi0, or any custom
 policy only needs to implement a compatible policy server.
 """
 

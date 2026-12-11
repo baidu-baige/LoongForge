@@ -111,7 +111,7 @@ DISTRIBUTED_TRAINING_ARGS=(
 # ── Logging params ────────────────────────────────────────────
 LOGGING_ARGS=(
     --log-interval 1
-    --wandb-project loongforge-vla
+    --wandb-project loongforge
     --wandb-mode disabled
 )
 

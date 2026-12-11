@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge-VLA}
+REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge}
 EXAMPLE_EVAL_ROOT=${EXAMPLE_EVAL_ROOT:-${REPO_ROOT}/examples/fastwam/eval}
 CONFIG=${CONFIG:-${EXAMPLE_EVAL_ROOT}/configs/libero/libero_spatial.yaml}
 if [[ "${CONFIG}" != /* ]]; then

@@ -70,10 +70,10 @@ server:
   embodiment_tag: libero_sim
   chunk_execute_steps: 8    # official --n_action_steps (chunk is 16 long)
   use_bf16: true
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   mujoco_gl: osmesa
   pyopengl_platform: osmesa
   ld_library_path: /path/to/nvidia_lib

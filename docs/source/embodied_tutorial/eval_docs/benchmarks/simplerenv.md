@@ -53,7 +53,7 @@ The benchmark dataset/assets come from the SimplerEnv repo itself; no separate d
 Two conda environments: the **SimplerEnv client** env and the **model server** env. The run scripts and eval YAMLs ship with `/path/to/...` placeholders — fill them in before running:
 
 ```bash
-cd /path/to/LoongForge-VLA
+cd /path/to/LoongForge
 
 # xvla (task success template)
 examples/xvla/eval/run_simplerenv_eval.sh

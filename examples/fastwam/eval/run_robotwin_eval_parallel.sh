@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge-VLA}
+REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge}
 EXAMPLE_EVAL_ROOT=${EXAMPLE_EVAL_ROOT:-${REPO_ROOT}/examples/fastwam/eval}
 CONFIG=${CONFIG:-${EXAMPLE_EVAL_ROOT}/configs/robotwin/robotwin_fastwam_parallel.yaml}
 if [[ "${CONFIG}" != /* ]]; then
@@ -28,5 +28,5 @@ export DIFFSYNTH_MODEL_BASE_PATH=${DIFFSYNTH_MODEL_BASE_PATH:-/path/to/models}
 # Do NOT pin CUDA_VISIBLE_DEVICES: the coordinator starts one service per GPU
 # listed under `servers[].gpus` and pins each sim worker to its service.
 
-MODEL_PYTHON=${MODEL_PYTHON:-/path/to/loongforge_vla/bin/python}
+MODEL_PYTHON=${MODEL_PYTHON:-/path/to/loongforge/bin/python}
 "${MODEL_PYTHON}" -m loongforge.evaluation.embodied.orchestrator.run --config "${CONFIG}"
