@@ -199,7 +199,7 @@ def parse_args():
                         ))
     parser.add_argument("--auto_collect_baseline",
                         action='store_true',
-                        help="Automatically collect baseline from training logs and save into tests/baseline.")
+                        help="Automatically collect baseline from training logs and save into tests/llm_vlm/baseline.")
 
     parser.add_argument("--resume_state_file",
                         type=str,
