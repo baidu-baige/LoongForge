@@ -60,25 +60,25 @@ server:
   port: 12150
   health_port: 12151
   python: /path/to/loongforge/bin/python
-  log: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/dreamzero/libero/libero_spatial/policy_server.log
+  log: /path/to/LoongForge/loongforge/evaluation/embodied/reports/dreamzero/libero/libero_spatial/policy_server.log
   start_timeout_sec: 1800   # 5B DiT + UMT5 + VAE + CLIP load
   ckpt_path: /path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Step26000
   # q99 statistics; ships with the checkpoint at experiment_cfg/metadata.json
   # (regenerate with RLinf toolkits/lerobot/generate_dreamzero_metadata.py if absent).
   dataset_statistics_path: /path/to/RLinf-DreamZero-WAN2.2-5B-LIBERO-SFT-Step26000/experiment_cfg/metadata.json
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
   tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
   use_bf16: true
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   libero_config_path: /path/to/libero_config
   mujoco_gl: osmesa
   pyopengl_platform: osmesa
   ld_library_path: /path/to/nvidia_lib
 
 run:
-  output_dir: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/dreamzero/libero/libero_spatial
+  output_dir: /path/to/LoongForge/loongforge/evaluation/embodied/reports/dreamzero/libero/libero_spatial
   seed: 7
   save_trace: true
   save_replay: true

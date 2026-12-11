@@ -221,12 +221,12 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--server-log",
-        default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied/reports/manual/policy_server.log",
+        default="/workspace/LoongForge/loongforge/evaluation/embodied/reports/manual/policy_server.log",
     )
     parser.add_argument("--action-dim", type=int, default=7)
     parser.add_argument("--server-python", default="/path/to/conda/envs/loongforge/bin/python")
-    parser.add_argument("--loongforge-root", default="/workspace/LoongForge-VLA")
-    parser.add_argument("--eval-root", default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied")
+    parser.add_argument("--loongforge-root", default="/workspace/LoongForge")
+    parser.add_argument("--eval-root", default="/workspace/LoongForge/loongforge/evaluation/embodied")
     parser.add_argument("--libero-config-path", default="")
     parser.add_argument("--mujoco-gl", default="")
     parser.add_argument("--pyopengl-platform", default="")

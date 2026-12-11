@@ -50,11 +50,11 @@ server:
   dataset_statistics_path: /path/to/GR00T-N1.6-bridge/statistics.json
   embodiment_tag: oxe_widowx
   use_bf16: true
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
   chunk_execute_steps: 4
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   # SimplerEnv checkout: use the fork that NVIDIA/Isaac-GR00T pins as its
   # `external_dependencies/SimplerEnv` submodule (github.com/squarefk/SimplerEnv,
   # see that repo's .gitmodules). Upstream simpler-env/SimplerEnv registers

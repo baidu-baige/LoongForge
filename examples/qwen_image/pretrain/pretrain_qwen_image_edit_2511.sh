@@ -101,7 +101,7 @@ MODEL_PARALLEL_ARGS=(
 
 LOAD_SAVE_ARGS=()
 # Load pretrained weights via Megatron checkpoint loading (fsdp_dtensor DCP).
-# Convert the HF DiT checkpoint first: ./convert_qwen_image.sh hg2mcore
+# Convert the HF DiT checkpoint first: ../checkpoint_convert/convert_qwen_image.sh hg2mcore
 if [ -n "$MCORE_LOAD_CKPT" ]; then
     LOAD_SAVE_ARGS+=(--load "$MCORE_LOAD_CKPT")
 fi

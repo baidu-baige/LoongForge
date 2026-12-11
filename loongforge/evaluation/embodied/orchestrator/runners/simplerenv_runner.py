@@ -430,7 +430,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--save-trace", action="store_true")
     parser.add_argument(
         "--output-dir",
-        default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied/reports/manual/simplerenv/smoke",
+        default="/workspace/LoongForge/loongforge/evaluation/embodied/reports/manual/simplerenv/smoke",
     )
     parser.add_argument("--simplerenv-root", default="")
     parser.add_argument("--nvidia-lib-dir", default=os.environ.get("NVIDIA_LIB_DIR", "/path/to/nvidia_lib"))

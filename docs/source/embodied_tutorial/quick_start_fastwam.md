@@ -161,7 +161,7 @@ See the [LIBERO benchmark page](eval_docs/benchmarks/libero.md) for environment 
 
 ```bash
 CONFIG=examples/fastwam/eval/configs/libero/libero_10.yaml \
-REPO_ROOT=/path/to/LoongForge-VLA \
+REPO_ROOT=/path/to/LoongForge \
 BENCHMARK_PYTHON=/path/to/libero/bin/python \
 DIFFSYNTH_MODEL_BASE_PATH=/path/to/models_root \
 bash examples/fastwam/eval/run_libero_eval.sh

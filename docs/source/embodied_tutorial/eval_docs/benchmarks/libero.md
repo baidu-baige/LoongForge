@@ -38,7 +38,7 @@ The benchmark dataset is downloaded following the official LIBERO data instructi
 Run from inside the **benchmark** environment. The run scripts and eval YAMLs ship with `/path/to/...` placeholders — fill them in before running:
 
 ```bash
-cd /path/to/LoongForge-VLA
+cd /path/to/LoongForge
 
 # pi05
 examples/pi05/eval/run_libero_eval.sh
@@ -61,7 +61,7 @@ Environment variables:
 | Variable | Meaning | Default |
 |---|---|---|
 | `CONFIG` | eval YAML config path | `<model>/eval/configs/libero/object_smoke.yaml` (xvla: `libero_weight_object_smoke.yaml`) |
-| `REPO_ROOT` | LoongForge-VLA repo root | `/path/to/LoongForge-VLA` |
+| `REPO_ROOT` | LoongForge repo root | `/path/to/LoongForge` |
 | `BENCHMARK_PYTHON` | LIBERO env interpreter | `/path/to/libero/bin/python` |
 | `CUDA_VISIBLE_DEVICES` | GPU id for the policy server | `0` |
 | `MUJOCO_GL` / `PYOPENGL_PLATFORM` | MuJoCo offscreen GL backend | `osmesa` |

@@ -183,13 +183,13 @@ Fill in the `/path/to/...` placeholders of the evaluation YAML first (`server.ck
 ```bash
 cd /path/to/LoongForge
 
-# RoboTwin-2.0: defaults to configs/robotwin/robotwin_50tasks.yaml, all 50 tasks one after another
+# RoboTwin-2.0: defaults to examples/lingbot_va/eval/configs/robotwin/robotwin_50tasks.yaml, all 50 tasks one after another
 REPO_ROOT=$PWD \
 BENCHMARK_PYTHON=/path/to/robotwin/bin/python \
 CUDA_VISIBLE_DEVICES=0 \
 bash examples/lingbot_va/eval/run_robotwin_eval.sh
 
-# LIBERO-Long: defaults to configs/libero/libero_10_full.yaml, 10 tasks x 50 episodes
+# LIBERO-Long: defaults to examples/lingbot_va/eval/configs/libero/libero_10_full.yaml, 10 tasks x 50 episodes
 REPO_ROOT=$PWD \
 BENCHMARK_PYTHON=/path/to/libero/bin/python \
 CUDA_VISIBLE_DEVICES=0 \

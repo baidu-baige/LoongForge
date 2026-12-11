@@ -51,10 +51,10 @@ server:
   embodiment_tag: simpler_env_google
   chunk_execute_steps: 1       # official --n_action_steps
   use_bf16: true
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   # SimplerEnv checkout: the fork NVIDIA/Isaac-GR00T pins as its
   # `external_dependencies/SimplerEnv` submodule (exposes `agent.eef_pos`).
   simplerenv_root: /path/to/SimplerEnv

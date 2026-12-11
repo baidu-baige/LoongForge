@@ -66,12 +66,12 @@ server:
   host: 127.0.0.1
   port: 12200
   health_port: 12201
-  python: /path/to/loongforge_vla/bin/python
-  log: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/fastwam/libero/parallel/policy_server.log
+  python: /path/to/loongforge/bin/python
+  log: /path/to/LoongForge/loongforge/evaluation/embodied/reports/fastwam/libero/parallel/policy_server.log
   start_timeout_sec: 1800
   ckpt_path: /path/to/fastwam_libero_ckpt.pt
   dataset_statistics_path: /path/to/fastwam_libero_ckpt_dataset_stats.json
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
   tokenizer_path: /path/to/Wan2.2-TI2V-5B/google/umt5-xxl
   use_bf16: true
   chunk_execute_steps: 10
@@ -91,14 +91,14 @@ pools:
     placement: co_locate
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   libero_config_path: /path/to/libero_config
   mujoco_gl: egl        # egl (GPU) or osmesa (CPU software); keep both sides paired
   pyopengl_platform: egl
   ld_library_path: /path/to/nvidia_lib
 
 run:
-  output_dir: /path/to/LoongForge-VLA/loongforge/evaluation/embodied/reports/fastwam/libero/parallel
+  output_dir: /path/to/LoongForge/loongforge/evaluation/embodied/reports/fastwam/libero/parallel
   seed: 42
   save_trace: false
   save_replay: false

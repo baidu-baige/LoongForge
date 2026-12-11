@@ -83,7 +83,7 @@ class LeRobotV3Dataset(LeRobotDataset):
       identity).
 
     See ``motus/motus_dataset.py`` for the Motus multi-frame hook set, and
-    ``fastwam/fastwam_dataset.py`` for the FastWAM multi-frame-observation hook.
+    ``../fastwam/fastwam_dataset.py`` for the FastWAM multi-frame-observation hook.
 
     Args:
         repo_id: HuggingFace repo_id or local dataset identifier
@@ -766,7 +766,7 @@ def _build_lerobot_dataset(
         observation_delta_indices: Multi-frame observation offsets. For v2.0/v2.1
             these drive :class:`LeRobotV2Dataset`'s manual multi-frame decode; for
             v3.0 the multi-frame geometry is instead injected via a
-            ``delta_timestamps_fn`` hook (see ``fastwam/fastwam_dataset.py``).
+            ``delta_timestamps_fn`` hook (see ``../fastwam/fastwam_dataset.py``).
         delta_timestamps_fn: Optional ``delta_timestamps_fn`` hook forwarded to the
             v3.0 map-style dataset (``**strategy_kwargs`` are forwarded alongside).
         (other training_args: see individual dataset classes)

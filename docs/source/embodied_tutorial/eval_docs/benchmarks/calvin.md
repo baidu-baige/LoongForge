@@ -33,7 +33,7 @@ The evaluation needs the original-format CALVIN validation assets, not just a Le
 Run from inside the **benchmark** environment. The run scripts and eval YAMLs ship with `/path/to/...` placeholders — fill them in before running:
 
 ```bash
-cd /path/to/LoongForge-VLA
+cd /path/to/LoongForge
 examples/pi05/eval/run_calvin_eval.sh    # pi05 (connectivity only)
 examples/xvla/eval/run_calvin_eval.sh    # xvla (connectivity only)
 ```

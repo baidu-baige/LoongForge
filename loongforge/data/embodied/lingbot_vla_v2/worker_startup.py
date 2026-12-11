@@ -33,7 +33,7 @@ def arm_spawn_workers() -> None:
     A pre-existing ``sitecustomize`` earlier on the path still wins; ours only
     runs when there is none.
     """
-    here = os.path.dirname(os.path.abspath(__file__))  # .../datasets/lingbot_vla_v2
+    here = os.path.dirname(os.path.abspath(__file__))  # .../data/embodied/lingbot_vla_v2
     bootstrap = os.path.join(here, "spawn_bootstrap")
     existing = os.environ.get("PYTHONPATH", "")
     if bootstrap not in existing.split(os.pathsep):

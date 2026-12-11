@@ -39,10 +39,10 @@ server:
   dataset_statistics_path: /path/to/GR00T-N1.6-LIBERO/experiment_cfg/dataset_statistics.json
   embodiment_tag: libero_panda
   use_bf16: true
-  loongforge_root: /path/to/LoongForge-VLA
+  loongforge_root: /path/to/LoongForge
 
 env:
-  eval_root: /path/to/LoongForge-VLA/loongforge/evaluation/embodied
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
   libero_config_path: /path/to/libero_config
   mujoco_gl: osmesa
   pyopengl_platform: osmesa

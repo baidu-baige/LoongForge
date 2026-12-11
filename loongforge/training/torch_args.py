@@ -847,7 +847,7 @@ class _LoggingArgs:
         },
     )
     wandb_project: str = field(
-        default="loongforge-vla",
+        default="loongforge",
         metadata={"help": "Weights & Biases project name."},
     )
     wandb_mode: str = field(

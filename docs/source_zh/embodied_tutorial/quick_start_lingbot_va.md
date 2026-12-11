@@ -183,13 +183,13 @@ python examples/lingbot_va/export_eval_checkpoint.py \
 ```bash
 cd /path/to/LoongForge
 
-# RoboTwin-2.0：默认 configs/robotwin/robotwin_50tasks.yaml，50 个 task 依次评测
+# RoboTwin-2.0：默认 examples/lingbot_va/eval/configs/robotwin/robotwin_50tasks.yaml，50 个 task 依次评测
 REPO_ROOT=$PWD \
 BENCHMARK_PYTHON=/path/to/robotwin/bin/python \
 CUDA_VISIBLE_DEVICES=0 \
 bash examples/lingbot_va/eval/run_robotwin_eval.sh
 
-# LIBERO-Long：默认 configs/libero/libero_10_full.yaml，10 个 task × 50 个 episode
+# LIBERO-Long：默认 examples/lingbot_va/eval/configs/libero/libero_10_full.yaml，10 个 task × 50 个 episode
 REPO_ROOT=$PWD \
 BENCHMARK_PYTHON=/path/to/libero/bin/python \
 CUDA_VISIBLE_DEVICES=0 \

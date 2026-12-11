@@ -13,14 +13,14 @@
 # RoboTwin release: https://github.com/TianxingChen/RoboTwin
 #
 # Env (all optional, config wins):
-#   REPO_ROOT   LoongForge-VLA checkout (default /path/to/LoongForge-VLA)
+#   REPO_ROOT   LoongForge checkout (default /path/to/LoongForge)
 #   CONFIG      config override (absolute or REPO_ROOT-relative)
 #   CUDA_VISIBLE_DEVICES  model-server GPU
 #   NVIDIA_LIB_DIR  dir with CUDA user-space libs (libnvJitLink etc.)
 
 set -euo pipefail
 
-REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge-VLA}
+REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge}
 EXAMPLE_EVAL_ROOT=${EXAMPLE_EVAL_ROOT:-${REPO_ROOT}/examples/fastwam/eval}
 CONFIG=${CONFIG:-${EXAMPLE_EVAL_ROOT}/configs/robotwin/adjust_bottle.yaml}
 if [[ "${CONFIG}" != /* ]]; then

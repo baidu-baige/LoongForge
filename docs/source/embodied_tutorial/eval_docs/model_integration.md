@@ -195,8 +195,8 @@ env_actions = decoder(raw_chunk, ctx)                       # __call__(actions[H
 No GPU / weights needed; use this to validate the eval helpers before fully loading the model:
 
 ```bash
-cd /workspace/LoongForge-VLA
-PYTHONPATH=/workspace/LoongForge-VLA python - <<'PY'
+cd /workspace/LoongForge
+PYTHONPATH=/workspace/LoongForge python - <<'PY'
 import numpy as np
 from loongforge.evaluation.embodied.servers.predict_action_interface import (
     call_predict_action,
@@ -467,7 +467,7 @@ runner semantics: when `benchmark.max_steps > 0`, it takes precedence over the s
 
 ## 6. Development notes
 
-- Keep model framework logic in `eval/factories/<model>_factory.py`. Do not add model-specific code to `loongforge_server.py`.
+- Keep model framework logic in `loongforge/evaluation/embodied/factories/<model>_factory.py`. Do not add model-specific code to `loongforge_server.py`.
 - Do not modify training-tree LoongForge source for eval-specific compatibility.
 - Prefer adding YAML configs over command-line parameter sprawl.
 - Use `model.backend` in YAML for backend selection and `benchmark.name` for benchmark selection.

@@ -618,7 +618,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--continuous-gripper", action="store_true", default=False)
     parser.add_argument(
         "--output-dir",
-        default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied/reports/manual/calvin/runner",
+        default="/workspace/LoongForge/loongforge/evaluation/embodied/reports/manual/calvin/runner",
     )
     return parser
 

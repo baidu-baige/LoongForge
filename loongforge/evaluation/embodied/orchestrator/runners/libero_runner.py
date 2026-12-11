@@ -1032,7 +1032,7 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        default="/workspace/LoongForge-VLA/loongforge/evaluation/embodied/reports/manual/libero/runner",
+        default="/workspace/LoongForge/loongforge/evaluation/embodied/reports/manual/libero/runner",
     )
     return parser
 

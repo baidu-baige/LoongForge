@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge-VLA}
+REPO_ROOT=${REPO_ROOT:-/path/to/LoongForge}
 EXAMPLE_EVAL_ROOT=${EXAMPLE_EVAL_ROOT:-${REPO_ROOT}/examples/pi05/eval}
 CONFIG=${CONFIG:-${EXAMPLE_EVAL_ROOT}/configs/calvin/smoke.yaml}
 if [[ "${CONFIG}" != /* ]]; then

@@ -33,7 +33,7 @@ def register_model(model_type: str):
 
 
 def _auto_import_model_modules():
-    """Auto-import all sub-packages under model/ to trigger @register_model decorators."""
+    """Auto-import all sub-packages under loongforge/models/embodied/ to trigger @register_model decorators."""
     import loongforge.models.embodied as _model_pkg
     import os
 

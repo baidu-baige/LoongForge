@@ -113,7 +113,7 @@ model:
 ```
 
 ### 2.4 Model Registration
-You need to register in loongforge/models/catalog.py. Open loongforge/models/catalog.py and add entries to the MODEL_CONFIG_REGISTRY dictionary:
+You need to register in loongforge/models/catalog.py. Open catalog.py and add entries to the MODEL_CONFIG_REGISTRY dictionary:
 
 ```python
 MODEL_CONFIG_REGISTRY = {

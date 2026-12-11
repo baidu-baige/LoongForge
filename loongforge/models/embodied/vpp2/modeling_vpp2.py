@@ -50,7 +50,7 @@ class VPP2Model(LiberoActionModel):
         compute_dtype = _dtype(cfg.dtype)
         if not cfg.init_on_meta:
             if cfg.initialization_seed is not None:
-                # Import at runtime: train.config_map also imports this model.
+                # Import at runtime to keep the seed helper out of model registration.
                 from loongforge.engines.torch.utils.runtime import set_seed
 
                 set_seed(cfg.initialization_seed + int(os.environ.get("RANK", "0")))
