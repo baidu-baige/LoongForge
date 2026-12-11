@@ -64,6 +64,8 @@ from loongforge.embodied.model.arch.factory import (
     Vpp2Config,
 )
 
+from loongforge.embodied.train.training_args import TrainingArgs
+
 _CONFIGS_DIR = (
     Path(__file__).resolve().parent.parent.parent.parent
     / "configs" / "models" / "embodied"
@@ -77,7 +79,7 @@ class ModelSchema:
     yaml_file: str
     model_config_cls: Type
     data_config_cls: Type
-    validator: Callable[[Any, Any], None] | None = None
+    validator: Callable[[TrainingArgs, Any, Any], None] | None = None
 
 
 MODEL_SCHEMA = {

@@ -780,34 +780,42 @@ def test_disabled_appended_condition_leaves_the_slot_alone(spec):
 
 
 def test_stream_query_valid_masks_invalid_rows_and_rejects_wrong_shapes():
-    """``_attach_query_valid`` masks invalid query rows (including delta tail) and guards ``[B, L]``."""
+    """Engine-level ``AttentionPlan.query_valid`` masks invalid rows (including delta tail) and guards ``[B, L]``."""
     spec = tiny_spec("internw0_delta")
-    video_module = build_streams(spec)["video"]
+    modules = build_streams(spec)
     inputs = fake_inputs(spec)
     bus = fake_bus(spec)
-    t = torch.rand(BATCH)
-    length = spec.build_layout().range_of("video").length
+    timesteps = {name: torch.rand(BATCH) for name in spec.stream_names}
+    layout = spec.build_layout()
+    length = layout.range_of("video").length
+    engine = JointAttentionEngine(backend="dense")
+    group = spec.attention_groups[0]
 
-    unmasked = video_module.prepare(inputs["video"], timestep=t, conditions=bus)
-    assert "query_valid" not in unmasked.extras
+    unmasked = engine.run(
+        group, inputs, modules, AttentionPlan(layout=layout), layout,
+        conditions=bus, timesteps=timesteps,
+    ).require("video")
+    assert unmasked.hidden[0, 0].abs().sum() > 0
 
     valid = torch.ones(BATCH, length, dtype=torch.bool)
     valid[0, 0] = False
     valid[1, -1] = False  # inside appended delta query tail
-    masked_bus = ConditionBus(conditions=dict(bus.conditions), query_valid={"video": valid})
-    masked = video_module.prepare(inputs["video"], timestep=t, conditions=masked_bus)
+    masked = engine.run(
+        group, inputs, modules,
+        AttentionPlan(layout=layout, query_valid={"video": valid}),
+        layout, conditions=bus, timesteps=timesteps,
+    ).require("video")
     assert not masked.hidden[0, 0].any() and not masked.hidden[1, -1].any()
-    assert torch.equal(masked.hidden[0, 1:], unmasked.hidden[0, 1:])
 
-    broadcast_bus = ConditionBus(
-        conditions=dict(bus.conditions), query_valid={"video": torch.ones(1, length, dtype=torch.bool)},
+    broadcast_plan = AttentionPlan(
+        layout=layout, query_valid={"video": torch.ones(1, length, dtype=torch.bool)},
     )
     with pytest.raises(ValueError, match="query_valid must have shape"):
-        video_module.prepare(inputs["video"], timestep=t, conditions=broadcast_bus)
+        engine.run(group, inputs, modules, broadcast_plan, layout, conditions=bus, timesteps=timesteps)
 
-    short_bus = ConditionBus(
-        conditions=dict(bus.conditions),
+    short_plan = AttentionPlan(
+        layout=layout,
         query_valid={"video": torch.ones(BATCH, length - spec.geometry.tokens_per_frame, dtype=torch.bool)},
     )
     with pytest.raises(ValueError, match="query_valid must have shape"):
-        video_module.prepare(inputs["video"], timestep=t, conditions=short_bus)
+        engine.run(group, inputs, modules, short_plan, layout, conditions=bus, timesteps=timesteps)

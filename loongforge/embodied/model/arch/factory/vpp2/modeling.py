@@ -18,7 +18,6 @@ from loongforge.embodied.model.registry import register_model
 
 from ..checkpoint import SplitCheckpointMixin
 from ..families import DualStreamWanBase
-from ...streams.blocks.wan_clip import bind_wan_clip_contract
 from .config import Vpp2Config
 from .preprocess import (action_loss_is_pad, require_context_mask,
                          validate_vpp2_action_spec, vpp2_condition_clips,
@@ -40,7 +39,6 @@ class Vpp2ArchModel(SplitCheckpointMixin, DualStreamWanBase):
     tower_dtypes = {"vae": torch.float32, "image_encoder": torch.float16}
     passthrough_keys = ("action_is_pad", "action_loss_is_pad",
                         "action_terminal_mask", "context_mask")
-    bind_image_encoder = staticmethod(bind_wan_clip_contract)
 
     # Preprocessing hooks: bound as methods, so each receives the model.
     condition_clips = vpp2_condition_clips

@@ -116,7 +116,7 @@ class SplitCheckpointMixin:
             path, map_location="cpu", mmap=True, weights_only=True)
         stream = self._detect_split(payload)
         if path is not None and stream is None:
-            self.core.load_state_dict(self.transfer(payload), strict=True)
+            self.core.load_state_dict(self.transfer(payload, target_spec=self.spec), strict=True)
             step = payload.get("step") if isinstance(payload, dict) else None
         else:
             states = {}

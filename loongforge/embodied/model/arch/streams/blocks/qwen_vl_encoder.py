@@ -29,18 +29,20 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional as F
+
+from ..encoders import FrozenEncoder
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["QwenVLEncoder", "QwenVLEncoderConfig", "build_qwen_vl_encoder"]
+__all__ = ["QwenVLEncoder", "QwenVLEncoderConfig"]
 
 
 @dataclass
@@ -63,6 +65,11 @@ class QwenVLEncoderConfig:
         self.model_path = (self.model_path or "").strip() or None
         if self.vlm_batch_size < 0 or self.prompt_cache_size < 0 or self.max_pixels <= 0:
             raise ValueError("VLM batch/cache sizes must be non-negative and max_pixels positive")
+
+    @property
+    def is_configured(self) -> bool:
+        """Whether this tower config specifies a model weight path."""
+        return bool(self.model_path)
 
 
 _DEFAULT_PROMPT = (
@@ -113,11 +120,20 @@ def _vision_metadata_helpers():
     return get_vision_bilinear_indices_and_weights, get_vision_cu_seqlens, get_vision_position_ids
 
 
-class QwenVLEncoder(nn.Module):
+class QwenVLEncoder(FrozenEncoder):
     """Encode current camera views and task text into frozen conditioning context."""
 
-    def __init__(self, *, config: QwenVLEncoderConfig, device: torch.device, dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        *,
+        spec: Any = None,
+        config: QwenVLEncoderConfig,
+        device: torch.device,
+        dtype: torch.dtype,
+        prompt_formatter: Callable[[str, int, str], str] | None = None,
+    ) -> None:
         super().__init__()
+        del spec
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         model_path = (config.model_path or "").strip()
@@ -136,17 +152,44 @@ class QwenVLEncoder(nn.Module):
             self.model.config.use_cache = False
         text_config = getattr(self.model.config, "text_config", self.model.config)
         self.context_dim = int(text_config.hidden_size)
-        self.device = device
-        self.dtype = dtype
+        first_param = next(self.model.parameters(), None)
+        first_float = next((p for p in self.model.parameters() if p.is_floating_point()), None)
+        if first_param is not None:
+            resolved_device = first_param.device
+        else:
+            resolved_device = torch.device(device)
+            if resolved_device.type == "cuda" and resolved_device.index is None:
+                resolved_device = torch.device("cuda", torch.cuda.current_device())
+        self.device = resolved_device
+        self.dtype = first_float.dtype if first_float is not None else dtype
         self.prompt = config.prompt or _DEFAULT_PROMPT
         self.vlm_batch_size = config.vlm_batch_size
         self.prompt_cache_size = config.prompt_cache_size
+        self._prompt_formatter = prompt_formatter
         self._vision_helpers = _vision_metadata_helpers() if config.precompute_metadata else None
         self._prompt_cache: OrderedDict[tuple[str, int, str], str] = OrderedDict()
         self._vision_cache: OrderedDict[tuple[int, ...], dict[str, Tensor]] = OrderedDict()
-        self.requires_grad_(False).eval()
+        self._freeze()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        if not recurse:
+            return self
+        first_param = next(self.model.parameters(), None)
+        if first_param is not None and first_param.device != self.device:
+            self.device = first_param.device
+            self._vision_cache.clear()
+            inner = getattr(self.model, "model", None)
+            if inner is not None and hasattr(inner, "rope_deltas"):
+                inner.rope_deltas = None
+        first_float = next((p for p in self.model.parameters() if p.is_floating_point()), None)
+        if first_float is not None:
+            self.dtype = first_float.dtype
+        return self
 
     def _format_prompt(self, prompt: str, image_count: int, view_names: str) -> str:
+        if self._prompt_formatter is not None:
+            return self._prompt_formatter(prompt, image_count, view_names)
         key = (prompt, image_count, view_names)
         if key in self._prompt_cache:
             self._prompt_cache.move_to_end(key)
@@ -291,10 +334,3 @@ class QwenVLEncoder(nn.Module):
             torch.cat([F.pad(hidden, (0, 0, 0, length - hidden.shape[1])) for hidden, _ in chunks]),
             torch.cat([F.pad(mask, (0, length - mask.shape[1])) for _, mask in chunks]),
         )
-
-
-def build_qwen_vl_encoder(*, spec: Any = None, config: QwenVLEncoderConfig, device: torch.device,
-                          dtype: torch.dtype) -> nn.Module:
-    """Build the frozen online Qwen-VL encoder for a ``ConditionSpec.source_encoder``."""
-    del spec
-    return QwenVLEncoder(config=config, device=device, dtype=dtype)

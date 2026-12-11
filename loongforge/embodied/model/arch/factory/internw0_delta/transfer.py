@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 from torch import Tensor
 
 from ..base import (DUAL_STREAM_WAN_RENAME_RULES, PROPRIO_PAYLOAD_KEY, RenameRules,
-                    remap_state_dict)
+                    attach_proprio, remap_state_dict)
 
 if TYPE_CHECKING:
     from ...spec.world import WorldModelSpec
@@ -143,12 +143,10 @@ def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | Non
         if any(key.startswith("mixtures.action.text_embedding.") for key in tree):
             drop_prefixes += ("mixtures.action.text_embedding.",)
     out = remap_state_dict(tree, rules, drop=drop_prefixes)
-    for key, condition in ((PROPRIO_PAYLOAD_KEY, "proprio"),
-                           ("action_proprio_encoder", "action_proprio")):
-        state = payload.get(key)
-        if state is not None:
-            out.update({f"condition_encoders.{condition}.{name}": tensor
-                        for name, tensor in state.items()})
+    attach_proprio(out, payload, payload_key=PROPRIO_PAYLOAD_KEY,
+                   condition="proprio", fold_type_embedding=False)
+    attach_proprio(out, payload, payload_key="action_proprio_encoder",
+                   condition="action_proprio", fold_type_embedding=False)
     if target_spec is not None:
         _validate_action_condition(target_spec, out, action_vlm=action_vlm)
     return out

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from torch import Tensor
 
@@ -28,9 +28,35 @@ if TYPE_CHECKING:
     from .spec.world import WorldModelSpec
 
 __all__ = [
-    "LossGate", "LossMask", "LossObjective", "Reducer", "ReducerContext",
-    "TargetBuilder", "TimestepWeight",
+    "LossGate", "LossMask", "LossObjective", "MaskCheckableObjective",
+    "Reducer", "ReducerContext", "SpecCheckable", "TargetBuilder",
+    "TimestepWeight", "TypedLossMask",
 ]
+
+
+@runtime_checkable
+class SpecCheckable(Protocol):
+    """Optional construction-time spec check implemented by targets or gates."""
+
+    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+        ...
+
+
+@runtime_checkable
+class MaskCheckableObjective(Protocol):
+    """Optional construction-time mask compatibility check on a ``LossObjective``."""
+
+    def check_mask(self, mask: LossMask, *, loss: str, stream: str) -> None:
+        ...
+
+
+@runtime_checkable
+class TypedLossMask(Protocol):
+    """Optional mask-granularity declaration on a ``LossMask``."""
+
+    @property
+    def mask_kind(self) -> Literal["unit", "element"]:
+        ...
 
 
 class LossObjective(Protocol):
@@ -85,6 +111,7 @@ class Reducer(Protocol):
         ...
 
 
+@runtime_checkable
 class LossMask(Protocol):
     """Per-term validity mask for a ``LossSpec`` (L3 supervision).
 

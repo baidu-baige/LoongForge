@@ -28,11 +28,18 @@ from typing import Any
 
 from torch import Tensor
 
+from ..diffusion.loss import (
+    LossSpec,
+    UniformWeight,
+    WeightRamp,
+    check_loss_mask,
+)
 from ..diffusion.spec import DiffusionSpec
 from ..geometry import GeometrySpec
+from ..heads.hidden_ref import HiddenStateRef, captures_from_refs
 from ..heads.spec import HeadSpec
 from ..layout import TokenLayout
-from ..diffusion.loss import LossMaskSpec, LossSpec, UniformWeight, WeightRamp
+from ..loss_proto import LossMask, MaskCheckableObjective, SpecCheckable
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
@@ -100,7 +107,7 @@ class WorldModelSpec:
     visibility: Mapping[str, Visibility] = field(default_factory=dict)
     # Keyed by **stream name**; value is that stream's query-side visibility.
     # Missing key => fully bidirectional (structural=None).
-    loss_masks: Mapping[str, LossMaskSpec] = field(default_factory=dict)
+    loss_masks: Mapping[str, LossMask] = field(default_factory=dict)
     # Keyed by stream name; excludes dataset-padded steps/frames from loss
     # reduction without changing static tensor shapes.
     token_labels: LabelProducer | None = None
@@ -114,8 +121,6 @@ class WorldModelSpec:
         self._validate_stream_layer()
         self._validate_diffusion_layer()
         self._validate_head_layer()
-        self._validate_loss_layer()
-        self._validate_visibility_layer()
         known_streams = set(self.stream_names)
         unknown_masks = sorted(set(self.loss_masks) - known_streams)
         if unknown_masks:
@@ -123,10 +128,13 @@ class WorldModelSpec:
                 f"loss_masks names unknown streams {unknown_masks}; "
                 f"streams are {sorted(known_streams)}")
         for stream, mask_spec in self.loss_masks.items():
-            if not isinstance(mask_spec, LossMaskSpec):
-                raise TypeError(
-                    f"loss_masks[{stream!r}] must be a LossMaskSpec, "
-                    f"got {type(mask_spec).__name__}")
+            check_loss_mask(mask_spec, f"loss_masks[{stream!r}]")
+        self._validate_loss_layer()
+        self._validate_visibility_layer()
+        if self.layout_transform is not None and not callable(self.layout_transform):
+            raise TypeError(
+                f"WorldModelSpec.layout_transform must be callable, "
+                f"got {type(self.layout_transform).__name__}")
         if self.attention_masks is not None and not callable(self.attention_masks):
             raise TypeError(
                 f"WorldModelSpec.attention_masks must be callable, "
@@ -259,18 +267,10 @@ class WorldModelSpec:
         Returns:
             ``{stream_name: (joint_layer_id, ...)}`` with layer ids sorted.
         """
-        wanted: dict[str, set[int]] = {}
-        for spec in self.heads:
-            key = spec.capture_key
-            if key is not None:
-                wanted.setdefault(key[0], set()).add(key[1])
-        for loss in self.losses:
-            if loss.target_ref is not None:
-                key = loss.target_ref.capture_key
-                if key is not None:
-                    wanted.setdefault(key[0], set()).add(key[1])
-        return {stream: tuple(sorted(layers))
-                for stream, layers in wanted.items()}
+        refs = tuple(spec.source for spec in self.heads) + tuple(
+            loss.target_ref for loss in self.losses if loss.target_ref is not None
+        )
+        return captures_from_refs(refs)
 
     def appended_to(self, slot: str, stream: str) -> tuple[str, ...]:
         """Condition names appended to slot ``slot`` for stream ``stream``.
@@ -585,6 +585,55 @@ class WorldModelSpec:
             return
         self.diffusion.validate_against(self.streams)
 
+    def _validate_hidden_ref(
+        self,
+        ref: HiddenStateRef,
+        *,
+        owner: str,
+        known_streams: set[str],
+        tag: str,
+    ) -> None:
+        """Check that ``ref`` names a known stream and a participating joint layer."""
+        if ref.stream not in known_streams:
+            raise ValueError(
+                f"{owner} points at unknown stream {ref.stream!r}; "
+                f"streams are {sorted(known_streams)} ({tag})"
+            )
+        if ref.layer is None:
+            return
+        group = self.group_of(ref.stream)
+        index_map = group.layer_index_maps()[ref.stream]
+        if ref.layer not in index_map:
+            raise ValueError(
+                f"{owner} captures joint layer {ref.layer} of stream {ref.stream!r}, "
+                f"but that stream does not participate at that layer; "
+                f"capturable layers are {sorted(index_map)} ({tag})"
+            )
+
+    def effective_loss_mask(self, loss: LossSpec, *, is_stream_target: bool | None = None) -> LossMask | None:
+        """Return the ``LossMask`` applied to ``loss`` (single source for validation and runtime).
+
+        Resolution matches ``WorldModel._loss_value``:
+          1. Explicit per-term ``loss.loss_mask`` always wins.
+          2. Otherwise, stream-level ``self.loss_masks[stream]`` applies when
+             ``loss`` supervises the stream flow target (``is_stream_target``) or
+             an explicit ``target_key`` on a non-diffusion stream.
+        """
+        if loss.loss_mask is not None:
+            return loss.loss_mask
+        stream = (
+            loss.stream if loss.stream is not None
+            else self.head(str(loss.head)).source_stream
+        )
+        if is_stream_target is None:
+            is_stream_target = (
+                loss.target_ref is None and loss.target_fn is None and loss.target_key is None
+            )
+        timesteps = self.diffusion.timesteps if self.diffusion is not None else ()
+        if is_stream_target or (loss.target_key is not None and stream not in timesteps):
+            return self.loss_masks.get(stream)
+        return None
+
     def _validate_loss_layer(self) -> None:
         """L3: loss terms are non-empty, unique, and bound to valid sources (V6)."""
         if not self.losses:
@@ -621,21 +670,24 @@ class WorldModelSpec:
                     f"weights by the source stream's timestep, but stream {stream!r} "
                     "draws none; use UniformWeight (L3/V6)")
             if loss.target_ref is not None:
-                ref = loss.target_ref
-                if ref.stream not in known_streams:
-                    raise ValueError(
-                        f"LossSpec({loss.name!r}).target_ref points at "
-                        f"unknown stream {ref.stream!r}; streams are {sorted(known_streams)} (L3/V6)"
-                    )
-                if ref.layer is not None:
-                    group = self.group_of(ref.stream)
-                    index_map = group.layer_index_maps()[ref.stream]
-                    if ref.layer not in index_map:
-                        raise ValueError(
-                            f"LossSpec({loss.name!r}).target_ref captures joint layer "
-                            f"{ref.layer} of stream {ref.stream!r}, but that stream does not "
-                            f"participate at that layer; capturable layers are {sorted(index_map)} (L3/V6)"
-                        )
+                self._validate_hidden_ref(
+                    loss.target_ref,
+                    owner=f"LossSpec({loss.name!r}).target_ref",
+                    known_streams=known_streams,
+                    tag="L3/V6",
+                )
+            if isinstance(loss.target_fn, SpecCheckable) and callable(loss.target_fn.check):
+                loss.target_fn.check(self, loss=loss.name)
+            if isinstance(loss.gate, SpecCheckable) and callable(loss.gate.check):
+                loss.gate.check(self, loss=loss.name)
+            if loss.reducer is None:
+                effective_mask = self.effective_loss_mask(loss)
+                if (
+                    effective_mask is not None
+                    and isinstance(loss.objective, MaskCheckableObjective)
+                    and callable(loss.objective.check_mask)
+                ):
+                    loss.objective.check_mask(effective_mask, loss=loss.name, stream=stream)
 
     def _validate_head_layer(self) -> None:
         """L4: head names are unique and every head's source is reachable.
@@ -672,26 +724,12 @@ class WorldModelSpec:
                     "HeadSpec.weight must stay 1.0; a weight in two places "
                     "with only one taking effect is a silent reweighting (L4/V8)"
                 )
-            if spec.source_stream not in known:
-                raise ValueError(
-                    f"HeadSpec({spec.name!r}).source points at stream "
-                    f"{spec.source_stream!r}, which is not a stream of this "
-                    f"model; its streams are {sorted(known)} (L4/V8)"
-                )
-            key = spec.capture_key
-            if key is None:
-                continue
-            stream_name, layer_id = key
-            group = self.group_of(stream_name)
-            index_map = group.layer_index_maps()[stream_name]
-            if layer_id not in index_map:
-                raise ValueError(
-                    f"HeadSpec({spec.name!r}) captures joint layer "
-                    f"{layer_id} of stream {stream_name!r}, but that stream "
-                    f"does not take part in the joint attention at that "
-                    f"layer; capturable layers are {sorted(index_map)} "
-                    f"(L4/V8)"
-                )
+            self._validate_hidden_ref(
+                spec.source,
+                owner=f"HeadSpec({spec.name!r}).source",
+                known_streams=known,
+                tag="L4/V8",
+            )
 
     def _validate_visibility_layer(self) -> None:
         """L1: the backend is resolved, and ``flex`` carries a block size.

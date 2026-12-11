@@ -31,8 +31,11 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_
 )
 
 
+from loongforge.embodied.data.datasets.internw0_delta.capabilities import InternW0DatasetCapabilities
+
+
 class _PreparedDataset(Dataset):
-    prefer_sequential_indices = True
+    internw0_capabilities = InternW0DatasetCapabilities(prefer_sequential_indices=True)
 
     def __init__(self):
         self.epoch = 0
@@ -282,3 +285,52 @@ def test_pretrain_warmup_starts_at_explicit_minimum_learning_rate():
         candidate.step()
         expected.step()
         actual.step()
+
+
+def test_shared_rank_sharding_preserves_vpp2_and_internw0_contracts():
+    from loongforge.embodied.data.datasets.internw0_delta.capabilities import (
+        InternW0DatasetCapabilities,
+        get_internw0_capabilities,
+    )
+    from loongforge.embodied.data.datasets.vpp2.samplers import VPP2BlockShardSampler
+
+    class _SeqDataset:
+        internw0_capabilities = InternW0DatasetCapabilities(prefer_rank_batch_sampling=True)
+
+        def __init__(self, n: int):
+            self.n = n
+            self.epochs: list[int] = []
+
+        def __len__(self):
+            return self.n
+
+        def set_epoch(self, epoch: int):
+            self.epochs.append(epoch)
+
+    ds = _SeqDataset(5)
+    assert get_internw0_capabilities(ds).prefer_rank_batch_sampling is True
+
+    # VPP2 keeps single-rank partial tail and checks missing / out-of-bounds cursor.
+    vpp2_single = VPP2BlockShardSampler(
+        ds, batch_size=4, num_replicas=1, rank=0, shuffle=False, seed=0, drop_last=False
+    )
+    assert list(vpp2_single) == [0, 1, 2, 3, 4]
+    with pytest.raises(ValueError, match="sample cursor"):
+        vpp2_single.load_state_dict({"epoch": 0})
+    for bad_cursor in (-1, len(vpp2_single) + 1, True, 1.5):
+        with pytest.raises(ValueError):
+            vpp2_single.load_state_dict({"epoch": 0, "yielded": bad_cursor})
+    vpp2_single.load_state_dict({"epoch": 0, "yielded": 2})
+    assert list(vpp2_single) == [2, 3, 4]
+
+    # InternW0 wraps single-rank tail to full batch, notifies dataset.set_epoch,
+    # and keeps state atomic when load_state_dict rejects an invalid cursor.
+    intern_single = InternW0RankBatchSampler(
+        ds, batch_size=4, num_replicas=1, rank=0, shuffle=False, seed=0, drop_last=False
+    )
+    assert list(intern_single) == [0, 1, 2, 3, 4, 0, 1, 2]
+    intern_single.set_epoch(3)
+    assert ds.epochs == [3]
+    with pytest.raises(ValueError):
+        intern_single.load_state_dict({"epoch": 7, "yielded": 999})
+    assert intern_single.epoch == 3 and ds.epochs == [3]

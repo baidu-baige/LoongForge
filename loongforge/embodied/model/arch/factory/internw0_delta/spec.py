@@ -26,7 +26,6 @@ from ...diffusion.loss import (
     LossMaskSpec,
     LossSpec,
     MaskedMean,
-    PooledMaskedMean,
     TimestepThresholdGate,
     TokenMeanSquaredError,
     VideoLossMask,
@@ -44,7 +43,7 @@ from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                                resolve_geometry, resolve_scalars)
 from ...spec.world import WorldModelSpec
-from ...streams.blocks import ActionStream, WanDeltaVideoStream, build_qwen_vl_encoder
+from ...streams.blocks import ActionStream, QwenVLEncoder, WanDeltaVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import TypedTokenEncoder, linear_token_encoder
 from ...streams.engine import AttentionGroup
@@ -62,6 +61,7 @@ from ...visibility.mask import (
 from ...visibility.phases import CONDITION, REAL_VIDEO, Phase, phase_labels
 from ...visibility.rules import frame_causal, label_edge, same_stream
 from ..families.dual_stream_wan_stream_specs import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
+from .losses import PooledMaskedMean
 
 __all__ = ["INTERNW0_CONDITION_FRAMES", "SEMANTIC_TEACHER_LAYER", "delta_token_slice"]
 
@@ -310,7 +310,6 @@ def _internw0_delta(config: Any = None, *,
             ),
             reducer=MaskedMean(distributed=True),
             gate=TimestepThresholdGate("video", 0.5 * diffusion.schedule.num_train_timesteps),
-            prediction_range=(delta_tokens.start, delta_tokens.stop),
             target_ref=HiddenStateRef(
                 stream="video",
                 layer=SEMANTIC_TEACHER_LAYER,
@@ -322,9 +321,8 @@ def _internw0_delta(config: Any = None, *,
 
     heads = (
         HeadSpec(name="video_flow",
-                 impl=Spec(build_flow_head, {"form": "patch_flow", "token_range": (0, geometry.video_seq_len),
-                                             "norm_cls": norm_cls}),
-                 source=HiddenStateRef(stream="video"),
+                 impl=Spec(build_flow_head, {"form": "patch_flow", "norm_cls": norm_cls}),
+                 source=HiddenStateRef(stream="video", token_range=(0, geometry.video_seq_len)),
                  output_width=geometry.latent_channels,
                  needs_timestep_embedding=True),
         HeadSpec(name="action_flow",
@@ -332,13 +330,13 @@ def _internw0_delta(config: Any = None, *,
                  source=HiddenStateRef(stream="action"),
                  output_width=geometry.action_dim),
         HeadSpec(name="future_delta",
-                 impl=Spec(build_flow_head, {"form": "norm_linear", "output_groups": future_frames,
-                                             "token_range": (delta_tokens.start, delta_tokens.stop)}),
-                 source=HiddenStateRef(stream="video"),
+                 impl=Spec(build_flow_head, {"form": "norm_linear", "output_groups": future_frames}),
+                 source=HiddenStateRef(stream="video", token_range=(delta_tokens.start, delta_tokens.stop)),
                  output_width=delta_patch_width),
         HeadSpec(name="semantic_future",
                  impl=Spec(build_flow_head, {"form": "identity"}),
-                 source=HiddenStateRef(stream="video", layer=8),
+                 source=HiddenStateRef(stream="video", layer=8,
+                                       token_range=(delta_tokens.start, delta_tokens.stop)),
                  output_width=video.residual_width),
     )
 
@@ -357,7 +355,7 @@ def _internw0_delta(config: Any = None, *,
         conditions += (
             ConditionSpec(name="vlm", kind=InjectionKind.CROSS_ATTENTION,
                           targets=("action",), width=action_vlm_context_width,
-                          source_encoder=Spec(build_qwen_vl_encoder),
+                          source_encoder=Spec(QwenVLEncoder),
                           source_key="vlm_context_cache", mask_key="vlm_mask_cache",
                           require_mask=True),
             ConditionSpec(name="action_proprio", kind=InjectionKind.APPEND_TO_SLOT,

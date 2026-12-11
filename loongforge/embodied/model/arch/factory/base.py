@@ -52,7 +52,6 @@ optimizer sees those parameters, and which of ``encode_batch`` / a condition
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -60,7 +59,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import partial
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
-                    Sequence, Tuple)
+                    Sequence, Tuple, runtime_checkable)
 
 import torch
 from torch import Tensor, nn
@@ -248,28 +247,39 @@ literally).
 """
 
 
-def attach_proprio(out: Dict[str, Any], payload: Mapping[str, Any]) -> None:
-    """Move the sibling ``proprio_encoder`` into ``condition_encoders.proprio``.
+def attach_proprio(
+    out: Dict[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    payload_key: str = PROPRIO_PAYLOAD_KEY,
+    condition: str = "proprio",
+    fold_type_embedding: bool = True,
+) -> None:
+    """Move a sibling proprio encoder payload into ``condition_encoders.<condition>``.
 
-    FastWAM and VPP2 use a linear encoder. If a source carries a type
-    embedding, this helper folds it into the bias. InternW0-Delta's own
-    transfer maps its bias and type embedding to separate parameters.
+    FastWAM and VPP2 use a plain linear encoder and fold any source
+    ``type_embedding`` into ``bias`` (``fold_type_embedding=True``). Recipes
+    using ``TypedTokenEncoder`` pass ``fold_type_embedding=False`` to keep
+    ``bias`` and ``type_embedding`` separate.
 
     Args:
         out: Remapped state dict, modified in place.
         payload: The full checkpoint; a bare ``mot`` subtree carries no
             proprio encoder and leaves ``out`` untouched.
+        payload_key: Top-level payload key holding the encoder state dict.
+        condition: Target condition name under ``condition_encoders``.
+        fold_type_embedding: Fold ``type_embedding`` into ``bias`` when present.
     """
-    encoder = payload.get(PROPRIO_PAYLOAD_KEY)
+    encoder = payload.get(payload_key)
     if encoder is None:
         return
-    extra = encoder.get("type_embedding")
+    extra = encoder.get("type_embedding") if fold_type_embedding else None
     for name, value in encoder.items():
-        if name == "type_embedding":
+        if fold_type_embedding and name == "type_embedding":
             continue
-        if name == "bias" and extra is not None:
+        if fold_type_embedding and name == "bias" and extra is not None:
             value = value + extra
-        out[f"condition_encoders.proprio.{name}"] = value
+        out[f"condition_encoders.{condition}.{name}"] = value
 
 # ---- the shared ``model:`` section ----
 #
@@ -419,6 +429,25 @@ def resolve_dtype(name: str) -> torch.dtype:
             f"{sorted(_DTYPES)}") from None
 
 
+@runtime_checkable
+class ConfigurableTowerConfig(Protocol):
+    """Typed protocol for lazy tower configs declaring whether weights are configured."""
+
+    @property
+    def is_configured(self) -> bool: ...
+
+
+class TransferFn(Protocol):
+    """Checkpoint rename table mapping upstream payloads into ``WorldModel.state_dict``."""
+
+    def __call__(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        target_spec: Optional[WorldModelSpec] = None,
+    ) -> Dict[str, Any]: ...
+
+
 class ArchCore(Protocol):
     """What the shell needs from its core, and nothing more.
 
@@ -517,7 +546,6 @@ class TowerSource:
     path_field: str = "model_id"
     fallback_path_field: Optional[str] = None
     require_weights_field: Optional[str] = None
-    post_build: Optional[Callable[[nn.Module, Any], nn.Module]] = None
     lazy: bool = False
     config_field: Optional[str] = None
 
@@ -596,7 +624,8 @@ class ArchModelBase(nn.Module, ABC):
     looks right. Pinned towers are also frozen and kept in ``eval``.
     """
     config_cls: type = ArchModelConfig
-    transfer: Optional[Callable[..., Dict[str, Any]]] = None
+    transfer: Optional[TransferFn] = None
+    """Checkpoint rename table ``fn(payload, *, target_spec=None, drop=()) -> state_dict``."""
     frozen_streams: Optional[Sequence[str]] = None
     active_streams: Optional[Sequence[str]] = None
 
@@ -613,10 +642,6 @@ class ArchModelBase(nn.Module, ABC):
     zero_metrics: Tuple[str, ...] = ()
     """Metric names published as a scalar zero, for dashboards that expect
     a term this training stage does not compute."""
-    quantize_rope_base: bool = False
-    """Quantize RoPE frequency bases to the model dtype after ``from_pretrained`` cast."""
-    checkpoint_mixed_attn_field: Optional[str] = None
-    """Optional config field toggling ``core.set_checkpoint_mixed_attn``."""
 
     def __init__(self, config: ArchModelConfig, core: ArchCore, *,
                  lazy_tower_factories: Optional[Mapping[str, Callable[..., nn.Module]]] = None,
@@ -670,7 +695,7 @@ class ArchModelBase(nn.Module, ABC):
                 encoder = source.declared_in(self.spec)
                 tower_cfg = getattr(config, source.config_field, None) if source.config_field else None
                 has_cfg = tower_cfg is not None and (
-                    not hasattr(tower_cfg, "model_path") or bool(tower_cfg.model_path)
+                    tower_cfg.is_configured if isinstance(tower_cfg, ConfigurableTowerConfig) else True
                 )
                 if encoder is None and source.required:
                     raise ValueError(
@@ -689,10 +714,7 @@ class ArchModelBase(nn.Module, ABC):
             if getattr(config, flag, False):
                 raise NotImplementedError(
                     f"{type(self).__name__} does not support {flag}=True")
-        if (self.checkpoint_mixed_attn_field is not None
-                and hasattr(self.core, "set_checkpoint_mixed_attn")):
-            self.core.set_checkpoint_mixed_attn(
-                bool(getattr(config, self.checkpoint_mixed_attn_field, False)))
+        self.validate_core(core, config)
         self.freeze_modules()
 
     def get_lazy_tower(
@@ -797,18 +819,39 @@ class ArchModelBase(nn.Module, ABC):
         """The built spec. Single source for geometry, conditions and losses."""
         return self.core.spec
 
+    def validate_core(self, core: ArchCore, config: ArchModelConfig) -> None:
+        """Validate that a supplied ``core`` matches ``config``-driven options.
+
+        Override in subclasses whose ``core_options_for(config)`` specializes
+        core construction so direct ``cls(config, build_core(spec), ...)``
+        cannot silently diverge from ``from_pretrained(config)``.
+        """
+        del core, config
+
     @classmethod
-    def build_core(cls, spec: WorldModelSpec) -> ArchCore:
+    def tower_options_for(cls, name: str, config: ArchModelConfig, *, encoder: Spec) -> Dict[str, Any]:
+        """Return extra per-tower constructor kwargs derived from ``config``."""
+        del name, config, encoder
+        return {}
+
+    @classmethod
+    def core_options_for(cls, config: Optional[ArchModelConfig]) -> Dict[str, Any]:
+        """Return ``core_cls.from_spec`` options, optionally specialized by ``config``."""
+        del config
+        return dict(cls.core_options)
+
+    @classmethod
+    def build_core(cls, spec: WorldModelSpec, *, config: Optional[ArchModelConfig] = None) -> ArchCore:
         """Assemble the core for one built spec via ``core_cls.from_spec``.
 
-        Runs ``spec_checks`` first, then forwards ``core_options`` (declared by
-        the family) and ``frozen_streams`` / ``active_streams`` (when set) to
+        Runs ``spec_checks`` first, then forwards ``core_options_for(config)``
+        and the model's ``frozen_streams`` / ``active_streams`` (when set) to
         ``from_spec`` so invalid specs fail before a single parameter is
         allocated.
         """
         for check in cls.spec_checks:
             check(spec)
-        options: Dict[str, Any] = dict(cls.core_options)
+        options: Dict[str, Any] = dict(cls.core_options_for(config))
         if cls.frozen_streams is not None:
             options["frozen_streams"] = cls.frozen_streams
         if cls.active_streams is not None:
@@ -863,10 +906,8 @@ class ArchModelBase(nn.Module, ABC):
                 require = bool(getattr(cfg, source.require_weights_field, False))
                 kwargs["require_weights"] = require
                 kwargs["strict"] = require
-            tower = build(encoder, **kwargs)
-            if source.post_build is not None:
-                tower = source.post_build(tower, cfg)
-            towers[name] = tower
+            kwargs.update(cls.tower_options_for(name, cfg, encoder=encoder))
+            towers[name] = build(encoder, **kwargs)
         return towers
 
     @classmethod
@@ -892,12 +933,9 @@ class ArchModelBase(nn.Module, ABC):
                 f"{cls.config_cls.__name__} instance; got "
                 f"{type(cfg).__name__}")
         spec = cfg.build_spec()
-        core = cls.build_core(spec)
+        core = cls.build_core(spec, config=cfg)
         model = cls(cfg, core, **cls.build_towers(cfg, spec))
-        model = model.to(dtype=resolve_dtype(cfg.dtype))
-        if cls.quantize_rope_base and hasattr(model.core, "set_rope_base_dtype"):
-            model.core.set_rope_base_dtype(model._dtype)
-        return model
+        return model.to(dtype=resolve_dtype(cfg.dtype))
 
     @abstractmethod
     def encode_batch(self, sample: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1042,9 +1080,7 @@ class ArchModelBase(nn.Module, ABC):
                 f"factory/<model_name>/transfer.py and point the subclass's "
                 f"'transfer' attribute at it")
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        params = inspect.signature(self.transfer).parameters
-        mapped = (self.transfer(payload, target_spec=self.spec)
-                  if "target_spec" in params else self.transfer(payload))
+        mapped = self.transfer(payload, target_spec=self.spec)
         self.core.load_state_dict(mapped, strict=True)
         logger.info("[arch] core weights loaded from %s", path)
         if device is not None:

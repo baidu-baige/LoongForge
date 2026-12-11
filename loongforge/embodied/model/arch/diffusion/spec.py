@@ -33,7 +33,10 @@ class NoiseMasker(Protocol):
 
     Returns a bool tensor broadcastable onto the stream's raw tensor (or the
     window slice ``raw[:, :, frame_start:]`` when ``frame_start`` is set), or
-    ``None`` when all elements are valid.
+    ``None`` when all elements are valid. On 5-D video tensors with
+    ``frame_start`` set, a frame dimension of size 1 (e.g. spatial canvas
+    ``[B, 1, 1, H, W]``) always broadcasts across every frame, including
+    leading ``[:frame_start]`` memory frames.
     """
 
     def __call__(self, batch: Mapping[str, Any], raw: Tensor) -> Tensor | None:

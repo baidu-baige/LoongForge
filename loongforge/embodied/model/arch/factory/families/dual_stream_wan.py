@@ -91,20 +91,14 @@ class DualStreamWanBase(ArchModelBase):
     condition_transform: Optional[Callable[..., Tensor]] = None
     """Optional non-tower condition hook ``fn(model, cond_spec, value, sample, device) -> Tensor``."""
 
-    passthrough_keys: Tuple[str, ...] = ()
-    """Boolean batch keys ``encode_batch`` forwards to the core as-is.
+    passthrough_keys: Tuple[str, ...] | Mapping[str, Optional[torch.dtype]] = ()
+    """Extra sample keys ``encode_batch`` forwards to the core as-is.
 
-    Padding and validity masks are produced by the data pipeline and consumed
-    by a model's loss or condition hooks, so they travel through the batch
-    rather than being derived twice. They are cast to ``bool`` and to the
-    latents' device, and a key the sample does not carry is simply absent.
+    Accepts either a tuple of boolean mask keys (all cast to ``torch.bool`` on
+    the latents' device) or a mapping ``key -> target_dtype`` where ``None``
+    forwards non-tensor metadata unchanged and a ``torch.dtype`` casts tensor
+    values onto the latents' device. Absent or ``None`` keys are skipped.
     """
-
-    float_passthrough_keys: Tuple[str, ...] = ()
-    """Float32 batch keys ``encode_batch`` forwards to the core as-is."""
-
-    metadata_passthrough_keys: Tuple[str, ...] = ()
-    """Non-tensor scalar or metadata batch keys ``encode_batch`` forwards as-is."""
 
     def forward(self, batch: Any, iteration: Optional[int] = None
                 ) -> Tuple[Tensor, Dict[str, Any]]:
@@ -205,21 +199,21 @@ class DualStreamWanBase(ArchModelBase):
                 encoded_batch[target_key] = target.to(
                     device=video_latents.device, dtype=target_dtype,
                     non_blocking=True)
-        for key in self.passthrough_keys:
-            if key not in encoded_batch:
-                flag = sample.get(key)
-                if flag is not None:
-                    encoded_batch[key] = flag.to(
-                        device=video_latents.device, dtype=torch.bool)
-        for key in self.float_passthrough_keys:
-            if key not in encoded_batch:
-                value = sample.get(key)
-                if value is not None:
-                    encoded_batch[key] = value.to(
-                        device=video_latents.device, dtype=torch.float32)
-        for key in self.metadata_passthrough_keys:
-            if key not in encoded_batch and key in sample and sample[key] is not None:
-                encoded_batch[key] = sample[key]
+        passthrough_spec = (
+            self.passthrough_keys.items()
+            if isinstance(self.passthrough_keys, Mapping)
+            else ((key, torch.bool) for key in self.passthrough_keys)
+        )
+        for key, target_dtype in passthrough_spec:
+            if key in encoded_batch:
+                continue
+            value = sample.get(key)
+            if value is None:
+                continue
+            encoded_batch[key] = (
+                value if target_dtype is None
+                else value.to(device=video_latents.device, dtype=target_dtype)
+            )
         self._run_batch_checks(encoded_batch)
         return encoded_batch
 
@@ -236,7 +230,7 @@ class DualStreamWanBase(ArchModelBase):
         vae_dtype = (self.tower_dtypes or {}).get("vae")
         vae_input = (video if vae_dtype is None
                      else video.to(dtype=self._dtype).to(dtype=vae_dtype))
-        video_latents = self.vae.encode(vae_input, tiled=False).to(
+        video_latents = self.vae(vae_input, tiled=False).to(
             dtype=self._dtype)
         expected_grid = (
             (video.shape[2] - 1) // geometry.vae_temporal_stride + 1,
@@ -325,7 +319,7 @@ class DualStreamWanBase(ArchModelBase):
             raw_cond = self._require(sample, cond_spec.source_key).to(
                 device=device, dtype=self._dtype)
             if self.condition_transform is not None:
-                return self.condition_transform(cond_spec, raw_cond, sample, device)
+                raw_cond = self.condition_transform(cond_spec, raw_cond, sample, device)
             if cond_spec.encoder is not None and raw_cond.ndim == 3:
                 # The token encoder takes ``[B, source_width]``; the collator
                 # repeats proprioception over the action horizon, so take the
@@ -354,7 +348,7 @@ class DualStreamWanBase(ArchModelBase):
         sample — and not a ``[B, 3, T, H, W]`` video.
 
         A pinned CLIP dtype is also the dtype its input is fed in. Model-specific
-        encoder contracts are applied by subclasses through ``bind_image_encoder``.
+        encoder contracts are configured on ``WanClipEncoder`` in the spec.
 
         Args:
             video: ``[B, 3, T, H, W]`` in ``[-1, 1]``.
@@ -372,13 +366,6 @@ class DualStreamWanBase(ArchModelBase):
                 "was built without an image encoder")
         encoder_dtype = (self.tower_dtypes or {}).get("image_encoder")
         first_frame = video[:, :, :1].transpose(1, 2).to(dtype=self._dtype)
-        if encoder_dtype is None:
-            return self.image_encoder.encode_image(first_frame).to(
-                dtype=self._dtype)
-        bound_encoder = self.bind_image_encoder(self.image_encoder)
-        return bound_encoder.encode_image(
-            first_frame.to(dtype=encoder_dtype)).to(dtype=self._dtype)
-
-    def bind_image_encoder(self, encoder):
-        """Return the image encoder with any model-specific contract applied."""
-        return encoder
+        if encoder_dtype is not None:
+            first_frame = first_frame.to(dtype=encoder_dtype)
+        return self.image_encoder(first_frame).to(dtype=self._dtype)

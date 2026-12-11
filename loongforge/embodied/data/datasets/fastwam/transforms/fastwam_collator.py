@@ -4,7 +4,6 @@
 """FastWAM collator for LoongForge embodied dataloaders."""
 
 import sys
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -12,6 +11,11 @@ from typing import Any, Dict, List, Optional
 import torch
 
 from loongforge.embodied.data.datasets.transforms.collator import BasePreprocessor, PreparedBatch, register_preprocessor
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    cache_path,
+    extract_cached_text_payload,
+    model_id_to_enc_id,
+)
 
 
 def _ensure_fastwam_on_path() -> None:
@@ -24,13 +28,6 @@ def _ensure_fastwam_on_path() -> None:
             if path not in sys.path:
                 sys.path.insert(0, path)
             return
-
-
-def _model_id_to_enc_id(model_id: str) -> str:
-    """Convert a HuggingFace model ID to a short alphanumeric encoder identifier."""
-    base = str(model_id).split("/")[-1]
-    enc_id = re.sub(r"[^a-z0-9]+", "", base.lower())
-    return enc_id or "textenc"
 
 
 @dataclass
@@ -210,20 +207,14 @@ class FastWAMPreprocessor(BasePreprocessor):
             contexts, masks = [], []
             for path in cache_paths:
                 payload = torch.load(path, map_location="cpu")
-                context = payload.get("context", payload.get("prompt_emb", payload.get("embedding")))
-                mask = payload.get("context_mask", payload.get("mask", payload.get("attention_mask")))
-                if context is None or mask is None:
-                    raise KeyError(f"FastWAM text cache missing context/mask tensors: {path}")
+                try:
+                    context, mask = extract_cached_text_payload(payload, dtype=torch.float32)
+                except KeyError as exc:
+                    raise KeyError(f"FastWAM text cache missing context/mask tensors: {path}") from exc
                 contexts.append(context)
                 masks.append(mask)
-            # ``detach()`` is required, not cosmetic: the cache stores the text
-            # encoder's output with ``requires_grad=True``, so stacking those
-            # leaves produces a non-leaf tensor that still carries a graph. A
-            # DataLoader worker cannot put such a tensor on its queue
-            # (``reduce_tensor`` refuses), and with no workers the graph would
-            # only be walked by ``backward()`` for nothing.
-            context = torch.stack(contexts, dim=0).float().detach()
-            mask = torch.stack(masks, dim=0).bool()
+            context = torch.stack(contexts, dim=0)
+            mask = torch.stack(masks, dim=0)
             context[~mask] = 0.0
             return context, torch.ones_like(mask, dtype=torch.bool)
 
@@ -240,10 +231,9 @@ class FastWAMPreprocessor(BasePreprocessor):
 
         paths = []
         cache_root = Path(str(cache_dir))
-        enc_id = _model_id_to_enc_id(self.model_id)
+        enc_id = model_id_to_enc_id(self.model_id)
         for prompt in prompts:
-            digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            path = cache_root / f"{digest}.t5_len{self.context_len}.{enc_id}.pt"
+            path = cache_path(cache_root, prompt, self.context_len, enc_id)
             if not path.exists():
                 legacy_path = cache_root / f"{hashlib.sha1(prompt.encode('utf-8')).hexdigest()}.pt"
                 if legacy_path.exists():

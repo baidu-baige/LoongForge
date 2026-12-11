@@ -31,8 +31,20 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
     from ..spec.world import WorldModelSpec
 
-__all__ = ["I2VChannelBlock", "TokenEncoder", "TypedTokenEncoder",
+__all__ = ["FrozenEncoder", "I2VChannelBlock", "TokenEncoder", "TypedTokenEncoder",
            "i2v_channel_block", "linear_token_encoder"]
+
+
+class FrozenEncoder(nn.Module):
+    """Base class for frozen shell-level modality encoders outside ``WorldModel``."""
+
+    def _freeze(self) -> None:
+        self.eval().requires_grad_(False)
+
+    def train(self, mode: bool = True) -> "FrozenEncoder":
+        """Keep frozen encoders permanently in ``eval`` mode."""
+        del mode
+        return super().train(False)
 
 
 class TokenEncoder(nn.Linear):
@@ -86,8 +98,9 @@ class TypedTokenEncoder(TokenEncoder):
     their optimizer state and their addition order in reduced precision.
     """
 
-    def __init__(self, in_features: int, out_features: int) -> None:
-        super().__init__(in_features, out_features)
+    def __init__(self, in_features: int, out_features: int, *,
+                 bias: bool = True, device=None, dtype=None) -> None:
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         self.type_embedding = nn.Parameter(self.weight.new_zeros(out_features))
 
     def forward(self, x: Tensor) -> Tensor:

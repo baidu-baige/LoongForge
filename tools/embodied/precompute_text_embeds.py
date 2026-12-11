@@ -14,18 +14,20 @@ import tempfile
 import torch
 
 from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
     cache_path,
     encode_batch,
+    format_robot_prompt,
     load_text_encoder,
     model_id_to_enc_id,
     resolve_dtype,
 )
 
-DEFAULT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
+DEFAULT_PROMPT = DEFAULT_ROBOT_PROMPT
 
 
 def _read_tasks(root: Path, version: str) -> dict[int, str]:
-    from loongforge.embodied.data.datasets.internw0_delta.pretrain_dataset import read_source_tasks
+    from loongforge.embodied.data.datasets.lerobot_metadata import read_source_tasks
 
     return read_source_tasks(root, version)
 
@@ -53,7 +55,7 @@ def _source_prompts(args):
             if not tasks:
                 raise ValueError(f"No tasks found in {root}")
             for task in tasks.values():
-                prompt = task if task.startswith("A video recorded") else args.prompt_template.format(task=task)
+                prompt = format_robot_prompt(task, args.prompt_template)
                 yield prompt, Path(args.output_dir).expanduser(), args.cache_tag
 
 
@@ -106,29 +108,28 @@ def main():
         dtype=resolve_dtype(args.dtype),
     )
     prompts = list(destinations)
-    with torch.inference_mode():
-        for start in range(0, len(prompts), args.batch_size):
-            batch = prompts[start : start + args.batch_size]
-            context, masks = encode_batch(encoder, tokenizer, batch, args.device)
-            for prompt, value, mask in zip(batch, context, masks, strict=True):
-                payload = {
-                    "context": value.float(),
-                    "mask": mask.bool(),
-                    "prompt": prompt,
-                    "model_id": args.model_id,
-                    "tokenizer_model_id": args.tokenizer_model_id,
-                    "context_len": args.context_len,
-                }
-                for path in destinations[prompt]:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
-                        temporary = Path(handle.name)
-                    try:
-                        torch.save(payload, temporary)
-                        temporary.replace(path)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-            print(f"Encoded {min(start + len(batch), len(prompts))}/{len(prompts)} prompts", flush=True)
+    for start in range(0, len(prompts), args.batch_size):
+        batch = prompts[start : start + args.batch_size]
+        context, masks = encode_batch(encoder, tokenizer, batch, args.device)
+        for prompt, value, mask in zip(batch, context, masks, strict=True):
+            payload = {
+                "context": value.float(),
+                "mask": mask.bool(),
+                "prompt": prompt,
+                "model_id": args.model_id,
+                "tokenizer_model_id": args.tokenizer_model_id,
+                "context_len": args.context_len,
+            }
+            for path in destinations[prompt]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
+                    temporary = Path(handle.name)
+                try:
+                    torch.save(payload, temporary)
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        print(f"Encoded {min(start + len(batch), len(prompts))}/{len(prompts)} prompts", flush=True)
 
 
 if __name__ == "__main__":

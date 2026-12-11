@@ -37,10 +37,10 @@ from safetensors.torch import save_file
 
 from loongforge.embodied.model.arch.builder import WorldModel
 from loongforge.embodied.model.arch.streams.blocks import (
+    QwenVLEncoder,
     QwenVLEncoderConfig,
-    build_qwen_vl_encoder,
-    build_wan_clip,
-    build_wan_vae,
+    WanClipEncoder,
+    WanVaeEncoder,
     qwen_vl_encoder as qwen_vl_encoder_module,
     wan_encoders,
 )
@@ -321,6 +321,9 @@ class StubVAE(torch.nn.Module):
         return value.expand(video.shape[0], self.channels,
                             frames, *self.grid[1:]).clone()
 
+    def forward(self, video: torch.Tensor, *, tiled: bool = False) -> torch.Tensor:
+        return self.encode(video, tiled=tiled)
+
 
 class StubImageEncoder(torch.nn.Module):
     """Stand-in for the CLIP image encoder: one frame in, a token grid out."""
@@ -335,6 +338,9 @@ class StubImageEncoder(torch.nn.Module):
         assert frames.dtype == torch.float16
         assert not torch.is_grad_enabled()
         return torch.randn(frames.shape[0], CONTEXT_LEN, self.width)
+
+    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        return self.encode_image(frames)
 
 
 def make_shell(spec: WorldModelSpec) -> Vpp2ArchModel:
@@ -669,13 +675,15 @@ def test_every_provider_declares_the_frozen_towers_it_needs(model_name):
     spec = tiny_spec(model_name)
     video = next(s for s in spec.streams if s.name == "video")
     assert video.source_encoder is not None
-    assert video.source_encoder.impl is build_wan_vae
+    assert video.source_encoder.impl is WanVaeEncoder
     clip = next((c for c in spec.conditions if c.name == "clip_image"), None)
     if clip is not None:
-        assert clip.source_encoder.impl is build_wan_clip
+        assert clip.source_encoder.impl is WanClipEncoder
+        if model_name == "vpp2":
+            assert clip.source_encoder.params == {"wan_contract": True}
     vlm = next((c for c in spec.conditions if c.name == "vlm"), None)
     if vlm is not None:
-        assert vlm.source_encoder.impl is build_qwen_vl_encoder
+        assert vlm.source_encoder.impl is QwenVLEncoder
 
 
 def test_the_shared_config_carries_no_weight_path():
@@ -1031,7 +1039,7 @@ def _wan_vae_spec(*, latent_channels=48, spatial_stride=16, temporal_stride=4):
 
 
 def _build_wan_vae(spec, path="", require_weights=False):
-    return wan_encoders.build_wan_vae(spec=spec, path=path, require_weights=require_weights, strict=require_weights)
+    return WanVaeEncoder(spec=spec, path=path, require_weights=require_weights, strict=require_weights)
 
 
 def test_missing_required_vae_fails_before_initializing_a_tower(tmp_path, wan_vae_factory):
@@ -1076,7 +1084,7 @@ def test_shared_vae_default_retains_non_strict_loading(tmp_path, wan_vae_factory
     path = tmp_path / "Wan2.2_VAE.pth"
     torch.save({"model_state": {"weight": torch.full((2, 2), 3.0)}}, path)
     with caplog.at_level(logging.INFO, logger=wan_encoders.__name__):
-        vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec(), path=str(tmp_path))
+        vae = WanVaeEncoder(spec=_wan_vae_spec(), path=str(tmp_path))
     torch.testing.assert_close(vae.model.weight, torch.full((2, 2), 3.0), rtol=0, atol=0)
     assert "strict=False tensors=1 missing=1 unexpected=0" in caplog.text
     assert wan_vae_factory == [(48, str(path))]
@@ -1086,7 +1094,7 @@ def test_shared_vae_supports_direct_safetensors(tmp_path, wan_vae_factory):
     path = tmp_path / "Wan2.2_VAE.safetensors"
     state = {"weight": torch.full((2, 2), 3.0), "bias": torch.tensor([4.0, 5.0])}
     save_file(state, str(path))
-    vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec(), path=str(path), require_weights=True, strict=True)
+    vae = WanVaeEncoder(spec=_wan_vae_spec(), path=str(path), require_weights=True, strict=True)
     assert wan_vae_factory == [(48, str(path))]
     for name, value in vae.model.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
@@ -1095,18 +1103,173 @@ def test_shared_vae_supports_direct_safetensors(tmp_path, wan_vae_factory):
 def test_explicit_test_mode_can_still_initialize_without_weights(wan_vae_factory):
     vae = _build_wan_vae(_wan_vae_spec())
     assert wan_vae_factory == [(48, None)]
+    vae.train(True)
     assert not vae.training and not any(p.requires_grad for p in vae.parameters())
 
 
 def test_internw0_vae_reciprocal_uses_the_training_dtype(wan_vae_factory):
-    shared_vae = wan_encoders.build_wan_vae(spec=_wan_vae_spec())
+    shared_vae = WanVaeEncoder(spec=_wan_vae_spec()).to(dtype=torch.bfloat16)
     assert shared_vae.mean.dtype == torch.float32 and shared_vae.std.dtype == torch.float32
+    assert set(shared_vae.state_dict()) == {"model.weight", "model.bias"}
 
     cfg = InternW0DeltaConfig(dtype="bfloat16")
     vae = InternW0DeltaArchModel.build_towers(cfg, cfg.build_spec())["vae"]
     assert vae.mean.dtype == torch.bfloat16 and vae.std.dtype == torch.bfloat16
-    assert torch.equal(vae.scale[1], 1.0 / vae.std)
+    expected_scale = 1.0 / vae.std
+    assert torch.equal(vae.scale[1], expected_scale)
     assert not torch.equal(vae.scale[1], (1.0 / torch.tensor([0.4765, 1.0364])).to(torch.bfloat16))
+    # Subsequent FP32 storage casts (e.g. FSDP master weights) or to_empty keep
+    # the pinned recipe scale stats intact.
+    vae.to(dtype=torch.float32)
+    assert vae.mean.dtype == torch.bfloat16 and torch.equal(vae.scale[1], expected_scale)
+    vae.to_empty(device="cpu")
+    assert torch.isfinite(vae.scale[1]).all() and torch.equal(vae.scale[1], expected_scale)
+    vae.to_empty(device="meta")
+    assert vae.mean is None and vae.std is None and vae.scale == []
+    vae.to_empty(device="cpu")
+    assert vae.mean.device.type == "cpu" and torch.equal(vae.scale[1], expected_scale)
+
+
+def test_wan_clip_encoder_class_contract_and_eval_mode(monkeypatch):
+    from loongforge.embodied.model.dreamzero.modules import wan_video_image_encoder
+
+    calls = []
+
+    class _WanLayerNorm(nn.LayerNorm):
+        def forward(self, x):
+            raise AssertionError("wan_contract must rebind LayerNorm subclass to FP32 helper")
+
+    class FakeVisual(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = _WanLayerNorm(3)
+            self.proj = nn.Linear(3, 4)
+
+        def forward(self, pixels, *, use_31_block=False):
+            assert use_31_block is True
+            x = self.norm(pixels.mean(dim=(2, 3)))
+            return self.proj(x)
+
+    class FakeClipModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.image_size = 4
+            self.visual = FakeVisual()
+
+    class FakeClip(nn.Module):
+        def __init__(self, *, image_encoder_pretrained_path):
+            super().__init__()
+            calls.append(image_encoder_pretrained_path)
+            self.model = FakeClipModel()
+            self.transforms = SimpleNamespace(transforms=[lambda x: x - 0.5])
+
+        def encode_image(self, videos):
+            raise AssertionError("wan_contract=True must run the bound CLIP contract")
+
+    monkeypatch.setattr(wan_video_image_encoder, "WanImageEncoder", FakeClip)
+    encoder = WanClipEncoder(spec=_wan_vae_spec(), wan_contract=True).to(dtype=torch.float16)
+    encoder.train(True)
+    assert calls == [None]
+    assert not encoder.training and not any(p.requires_grad for p in encoder.parameters())
+    assert all(k.startswith("model.") for k in encoder.state_dict())
+    out = encoder(torch.ones(2, 1, 3, 6, 6, dtype=torch.float16))
+    assert out.shape == (2, 4) and out.dtype == torch.float16
+    # Verify the rebound FP32 LayerNorm module itself is picklable (unlike MethodType).
+    import pickle
+
+    restored_norm = pickle.loads(pickle.dumps(encoder.model.visual.norm))
+    norm_in = torch.ones(2, 3, dtype=torch.float16)
+    torch.testing.assert_close(restored_norm(norm_in), encoder.model.visual.norm(norm_in), rtol=0, atol=0)
+
+
+def test_wan_vae_tiled_encode_and_direct_callable_towers(monkeypatch):
+    from loongforge.embodied.model.dreamzero.modules import wan_video_vae
+
+    class TinyTrunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(1))
+
+        def encode(self, x, scale):
+            del scale
+            return x[:, :1, :1, ::16, ::16] * self.weight
+
+    class TinyVae(nn.Module):
+        def __init__(self, *, z_dim, vae_pretrained_path):
+            super().__init__()
+            del vae_pretrained_path
+            self.model = TinyTrunk()
+            self.upsampling_factor = 16
+            self.z_dim = z_dim
+            self.batch_encode = False
+            self.mean = torch.zeros(1)
+            self.std = torch.ones(1)
+            self.scale = [self.mean, 1.0 / self.std]
+
+    monkeypatch.setattr(wan_video_vae, "WanVideoVAE38", TinyVae)
+    vae = WanVaeEncoder(spec=_wan_vae_spec())
+    vae.z_dim = 1
+    out = vae(torch.ones(2, 3, 1, 16, 16), tiled=True)
+    assert out.shape == (2, 1, 1, 1, 1)
+    torch.testing.assert_close(out, torch.ones_like(out))
+    out_custom = vae.encode(torch.ones(2, 3, 1, 16, 16), tiled=True, tile_size=(1, 1), tile_stride=(1, 1))
+    torch.testing.assert_close(out_custom, out)
+
+    # Compiled WanVaeEncoder is called directly via __call__ without reflection.
+    compiled = torch.compile(vae, backend="eager")
+    torch.testing.assert_close(compiled(torch.ones(2, 3, 1, 16, 16), tiled=True), out)
+
+
+def test_internw0_direct_construction_rejects_mismatched_checkpoint_flag():
+    cfg = InternW0DeltaConfig(dtype="bfloat16", mot_checkpoint_mixed_attn=True)
+    spec = tiny_spec("internw0_delta")
+    unconfigured_core = InternW0DeltaArchModel.build_core(spec)
+    with pytest.raises(ValueError, match="checkpoint_mixed_attn"):
+        InternW0DeltaArchModel(cfg, unconfigured_core, vae=nn.Identity(), image_encoder=None)
+    cfg_no_ckpt = InternW0DeltaConfig(dtype="bfloat16", mot_checkpoint_mixed_attn=False)
+    with pytest.raises(ValueError, match="rope_base_dtype"):
+        InternW0DeltaArchModel(cfg_no_ckpt, unconfigured_core, vae=nn.Identity(), image_encoder=None)
+    configured_core = InternW0DeltaArchModel.build_core(spec, config=cfg)
+    model = InternW0DeltaArchModel(cfg, configured_core, vae=nn.Identity(), image_encoder=None)
+    assert model.core.engine.checkpoint_mixed_attn is True
+    assert model.core.blocks["video"].rope_base_dtype is torch.bfloat16
+
+
+def test_frozen_wan_towers_preserve_legacy_dcp_state_dict_keys(tmp_path, wan_vae_factory, monkeypatch):
+    """Frozen Wan wrappers keep ``vae.model.*`` and ``image_encoder.model.*`` FQNs (INV-3)."""
+    import torch.distributed.checkpoint as dcp
+    from loongforge.embodied.model.dreamzero.modules import wan_video_image_encoder
+
+    class FakeClip(nn.Module):
+        def __init__(self, *, image_encoder_pretrained_path):
+            super().__init__()
+            del image_encoder_pretrained_path
+            self.model = nn.Linear(2, 2)
+            self.transforms = SimpleNamespace(transforms=[lambda x: x])
+
+        def encode_image(self, videos):
+            return videos
+
+    monkeypatch.setattr(wan_video_image_encoder, "WanImageEncoder", FakeClip)
+    old_shell = nn.Module()
+    old_shell.vae = nn.Module()
+    old_shell.vae.model = nn.Linear(2, 2)
+    old_shell.image_encoder = FakeClip(image_encoder_pretrained_path=None)
+    with torch.no_grad():
+        old_shell.vae.model.weight.fill_(7.0)
+        old_shell.image_encoder.model.weight.fill_(9.0)
+
+    new_shell = nn.Module()
+    new_shell.vae = WanVaeEncoder(spec=_wan_vae_spec())
+    new_shell.image_encoder = WanClipEncoder(spec=_wan_vae_spec())
+    assert set(new_shell.state_dict()) == set(old_shell.state_dict())
+
+    dcp.save({"model": old_shell.state_dict()}, checkpoint_id=str(tmp_path))
+    target = new_shell.state_dict()
+    dcp.load({"model": target}, checkpoint_id=str(tmp_path))
+    new_shell.load_state_dict(target, strict=True)
+    torch.testing.assert_close(new_shell.vae.model.weight, old_shell.vae.model.weight)
+    torch.testing.assert_close(new_shell.image_encoder.model.weight, old_shell.image_encoder.model.weight)
 
 
 @pytest.mark.parametrize("configured", (False, True), ids=("provider", "yaml"))
@@ -1165,7 +1328,7 @@ def test_from_pretrained_assembles_the_declared_core_and_towers(monkeypatch, mod
         assert model.core.layout.range_of("video").length == (geo.padded_seq_len + geo.tokens_per_frame)
         # At frame one the phase equals the quantized frequency base. The second
         # temporal base for head_dim=8 is 1 / 10000**0.5.
-        phase = torch.tensor(0.01, dtype=dtype).double()
+        phase = torch.tensor(0.01, dtype=torch.float64 if dtype is torch.float32 else dtype).double()
         expected = torch.polar(torch.ones_like(phase), phase)
         torch.testing.assert_close(
             model.core.blocks["video"]._freqs[geo.tokens_per_frame, 0, 1], expected, rtol=0, atol=0)

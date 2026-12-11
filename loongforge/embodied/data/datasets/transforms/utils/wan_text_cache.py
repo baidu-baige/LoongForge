@@ -7,9 +7,57 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import torch
+
+DEFAULT_ROBOT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
+
+
+def format_robot_prompt(task: str, template: str = DEFAULT_ROBOT_PROMPT) -> str:
+    """Apply the shared robot prompt template unless the prompt is already formatted."""
+    text = str(task)
+    if text.startswith("A video recorded"):
+        return text
+    return template.format(task=text)
+
+
+def extract_cached_text_payload(
+    payload: Mapping[str, Any],
+    *,
+    expected_width: int | None = None,
+    dtype: torch.dtype | None = None,
+    require_mask: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Extract and detach ``(context, mask)`` tensors from a cached text payload."""
+    context = None
+    for key in ("context", "prompt_emb", "embedding"):
+        if payload.get(key) is not None:
+            context = payload[key]
+            break
+    if context is None:
+        raise KeyError("Cached text payload is missing context/prompt_emb/embedding")
+
+    mask = None
+    for key in ("context_mask", "mask", "attention_mask"):
+        if payload.get(key) is not None:
+            mask = payload[key]
+            break
+    if require_mask and mask is None:
+        raise KeyError("Cached text payload is missing context_mask/mask/attention_mask")
+
+    context_tensor = torch.as_tensor(context).detach()
+    if dtype is not None:
+        context_tensor = context_tensor.to(dtype=dtype)
+    if expected_width is not None and (context_tensor.ndim < 1 or context_tensor.shape[-1] != expected_width):
+        raise ValueError(
+            f"Cached text context must have trailing width {expected_width}, got shape {tuple(context_tensor.shape)}"
+        )
+
+    mask_tensor = torch.as_tensor(mask, dtype=torch.bool).detach() if mask is not None else None
+    return context_tensor, mask_tensor
 
 
 def model_id_to_enc_id(model_id: str) -> str:
@@ -40,41 +88,35 @@ def load_text_encoder(
     dtype: torch.dtype,
 ):
     """Load the Wan T5 text encoder and tokenizer from the configured model paths."""
-    from loongforge.embodied.model.fastwam.wan.loader import _load_registered_model, _resolve_configs
-    from loongforge.embodied.model.fastwam.wan.text_encoder import HuggingfaceTokenizer
+    from loongforge.embodied.model.fastwam.wan.loader import load_wan_text_encoder
 
-    _, text_config, _, tokenizer_config = _resolve_configs(
+    return load_wan_text_encoder(
         model_id=model_id,
         tokenizer_model_id=tokenizer_model_id,
-        redirect_common_files=True,
-    )
-    text_config.download_if_necessary()
-    tokenizer_config.download_if_necessary()
-
-    text_encoder = _load_registered_model(
-        text_config.path,
-        "wan_video_text_encoder",
-        torch_dtype=dtype,
+        context_len=context_len,
         device=device,
-    ).eval()
-    tokenizer = HuggingfaceTokenizer(
-        name=tokenizer_config.path,
-        seq_len=context_len,
-        clean="whitespace",
+        dtype=dtype,
     )
-    return text_encoder, tokenizer
 
 
 def encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length."""
-    ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
-    ids = ids.to(device)
-    mask = mask.to(device, dtype=torch.bool)
-    context = text_encoder(ids, mask)
-    seq_lens = mask.gt(0).sum(dim=1).long()
-    for index, seq_len in enumerate(seq_lens):
-        context[index, seq_len:] = 0
-    return context.cpu(), mask.cpu()
+    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length.
+
+    Runs the encoder under ``torch.inference_mode()`` and clones the CPU outputs
+    outside inference mode so callers receive normal tensors safe for autograd
+    or in-place mutation as well as ``torch.save``.
+    """
+    with torch.inference_mode():
+        ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
+        ids = ids.to(device)
+        mask = mask.to(device, dtype=torch.bool)
+        context = text_encoder(ids, mask)
+        seq_lens = mask.gt(0).sum(dim=1).long()
+        for index, seq_len in enumerate(seq_lens):
+            context[index, seq_len:] = 0
+        context_cpu = context.detach().cpu()
+        mask_cpu = mask.cpu()
+    return context_cpu.clone(), mask_cpu.clone()
 
 
 def cache_path(cache_dir: Path, prompt: str, context_len: int, enc_id: str) -> Path:

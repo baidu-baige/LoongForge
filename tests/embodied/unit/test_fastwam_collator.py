@@ -13,8 +13,10 @@ it only cost a backward pass nobody reads.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, fields
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import torch
 
@@ -82,3 +84,100 @@ def test_detaching_the_context_keeps_the_masked_positions_zero(tmp_path):
     assert batch.context.shape == (1, CONTEXT_LEN, TEXT_DIM)
     assert torch.equal(batch.context[0, :2], context[:2].float())
     assert torch.count_nonzero(batch.context[0, 2:]) == 0
+
+
+def test_prepared_batch_cpu_only_fields_skipped_in_to_and_pin_memory(monkeypatch):
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator import (
+        VLM_MISS_FIELDS,
+        InternW0PreparedBatch,
+    )
+    from loongforge.embodied.data.datasets.transforms.collator import PreparedBatch
+
+    assert InternW0PreparedBatch.cpu_only_fields == VLM_MISS_FIELDS
+    assert "cpu_only_fields" not in {f.name for f in fields(PreparedBatch)}
+    assert "cpu_only_fields" not in {f.name for f in fields(InternW0PreparedBatch)}
+
+    @dataclass
+    class _DemoBatch(PreparedBatch):
+        cpu_only_fields: ClassVar[frozenset[str]] = frozenset({"staged"})
+        tensor: torch.Tensor
+        staged: list[torch.Tensor]
+
+    moved: list[int] = []
+    pinned: list[int] = []
+
+    def fake_move(value, _device):
+        moved.append(id(value))
+        return value
+
+    def fake_pin(value):
+        pinned.append(id(value))
+        return value
+
+    monkeypatch.setattr("loongforge.embodied.data.datasets.transforms.collator._move_to_device", fake_move)
+    monkeypatch.setattr("loongforge.embodied.data.datasets.transforms.collator._pin_memory", fake_pin)
+
+    tensor = torch.zeros(2)
+    staged = [torch.ones(2)]
+    batch = _DemoBatch(tensor=tensor, staged=staged)
+    batch.to(torch.device("cpu"))
+    batch.pin_memory()
+    assert moved == [id(tensor)]
+    assert pinned == [id(tensor)]
+
+
+def test_wan_text_cache_encode_batch_inference_mode_and_payload_primitives():
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+        DEFAULT_ROBOT_PROMPT,
+        encode_batch,
+        extract_cached_text_payload,
+        format_robot_prompt,
+    )
+
+    assert format_robot_prompt("pick cup") == DEFAULT_ROBOT_PROMPT.format(task="pick cup")
+    already = "A video recorded from a robot's point of view executing the following instruction: pick cup"
+    assert format_robot_prompt(already) == already
+
+    weight = torch.nn.Parameter(torch.ones(3, 4))
+
+    def fake_encoder(ids, _mask):
+        assert torch.is_inference_mode_enabled()
+        return ids.float().unsqueeze(-1) @ weight[:1]
+
+    def fake_tokenizer(prompts, *, return_mask, add_special_tokens):
+        assert return_mask and add_special_tokens
+        ids = torch.ones((len(prompts), 3), dtype=torch.long)
+        mask = torch.tensor([[1, 1, 0]] * len(prompts), dtype=torch.long)
+        return ids, mask
+
+    context, mask = encode_batch(fake_encoder, fake_tokenizer, ["pick cup"], "cpu")
+    assert not context.requires_grad and context.grad_fn is None
+    assert not context.is_inference() and not mask.is_inference()
+    # Returned tensors must be normal tensors usable in autograd / in-place ops.
+    proj = torch.nn.Linear(4, 1)
+    proj(context).sum().backward()
+    assert proj.weight.grad is not None
+    assert torch.count_nonzero(context[0, 2:]) == 0
+    assert mask.tolist() == [[True, True, False]]
+
+    raw_ctx = torch.ones(2, 4, requires_grad=True)
+    ctx_out, mask_out = extract_cached_text_payload(
+        {"prompt_emb": raw_ctx, "attention_mask": [1, 0]},
+        expected_width=4,
+        dtype=torch.float32,
+    )
+    assert not ctx_out.requires_grad and ctx_out.dtype == torch.float32
+    assert mask_out.tolist() == [True, False]
+
+
+def test_compute_linear_norm_params_shared_primitives():
+    from loongforge.embodied.data.datasets.transforms.utils.normalizer import compute_linear_norm_params
+
+    stat = {"global_min": [0.0, 1.0, 2.0], "global_max": [4.0, 1.0, 6.0]}
+    scale, offset = compute_linear_norm_params(stat, mode="min/max", passthrough=(2,))
+    torch.testing.assert_close(scale, torch.tensor([0.5, 1.0, 1.0]))
+    torch.testing.assert_close(offset, torch.tensor([-1.0, -1.0, 0.0]))
+
+    z_scale, z_offset = compute_linear_norm_params({"mean": [2.0], "std": [4.0]}, mode="mean_std")
+    torch.testing.assert_close(z_scale, torch.tensor([1.0 / (4.0 + 1e-8)]))
+    torch.testing.assert_close(z_offset, torch.tensor([-2.0 / (4.0 + 1e-8)]))

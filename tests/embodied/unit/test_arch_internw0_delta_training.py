@@ -54,8 +54,11 @@ from loongforge.embodied.model.arch.factory.internw0_delta.modeling import (
 )
 from loongforge.embodied.model.arch.factory.internw0_delta.transfer import internw0_delta_to_arch
 from loongforge.embodied.model.arch.diffusion.loss import (
+    LossMaskSpec,
     MaskedMean,
     MeanSquaredError,
+)
+from loongforge.embodied.model.arch.factory.internw0_delta.losses import (
     PooledMaskedMean,
     validate_pool_order,
 )
@@ -217,9 +220,10 @@ def test_joint_training_step_matches_community(community, tmp_path, masked, vlm_
             source.proprio_encoder.type_embedding.normal_()
             if vlm_width is not None:
                 source.action_proprio_encoder.type_embedding.normal_()
-        core = InternW0DeltaArchModel.build_core(spec)
+        cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=vlm_width)
+        core = InternW0DeltaArchModel.build_core(spec, config=cfg)
         model = InternW0DeltaArchModel(
-            InternW0DeltaConfig(dtype="float32", action_vlm_context_width=vlm_width),
+            cfg,
             core,
             vae=nn.Identity(),
             image_encoder=None,
@@ -369,11 +373,11 @@ def test_internw0_joint_checkpointing_preserves_loss_and_gradients(monkeypatch):
             torch.testing.assert_close(parameter.grad, gradients[name], rtol=0, atol=0)
 
 
-def test_proprio_padding_preserves_the_current_frame_stride(core):
+def test_proprio_padding_preserves_the_current_frame_stride():
     """The strided input selects the community's BF16 Linear operation."""
-    model = InternW0DeltaArchModel(
-        InternW0DeltaConfig(dtype="bfloat16"), core, vae=nn.Identity(), image_encoder=None,
-    )
+    cfg = InternW0DeltaConfig(dtype="bfloat16")
+    core = InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg)
+    model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
     batch = _batch(core, torch.bfloat16)
     video = batch.pop("video")
     proprio = torch.randn(6, 3, core.spec.condition("proprio").source_width)
@@ -442,25 +446,29 @@ def test_window_rng_runtime_shapes_masks_and_patch_order(core, dtype, masked):
     video_valid = loss_by_name["video_flow"].loss_mask.valid(
         batch, runtime.targets["video"][:, :, 3:], stream="video_flow", temporal_stride=stride,
     )
-    assert video_valid.shape == (6, 2, 2, 4, 6)
     expected_video_valid = (future[:, None, :, None, None] & spatial[:, None, None]).expand(6, 2, 2, 4, 6)
-    assert torch.equal(video_valid, expected_video_valid)
+    assert (video_valid is None and not masked) or (
+        video_valid.shape == (6, 2, 2, 4, 6) and torch.equal(video_valid, expected_video_valid)
+    )
     action_mask = loss_by_name["action_flow"].loss_mask.valid(
         batch, runtime.targets["action"], stream="action_flow", temporal_stride=stride,
     )
     assert (action_mask is None and not masked) or torch.equal(action_mask, valid_action)
     delta_valid = loss_by_name["future_delta"].loss_mask.valid(
-        batch, runtime.targets["future_delta"], stream="future_delta", temporal_stride=stride,
+        batch, runtime.derived_targets["future_delta"], stream="future_delta", temporal_stride=stride,
     )
-    assert torch.equal(delta_valid, (future[:, :, None] & tokens[:, None]).reshape(6, 12))
+    assert (delta_valid is None and not masked) or torch.equal(
+        delta_valid, (future[:, :, None] & tokens[:, None]).reshape(6, 12)
+    )
     semantic_ref = torch.empty((6, core.spec.geometry.tokens_per_frame, 1))
     semantic_valid = loss_by_name["semantic_future"].loss_mask.valid(
         batch, semantic_ref, stream="semantic_future", temporal_stride=stride,
     )
-    assert torch.equal(semantic_valid, future[:, -1, None] & tokens)
-    torch.testing.assert_close(runtime.targets["future_delta"], _patch_coordinates(clean, core.spec), rtol=0, atol=0)
-    assert runtime.targets["future_delta"].shape == (6, 12, 8)
-    assert not torch.equal(runtime.targets["future_delta"][0, :6], runtime.targets["future_delta"][0, 6:])
+    assert (semantic_valid is None and not masked) or torch.equal(semantic_valid, future[:, -1, None] & tokens)
+    future_delta = runtime.derived_targets["future_delta"]
+    torch.testing.assert_close(future_delta, _patch_coordinates(clean, core.spec), rtol=0, atol=0)
+    assert future_delta.shape == (6, 12, 8)
+    assert not torch.equal(future_delta[0, :6], future_delta[0, 6:])
     for key in ("video", "action"):
         assert runtime.noised[key].dtype == dtype
         assert draw.model_timesteps[key].shape == (6,)
@@ -564,14 +572,14 @@ def _replay(core, dtype):
         predictions = {
             "video_flow": torch.randn_like(runtime.targets["video"], requires_grad=True),
             "action_flow": torch.randn_like(runtime.targets["action"], requires_grad=True),
-            "future_delta": torch.randn_like(runtime.targets["future_delta"], requires_grad=True),
+            "future_delta": torch.randn_like(runtime.derived_targets["future_delta"], requires_grad=True),
             "semantic_future": core.heads["semantic_future"](core.spec.head("semantic_future").source.resolve(output)),
         }
     runtime.model_timesteps = {
         "video": torch.tensor([500, 502, 500, 500, 499, 500], dtype=dtype),
         "action": torch.tensor([110, 330, 480, 650, 790, 920], dtype=dtype),
     }
-    assert predictions["semantic_future"] is student
+    assert predictions["semantic_future"].shape == (6, count, width)
     return batch, runtime, output, predictions
 
 
@@ -616,11 +624,11 @@ def test_four_replayed_losses_and_each_prediction_gradient_match_source(core, co
         ),
         community.losses._frame_future_delta_loss(
             pred_future_delta=source_predictions["future_delta"],
-            target_future_delta=runtime.targets["future_delta"],
+            target_future_delta=runtime.derived_targets["future_delta"],
             valid=(future[:, :, None] & tokens[:, None]).reshape(6, -1),
         ),
         community.losses._frame_semantic_future_loss(
-            student_hidden=source_predictions["semantic_future"][:, real:],
+            student_hidden=source_predictions["semantic_future"],
             teacher_hidden=source_teacher[:, real - count : real].detach(),
             valid=valid_semantic,
         ),
@@ -648,28 +656,32 @@ def test_four_replayed_losses_and_each_prediction_gradient_match_source(core, co
     assert not all_grads[0][:, :, :3].any()
     assert not all_grads[1][~_valid_action(batch, batch["action"])].any()
     assert not all_grads[2][~(future[:, :, None] & tokens[:, None]).reshape(6, -1)].any()
-    assert not all_grads[3][:, :real].any()
-    assert not all_grads[3][:, real:][~valid_semantic].any()
-    assert all_grads[3][0, real:].abs().sum() > 0
+    (student_grad,) = torch.autograd.grad(total, output.captured[("video", 8)], retain_graph=True)
+    assert not student_grad[:, :real].any()
+    assert not all_grads[3][~valid_semantic].any()
+    assert all_grads[3][0].abs().sum() > 0
     assert not all_grads[3][1].any(), "t=502 must be inactive, while t=500 is active"
 
 
 @pytest.mark.parametrize("timestep,expected", ((500, 1.5), (502, 0.0)))
 def test_semantic_last_real_frame_detach_space_time_gate_and_empty_grad(core, timestep, expected):
     batch, runtime, output, predictions = _replay(core, torch.float32)
-    student = predictions["semantic_future"]
+    full_student = output.captured[("video", 8)]
     teacher = output.captured[("video", 20)]
     real = core.spec.geometry.video_seq_len
     count = core.spec.geometry.tokens_per_frame
     with torch.no_grad():
-        student.zero_()
-        student[:, :, 0] = 1
+        full_student.zero_()
+        full_student[:, :, 0] = 1
         # All non-final-real frames and the teacher's delta segment are decoys.
-        teacher.copy_(student)
+        teacher.copy_(full_student)
         teacher[:, real - count : real] = 0
         teacher[:, real - count : real, 1] = 1
         teacher[4, real - count : real] = 0
         teacher[4, real - count : real, 0] = -1
+    predictions["semantic_future"] = core.heads["semantic_future"](
+        core.spec.head("semantic_future").source.resolve(output)
+    )
     runtime.model_timesteps["video"].fill_(timestep)
     # Keep row 1 gated out independently of the canvas and final-frame mask.
     runtime.model_timesteps["video"][1] = 502
@@ -678,7 +690,7 @@ def test_semantic_last_real_frame_detach_space_time_gate_and_empty_grad(core, ti
         total, metrics = core.compute_losses(output, runtime, predictions, step=0, batch=batch)
     _assert_close(metrics["loss_semantic_future"], torch.tensor(expected))
     _assert_close(total, torch.tensor(expected * 0.1))
-    grad, detached_grad = torch.autograd.grad(total, (student, teacher), allow_unused=True)
+    grad, detached_grad = torch.autograd.grad(total, (full_student, teacher), allow_unused=True)
     assert detached_grad is None
     assert not grad[:, :real].any()
     if timestep == 500:
@@ -731,7 +743,7 @@ def test_future_delta_head_loads_source_parameters_predictions_and_gradients(cor
             2, geo.video_seq_len + geo.tokens_per_frame, stream.residual_width, dtype=dtype, requires_grad=True
         )
         source_hidden = hidden.detach().clone().requires_grad_()
-        actual = head(hidden)
+        actual = head(hidden[:, geo.video_seq_len :])
         expected = legacy.predict_future_delta(
             source_hidden,
             {"meta": {"real_video_seq_len": geo.video_seq_len, "num_future_delta_tokens": geo.tokens_per_frame}},
@@ -750,10 +762,11 @@ def test_future_delta_head_loads_source_parameters_predictions_and_gradients(cor
 
 
 def test_semantic_loss_requires_the_delta_segment(core):
-    batch, runtime, output, predictions = _replay(core, torch.float32)
-    predictions["semantic_future"] = predictions["semantic_future"][:, : core.spec.geometry.video_seq_len]
-    with pytest.raises(ValueError, match="prediction_range"):
-        core.compute_losses(output, runtime, predictions, step=0, batch=batch)
+    batch, runtime, output, _ = _replay(core, torch.float32)
+    short_hidden = output.captured[("video", 8)][:, : core.spec.geometry.video_seq_len]
+    truncated = replace(output, captured={**output.captured, ("video", 8): short_hidden})
+    with pytest.raises(ValueError, match="token_range"):
+        core.spec.head("semantic_future").source.resolve(truncated)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -859,7 +872,9 @@ def test_runtime_rejects_rgb_padding_for_aggregate_instead_of_window(core):
 
 def _action_loss(prediction, target, weight, *, batch=None, group=None):
     error = MeanSquaredError().unreduced(prediction, target)
-    return PooledMaskedMean()(error, weight=weight, context=ReducerContext(group=group, batch=batch))
+    action_mask = LossMaskSpec("action_is_pad", valid_key="action_mask", dim_pad_key="action_dim_is_pad")
+    valid = action_mask.valid(batch or {}, error, stream="action")
+    return PooledMaskedMean()(error, weight=weight, valid=valid, context=ReducerContext(group=group, batch=batch))
 
 
 class _DistributedLossProbe(nn.Module):
@@ -932,10 +947,10 @@ def _gloo_worker(rank, port):
     )
     try:
         group = dist.new_group([0, 1], backend="gloo", timeout=timedelta(seconds=45))
-        core = InternW0DeltaArchModel.build_core(_tiny_spec())
+        cfg = InternW0DeltaConfig(dtype="float32")
+        core = InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg)
         core.loss_process_group = group
-        shell = InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"), core,
-                                      vae=nn.Identity(), image_encoder=None)
+        shell = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
         order = ("family_a", "family_b", "family_c")
         with pytest.raises(ValueError, match="pool order differs across data-parallel ranks"):
             shell.encode_batch({"action_loss_pool_order": order if rank == 0 else order[::-1]})
@@ -1003,11 +1018,12 @@ def test_model_encodes_vlm_misses_before_core_forward(as_dict):
     from test_internw0_delta_vlm import _Encoder, _hit, _miss
 
     spec = _tiny_spec(action_vlm_context_width=4)
-    core = InternW0DeltaArchModel.build_core(spec)
+    cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4)
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
     encoder = _Encoder()
     encoder.context_dim = 4
     model = InternW0DeltaArchModel(
-        InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4), core, vae=nn.Identity(), image_encoder=None,
+        cfg, core, vae=nn.Identity(), image_encoder=None,
         lazy_tower_factories={"vlm": lambda **_: encoder},
     )
     sample = _batch(core, torch.float32)
@@ -1056,8 +1072,9 @@ def test_cuda_flex_padding_losses_and_gradients_match_dense(monkeypatch, padded)
     flex_spec = replace(spec, attention_backend="flex", attention_block_size=128)
     with torch.random.fork_rng(devices=[0]):
         torch.manual_seed(712)
-        dense_core = InternW0DeltaArchModel.build_core(spec).cuda()
-        flex_core = InternW0DeltaArchModel.build_core(flex_spec).cuda()
+        config = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4)
+        dense_core = InternW0DeltaArchModel.build_core(spec, config=config).cuda()
+        flex_core = InternW0DeltaArchModel.build_core(flex_spec, config=config).cuda()
         flex_core.load_state_dict(dense_core.state_dict(), strict=True)
         compiled_flex = flex_core.engine._compiled_flex
         calls = []
@@ -1067,7 +1084,6 @@ def test_cuda_flex_padding_losses_and_gradients_match_dense(monkeypatch, padded)
             return compiled_flex(*args, **kwargs)
 
         monkeypatch.setattr(flex_core.engine, "_compiled_flex", tracked_flex)
-        config = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4)
         models = [
             InternW0DeltaArchModel(config, core, vae=nn.Identity(), image_encoder=None)
             for core in (dense_core, flex_core)
@@ -1113,8 +1129,10 @@ def test_cuda_flex_padding_losses_and_gradients_match_dense(monkeypatch, padded)
 
 @pytest.mark.parametrize("custom_group", (False, True))
 def test_internw0_respects_core_loss_group_and_pool_schema_without_online_vlm(custom_group):
-    model = InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"),
-        InternW0DeltaArchModel.build_core(_tiny_spec()), vae=nn.Identity(), image_encoder=None)
+    cfg = InternW0DeltaConfig(dtype="float32")
+    model = InternW0DeltaArchModel(
+        cfg, InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg), vae=nn.Identity(), image_encoder=None
+    )
     group = object() if custom_group else None
     model.core.loss_process_group = group
     data_cfg = InternW0DataConfig(action_loss_pool_families=("family_b", "family_a"))

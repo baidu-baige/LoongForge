@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -19,8 +18,15 @@ from loongforge.embodied.data.datasets.transforms.registry import (
     TransformBuilderContext,
     register_transform_builder,
 )
-from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import model_id_to_enc_id
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
+    cache_path,
+    extract_cached_text_payload,
+    format_robot_prompt,
+    model_id_to_enc_id,
+)
 
+from ..capabilities import get_internw0_capabilities
 from ..precomputed_cache import InternW0FeatureCache, load_cache_payload
 from .augmentations import LiberoAugmentation, PosttrainAugmentation
 from .fields import (
@@ -41,7 +47,7 @@ from .video_canvas import (
     vlm_current_view_names,
 )
 
-DEFAULT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
+DEFAULT_PROMPT = DEFAULT_ROBOT_PROMPT
 
 
 def _payload_value(payload: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -123,26 +129,15 @@ class InternW0KeyMappingTransform(BaseTransform):
             return None
         frames = vlm_current_frames(data, augmentation)
         view_valid_mask = vlm_current_valid_mask(data, int(frames.shape[2]))
-        encode = getattr(encoder, "encode", None)
-        if not callable(encode):
-            encode = encoder
-        if not callable(encode):
+        if not callable(encoder):
             raise TypeError("InternW0 vlm_online_encoder must be callable")
-        kwargs = dict(frames=frames, prompts=[prompt], view_valid_mask=view_valid_mask)
         names = vlm_current_view_names(data, int(frames.shape[2]))
-        if names:
-            signature = inspect.signature(encoder.forward if isinstance(encoder, torch.nn.Module) else encode)
-            if "view_names" in signature.parameters or any(
-                param.kind is inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values()
-            ):
-                kwargs["view_names"] = [names]
-        try:
-            encoded = encode(**kwargs)
-        except TypeError as exc:
-            try:
-                encoded = encode(frames, [prompt], view_valid_mask=view_valid_mask)
-            except TypeError:
-                raise exc
+        encoded = encoder(
+            frames=frames,
+            prompts=[prompt],
+            view_valid_mask=view_valid_mask,
+            view_names=[names] if names else None,
+        )
         context, mask = split_vlm_encoder_output(encoded)
         if context is None or mask is None:
             raise ValueError("InternW0 online VLM encoder must return both context and mask")
@@ -165,7 +160,7 @@ class InternW0KeyMappingTransform(BaseTransform):
 
     def _prompt(self, data: dict[str, Any]) -> str:
         task = str(data.get("prompt", data.get("task", "")))
-        return task if task.startswith("A video recorded") else DEFAULT_PROMPT.format(task=task)
+        return format_robot_prompt(task, DEFAULT_PROMPT)
 
     def _images(
         self,
@@ -208,20 +203,19 @@ class InternW0KeyMappingTransform(BaseTransform):
             return None
         digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         enc_id = model_id_to_enc_id(self.model_cfg.model_id)
+        cache_root = Path(root)
         candidates = [
-            Path(root) / f"{digest}.t5_len{self.text_length}.{enc_id}.pt",
-            Path(root) / f"{digest}.t5_len{self.text_length}.{self.data_cfg.text_embedding_cache_tag}.pt",
-            Path(root) / f"{digest}.pt",
+            cache_path(cache_root, prompt, self.text_length, enc_id),
+            cache_path(cache_root, prompt, self.text_length, self.data_cfg.text_embedding_cache_tag),
+            cache_root / f"{digest}.pt",
         ]
         for path in candidates:
             if path.is_file():
                 payload = load_cache_payload(path)
-                context = payload.get("context", payload.get("prompt_emb", payload.get("embedding")))
-                mask = payload.get("context_mask", payload.get("mask", payload.get("attention_mask")))
-                if context is None or mask is None:
-                    raise KeyError(f"InternW0 text cache missing context/mask: {path}")
-                context = as_tensor(context)
-                mask = as_tensor(mask, dtype=torch.bool)
+                try:
+                    context, mask = extract_cached_text_payload(payload)
+                except KeyError as exc:
+                    raise KeyError(f"InternW0 text cache missing context/mask: {path}") from exc
                 expected = (self.text_length, self.text_width)
                 if context.shape != expected or mask.shape != (self.text_length,):
                     raise ValueError(
@@ -416,7 +410,7 @@ class InternW0KeyMappingTransform(BaseTransform):
 @register_transform_builder("internw0_delta")
 def build_internw0_transforms(ctx: TransformBuilderContext):
     """Build the native InternW0 per-sample transform."""
-    if getattr(ctx.dataset, "is_prepared_internw0_dataset", False):
+    if get_internw0_capabilities(ctx.dataset).is_prepared:
         return []
     defer = ctx.data_cfg.defer_vlm_online_encoding or ctx.model_cfg.has_online_vlm
     return [

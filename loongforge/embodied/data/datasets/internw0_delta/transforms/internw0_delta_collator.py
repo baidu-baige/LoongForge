@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -14,7 +14,6 @@ from loongforge.embodied.data.datasets.transforms.collator import (
     BasePreprocessor,
     PreparedBatch,
     register_preprocessor,
-    _move_to_device,
 )
 
 from .data_configuration_internw0_delta import DEFAULT_ACTION_LOSS_POOL
@@ -71,12 +70,7 @@ class InternW0PreparedBatch(PreparedBatch):
     action_loss_weighted_valid_cells_pool: torch.Tensor | None = None
     action_loss_pool_order: tuple[str, ...] | None = None
 
-    def to(self, device: torch.device) -> "InternW0PreparedBatch":
-        """Keep compact raw VLM inputs on CPU until the model encodes the batch."""
-        for field in fields(self):
-            if field.name not in VLM_MISS_FIELDS:
-                setattr(self, field.name, _move_to_device(getattr(self, field.name), device))
-        return self
+    cpu_only_fields: ClassVar[frozenset[str]] = VLM_MISS_FIELDS
 
     def to_sample(self) -> dict[str, Any]:
         return {
@@ -253,10 +247,10 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
         del training_args, dataset_stats, dataset
         return cls(model_cfg, data_cfg)
 
-    def __init__(self, model_cfg, data_cfg):
+    def __init__(self, model_cfg: Any, data_cfg: Any) -> None:
         self.model_cfg = model_cfg
         self.data_cfg = data_cfg
-        self.vlm_width = getattr(model_cfg, "action_vlm_context_width", None)
+        self.vlm_width = model_cfg.action_vlm_context_width if model_cfg is not None else None
         self._action_pool_columns = (
             {family: column for column, family in enumerate(data_cfg.action_loss_pool_order)}
             if data_cfg is not None

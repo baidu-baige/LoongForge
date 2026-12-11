@@ -127,8 +127,16 @@ def rope_freqs_1d(
     return torch.polar(torch.ones_like(phase), phase)
 
 
-def rope_freqs_3d(dim: int, end: int = 1024,
-                  theta: float = 10000.0) -> tuple[Tensor, Tensor, Tensor]:
+def rope_freqs_3d(
+    dim: int,
+    end: int = 1024,
+    theta: float = 10000.0,
+    *,
+    base_dtype: torch.dtype = torch.float64,
+    temporal_positions: Tensor | None = None,
+    row_positions: Tensor | None = None,
+    col_positions: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
     """Build the three RoPE frequency tables (t, h, w) for 3-D positions.
 
     The split is kept from the existing code:
@@ -139,16 +147,22 @@ def rope_freqs_3d(dim: int, end: int = 1024,
 
     Args:
         dim: Total width, equal to the sum of the three table widths.
-        end: Number of positions to tabulate per axis.
+        end: Number of positions to tabulate per axis when positions are None.
         theta: Base of the geometric frequency progression.
+        base_dtype: Dtype used to quantize the inverse-frequency base.
+        temporal_positions: Optional explicit temporal positions.
+        row_positions: Optional explicit spatial-row positions.
+        col_positions: Optional explicit spatial-column positions.
 
     Returns:
         The ``(t, h, w)`` tables, each complex.
     """
     sixth = dim // 6
-    return (rope_freqs_1d(dim - 4 * sixth, end, theta),
-            rope_freqs_1d(2 * sixth, end, theta),
-            rope_freqs_1d(2 * sixth, end, theta))
+    return (
+        rope_freqs_1d(dim - 4 * sixth, end, theta, positions=temporal_positions, base_dtype=base_dtype),
+        rope_freqs_1d(2 * sixth, end, theta, positions=row_positions, base_dtype=base_dtype),
+        rope_freqs_1d(2 * sixth, end, theta, positions=col_positions, base_dtype=base_dtype),
+    )
 
 
 def assemble_freqs_3d(parts: Sequence[Tensor],
@@ -577,7 +591,6 @@ class WanDiTBlock(nn.Module):
                  eps: float = 1e-6, qk_norm: bool = True,
                  cross_attn_norm: bool = True, cross_kv_widths: Mapping[str, int] | None = None,
                  norm_cls: type[nn.LayerNorm] | None = None,
-                 cross_attn_cls: type[SlottedCrossAttention] = SlottedCrossAttention,
                  cross_attn_contiguous_mask: bool = False) -> None:
         super().__init__()
         norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
@@ -587,7 +600,7 @@ class WanDiTBlock(nn.Module):
         self.norm1 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         self.norm2 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
-            self.cross_attn = cross_attn_cls(
+            self.cross_attn = SlottedCrossAttention(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
                 qk_norm=qk_norm, context_widths=cross_kv_widths,

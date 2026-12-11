@@ -125,15 +125,6 @@ class ConditionBus:
     """
 
     conditions: dict[str, Condition] = field(default_factory=dict)
-    query_valid: dict[str, Tensor] = field(default_factory=dict)
-
-    def query_valid_for(self, stream: str) -> Tensor | None:
-        """Look up the optional per-batch ``[B, L]`` query-validity mask for ``stream``.
-
-        Pure lookup (no validation). Consuming streams mask invalid query rows once
-        bound in ``prepare`` rather than validating per layer.
-        """
-        return self.query_valid.get(stream)
 
     def add(self, condition: Condition) -> None:
         """Register one condition.
@@ -372,6 +363,10 @@ class ConditionSpec:
         Returns:
             A ``Condition`` carrying this spec's name, kind and targets.
         """
+        if self.require_mask and key_valid is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}) sets require_mask=True and requires a non-None key_valid mask"
+            )
         return Condition(name=self.name, kind=self.kind, value=value,
                          targets=frozenset(self.targets),
                          key_valid=key_valid)

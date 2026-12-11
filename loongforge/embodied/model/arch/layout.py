@@ -233,6 +233,12 @@ class TokenLayout:
             raise ValueError(f"TokenLayout.append_stream_tokens: count must be positive, got {count}")
         target = self.range_of(stream)
         overrides = dict(label_overrides or {})
+        unknown = sorted(set(overrides) - set(self.labels))
+        if unknown:
+            raise KeyError(
+                f"TokenLayout.append_stream_tokens: unknown label_overrides {unknown}; "
+                f"known labels are {sorted(self.labels)}"
+            )
         if copy_from_prefix and target.length < count:
             raise ValueError(
                 f"TokenLayout.append_stream_tokens: stream {stream!r} has length "

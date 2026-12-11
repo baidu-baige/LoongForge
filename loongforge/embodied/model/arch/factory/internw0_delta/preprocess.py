@@ -17,17 +17,15 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor, nn
 
-from ...diffusion.loss import validate_pool_order
 from ...spec.world import WorldModelSpec
 from ...streams.conditions import ConditionSpec
-from ..base import resolve_dtype
+from .losses import validate_pool_order
 from .spec import INTERNW0_CONDITION_FRAMES, SEMANTIC_TEACHER_LAYER, delta_token_slice
 
 if TYPE_CHECKING:
     from .modeling import InternW0DeltaArchModel
 
 __all__ = [
-    "cast_wan_vae_scale",
     "internw0_condition_transform",
     "internw0_target_latents",
     "materialize_vlm_batch",
@@ -58,15 +56,6 @@ _VLM_CACHE_KEYS: tuple[str, str, str] = (
     "vlm_mask_cache",
     "vlm_cache_hit_mask",
 )
-
-
-def cast_wan_vae_scale(vae: Any, cfg: Any) -> Any:
-    """Cast Wan VAE scaling stats before taking the reciprocal, matching community parity."""
-    dtype = resolve_dtype(cfg.dtype)
-    vae.mean = vae.mean.to(dtype=dtype)
-    vae.std = vae.std.to(dtype=dtype)
-    vae.scale = [vae.mean, 1.0 / vae.std]
-    return vae
 
 
 def validate_internw0_spec(spec: WorldModelSpec) -> None:
@@ -199,7 +188,7 @@ def prepare_internw0_sample(
 ) -> Mapping[str, Any]:
     """Validate action-loss pools and materialize any online VLM cache misses."""
     pool_order = sample.get("action_loss_pool_order")
-    pool_count = getattr(model, "_validated_action_pool_count", None)
+    pool_count = model._validated_action_pool_count
     if model.training and pool_order is not None and pool_count is None:
         pool_count = validate_pool_order(pool_order, model.core.loss_process_group)
         model._validated_action_pool_count = pool_count
@@ -285,7 +274,6 @@ def internw0_target_latents(
             for key in _LATENT_SEGMENT_KEYS[1:]
         ]
     elif all(present_raw):
-        model.vae.eval()
         encoded = []
         for key in _RAW_SEGMENT_KEYS:
             pixels = (video if key == "video" and video is not None
@@ -325,7 +313,7 @@ def internw0_condition_transform(
     """Mask padded proprio dimensions before slicing the first action step."""
     del model
     if cond_spec.name != "proprio":
-        return value[:, 0, :] if cond_spec.encoder is not None and value.ndim == 3 else value
+        return value
     dim_pad = sample.get("proprio_dim_is_pad")
     if dim_pad is not None:
         batch_size = value.shape[0]

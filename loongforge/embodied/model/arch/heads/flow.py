@@ -74,13 +74,10 @@ class _HeadBase(nn.Module):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, token_range: tuple[int, int] | None = None) -> None:
+                 world: WorldModelSpec) -> None:
         super().__init__()
-        if token_range is not None and not 0 <= token_range[0] < token_range[1]:
-            raise ValueError(f"head {spec.name!r} needs a nonempty non-negative token range, got {token_range}")
         self.spec = spec
         self.geometry = geometry
-        self.token_range = token_range
         source = world.stream(spec.source_stream)
         self.input_width = source.residual_width
         self.per_token_timestep = source.token_timestep is not None
@@ -150,14 +147,6 @@ class _HeadBase(nn.Module):
             )
         return hidden
 
-    def _select_tokens(self, values: Tensor) -> Tensor:
-        if self.token_range is None:
-            return values
-        start, stop = self.token_range
-        if values.shape[1] < stop:
-            raise ValueError(f"head {self.spec.name!r} needs tokens [{start}, {stop}), got {values.shape[1]}")
-        return values[:, start:stop]
-
 
 class IdentityHead(_HeadBase):
     """Parameter-free head: returns the hidden state as is.
@@ -218,19 +207,21 @@ class NormLinearHead(_HeadBase):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
-                 eps: float = 1e-6, token_range: tuple[int, int] | None = None, output_groups: int = 1) -> None:
-        super().__init__(spec=spec, geometry=geometry, world=world, token_range=token_range)
+                 eps: float = 1e-6, output_groups: int = 1,
+                 norm_cls: type[nn.LayerNorm] | None = None) -> None:
+        super().__init__(spec=spec, geometry=geometry, world=world)
         if output_groups < 1:
             raise ValueError(f"head {spec.name!r} needs a positive output group count, got {output_groups}")
         self.output_groups = output_groups
-        self.norm = nn.LayerNorm(self.input_width, eps=eps)
+        norm_cls = nn.LayerNorm if norm_cls is None else norm_cls
+        self.norm = norm_cls(self.input_width, eps=eps)
         self.head = nn.Linear(self.input_width, output_groups * spec.output_width)
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
                 conditions: Mapping[str, Any] | None = None) -> Tensor:
         del conditions
         self._check_timestep_embedding(timestep_embedding)
-        tokens = self._select_tokens(self._check_hidden(hidden))
+        tokens = self._check_hidden(hidden)
         projected = self.head(self.norm(tokens))
         grouped = projected.unflatten(-1, (self.output_groups, self.output_width))
         return grouped.transpose(1, 2).flatten(1, 2)
@@ -260,9 +251,9 @@ class PatchFlowHead(_HeadBase):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
-                 eps: float = 1e-6, token_range: tuple[int, int] | None = None,
+                 eps: float = 1e-6,
                  norm_cls: type[nn.LayerNorm] | None = None) -> None:
-        super().__init__(spec=spec, geometry=geometry, world=world, token_range=token_range)
+        super().__init__(spec=spec, geometry=geometry, world=world)
         slots = spec.modulation_slots
         if slots.names != ("shift_out", "scale_out"):
             raise ValueError(
@@ -284,9 +275,7 @@ class PatchFlowHead(_HeadBase):
         del conditions
         timestep_embedding = self._check_timestep_embedding(timestep_embedding)
         assert timestep_embedding is not None            # guaranteed by needs_timestep_embedding=True
-        hidden = self._select_tokens(self._check_hidden(hidden))
-        if self.per_token_timestep:
-            timestep_embedding = self._select_tokens(timestep_embedding)
+        hidden = self._check_hidden(hidden)
         slots = self.spec.modulation_slots.unpack(
             self.modulation + timestep_embedding.unsqueeze(-2), slot_axis=-2)
         shift, scale = slots["shift_out"], slots["scale_out"]

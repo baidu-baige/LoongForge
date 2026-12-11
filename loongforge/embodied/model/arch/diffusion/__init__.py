@@ -15,10 +15,10 @@ from .timesteps import (
 )
 from .loss import (BatchGate, Bsmntw, CosineDistance, FrameDeltaTarget,
                    LossMaskSpec, LossSpec, MaskedMean, MeanSquaredError,
-                   PooledMaskedMean, TimestepThresholdGate,
-                   TokenMeanSquaredError, UniformWeight, VideoLossMask,
-                   WeightRamp, sum_detached_loss_statistics,
-                   unfold_frame_delta, validate_pool_order)
+                   TimestepThresholdGate, TokenMeanSquaredError, UniformWeight,
+                   VideoLossMask, WeightRamp, check_loss_mask,
+                   distributed_straight_through, sum_detached_loss_statistics,
+                   unfold_frame_delta)
 
 __all__ = [
     # loss specs and implementations (protocols: arch/loss_proto.py)
@@ -26,8 +26,9 @@ __all__ = [
     "FrameDeltaTarget",
     "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
     "UniformWeight", "Bsmntw",
-    "MaskedMean", "PooledMaskedMean", "TimestepThresholdGate",
-    "sum_detached_loss_statistics", "unfold_frame_delta", "validate_pool_order",
+    "MaskedMean", "TimestepThresholdGate", "check_loss_mask",
+    "distributed_straight_through", "sum_detached_loss_statistics",
+    "unfold_frame_delta",
     # spec
     "DiffusionSpec", "NoiseMasker", "StreamNoisingSpec",
     # timesteps

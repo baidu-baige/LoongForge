@@ -7,7 +7,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
+    from loongforge.embodied.train.training_args import TrainingArgs
 
 DEFAULT_ACTION_LOSS_POOL = "__weighted_default__"
 
@@ -168,12 +172,71 @@ class InternW0DataConfig:
         return self.action_loss_pool_families or (DEFAULT_ACTION_LOSS_POOL,)
 
 
-def validate_internw0_training_data(model_cfg: Any, data_cfg: InternW0DataConfig) -> None:
-    """Validate typed InternW0 model/data configs after dataclass instantiation."""
-    if getattr(model_cfg, "model_type", None) != "internw0_delta":
+def validate_internw0_runtime_config(
+    training_args: Optional[TrainingArgs],
+    model_cfg: InternW0DeltaConfig,
+    data_cfg: InternW0DataConfig,
+) -> None:
+    """Pure config check shared by ``parser.py`` and ``build_internw0_delta_dataset`` (no disk I/O).
+
+    Preserves pretrain manifest per-source version resolution by skipping
+    ``training_args.lerobotdataset_version`` checks when ``data_cfg.native_pretrain`` is enabled.
+    """
+    if training_args is not None and training_args.streaming:
+        if data_cfg.native_pretrain:
+            raise ValueError("InternW0 native pretraining requires episode-aware map-style readers")
+        raise ValueError(
+            "internw0_delta requires map-style sampling because anchor/recent "
+            "frames and their padding masks are part of one sample"
+        )
+
+    if data_cfg.native_pretrain:
+        return
+
+    geometry = model_cfg.build_spec().geometry
+    ratio = geometry.action_video_freq_ratio
+    window_offsets = tuple(range(0, data_cfg.num_video_frames * ratio, ratio))
+    if data_cfg.require_libero_state_fields:
+        if not data_cfg.episode_aware_sampling or -data_cfg.memory_recent_offset != geometry.action_horizon:
+            raise ValueError("InternW0 LIBERO recent offset must match action_horizon with episode-aware sampling")
+        if window_offsets[-1] != geometry.action_horizon:
+            raise ValueError(
+                "InternW0 LIBERO video window must cover model.geometry.action_horizon. "
+                f"Got last video offset {window_offsets[-1]} and action_horizon {geometry.action_horizon}."
+            )
+
+    version = training_args.lerobotdataset_version if training_args is not None else None
+    if version is not None:
+        if data_cfg.uses_bimanual_fields and version not in ("v2.0", "v2.1"):
+            raise ValueError("InternW0 native posttrain field layouts currently require a v2 reader")
+        if version not in ("v2.0", "v2.1", "v3.0"):
+            raise ValueError(f"Unsupported lerobotdataset_version: {version!r}")
+
+
+def validate_internw0_local_paths(model_cfg: InternW0DeltaConfig, data_cfg: InternW0DataConfig) -> None:
+    """Verify host filesystem existence of explicitly configured local VLM weights."""
+    if model_cfg.action_vlm_context_width is None:
+        return
+    encoder = model_cfg.action_vlm_encoder
+    model_path = encoder.model_path if encoder is not None else None
+    if model_path and not data_cfg.require_vlm_cache:
+        local_path = Path(model_path).expanduser()
+        if (local_path.is_absolute() or model_path.startswith(("./", "../"))) and not local_path.is_dir():
+            raise FileNotFoundError(f"InternW0 VLM weights directory does not exist: {local_path}")
+
+
+def validate_internw0_training_data(
+    training_args: Optional[TrainingArgs],
+    model_cfg: InternW0DeltaConfig,
+    data_cfg: InternW0DataConfig,
+    *,
+    check_local_paths: bool = True,
+) -> None:
+    """Validate typed InternW0 runtime, model, and data configs after dataclass instantiation."""
+    if model_cfg.model_type != "internw0_delta":
         raise ValueError(
             "InternW0 schema requires model.model_type='internw0_delta', "
-            f"got {getattr(model_cfg, 'model_type', None)!r}"
+            f"got {model_cfg.model_type!r}"
         )
 
     has_visual_cache = data_cfg.require_vae_cache or data_cfg.vae_cache_dir or data_cfg.vlm_cache_dir
@@ -181,24 +244,22 @@ def validate_internw0_training_data(model_cfg: Any, data_cfg: InternW0DataConfig
         raise ValueError("InternW0 LIBERO augmentation requires online visual features for the augmented pixels")
     if data_cfg.uses_bimanual_augmentation and has_visual_cache:
         raise ValueError("InternW0 native posttrain augmentation requires online visual features")
-    if model_cfg.action_vlm_context_width is None:
-        return
+    if model_cfg.action_vlm_context_width is not None:
+        encoder = model_cfg.action_vlm_encoder
+        model_path = encoder.model_path if encoder is not None else None
+        if data_cfg.native_pretrain and (data_cfg.require_vlm_cache or not model_path):
+            raise ValueError("InternW0 native pretraining requires online VLM with model.action_vlm_encoder.model_path")
+        if data_cfg.uses_bimanual_augmentation and (data_cfg.require_vlm_cache or not model_path):
+            raise ValueError("InternW0 native posttrain augmentation requires online VLM")
+        if data_cfg.libero_augmentation:
+            if data_cfg.require_vlm_cache:
+                raise ValueError("InternW0 LIBERO augmentation requires data.require_vlm_cache=false for online VLM")
+            if not model_path:
+                raise ValueError("InternW0 LIBERO augmentation requires model.action_vlm_encoder.model_path")
+        if data_cfg.native_posttrain_recipe == "libero" and not data_cfg.require_vlm_cache:
+            if not (model_path or data_cfg.vlm_cache_dir):
+                raise ValueError("InternW0 LIBERO requires model.action_vlm_encoder.model_path or data.vlm_cache_dir")
 
-    encoder = model_cfg.action_vlm_encoder
-    model_path = encoder.model_path if encoder is not None else None
-    if data_cfg.native_pretrain and (data_cfg.require_vlm_cache or not model_path):
-        raise ValueError("InternW0 native pretraining requires online VLM with model.action_vlm_encoder.model_path")
-    if data_cfg.uses_bimanual_augmentation and (data_cfg.require_vlm_cache or not model_path):
-        raise ValueError("InternW0 native posttrain augmentation requires online VLM")
-    if data_cfg.libero_augmentation:
-        if data_cfg.require_vlm_cache:
-            raise ValueError("InternW0 LIBERO augmentation requires data.require_vlm_cache=false for online VLM")
-        if not model_path:
-            raise ValueError("InternW0 LIBERO augmentation requires model.action_vlm_encoder.model_path")
-    if data_cfg.native_posttrain_recipe == "libero" and not data_cfg.require_vlm_cache:
-        if not (model_path or data_cfg.vlm_cache_dir):
-            raise ValueError("InternW0 LIBERO requires model.action_vlm_encoder.model_path or data.vlm_cache_dir")
-    if model_path and not data_cfg.require_vlm_cache:
-        local_path = Path(model_path).expanduser()
-        if (local_path.is_absolute() or model_path.startswith(("./", "../"))) and not local_path.is_dir():
-            raise FileNotFoundError(f"InternW0 VLM weights directory does not exist: {local_path}")
+    validate_internw0_runtime_config(training_args, model_cfg, data_cfg)
+    if check_local_paths:
+        validate_internw0_local_paths(model_cfg, data_cfg)

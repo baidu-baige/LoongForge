@@ -25,7 +25,7 @@ from ...heads.flow import build_flow_head
 from ...diffusion.loss import LossMaskSpec, LossSpec, TokenMeanSquaredError
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
-from ...streams.blocks import ActionStream, WanVideoStream, build_wan_clip, build_wan_vae
+from ...streams.blocks import ActionStream, WanClipEncoder, WanVaeEncoder, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import i2v_channel_block, linear_token_encoder
 from ...streams.engine import AttentionGroup
@@ -432,7 +432,7 @@ def _vpp2(config: Any = None, *,
                       kind=InjectionKind.CROSS_ATTENTION,
                       targets=("video",), width=1280,
                       source_key="clip_fea",
-                      source_encoder=Spec(build_wan_clip)),
+                      source_encoder=Spec(WanClipEncoder, {"wan_contract": True})),
         # Text feeds both streams (``text_embedding`` at ``:522`` on the video
         # side, same name at ``action_dit.py:405`` on the action side).
         # Width 4096 = ``video_dit_config.text_dim`` (``vpp2.py:386``).
@@ -457,7 +457,7 @@ def _vpp2(config: Any = None, *,
                       kind=InjectionKind.CHANNEL_CONCAT,
                       targets=("video",), width=20,
                       encoder=Spec(i2v_channel_block),
-                      source_encoder=Spec(build_wan_vae),
+                      source_encoder=Spec(WanVaeEncoder),
                       source_key="condition_latents"),
         # Proprioception is not a fifth KV slot but one token **appended to
         # the tail of the text slot**: ``_append_proprio_to_context``

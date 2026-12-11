@@ -7,16 +7,22 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, replace
-import json
 from pathlib import Path
 
 import torch
 import yaml
 from torch.utils.data import ConcatDataset, Dataset
 
-from loongforge.embodied.data.datasets.lerobot_dataset import LeRobotV2Dataset, LeRobotV3Dataset
+from loongforge.embodied.data.datasets.lerobot_dataset import (
+    EpisodeRelativeObservationQuery,
+    LeRobotV2Dataset,
+    LeRobotV3Dataset,
+)
+from loongforge.embodied.data.datasets.lerobot_metadata import read_source_tasks
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import DEFAULT_ROBOT_PROMPT
 from loongforge.embodied.data.datasets.video_backends import decode_video_frames_by_timestamps
 
+from .capabilities import InternW0DatasetCapabilities
 from .internw0_delta_dataset import _InternW0EpisodeQuery
 from .pretrain_sampler import PretrainMixtureConfig
 from .transforms.pretrain import (
@@ -40,7 +46,7 @@ class PretrainSourceConfig:
     stats_group: str
     text_embedding_cache_dir: str
     allow_padding_at_end: bool = False
-    prompt_template: str = "A video recorded from a robot's point of view executing the following instruction: {task}"
+    prompt_template: str = DEFAULT_ROBOT_PROMPT
     text_embedding_cache_tag: str = "wan22ti2v5b"
     action_loss_weight: float = 1.0
     action_gripper_loss_weight: float = 1.0
@@ -101,36 +107,6 @@ def load_pretrain_manifest(path: str | Path) -> tuple[dict, list[PretrainSourceC
     return manifest, configs
 
 
-def read_source_tasks(root: str | Path, version: str) -> dict[int, str]:
-    """Read task metadata without opening a video or loading the training dataset."""
-    root = Path(root)
-    if version == "v3.0" and (root / "meta/tasks.parquet").is_file():
-        import pyarrow.parquet as pq
-
-        rows = pq.read_table(root / "meta/tasks.parquet").to_pylist()
-    else:
-        path = root / "meta/tasks.jsonl"
-        if not path.is_file():
-            return {}
-        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    tasks = {}
-    for row in rows:
-        for key in (
-            "task",
-            "language_instruction",
-            "instruction",
-            "prompt",
-            "description",
-            "text",
-            "__index_level_0__",
-        ):
-            value = row.get(key)
-            if isinstance(value, str) and value.strip():
-                tasks[int(row["task_index"])] = value.strip()
-                break
-    return tasks
-
-
 class _PretrainSourceDataset(Dataset):
     """Expose valid source windows using the generic LeRobot reader."""
 
@@ -185,11 +161,13 @@ class _PretrainSourceDataset(Dataset):
 class InternW0PretrainDataset(ConcatDataset):
     """Concatenate source windows for LoongForge's distributed sampler."""
 
-    is_prepared_internw0_dataset = True
-
     def __init__(self, datasets, mixture=None):
         super().__init__(datasets)
-        self.mixture = mixture
+        self.internw0_capabilities = InternW0DatasetCapabilities(
+            is_prepared=True,
+            prefer_rank_batch_sampling=True,
+            mixture=mixture,
+        )
 
     def __getitem__(self, index):
         if isinstance(index, tuple):
@@ -264,7 +242,7 @@ def build_internw0_pretrain_dataset(model_cfg, data_cfg, training_args):
             fields = ProjectedPretrainFields(*field_args, source.projection)
         raw_horizon = horizon // factor
         frame_offsets = tuple(range(0, raw_horizon + 1, geometry.action_video_freq_ratio // factor))
-        query = _InternW0EpisodeQuery(frame_offsets, raw_horizon)
+        query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(frame_offsets, raw_horizon))
         is_v2 = source.version.startswith("v2")
         offsets = [0, -raw_horizon, *frame_offsets]
         camera_keys = source.camera_keys

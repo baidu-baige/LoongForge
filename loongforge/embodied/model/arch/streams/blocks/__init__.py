@@ -16,8 +16,7 @@ in one file would make them reference each other.
 
 from __future__ import annotations
 
-from .qwen_vl_encoder import QwenVLEncoder, QwenVLEncoderConfig, build_qwen_vl_encoder
-from .wan_clip import WanClipEncoderComponent, bind_wan_clip_contract
+from .qwen_vl_encoder import QwenVLEncoder, QwenVLEncoderConfig
 from .wan_dit import (
     FP32LayerNorm,
     RMSNorm,
@@ -31,7 +30,7 @@ from .wan_dit import (
     rope_freqs_3d,
     sinusoidal_embedding,
 )
-from .wan_encoders import build_wan_clip, build_wan_vae
+from .wan_encoders import WanClipEncoder, WanVaeEncoder
 from .wan_streams import (
     ActionStream,
     WanDeltaVideoStream,
@@ -43,11 +42,9 @@ from .wan_streams import (
 
 __all__ = [
     "ActionStream", "FP32LayerNorm", "QwenVLEncoder", "QwenVLEncoderConfig",
-    "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
-    "WanClipEncoderComponent", "WanDeltaVideoStream", "WanDiTBlock",
-    "WanDiTStream", "WanVideoStream", "assemble_freqs_3d",
-    "bind_wan_clip_contract", "build_context_projector",
-    "build_qwen_vl_encoder", "build_wan_clip", "build_wan_vae", "modulate",
-    "pack_cross_kv", "rope_apply", "rope_freqs_1d", "rope_freqs_3d",
-    "sinusoidal_embedding",
+    "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention", "WanClipEncoder",
+    "WanDeltaVideoStream", "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
+    "WanVideoStream", "assemble_freqs_3d", "build_context_projector",
+    "modulate", "pack_cross_kv", "rope_apply", "rope_freqs_1d",
+    "rope_freqs_3d", "sinusoidal_embedding",
 ]

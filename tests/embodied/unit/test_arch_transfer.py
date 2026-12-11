@@ -460,10 +460,10 @@ def test_internw0_delta_rejects_incompatible_action_condition_before_loading(
     tmp_path, monkeypatch, recipe_width, checkpoint_width, kv_width, message,
 ):
     spec = tiny_spec("internw0_delta", action_vlm_context_width=recipe_width)
-    core = InternW0DeltaArchModel.build_core(spec)
+    cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=recipe_width)
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
     model = InternW0DeltaArchModel(
-        InternW0DeltaConfig(dtype="float32", action_vlm_context_width=recipe_width),
-        core, vae=nn.Identity(), image_encoder=None,
+        cfg, core, vae=nn.Identity(), image_encoder=None,
     )
     payload = {"mot": {"mixtures.action.blocks.0.cross_attn.v.weight": torch.randn(16, kv_width)}}
     if checkpoint_width is not None:
@@ -482,8 +482,9 @@ def test_internw0_delta_rejects_incompatible_action_condition_before_loading(
 
 def test_internw0_delta_strict_load_checks_later_action_kv_weights(tmp_path):
     spec = loadable_internw0_delta()
-    core = InternW0DeltaArchModel.build_core(spec)
-    model = InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"), core, vae=nn.Identity(), image_encoder=None)
+    cfg = InternW0DeltaConfig(dtype="float32")
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
+    model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
     payload = internw0_delta_payload(core)
     key = "mixtures.action.blocks.1.cross_attn.v.weight"
     payload["mot"][key] = payload["mot"][key][:, :-1].contiguous()

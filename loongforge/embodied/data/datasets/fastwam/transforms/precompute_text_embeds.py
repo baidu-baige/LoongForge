@@ -36,9 +36,12 @@ from typing import Iterable
 
 import torch
 
+from loongforge.embodied.data.datasets.lerobot_metadata import read_source_task_texts
 from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
     cache_path as _cache_path,
     encode_batch as _encode_batch,
+    format_robot_prompt,
     load_text_encoder as _load_text_encoder,
     model_id_to_enc_id as _model_id_to_enc_id,
     resolve_dtype as _resolve_dtype,
@@ -47,7 +50,7 @@ from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
 
 DEFAULT_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B"
 DEFAULT_TOKENIZER_MODEL_ID = "Wan-AI/Wan2.1-T2V-1.3B"
-DEFAULT_PROMPT_TEMPLATE = "A video recorded from a robot's point of view executing the following instruction: {task}"
+DEFAULT_PROMPT_TEMPLATE = DEFAULT_ROBOT_PROMPT
 
 logger = logging.getLogger("precompute_fastwam_text_embeds")
 
@@ -62,23 +65,25 @@ def _read_jsonl(path: Path) -> Iterable[dict]:
 
 
 def _tasks_from_lerobot_root(root: Path) -> list[str]:
-    """Collect task strings from a LeRobot dataset root's meta/tasks.jsonl."""
-    task_paths = []
-    direct_tasks_path = root / "meta" / "tasks.jsonl"
-    if direct_tasks_path.exists():
-        task_paths.append(direct_tasks_path)
+    """Collect task strings from a LeRobot dataset root (v2 JSONL or v3 parquet)."""
+    candidate_roots = []
+    if (root / "meta" / "tasks.parquet").is_file() or (root / "meta" / "tasks.jsonl").is_file():
+        candidate_roots.append(root)
     else:
-        task_paths.extend(sorted(root.glob("*/meta/tasks.jsonl")))
+        seen_roots: set[Path] = set()
+        for pattern in ("*/meta/tasks.parquet", "*/meta/tasks.jsonl"):
+            for tasks_path in sorted(root.glob(pattern)):
+                ds_root = tasks_path.parent.parent
+                if ds_root not in seen_roots:
+                    seen_roots.add(ds_root)
+                    candidate_roots.append(ds_root)
 
-    if not task_paths:
+    if not candidate_roots:
         return []
 
-    tasks = []
-    for tasks_path in task_paths:
-        for item in _read_jsonl(tasks_path):
-            task = item.get("task") or item.get("instruction") or item.get("prompt")
-            if task is not None:
-                tasks.append(str(task))
+    tasks: list[str] = []
+    for ds_root in candidate_roots:
+        tasks.extend(read_source_task_texts(ds_root))
     return tasks
 
 
@@ -105,7 +110,10 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
     for root in dataset_roots:
         root_tasks = _tasks_from_lerobot_root(root)
         if not root_tasks:
-            logger.warning("No tasks found under %s/meta/tasks.jsonl or %s/*/meta/tasks.jsonl", root, root)
+            logger.warning(
+                "No tasks found under %s/meta/tasks.{parquet,jsonl} or %s/*/meta/tasks.{parquet,jsonl}",
+                root, root,
+            )
         tasks.extend(root_tasks)
     for path in prompt_files:
         tasks.extend(_tasks_from_file(path))
@@ -122,9 +130,7 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
 
 def _format_prompt(task: str) -> str:
     """Apply the prompt template to a task string, skipping already-formatted prompts."""
-    if task.startswith("A video recorded"):
-        return task
-    return DEFAULT_PROMPT_TEMPLATE.format(task=task)
+    return format_robot_prompt(task, DEFAULT_PROMPT_TEMPLATE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -132,7 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset-root", action="append", default=[],
-        help="LeRobot dataset root with meta/tasks.jsonl. Can be repeated.",
+        help="LeRobot dataset root with meta/tasks.{parquet,jsonl}. Can be repeated.",
     )
     parser.add_argument(
         "--prompt-file", action="append", default=[],

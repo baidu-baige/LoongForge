@@ -66,6 +66,7 @@ VPP2_PROJECTION_MODULE_PATHS = (
 
 
 def vpp2_to_arch(payload: Mapping[str, Any], *,
+                 target_spec: Any = None,
                  drop: Iterable[str] = ()) -> dict[str, Any]:
     """Map a VPP2 checkpoint onto ``WorldModel.state_dict()`` keys.
 
@@ -88,6 +89,7 @@ def vpp2_to_arch(payload: Mapping[str, Any], *,
     Returns:
         A dict keyed by the new architecture's parameter names.
     """
+    del target_spec
     tree = payload["mot"] if "mot" in payload else payload
     out = remap_state_dict(tree, VPP2_RENAME_RULES, drop=drop)
     attach_proprio(out, payload)

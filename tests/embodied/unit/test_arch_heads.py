@@ -119,13 +119,11 @@ def test_intermediate_layer_heads_read_the_captured_hidden(spec):
     """Intermediate-layer heads read ``captures``, shaped ``[B, L, residual_width]``."""
     if spec.model_type != "internw0_delta":
         pytest.skip("only InternW0-Delta has intermediate-layer heads")
-    layout, _, out = run_heads(spec)
-    tokens = layout.range_of("video").length
-    video_width = spec.stream("video").residual_width
-    # The identity head returns the hidden state unchanged, so the width has
-    # to still be the residual width.
-    assert out["semantic_future"].shape == (BATCH, tokens, video_width)
+    _, _, out = run_heads(spec)
     geo = spec.geometry
+    video_width = spec.stream("video").residual_width
+    # The identity head slices the delta query segment and keeps residual width.
+    assert out["semantic_future"].shape == (BATCH, geo.tokens_per_frame, video_width)
     future = geo.patch_grid[0] - spec.stream("video").token_timestep.clean_prefix
     assert out["future_delta"].shape == (
         BATCH, future * geo.tokens_per_frame, spec.head("future_delta").output_width)
@@ -310,17 +308,16 @@ def test_delta_projection_orders_groups_before_query_tokens(groups):
     delta = spec.head("future_delta")
     impl = replace(delta.impl, params={**delta.impl.params, "output_groups": groups})
     head = build(impl, spec=delta, geometry=spec.geometry, world=spec)
-    start, stop = impl.params["token_range"]
+    start, stop = delta.source.token_range
     hidden = torch.randn(BATCH, stop,
                          spec.stream("video").residual_width, requires_grad=True)
-    with pytest.raises(ValueError, match="needs tokens"):
-        head(hidden[:, :stop - 1])
+    selected = hidden[:, start:stop]
     with pytest.raises(ValueError, match="consumes the hidden state"):
-        head(torch.zeros(BATCH, stop, hidden.shape[-1] + 1))
+        head(torch.zeros(BATCH, stop - start, hidden.shape[-1] + 1))
     with pytest.raises(ValueError, match="timestep"):
-        head(hidden, timestep_embedding=torch.zeros(BATCH, hidden.shape[-1]))
-    result = head(hidden)
-    projected = head.head(head.norm(hidden[:, start:stop]))
+        head(selected, timestep_embedding=torch.zeros(BATCH, hidden.shape[-1]))
+    result = head(selected)
+    projected = head.head(head.norm(selected))
     expected = torch.cat(projected.split(head.output_width, dim=-1), dim=1)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     result.square().mean().backward()
@@ -334,10 +331,13 @@ def test_head_impls_use_the_common_factory(spec):
         if spec.model_type != "internw0_delta" or head.name in ("action_flow", "semantic_future"):
             assert set(head.impl.params) == {"form"}, head.name
     if spec.model_type == "internw0_delta":
-        video = spec.head("video_flow").impl.params
-        assert video["token_range"] == (0, spec.geometry.video_seq_len)
-        assert video["norm_cls"] is torch.nn.LayerNorm
-        delta = spec.head("future_delta").impl.params
+        video = spec.head("video_flow")
+        assert video.source.token_range == (0, spec.geometry.video_seq_len)
+        assert video.impl.params["norm_cls"] is torch.nn.LayerNorm
+        delta = spec.head("future_delta")
         start = spec.geometry.padded_seq_len
-        assert delta["token_range"] == (start, start + spec.geometry.tokens_per_frame)
-        assert delta["output_groups"] == spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
+        assert delta.source.token_range == (start, start + spec.geometry.tokens_per_frame)
+        expected_groups = spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
+        assert delta.impl.params["output_groups"] == expected_groups
+        semantic = spec.head("semantic_future")
+        assert semantic.source.token_range == (start, start + spec.geometry.tokens_per_frame)

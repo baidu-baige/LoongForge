@@ -167,6 +167,59 @@ def _resolve_configs(model_id: str, tokenizer_model_id: str, redirect_common_fil
     return dit_config, text_config, vae_config, tokenizer_config
 
 
+def _load_text_encoder_from_configs(
+    text_config: ModelConfig,
+    tokenizer_config: ModelConfig,
+    *,
+    context_len: int,
+    device: str,
+    dtype: torch.dtype,
+    eval_mode: bool,
+) -> tuple[WanTextEncoder, HuggingfaceTokenizer]:
+    """Build Wan T5 text encoder and tokenizer from already-resolved model configs."""
+    text_encoder = _load_registered_model(
+        text_config.path,
+        "wan_video_text_encoder",
+        torch_dtype=dtype,
+        device=device,
+    )
+    if eval_mode:
+        text_encoder = text_encoder.eval()
+    tokenizer = HuggingfaceTokenizer(
+        name=tokenizer_config.path,
+        seq_len=int(context_len),
+        clean="whitespace",
+    )
+    return text_encoder, tokenizer
+
+
+def load_wan_text_encoder(
+    *,
+    model_id: str,
+    tokenizer_model_id: str,
+    context_len: int,
+    device: str,
+    dtype: torch.dtype,
+    redirect_common_files: bool = True,
+) -> tuple[WanTextEncoder, HuggingfaceTokenizer]:
+    """Load the Wan T5 text encoder and tokenizer for offline or online encoding."""
+    _, text_config, _, tokenizer_config = _resolve_configs(
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
+        redirect_common_files=redirect_common_files,
+    )
+    text_config.download_if_necessary()
+    tokenizer_config.download_if_necessary()
+    return _load_text_encoder_from_configs(
+        text_config,
+        tokenizer_config,
+        context_len=context_len,
+        device=device,
+        dtype=dtype,
+        eval_mode=True,
+    )
+
+
 def load_wan22_ti2v_5b_components(
     device: str = "cuda",
     torch_dtype: torch.dtype = torch.bfloat16,
@@ -220,16 +273,13 @@ def load_wan22_ti2v_5b_components(
     text_encoder_path: str | None = None
     tokenizer_path: str | None = None
     if load_text_encoder:
-        text_encoder = _load_registered_model(
-            text_config.path,
-            "wan_video_text_encoder",
-            torch_dtype=torch_dtype,
+        text_encoder, tokenizer = _load_text_encoder_from_configs(
+            text_config,
+            tokenizer_config,
+            context_len=tokenizer_max_len,
             device=device,
-        )
-        tokenizer = HuggingfaceTokenizer(
-            name=tokenizer_config.path,
-            seq_len=int(tokenizer_max_len),
-            clean="whitespace",
+            dtype=torch_dtype,
+            eval_mode=False,
         )
         text_encoder_path = str(text_config.path)
         tokenizer_path = str(tokenizer_config.path)

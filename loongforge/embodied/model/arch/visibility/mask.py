@@ -110,6 +110,7 @@ class AttentionPlan:
     structural: Tensor | None = None    # [total, total] bool, shared; None = all visible
     key_valid: Tensor | None = None     # [B, total] bool, per-sample; None = all valid
     layout: TokenLayout | None = None   # Source layout; lets B assert order (C8)
+    query_valid: Mapping[str, Tensor] | None = None  # Per-stream [B, L] residual-zeroing masks
     # structural=None is **the normal case for a monolithic model**
     # (interfaces §2.3): one stream and no causality means all visible, and then
     # materializing an all-True [L, L] tensor is pure wasted memory and blocks
@@ -201,7 +202,8 @@ class AttentionPlan:
         return base & self.key_valid.to(base.device)[:, None, None, :]
 
     def materialize(self, backend: str, *,
-                    block_size: int | None = None) -> Any:
+                    block_size: int | None = None,
+                    dtype: torch.dtype | None = None) -> Any:
         """Produce the object the attention implementation actually wants.
 
         dense → ``[B or 1, 1, Lq, Lk]`` bool (batch dim broadcast when possible)
@@ -233,7 +235,7 @@ class AttentionPlan:
             return self.dense_bool()
         if backend == "sdpa":
             dense = self.dense_bool()
-            bias = torch.zeros(dense.shape, dtype=torch.float32,
+            bias = torch.zeros(dense.shape, dtype=torch.float32 if dtype is None else dtype,
                                device=dense.device)
             return bias.masked_fill(~dense, float("-inf"))
         if backend == "flex":
@@ -519,7 +521,7 @@ class AttentionMasks:
         key_valid: Optional ``[B, total]`` bool key-validity mask overlaid onto
             each attention group's ``AttentionPlan``.
         query_valid: Stream name -> ``[B, L_stream]`` bool query-validity mask
-            forwarded on ``ConditionBus.query_valid``.
+            forwarded on ``AttentionPlan.query_valid``.
     """
 
     key_valid: Tensor | None = None

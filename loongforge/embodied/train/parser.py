@@ -93,7 +93,7 @@ def parse_train_args():
     model_cfg = OmegaConf.to_object(model_dc)
     data_cfg = OmegaConf.to_object(data_dc)
     if schema.validator is not None:
-        schema.validator(model_cfg, data_cfg)
+        schema.validator(training_args, model_cfg, data_cfg)
 
     # ── 7. Store globally + return ──
     set_training_args(training_args)

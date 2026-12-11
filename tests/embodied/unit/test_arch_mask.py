@@ -434,3 +434,20 @@ def test_mask_columns_folding_video_tokens_and_from_stream_masks():
         AttentionMasks.from_stream_masks(
             layout, query_valid={"video": v_queries, "action": torch.ones(1, 4, dtype=torch.bool)},
         )
+
+
+def test_append_stream_tokens_rejects_unknown_label_overrides_and_require_mask():
+    """``append_stream_tokens`` rejects typos and ``ConditionSpec.materialize`` enforces ``require_mask``."""
+    from loongforge.embodied.model.arch.streams.conditions import ConditionSpec, InjectionKind
+    from test_arch_blocks import tiny_spec
+
+    layout = tiny_spec("vpp2").build_layout()
+    with pytest.raises(KeyError, match="unknown label_overrides"):
+        layout.append_stream_tokens("video", 1, label_overrides={"typo_label": 0})
+
+    cond = ConditionSpec(
+        name="vlm", kind=InjectionKind.CROSS_ATTENTION, targets=("action",),
+        width=8, source_key="vlm", mask_key="vlm_mask", require_mask=True,
+    )
+    with pytest.raises(ValueError, match="require_mask=True"):
+        cond.materialize(torch.zeros(2, 3, 8), key_valid=None)

@@ -28,6 +28,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_
     build_internw0_transforms,
 )
 from loongforge.embodied.data.datasets.transforms.registry import TransformBuilderContext
+from loongforge.embodied.model.arch.factory.internw0_delta import spec as internw0_delta_spec_module
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
 from loongforge.embodied.model.arch.factory.internw0_delta.preprocess import (
@@ -272,7 +273,8 @@ def test_spawn_workers_never_hold_runtime_encoder_and_emit_compact_misses():
 def loader(monkeypatch):
     calls = []
 
-    def build(*, config, device, dtype):
+    def build(*, spec=None, config, device, dtype):
+        del spec
         # Simulate random initialization while loading pretrained weights.
         torch.rand(13)
         encoder = _Encoder().to(device=device, dtype=dtype).requires_grad_(False).eval()
@@ -281,6 +283,7 @@ def loader(monkeypatch):
         return encoder
 
     monkeypatch.setattr(qwen_vl_encoder_module, "QwenVLEncoder", build)
+    monkeypatch.setattr(internw0_delta_spec_module, "QwenVLEncoder", build)
     return calls
 
 
@@ -292,7 +295,7 @@ def _model(cfg=None):
         )
     model = InternW0DeltaArchModel(
         cfg,
-        InternW0DeltaArchModel.build_core(_tiny_spec(action_vlm_context_width=4)),
+        InternW0DeltaArchModel.build_core(_tiny_spec(action_vlm_context_width=4), config=cfg),
         vae=nn.Identity(),
         image_encoder=None,
     )
@@ -374,7 +377,8 @@ def test_model_reuses_vlm_and_reloads_after_precision_change(loader):
 
 
 def test_failed_vlm_reload_releases_old_cache_and_preserves_rng(monkeypatch):
-    def factory(*, config, device, dtype):
+    def factory(*, spec=None, config, device, dtype):
+        del spec
         torch.rand(7)
         if dtype == torch.bfloat16:
             raise RuntimeError("failed to load weights")
@@ -383,6 +387,7 @@ def test_failed_vlm_reload_releases_old_cache_and_preserves_rng(monkeypatch):
         return encoder
 
     monkeypatch.setattr(qwen_vl_encoder_module, "QwenVLEncoder", factory)
+    monkeypatch.setattr(internw0_delta_spec_module, "QwenVLEncoder", factory)
     model = _model()
     vlm = model._lazy_towers["vlm"]
     model.get_lazy_tower("vlm", device=torch.device("cpu"), validator=_validate_vlm_width(4))
@@ -397,7 +402,8 @@ def test_failed_vlm_reload_releases_old_cache_and_preserves_rng(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RNG requires a GPU")
 def test_model_vlm_device_change_preserves_cpu_and_cuda_rng(monkeypatch):
-    def factory(*, config, device, dtype):
+    def factory(*, spec=None, config, device, dtype):
+        del spec
         torch.rand(7)
         torch.rand(7, device=device)
         encoder = _Encoder().to(device=device, dtype=dtype)
@@ -405,6 +411,7 @@ def test_model_vlm_device_change_preserves_cpu_and_cuda_rng(monkeypatch):
         return encoder
 
     monkeypatch.setattr(qwen_vl_encoder_module, "QwenVLEncoder", factory)
+    monkeypatch.setattr(internw0_delta_spec_module, "QwenVLEncoder", factory)
     model = _model()
     cpu = model.get_lazy_tower("vlm", device=torch.device("cpu"), validator=_validate_vlm_width(4))
     device = torch.device("cuda", torch.cuda.current_device())
@@ -508,10 +515,12 @@ class _FakeVlmEncoder:
     def __init__(self) -> None:
         self.frames = None
         self.prompts = None
+        self.view_names = None
 
-    def __call__(self, *, frames, prompts, view_valid_mask):
+    def __call__(self, *, frames, prompts, view_valid_mask, view_names=None):
         self.frames = frames
         self.prompts = prompts
+        self.view_names = view_names
         assert tuple(view_valid_mask.shape[:2]) == (1, 1)
         return {
             "vlm_context": torch.ones(1, 2, 2048),

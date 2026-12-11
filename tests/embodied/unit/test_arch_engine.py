@@ -640,8 +640,31 @@ def test_cuda_bf16_sdpa_accepts_fp32_planner_bias():
     packed = QKV(q=q, k=k, v=v)
     plan = AttentionPlan(structural=torch.ones((16, 16), dtype=torch.bool, device="cuda").tril())
     engine = JointAttentionEngine(backend="sdpa")
-    bias = engine._materialize_attention_mask(plan, query_dtype=q.dtype)
-    assert bias.dtype == q.dtype
+    backend, bias = engine._materialize_attention_mask(plan, query_dtype=q.dtype)
+    assert backend == "sdpa" and bias.dtype == q.dtype
     expected = _joint_attention(packed, plan.dense_bool(), backend="dense")
-    actual = engine._joint_attention(packed, bias)
+    actual = engine._joint_attention(packed, bias, backend)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_query_valid_masks_non_identity_finalize_outputs():
+    """``AttentionPlan.query_valid`` keeps invalid rows zero even after an affine ``finalize``."""
+    group, layout, modules, states, _ = two_streams()
+
+    class _BiasedFinalize(_ToyStream):
+        def finalize(self, state: StreamState) -> StreamState:
+            return state.replace_hidden(state.hidden + 2.0)
+
+    modules["video"] = _BiasedFinalize(group.spec_of("video"), trace=[], seed=1)
+    query_valid = torch.ones((BATCH, VIDEO_TOKENS), dtype=torch.bool)
+    query_valid[:, 0] = False
+    plan = AttentionPlan.from_visibility(same_stream(), layout)
+    plan = AttentionPlan(
+        structural=plan.structural,
+        key_valid=plan.key_valid,
+        layout=plan.layout,
+        query_valid={"video": query_valid},
+    )
+    out = run(JointAttentionEngine(backend="dense"), group, layout, modules, states, plan=plan)
+    assert not out.require("video").hidden[:, 0].any()
+    assert out.require("video").hidden[:, 1:].abs().sum() > 0
