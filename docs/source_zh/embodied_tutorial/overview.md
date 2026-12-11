@@ -10,20 +10,20 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `examples/embodied/` | 模型级启动脚本目录，可通过脚本末尾的透传参数覆盖默认配置 |
-| `configs/models/embodied/` | 模型默认 YAML 配置目录，包含 `model:` / `data:` 两个顶层配置段 |
-| `loongforge/embodied/train.py` | 训练入口，负责解析配置、构建 Trainer 并启动训练 |
-| `loongforge/embodied/train/training_args.py` | 通用训练参数定义文件，负责生成 shell CLI |
-| `loongforge/embodied/train/config_map.py` | 模型配置路由表，将 `--model-name` 绑定到 YAML、`ModelConfig` 与 `DataConfig` |
-| `loongforge/embodied/model/` | 模型组网、模型注册 |
-| `loongforge/embodied/data/datasets/` | 数据处理相关功能 |
+| `examples/` | 模型级启动脚本目录，可通过脚本末尾的透传参数覆盖默认配置 |
+| `configs/models/` | 模型默认 YAML 配置目录，包含 `model:` / `data:` 两个顶层配置段 |
+| `loongforge/train.py` | 训练入口，负责解析配置、构建 Trainer 并启动训练 |
+| `loongforge/training/torch_args.py` 与 `loongforge/training/embodied/args.py` | 通用训练参数定义文件，负责生成 shell CLI |
+| `loongforge/models/catalog.py` | 按模型名查找模型族和默认 YAML |
+| `loongforge/models/embodied/` | 模型组网、模型注册 |
+| `loongforge/data/embodied/` | 数据处理相关功能 |
 
 训练链路如下：
 
 ```text
-examples/embodied/<model>/run_*.sh
+examples/<model>/finetuning/run_*.sh
     ↓
-loongforge/embodied/train.py
+loongforge/train.py
     ↓
 parse_train_args()
     ↓
@@ -39,7 +39,7 @@ trainer.train()
 ```bash
 PYTHONPATH=$LOONGFORGE_PATH:${PYTHONPATH:-} \
 torchrun "${DISTRIBUTED_ARGS[@]}" \
-    "$LOONGFORGE_PATH/loongforge/embodied/train.py" \
+    "$LOONGFORGE_PATH/loongforge/train.py" \
     "${MODEL_CONFIG_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${TRAINING_ARGS[@]}" \
@@ -51,7 +51,7 @@ torchrun "${DISTRIBUTED_ARGS[@]}" \
 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --train-iters 10000 \
     --per-device-batch-size 8 \
     model.action_horizon=64 \
@@ -137,13 +137,14 @@ model.forward(batch)
 
 支持以下能力：
 
-- 通过 `--model-name` 选择预注册模型，自动绑定 YAML、`ModelConfig` 与 `DataConfig`
+- 通过 `--model-name` 选择已注册模型。解析器从默认 YAML 路径的一级目录确定 Python 包，再加载模型配置类和数据配置类。
 - 通过 `--config-file` 指定默认 YAML，使用自定义配置文件
 - 通过 `--tokenizer-path` 指定 tokenizer 路径（本地路径或 HF repo id）
 
 | 功能 | 配置项 | 默认值 | 取值 / 类型 | 说明 |
 | --- | --- | --- | --- | --- |
-| 选择模型 | `--model-name` | `None` | `config_map.py` 中注册的模型名 | 选择模型 schema、默认 YAML、`ModelConfig` 与 `DataConfig` |
+| 选择模型 | `--model-name` | `None` | `catalog.py` 中注册的模型名 | 选择模型 schema、默认 YAML、`ModelConfig` 与 `DataConfig` |
+| 选择训练阶段 | `--training-phase` | `sft` | `pretrain`、`sft` | 选择该模型家族在当前阶段登记的 trainer |
 | 指定 YAML | `--config-file` | `None` | YAML 文件路径 | 覆盖 `--model-name` 对应的默认 YAML |
 | 指定 tokenizer | `--tokenizer-path` | `None` | 本地路径或 HF repo id | 设置 tokenizer 路径，并同步到 `TOKENIZER_PATH` 环境变量 |
 
@@ -228,12 +229,12 @@ Fused Adam 加速实现说明：
 `muon` 对 2-D 权重用 Muon，其余参数（bias、norm、3-D tensor，以及名字含 `embed` 或 `lm_head` 的权重）用 AdamW。任何 DDP trainer 都能用，例如：
 
 ```bash
---trainer-type FinetuneTrainer \
+--training-phase sft \
 --distributed-strategy ddp \
 --optimizer muon
 ```
 
-在 `FinetuneTrainer` 下，每个 rank 用参数自身的 dtype 更新完整副本，Muon 的更新与 `torch.optim.Muon` 逐位一致。在 tensor_wise trainer（见 4.2.3）下，同一个优化器在 fp32 master 上运行，模型的参数策略还可以把 3-D 专家堆叠交给 Muon，`lingbot_vla_v2` 就是这样做的。`--zero-optimizer`、`--lr-group` 与 FSDP 会被拒绝；FSDP 下请用 `Dmuon`。超参数：`--muon-momentum`、`--muon-nesterov`、`--muon-ns-steps`、`--muon-adjust-lr-fn`。
+使用普通 DDP 时，每个 rank 用参数自身的 dtype 更新完整副本，Muon 的更新与 `torch.optim.Muon` 逐位一致。启用 TensorWise（见 4.2.3）时，同一个优化器在 fp32 master 上运行，模型的参数策略还可以把 3-D 专家堆叠交给 Muon，`lingbot_vla_v2` 就是这样做的。`--zero-optimizer`、`--lr-group` 与 FSDP 会被拒绝；FSDP 下请用 `Dmuon`。超参数：`--muon-momentum`、`--muon-nesterov`、`--muon-ns-steps`、`--muon-adjust-lr-fn`。
 
 #### 3.3.3 模块级分组学习率
 
@@ -246,7 +247,7 @@ Fused Adam 加速实现说明：
 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --lr-base 1.0e-4 \
     --lr-group "model.backbone=1.0e-5,model.action_head=1.0e-4"
 ```
@@ -278,7 +279,7 @@ Checkpoint 模块提供以下能力：
 续训示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --output-dir /path/to/previous_run \
     --resume
 ```
@@ -316,7 +317,7 @@ Trainer 模块负责训练生命周期编排，包括分布式上下文初始化
 
 ### 4.1 Trainer 选择
 
-通过 `--trainer-type` 选择训练器，可选值为 `trainer_builder.py` 中注册的 Trainer 类名。默认的 `FinetuneTrainer` 适用于标准单数据流的监督微调；若涉及多数据流、特殊 loss 组合或非标准 step 调度，可在 `trainer_builder.py` 中注册自定义 Trainer 类。
+模型家族和 `--training-phase` 决定训练器。默认 `FinetuneTrainer` 覆盖标准单数据流监督微调。若涉及多数据流、特殊 loss 组合或非标准 step 调度，登记自定义 trainer 类。在 `loongforge/training/trainer_builder.py` 中导入该类所在的模块。
 
 ### 4.2 分布式策略
 
@@ -337,7 +338,7 @@ Trainer 模块负责训练生命周期编排，包括分布式上下文初始化
 DDP 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --dtype bfloat16
 ```
@@ -345,7 +346,7 @@ bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
 FSDP 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_fsdp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_fsdp_finetune.sh \
     --distributed-strategy fsdp \
     --dtype bfloat16
 ```
@@ -353,7 +354,7 @@ bash examples/embodied/pi05/run_pi05_fsdp_finetune.sh \
 DDP + ZeRO-1 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --zero-optimizer
 ```
@@ -387,7 +388,7 @@ bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
 示例：
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --no-ddp-find-unused-parameters \
     --ddp-static-graph
@@ -428,10 +429,10 @@ Delta-FP8 只改变 FSDP 参数通信精度，模型计算仍使用 FSDP 混合�
 
 tensor_wise（`TensorWiseOptimizer`）是 DDP 下的一种分布式优化器：每个 rank 上保留完整的计算副本，不切分任何 tensor。每个参数整体指定一个 owner rank：梯度 reduce 到 owner，owner 更新自己的 fp32 master 和优化器状态，再把更新后的参数 broadcast 回各 rank。它接管梯度通信，因此替代 DDP wrapper，与 `--zero-optimizer` 是二选一的关系。相比 `ddp` + `--zero-optimizer`，它用 reduce 代替 all-reduce，参数发布可用 bf16 或 fp8，并且两段通信都与计算重叠。owner 持有整个 tensor，因此 Muon 的 Newton-Schulz 在 owner 上算一次即可，不像按元素切分的 ZeRO-1 那样需要先 gather 矩阵。"Tensor-wise" 指分配单位，与 Megatron `LayerWiseDistributedOptimizer` 中的 "layer-wise" 同义；通信仍按 owner 对齐的 bucket 进行。
 
-目前 `lingbot_vla_v2` 使用 tensor_wise。它由 trainer 启用，不需要额外开关：选择 `LingbotVlaV2Trainer` 即构建 `TensorWiseOptimizer`：
+`lingbot_vla_v2` 的模型专用 Trainer 依赖 TensorWise，省略开关时默认启用。现有脚本仍使用以下 DDP 和 Muon 配置。显式传 `--no-use-tensor-wise-optimizer` 会在训练前报错。
 
 ```bash
---trainer-type LingbotVlaV2Trainer \
+--training-phase sft \
 --distributed-strategy ddp \
 --optimizer muon
 ```
@@ -449,12 +450,25 @@ tensor_wise（`TensorWiseOptimizer`）是 DDP 下的一种分布式优化器：�
 
 `param_sync_fp8_*` 与 `param_sync_bf16_with_fp8` 只在 `fp8_e4m3_delta` 下生效。
 
-要让其他模型使用 tensor_wise，先用 `--trainer-type TensorWiseTrainer`（`trainers/custom/tensor_wise_trainer.py`）。它不需要模型专属代码，已在 FastWAM 和 Pi0.5 上端到端跑通；用于其他模型前，请先核对下方约束。参数保持 `--dtype`，`--optimizer` 指定的优化器在 fp32 master 上运行，因此 loss 与 `--dtype` 下的 DDP 不一致（后者直接更新低精度参数）。需要自定义精度分类、对 3-D tensor（如 MoE 专家堆叠）用 Muon 或 compile 的模型，参照 `LingbotVlaV2Trainer` 继承它，把新的 `--trainer-type` 名加入 `TENSOR_WISE_TRAINERS`（`tensor_wise_optimizer/validation.py`），并返回 `ParameterClassPolicy` 作为参数策略。两种方式下，模型 config 里的 `tensor_wise: TensorWiseConfig` 字段都承载上述参数；没有该字段时使用默认值。
+Pi05 和 FastWAM 的 DDP 脚本默认使用普通 DDP。要启用 TensorWise，把旧脚本里的 `--trainer-type TensorWiseTrainer` 换成 `--use-tensor-wise-optimizer`。两种方式都使用 `FinetuneTrainer`。`--optimizer` 选择 AdamW、Muon 等更新算法。TensorWise 在 FP32 主权重上执行更新，因此低精度训练的 loss 可能与普通 DDP 不同。
+
+Pi05 的 DDP 示例启用了静态图和梯度桶视图。只导出权重的 TensorWise 运行可用以下命令覆盖这些选项。
+
+```bash
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
+    --use-tensor-wise-optimizer --no-ddp-static-graph \
+    --no-ddp-gradient-as-bucket-view --save-interval 20 --no-save-training-state
+```
+
+GR00T N1.6 在 `--cuda-graph-impl none` 下支持 TensorWise。其本地每微步 CUDA graph 自行同步梯度，与 TensorWise 互斥。GR00T N1.7、LingBot-VA 和 VLDA 的专用 Trainer 会拒绝开启 TensorWise。
+
+原先继承 `TensorWiseTrainer` 的自定义 Trainer 可改为继承 `FinetuneTrainer`，通过 `_build_parameter_policy()` 指定各参数的精度和更新算法。模型配置没有 `tensor_wise` 字段时，通信使用 `TensorWiseConfig` 的默认值。
 
 约束：
 
-- 要求 `--distributed-strategy ddp`；`--zero-optimizer`、`--fp8`、`--init-on-meta` 与 `--ddp-*` 会被拒绝。
-- 训练状态 checkpoint 要求 `--save-format dcp`，且不能与 `--use-lora` 同用；只导出权重时加 `--no-save-training-state`。
+- 需要 `--distributed-strategy ddp`。TensorWise 会拒绝 `--zero-optimizer`、`--fp8`、`--init-on-meta` 以及 `--ddp-static-graph` 等依赖标准 DDP wrapper 的选项。
+- 保存 TensorWise 训练状态需要 `--save-format dcp` 并关闭 LoRA。恢复时保持相同的 world size、参数归属和通信精度。只保存了内部优化器状态的旧分片缺少 FP32 主权重，无法精确续训。只导出权重可用 `--no-save-training-state`。
+- 使用 `bf16_ef` 或 `bf16_ef_delta` 时，恢复会再次同步参数，计算副本可能与保存时不同。使用打乱顺序的 `StatefulDistributedSampler` 时，在首个 epoch 之后恢复也可能读到不同的下一批数据。
 - 模块 buffer（如 BatchNorm 统计量）不会同步。迁移模型到 tensor_wise 前请先确认这一点。
 
 ### 4.3 稳定性与运行时控制

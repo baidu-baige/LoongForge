@@ -152,7 +152,7 @@ The launcher starts the parallel coordinator: one inference service per GPU list
 ```bash
 cd /path/to/LoongForge
 BENCHMARK_PYTHON=/path/to/libero_plus/bin/python \
-  bash examples/embodied/pi05/eval/run_libero_plus_eval.sh
+  bash examples/pi05/eval/run_libero_plus_eval.sh
 ```
 
 The coordinator assigns each service a port starting at `LOONGFORGE_COORD_PORT_BASE` and pins each worker's renderer to its slot GPU. Do **not** export `CUDA_VISIBLE_DEVICES` / `MUJOCO_EGL_DEVICE_ID` around the launcher — that would collapse every service and renderer onto one card.
@@ -161,7 +161,7 @@ Environment variables:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `CONFIG` | eval YAML (or pass it as the first positional argument) | `examples/embodied/pi05/eval/configs/libero/libero_plus.yaml` |
+| `CONFIG` | eval YAML (or pass it as the first positional argument) | `examples/pi05/eval/configs/libero/libero_plus.yaml` |
 | `BENCHMARK_PYTHON` | LIBERO-Plus env interpreter (client) | `/path/to/libero_plus/bin/python` |
 | `LOONGFORGE_COORD_PORT_BASE` | base port for the per-GPU inference services | `19100` |
 | `LIBERO_CONTROLLER_FORCE_UPDATE` | prevent an inherited environment override from forcing a controller refresh | launcher forces `0` |

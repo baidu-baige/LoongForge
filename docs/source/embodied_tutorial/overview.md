@@ -10,20 +10,20 @@ This chapter describes the directory layout and launch script convention under e
 
 | Path | Description |
 | --- | --- |
-| `examples/embodied/` | Model-level launch scripts; default configs can be overridden via the trailing pass-through arguments at the end of each script |
-| `configs/models/embodied/` | Default YAML configs per model, containing two top-level sections: `model:` and `data:` |
-| `loongforge/embodied/train.py` | Training entry point; parses config, builds the Trainer, and starts training |
-| `loongforge/embodied/train/training_args.py` | Definition file for common training arguments; generates the shell CLI |
-| `loongforge/embodied/train/config_map.py` | Model config routing table; binds `--model-name` to a YAML, `ModelConfig`, and `DataConfig` |
-| `loongforge/embodied/model/` | Model architecture and model registration |
-| `loongforge/embodied/data/datasets/` | Data processing components |
+| `examples/` | Model-level launch scripts; default configs can be overridden via the trailing pass-through arguments at the end of each script |
+| `configs/models/` | Default YAML configs per model, containing two top-level sections: `model:` and `data:` |
+| `loongforge/train.py` | Training entry point; parses config, builds the Trainer, and starts training |
+| `loongforge/training/torch_args.py` and `loongforge/training/embodied/args.py` | Definition files for common training arguments; generates the shell CLI |
+| `loongforge/models/catalog.py` | Maps each public model name to its family and default YAML |
+| `loongforge/models/embodied/` | Model architecture and model registration |
+| `loongforge/data/embodied/` | Data processing components |
 
 The training pipeline is:
 
 ```text
-examples/embodied/<model>/run_*.sh
+examples/<model>/finetuning/run_*.sh
     ↓
-loongforge/embodied/train.py
+loongforge/train.py
     ↓
 parse_train_args()
     ↓
@@ -39,7 +39,7 @@ Launch scripts typically set environment variables, paths, distributed arguments
 ```bash
 PYTHONPATH=$LOONGFORGE_PATH:${PYTHONPATH:-} \
 torchrun "${DISTRIBUTED_ARGS[@]}" \
-    "$LOONGFORGE_PATH/loongforge/embodied/train.py" \
+    "$LOONGFORGE_PATH/loongforge/train.py" \
     "${MODEL_CONFIG_ARGS[@]}" \
     "${DATA_ARGS[@]}" \
     "${TRAINING_ARGS[@]}" \
@@ -51,7 +51,7 @@ torchrun "${DISTRIBUTED_ARGS[@]}" \
 Example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --train-iters 10000 \
     --per-device-batch-size 8 \
     model.action_horizon=64 \
@@ -138,13 +138,14 @@ The training configuration module parses shell arguments and YAML files, and pro
 
 Supported capabilities:
 
-- Select a pre-registered model with `--model-name`; the corresponding YAML, `ModelConfig`, and `DataConfig` are bound automatically
+- Select a registered model with `--model-name`. The first directory in its catalog YAML path identifies the Python packages that define the model and data configs.
 - Point to a custom default YAML with `--config-file`
 - Specify the tokenizer path (local path or HF repo id) with `--tokenizer-path`
 
 | Feature | Argument | Default | Values / Type | Description |
 | --- | --- | --- | --- | --- |
-| Select model | `--model-name` | `None` | Model name registered in `config_map.py` | Selects the model schema, default YAML, `ModelConfig`, and `DataConfig` |
+| Select model | `--model-name` | `None` | Model name registered in `catalog.py` | Selects the model schema, default YAML, `ModelConfig`, and `DataConfig` |
+| Select training phase | `--training-phase` | `sft` | `pretrain`, `sft` | Selects the trainer registered for the model family and this phase |
 | Specify YAML | `--config-file` | `None` | YAML file path | Overrides the default YAML bound to `--model-name` |
 | Specify tokenizer | `--tokenizer-path` | `None` | Local path or HF repo id | Sets the tokenizer path and syncs it to the `TOKENIZER_PATH` environment variable |
 
@@ -229,12 +230,12 @@ Notes on fused Adam implementations:
 `muon` runs Muon on 2-D weights and AdamW on everything else (biases, norms, 3-D tensors, and weights whose name contains `embed` or `lm_head`). It works with any DDP trainer, for example:
 
 ```bash
---trainer-type FinetuneTrainer \
+--training-phase sft \
 --distributed-strategy ddp \
 --optimizer muon
 ```
 
-With `FinetuneTrainer` every rank updates its full replica in the parameters' own dtype; the Muon update matches `torch.optim.Muon` bit for bit. With a tensor_wise trainer (section 4.2.3) the same optimizer runs on the fp32 masters, and a model's parameter policy can also route 3-D expert stacks to Muon, as `lingbot_vla_v2` does. `--zero-optimizer`, `--lr-group` and FSDP are rejected; use `Dmuon` under FSDP. Hyperparameters: `--muon-momentum`, `--muon-nesterov`, `--muon-ns-steps`, `--muon-adjust-lr-fn`.
+With ordinary DDP every rank updates its full replica in the parameters' own dtype; the Muon update matches `torch.optim.Muon` bit for bit. With TensorWise enabled (section 4.2.3) the same optimizer runs on the fp32 masters, and a model's parameter policy can also route 3-D expert stacks to Muon, as `lingbot_vla_v2` does. `--zero-optimizer`, `--lr-group` and FSDP are rejected; use `Dmuon` under FSDP. Hyperparameters: `--muon-momentum`, `--muon-nesterov`, `--muon-ns-steps`, `--muon-adjust-lr-fn`.
 
 #### 3.3.3 Module-level Parameter-group LR
 
@@ -247,7 +248,7 @@ Use `--lr-group` to assign independent learning rates to different modules. A co
 Example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --lr-base 1.0e-4 \
     --lr-group "model.backbone=1.0e-5,model.action_head=1.0e-4"
 ```
@@ -279,7 +280,7 @@ The checkpoint module offers:
 Resume example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --output-dir /path/to/previous_run \
     --resume
 ```
@@ -317,7 +318,7 @@ The Trainer module orchestrates the training lifecycle, including distributed co
 
 ### 4.1 Trainer Selection
 
-Select the trainer with `--trainer-type`. Valid values are the Trainer class names registered in `trainer_builder.py`. The default `FinetuneTrainer` covers standard single-data-stream supervised fine-tuning; for multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom Trainer class in `trainer_builder.py`.
+The model family and `--training-phase` select the registered trainer. The default `FinetuneTrainer` covers standard single-data-stream supervised fine-tuning. For multiple data streams, unusual loss combinations, or non-standard step scheduling, register a custom trainer class. Import its module in `loongforge/training/trainer_builder.py`.
 
 ### 4.2 Distributed Strategy
 
@@ -338,7 +339,7 @@ Training precision supports `bfloat16` (default), `float16`, and `float32`.
 DDP example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --dtype bfloat16
 ```
@@ -346,7 +347,7 @@ bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
 FSDP example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_fsdp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_fsdp_finetune.sh \
     --distributed-strategy fsdp \
     --dtype bfloat16
 ```
@@ -354,7 +355,7 @@ bash examples/embodied/pi05/run_pi05_fsdp_finetune.sh \
 DDP + ZeRO-1 example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --zero-optimizer
 ```
@@ -388,7 +389,7 @@ The following arguments give fine-grained control over DDP communication behavio
 Example:
 
 ```bash
-bash examples/embodied/pi05/run_pi05_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
     --distributed-strategy ddp \
     --no-ddp-find-unused-parameters \
     --ddp-static-graph
@@ -429,10 +430,10 @@ Delta-FP8 changes only FSDP parameter communication precision; model computation
 
 tensor_wise (`TensorWiseOptimizer`) is a distributed optimizer under DDP: it keeps a complete compute replica on every rank and splits no tensor. Each parameter is assigned whole to one owner rank: gradients are reduced to the owner, the owner updates its fp32 master and optimizer state, and the updated parameter is broadcast back. It takes over gradient communication, so it replaces the DDP wrapper and is an alternative to `--zero-optimizer`, not a layer on top of it. Compared with `ddp` + `--zero-optimizer`, it uses reduce instead of all-reduce, can publish parameters in bf16 or fp8, and overlaps both collectives with computation. Because an owner holds whole tensors, Muon's Newton-Schulz runs once on the owner without gathering the matrix, unlike element-wise ZeRO-1. "Tensor-wise" is the unit of assignment, as "layer-wise" is in Megatron's `LayerWiseDistributedOptimizer`; collectives still run on owner-aligned buckets.
 
-Currently `lingbot_vla_v2` uses tensor_wise. The trainer enables it, with no separate flag: selecting `LingbotVlaV2Trainer` builds `TensorWiseOptimizer`:
+The `lingbot_vla_v2` trainer requires TensorWise and enables it by default under DDP. Its example script uses the following settings. Explicitly passing `--no-use-tensor-wise-optimizer` raises a configuration error before training.
 
 ```bash
---trainer-type LingbotVlaV2Trainer \
+--training-phase sft \
 --distributed-strategy ddp \
 --optimizer muon
 ```
@@ -450,12 +451,25 @@ The collective knobs are the `model.tensor_wise:` section of the model YAML, or 
 
 The `param_sync_fp8_*` and `param_sync_bf16_with_fp8` fields apply only to `fp8_e4m3_delta`.
 
-To bring another model onto tensor_wise, start with `--trainer-type TensorWiseTrainer` (`trainers/custom/tensor_wise_trainer.py`). It needs no model-specific code and has been run end to end on FastWAM and Pi0.5; check the constraints below before using it on other models. It keeps every parameter in `--dtype` and runs the `--optimizer` optimizer on fp32 masters, so its loss differs from a `--dtype` DDP run, which updates the low-precision parameters in place. A model that needs its own precision classes, Muon on 3-D tensors (for example MoE expert stacks) or compile subclasses it the way `LingbotVlaV2Trainer` does, adds the new `--trainer-type` name to `TENSOR_WISE_TRAINERS` (`tensor_wise_optimizer/validation.py`), and returns a `ParameterClassPolicy` as its parameter policy. Either way, a `tensor_wise: TensorWiseConfig` field in the model config carries the knobs above; without it the defaults apply.
+Pi05 and FastWAM use ordinary DDP by default in their DDP scripts. To enable TensorWise, replace `--trainer-type TensorWiseTrainer` with `--use-tensor-wise-optimizer`. Both modes use `FinetuneTrainer`. `--optimizer` selects the update algorithm, such as AdamW or Muon. TensorWise updates FP32 master weights, so low-precision training can produce different losses than ordinary DDP.
+
+The Pi05 DDP example enables static graphs and gradient bucket views. For a weights-only TensorWise run, override those options at launch.
+
+```bash
+bash examples/pi05/finetuning/run_pi05_ddp_finetune.sh \
+    --use-tensor-wise-optimizer --no-ddp-static-graph \
+    --no-ddp-gradient-as-bucket-view --save-interval 20 --no-save-training-state
+```
+
+GR00T N1.6 supports TensorWise with `--cuda-graph-impl none`. Its local per-microbatch CUDA graph manages gradient synchronization itself. GR00T N1.7, LingBot-VA, and VLDA reject the TensorWise flag.
+
+Custom trainers that previously inherited `TensorWiseTrainer` can inherit `FinetuneTrainer` and override `_build_parameter_policy()` to choose per-parameter precision and optimizer routing. Model configs without a `tensor_wise` field use the `TensorWiseConfig` defaults.
 
 Constraints:
 
-- Requires `--distributed-strategy ddp`; `--zero-optimizer`, `--fp8`, `--init-on-meta` and `--ddp-*` are rejected.
-- Training-state checkpoints require `--save-format dcp` and cannot be combined with `--use-lora`; pass `--no-save-training-state` to export weights only.
+- Requires `--distributed-strategy ddp`. TensorWise rejects `--zero-optimizer`, `--fp8`, `--init-on-meta` and DDP wrapper settings such as `--ddp-static-graph`.
+- To save TensorWise training state, use `--save-format dcp` with LoRA disabled. Keep the same world size, parameter ownership and communication precision on resume. Older shards that contain only the inner optimizer state lack the FP32 master weights required for an exact resume. To export weights only, use `--no-save-training-state`.
+- With `bf16_ef` or `bf16_ef_delta`, restoring weights publishes them again and can change the compute replicas. With a shuffled `StatefulDistributedSampler`, resuming after the first epoch can also change the next batch.
 - Module buffers (for example BatchNorm statistics) are not synchronized. Check this before moving a model onto tensor_wise.
 
 ### 4.3 Stability and Runtime Control

@@ -41,19 +41,19 @@ Run from inside the **benchmark** environment. The run scripts and eval YAMLs sh
 cd /path/to/LoongForge-VLA
 
 # pi05
-examples/embodied/pi05/eval/run_libero_eval.sh
+examples/pi05/eval/run_libero_eval.sh
 
 # xvla
-examples/embodied/xvla/eval/run_libero_eval.sh
+examples/xvla/eval/run_libero_eval.sh
 
 # GR00T-N1.6
-examples/embodied/gr00t_n1_6/eval/run_libero_eval.sh
+examples/gr00t_n1_6/eval/run_libero_eval.sh
 
 # LingBot-VA (default config: libero_10_full.yaml, 10 tasks x 50 episodes)
-examples/embodied/lingbot_va/eval/run_libero_eval.sh
+examples/lingbot_va/eval/run_libero_eval.sh
 
 # FastWAM (default config: libero_spatial.yaml; set CONFIG for another suite)
-examples/embodied/fastwam/eval/run_libero_eval.sh
+examples/fastwam/eval/run_libero_eval.sh
 ```
 
 Environment variables:
@@ -69,7 +69,7 @@ Environment variables:
 
 > **Rendering backend.** `osmesa` is the simplest headless default (no NVIDIA EGL libs required). For maximum throughput on a GPU-visible host, prefer `egl`: on 8×A800 it measures ~14% faster per step than OSMesa (2.8 vs 3.1 ms/step).
 
-Key config fields (see `examples/embodied/<model>/eval/configs/libero/*.yaml`):
+Key config fields (see `examples/<model>/eval/configs/libero/*.yaml`):
 
 - `benchmark.suite` — `libero_object` | `libero_spatial` | `libero_goal` | `libero_10`
 - `benchmark.max_tasks` / `benchmark.episodes_per_task` — raise for full-suite / multi-episode eval (e.g. `max_tasks: 0`, `episodes_per_task: 10`)
@@ -109,7 +109,7 @@ unchanged. Background and the shared configuration reference:
 [Parallel evaluation](../parallel_eval.md).
 
 ```bash
-examples/embodied/pi05/eval/run_libero_eval_parallel.sh
+examples/pi05/eval/run_libero_eval_parallel.sh
 ```
 
 Start from `configs/libero/libero_pi05_parallel.yaml`. LIBERO-specific notes:
@@ -140,15 +140,15 @@ again. Generate them once per `(suite, seed, episodes_per_task)` and point
 
 ```bash
 # one task
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suite libero_10 --task 3 --seed 7 --episodes 50 --out /path/to/snapshots
 
 # every task of one suite, 10 at a time
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suite libero_10 --seed 7 --episodes 50 --out /path/to/snapshots --jobs 10
 
 # every suite in one directory (each task is an independent process)
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suites libero_10,libero_object,libero_goal,libero_spatial \
     --seed 7 --episodes 50 --out /path/to/snapshots --jobs 40
 ```

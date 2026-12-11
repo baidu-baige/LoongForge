@@ -1,0 +1,112 @@
+# FastWAM RoboTwin calibration config with a resident service per GPU.
+# Fill in the placeholders, start one service per serving GPU, then run in the
+# benchmark environment:
+#
+#   python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
+#       --config robotwin_fastwam_calib.yaml --n 4,6 --gpus 0,1,2,3,4,5,6,7
+#
+# --n overrides calibrate.n, --gpus the serving GPU set. See parallel_eval.md §5
+# for the sweep and §5.1 for the resident pool, metric caveats and measurements.
+
+benchmark:
+  name: robotwin
+  tasks: [open_microwave, put_bottles_dustbin, stack_bowls_three, click_alarmclock, click_bell]
+  task_config: demo_clean
+  start_seed: 100000
+  episodes_per_task: 100
+  episodes_per_chunk: 10
+  disable_expert_check: false
+  action_bridge: fastwam_joint14
+  use_official_step_limits: true
+  plan_order: lpt_long
+  long_task_steps: 1200
+  long_task_episodes_per_chunk: 4
+  sim_cpu_threads: 1
+  return_action_chunk: true
+  skip_intra_chunk_obs: true
+  chunk_execute_steps: 24
+  offline_expert_check: <expert_seed_cache_dir>
+
+model:
+  backend: loongforge
+  model_type: fastwam
+  name: fastwam-robotwin
+  backbone_variant: wan22_5b
+  dtype: bfloat16
+  variant: uncond
+  load_text_encoder: true
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+  redirect_common_files: false
+  action_dim: 14
+  action_horizon: 32
+  proprio_dim: 14
+  action_infer_mode: first_frame
+  num_inference_steps: 10
+  sigma_shift: 5.0
+  num_video_frames: 9
+  camera_layout: robotwin_t
+  norm_mode: z-score
+  model_id: Wan-AI/Wan2.2-TI2V-5B
+  tokenizer_model_id: <base_model_dir>
+server:
+  host: 127.0.0.1
+  # Resident pool: drop external_urls to let the sweep start its own services.
+  external_urls: ["ws://<serving_host_0>:6000", "ws://<serving_host_1>:6020",
+                  "ws://<serving_host_2>:6040", "ws://<serving_host_3>:6060",
+                  "ws://<serving_host_4>:6080", "ws://<serving_host_5>:6100",
+                  "ws://<serving_host_6>:6120", "ws://<serving_host_7>:6140"]
+  python: <policy_env_python>
+  start_timeout_sec: 1800
+  ckpt_path: <checkpoint_path>
+  dataset_statistics_path: <dataset_stats_json>
+  loongforge_root: <LoongForge>
+  tokenizer_path: <tokenizer_dir>
+  use_bf16: true
+  chunk_execute_steps: 0
+  batching:
+    max_batch_size: 8
+    max_wait_ms: 5
+  # Retire the pool once every sweep point is done.
+  idle_exit: {group: <group_name>, runs: 2, after_sec: 5, dir: <idle_dir>}
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+pools:
+  gpu_sim:
+    n_sims_per_server: 4
+    placement: co_locate
+
+resources:
+  gpu_sim:
+    vram_total_mb: 81920
+    vram_per_sim_mb: 5800
+    vram_model_mb: 24600
+    # server_vram_total_mb: 81920
+
+env:
+  eval_root: <LoongForge>/loongforge/evaluation/embodied
+  loongforge_root: <LoongForge>
+  robotwin_root: <RoboTwin>
+  robotwin_python: <robotwin_env_python>
+
+run:
+  output_dir: <run_output_dir>
+  seed: 0
+  ckpt_setting: loongforge_fastwam_robotwin
+  worker_local_files: true
+  disable_eval_video_log: true
+  keep_config: true
+  timestamped_output: false
+  write_trace: false
+  unit_timeout_sec: 2400
+
+timeouts:
+  policy_call_ms: 600000
+  per_step_sec: 600
+  per_episode_sec: 7200
+
+calibrate:
+  out_dir: <calib_output_dir>
+  resident_timing_path: [<timing_json_0>, ..., <timing_json_7>]

@@ -2,7 +2,7 @@
 
 [RoboLab](https://research.nvidia.com/labs/srl/projects/robolab) ([paper](https://arxiv.org/abs/2604.09860), [leaderboard](https://research.nvidia.com/labs/srl/projects/robolab/leaderboard.html)) is a manipulation-policy benchmark built on [NVIDIA Isaac Lab](https://github.com/isaac-sim/IsaacLab): **120 tasks, 10 episodes per task** (`num_envs=10` stepped in lockstep in a single run), with success detected automatically by the simulator.
 
-LoongForge integrates RoboLab as a benchmark family (`benchmark.name: robolab`) with a fully native model side: **cosmos3 weight loading, VAE encoding, MoT forward, CFG + UniPC sampling and action post-processing all happen inside LoongForge's `model/cosmos3`**; the inference process only needs LoongForge and public dependencies (torch / transformers / diffusers). Isaac Sim runs inside the benchmark python, the policy server runs in the LoongForge python, and the two talk over a local websocket.
+LoongForge integrates RoboLab as a benchmark family (`benchmark.name: robolab`) with a fully native model side: **cosmos3 weight loading, VAE encoding, MoT forward, CFG + UniPC sampling and action post-processing all happen inside LoongForge's `loongforge/models/embodied/cosmos3`**; the inference process only needs LoongForge and public dependencies (torch / transformers / diffusers). Isaac Sim runs inside the benchmark python, the policy server runs in the LoongForge python, and the two talk over a local websocket.
 
 This guide uses cosmos3 as the example. On the leaderboard Cosmos3-Nano-Policy scores **441/1200 = 36.8%**.
 
@@ -90,7 +90,7 @@ env:
 
 ## Step 2: Run the evaluation
 
-The example script `examples/embodied/cosmos3/eval/run_robolab_eval.sh` only does three things: set the environment variables above, point `PYTHONPATH` at LoongForge, and start the coordinator with the RoboLab venv. The coordinator launches policy servers itself from `server.python` in the YAML. The repository ships only the config used for the actual parallel run, `configs/robolab/cosmos3.yaml`; derive a smoke config from it (see §2.1).
+The example script `examples/cosmos3/eval/run_robolab_eval.sh` only does three things: set the environment variables above, point `PYTHONPATH` at LoongForge, and start the coordinator with the RoboLab venv. The coordinator launches policy servers itself from `server.python` in the YAML. The repository ships only the config used for the actual parallel run, `configs/robolab/cosmos3.yaml`; derive a smoke config from it (see §2.1).
 
 ### 2.1 Smoke test (single task, single GPU)
 
@@ -116,7 +116,7 @@ run:
 cd /path/to/LoongForge
 BENCHMARK_PYTHON=/path/to/RoboLab/.venv/bin/python \
 CONFIG=/tmp/robolab_smoke.yaml CUDA_VISIBLE_DEVICES=2 \
-  bash examples/embodied/cosmos3/eval/run_robolab_eval.sh
+  bash examples/cosmos3/eval/run_robolab_eval.sh
 ```
 
 The first run includes cold caching and takes about 10 minutes; `validation.ok=true` plus a successful episode means the pipeline works.
@@ -126,8 +126,8 @@ The first run includes cold caching and takes about 10 minutes; `validation.ok=t
 ```bash
 cd /path/to/LoongForge
 BENCHMARK_PYTHON=/path/to/RoboLab/.venv/bin/python \
-  bash examples/embodied/cosmos3/eval/run_robolab_eval.sh
-# equivalent to CONFIG=examples/embodied/cosmos3/eval/configs/robolab/cosmos3.yaml
+  bash examples/cosmos3/eval/run_robolab_eval.sh
+# equivalent to CONFIG=examples/cosmos3/eval/configs/robolab/cosmos3.yaml
 ```
 
 The layout in `cosmos3.yaml`: **6 policy servers (2 each on GPU0/1/2) + 6 Isaac Sim workers (GPU3–7, `n_sims_per_server: 1`)**. Before running, replace the `/path/to/...` placeholders (checkpoint, VAE, LoongForge root, output directory) with real paths.
@@ -157,7 +157,7 @@ Do not set `CUDA_VISIBLE_DEVICES` outside the script for multi-GPU runs; GPU pla
 You can also run the report manually (e.g. to compare several result directories):
 
 ```bash
-python3 -m loongforge.embodied.eval.metrics.robolab_report <output_dir> [cosmos3|pi05]
+python3 -m loongforge.evaluation.embodied.metrics.robolab_report <output_dir> [cosmos3|pi05]
 ```
 
 The RoboLab runner writes the difficulty/capability tags (`difficulty_label`, `task_attributes`) into every episode record, so new results are self-describing. **Older results** lack these two fields and need `ROBOLAB_ROOT=/path/to/robolab`, from which the script falls back to `robolab/tasks/_metadata/task_metadata.json`.
@@ -192,7 +192,7 @@ Difference: +1.2 pt versus the leaderboard (z=0.59), not significant.
 
 ## Verification: pi05
 
-The same benchmark and protocol also run with `pi05_droid_jointpos` (π0.5) through the native pi05 path (`model_type: pi05`). Config: `examples/embodied/pi05/eval/configs/robolab/pi05.yaml`; launcher: `examples/embodied/pi05/eval/run_robolab_eval.sh`. Because the 3.3B model needs far less memory, the layout is **8 GPUs, each hosting one policy server and one simulator (`co_locate`)**.
+The same benchmark and protocol also run with `pi05_droid_jointpos` (π0.5) through the native pi05 path (`model_type: pi05`). Config: `examples/pi05/eval/configs/robolab/pi05.yaml`; launcher: `examples/pi05/eval/run_robolab_eval.sh`. Because the 3.3B model needs far less memory, the layout is **8 GPUs, each hosting one policy server and one simulator (`co_locate`)**.
 
 `pi05_droid_jointpos`, 120 tasks × 10 episodes, seed 0, **1200 episodes, 0 infrastructure failures**. The reference is the π0.5 row of the leaderboard.
 
@@ -207,4 +207,3 @@ The same benchmark and protocol also run with `pi05_droid_jointpos` (π0.5) thro
 | procedural | 50/220 = 22.7% | 21.8% |
 
 Difference: overall −0.9 pt (z=−0.50), not significant; every group has |z| < 1.3. `moderate` is the largest negative gap (−2.6 pt) and `complex` is positive (+3.5 pt).
-

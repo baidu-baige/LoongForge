@@ -15,27 +15,33 @@ import os
 import re
 import socket
 import tempfile
+from dataclasses import replace
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
 
-from loongforge.embodied.distributed import checkpoint
-from loongforge.embodied.optimizer.tensor_wise_optimizer import validation
-from loongforge.embodied.optimizer.tensor_wise_optimizer.precision_policy import (
+from loongforge.engines.torch.distributed import checkpoint
+from loongforge.engines.torch.optimizer.muon_builder import build_muon_optimizer
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.config import TensorWiseConfig
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.precision_policy import (
     DefaultParameterPolicy,
     ParameterClassPolicy,
 )
-from loongforge.embodied.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import (
+from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimizer import (
     CollectiveConfig,
     TensorWiseOptimizer,
 )
-from loongforge.embodied.optimizer.muon_builder import (
-    build_muon_optimizer,
-)
+from loongforge.training.torch_args import TrainingArgs, validate_muon_args
+
+if TYPE_CHECKING:
+    from loongforge.training.embodied.sft import FinetuneTrainer
 
 WORLD_SIZE = 2
 GRAD_ACCUM = 2
@@ -434,36 +440,159 @@ def test_default_policy_routes_to_muon_only_when_opted_in():
     assert policy.optimizer_kind("lm_head.weight", matrix) == "adamw"
 
 
-def _muon_trainer():
-    from loongforge.embodied.train.trainers.custom.tensor_wise_trainer import (
-        TensorWiseTrainer,
-    )
+def _build_finetune_trainer(
+    training_args: TrainingArgs, model: nn.Module, rank: int, overlap: bool = True,
+) -> FinetuneTrainer:
+    from loongforge.training.embodied.sft import FinetuneTrainer
 
-    trainer = TensorWiseTrainer.__new__(TensorWiseTrainer)
-    trainer.training_args = SimpleNamespace(
-        optimizer="muon", lr_base=LR, weight_decay=0.0, muon_momentum=0.95,
-        muon_nesterov=True, muon_ns_steps=5, muon_adjust_lr_fn="match_rms_adamw",
+    model_config = SimpleNamespace(
+        model_type="pi05",
+        disable_train_autocast=True,
+        tensor_wise=TensorWiseConfig(
+            grad_reduce_dtype="fp32", param_sync_precision="fp32", grad_overlap=overlap, param_overlap=overlap,
+        ),
     )
+    trainer = FinetuneTrainer(training_args, model_config, None)
+    trainer.ctx = SimpleNamespace(
+        rank=rank,
+        world_size=dist.get_world_size(),
+        is_main=rank == 0,
+        is_distributed=True,
+        device=torch.device("cpu"),
+    )
+    trainer.model = model
+    trainer._wrap_model_for_training()
+    trainer.optimizer = trainer._build_optimizer()
     return trainer
 
 
-def _worker_base_trainer_muon(rank):
-    trainer = _muon_trainer()
-    model = _model()
-    optimizer = _build(
-        model, trainer._create_inner_optimizer, trainer._build_parameter_policy(),
-        gradient_reduce_dtype="fp32",
+def _worker_finetune_trainer_muon(rank: int) -> None:
+    training_args = TrainingArgs(
+        distributed_strategy="ddp", use_tensor_wise_optimizer=True, dtype="float32",
+        optimizer="muon", lr_base=LR, weight_decay=0.0, muon_momentum=0.95,
+        muon_nesterov=True, muon_ns_steps=5, muon_adjust_lr_fn="match_rms_adamw",
+        save_training_state=False,
     )
-    assert optimizer.parameter_plan.muon_parameter_names() == ["0.weight", "2.weight"]
-    assert optimizer.in_step_names == {"0.weight", "2.weight"}
-    before = _replicas(model)
-    _train(model, optimizer, steps=2)
-    assert all(not torch.equal(before[n], p) for n, p in model.named_parameters())
-    _assert_replicas_agree(model)
+    model = _model()
+    trainer = _build_finetune_trainer(training_args, model, rank)
+    optimizer = trainer.optimizer
+    assert isinstance(optimizer, TensorWiseOptimizer)
+    try:
+        assert optimizer.parameter_plan.muon_parameter_names() == ["0.weight", "2.weight"]
+        assert optimizer.in_step_names == {"0.weight", "2.weight"}
+        before = _replicas(model)
+        _train(model, optimizer, steps=2)
+        assert all(not torch.equal(before[n], p) for n, p in model.named_parameters())
+        _assert_replicas_agree(model)
+    finally:
+        optimizer.close()
 
 
-def test_base_trainer_builds_muon_for_any_model():
-    _run(_worker_base_trainer_muon)
+def test_finetune_trainer_builds_tensor_wise_muon() -> None:
+    _run(_worker_finetune_trainer_muon)
+
+
+class _FinetuneLossModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = _model()
+
+    def forward(self, batch: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        inputs, targets = batch
+        loss = nn.functional.mse_loss(self.layers(inputs), targets)
+        return loss, {"loss": loss}
+
+
+def _worker_finetune_train_step(rank: int, tensor_wise: bool, overlap: bool, clip: float) -> None:
+    # Keep TensorBoard imports local so optimizer-only tests can run without it.
+    from loongforge.engines.torch.utils.logging import StageTimers
+
+    training_args = TrainingArgs(
+        distributed_strategy="ddp", use_tensor_wise_optimizer=tensor_wise, dtype="float32",
+        ddp_find_unused_parameters=False, gradient_accumulation_steps=GRAD_ACCUM,
+        clip_grad=clip, check_for_nan_in_loss_and_grad=True, save_training_state=False,
+        optimizer="AdamW", weight_decay=0.0, lr_base=LR,
+        lr_decay_style="linear", lr_warmup_iters=0, train_iters=2,
+    )
+    model = _FinetuneLossModel()
+    trainer = _build_finetune_trainer(training_args, model, rank, overlap)
+    optimizer = trainer.optimizer
+    try:
+        if tensor_wise:
+            assert trainer.model is model
+            assert isinstance(optimizer, TensorWiseOptimizer)
+            assert optimizer.collective_summary()["grad_overlap"] is overlap
+            assert optimizer.collective_summary()["param_overlap"] is overlap
+        else:
+            assert isinstance(trainer.model, DistributedDataParallel)
+            assert isinstance(optimizer, torch.optim.AdamW)
+
+        trainer._stage_timers = StageTimers()
+        trainer.lr_scheduler = trainer._build_scheduler()
+        batches = [_batch(step, micro, rank) for step in range(training_args.train_iters) for micro in range(GRAD_ACCUM)]
+        trainer.dataloaders["vla"] = DataLoader(batches, batch_size=None)
+        trainer._init_data_iterator("vla")
+
+        reference = _FinetuneLossModel()
+        reference_optimizer = torch.optim.AdamW(
+            reference.parameters(), lr=LR, weight_decay=0.0,
+            betas=(training_args.adam_beta1, training_args.adam_beta2), eps=training_args.adam_eps,
+        )
+        reference_scheduler = torch.optim.lr_scheduler.LinearLR(
+            reference_optimizer, start_factor=1.0, end_factor=0.0, total_iters=training_args.train_iters,
+        )
+        world_size = dist.get_world_size()
+        for step in range(training_args.train_iters):
+            reference_optimizer.zero_grad()
+            expected_loss = 0.0
+            for micro in range(GRAD_ACCUM):
+                for source_rank in range(world_size):
+                    loss, _ = reference(_batch(step, micro, source_rank))
+                    if source_rank == rank:
+                        expected_loss += loss.item() / GRAD_ACCUM
+                    (loss / (GRAD_ACCUM * world_size)).backward()
+            expected_norm = float(nn.utils.clip_grad_norm_(reference.parameters(), clip or float("inf")))
+            assert expected_norm > clip
+            reference_optimizer.step()
+            reference_scheduler.step()
+
+            before = _replicas(model)
+            trainer.completed_steps = step
+            losses, norm = trainer._train_step()
+            assert losses["loss"] == pytest.approx(expected_loss, rel=1e-6)
+            assert norm == pytest.approx(expected_norm, rel=1e-5)
+            assert all(not torch.equal(before[name], parameter) for name, parameter in model.named_parameters())
+            _assert_matches(model, reference)
+            _assert_replicas_agree(model)
+            assert trainer.lr_scheduler.optimizer is optimizer
+            assert [group["lr"] for group in optimizer.param_groups] == pytest.approx(reference_scheduler.get_last_lr())
+            if isinstance(optimizer, TensorWiseOptimizer):
+                for name, master in optimizer.master.items():
+                    torch.testing.assert_close(master, reference.get_parameter(name), rtol=1e-5, atol=1e-6, msg=name)
+    finally:
+        if isinstance(optimizer, TensorWiseOptimizer):
+            optimizer.close()
+
+
+@pytest.mark.parametrize(
+    "tensor_wise, overlap, clip",
+    [
+        (False, False, 0.0),
+        (False, False, 0.1),
+        (True, False, 0.1),
+        (True, True, 0.0),
+        (True, True, 0.1),
+    ],
+    ids=[
+        "ddp-unclipped",
+        "ddp-clipped",
+        "tensor-wise-serial-clipped",
+        "tensor-wise-overlap-unclipped",
+        "tensor-wise-overlap-clipped",
+    ],
+)
+def test_finetune_train_step_matches_reference(tensor_wise: bool, overlap: bool, clip: float) -> None:
+    _run(_worker_finetune_train_step, tensor_wise, overlap, clip)
 
 
 def _plain_muon_model():
@@ -509,7 +638,7 @@ def test_plain_ddp_muon_loss_matches_torch_muon_bitwise():
     ``torch.optim.AdamW`` on the rest, built by hand from the same rule; every
     step's loss must be bitwise equal.
     """
-    from loongforge.embodied.optimizer.optimizer import build_optimizer
+    from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 
     ours_model = _plain_muon_model()
     ours = build_optimizer(ours_model, _plain_muon_args())
@@ -547,7 +676,7 @@ def test_plain_ddp_muon_loss_matches_torch_muon_bitwise():
 
 
 def test_plain_ddp_muon_routes_and_updates_every_parameter():
-    from loongforge.embodied.optimizer.optimizer import build_optimizer
+    from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 
     model = _plain_muon_model()
     optimizer = build_optimizer(model, _plain_muon_args())
@@ -565,8 +694,8 @@ def test_plain_ddp_muon_routes_and_updates_every_parameter():
 
 
 def test_plain_ddp_muon_works_with_the_lr_scheduler():
-    from loongforge.embodied.optimizer.lr_scheduler import build_scheduler
-    from loongforge.embodied.optimizer.optimizer import build_optimizer
+    from loongforge.engines.torch.optimizer.lr_scheduler import build_scheduler
+    from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 
     model = _plain_muon_model()
     optimizer = build_optimizer(model, _plain_muon_args())
@@ -583,7 +712,7 @@ def test_plain_ddp_muon_works_with_the_lr_scheduler():
 
 
 def test_plain_ddp_muon_leaves_conv1d_on_adamw():
-    from loongforge.embodied.optimizer.optimizer import build_optimizer
+    from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 
     # A Conv1d weight is 3-D but not an expert stack, so it must not reach Muon.
     model = nn.Sequential(nn.Linear(8, 8), nn.Conv1d(8, 8, kernel_size=3, groups=8))
@@ -623,7 +752,7 @@ def _dcp_load_state_dict(model, optimizer, state):
     ids=["plain", "dcp"],
 )
 def test_plain_ddp_muon_state_round_trip_is_bitwise(save, load):
-    from loongforge.embodied.optimizer.optimizer import build_optimizer
+    from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 
     model = _plain_muon_model()
     optimizer = build_optimizer(model, _plain_muon_args())
@@ -675,6 +804,46 @@ def test_checkpoint_round_trip_is_bitwise():
         _run(_worker_checkpoint, path)
 
 
+def _worker_dcp_scheduler_resume(rank: int, path: str) -> None:
+    ctx = _checkpoint_ctx(rank)
+    ctx.device = torch.device("cpu")
+    ctx.is_distributed = True
+    policy = DefaultParameterPolicy(muon_ndims=(2,))
+    model = _model()
+    optimizer = _build(model, _muon_factory, policy)
+    assert len(optimizer.param_groups) == (1, 2)[rank]
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
+    _train(model, optimizer, steps=1)
+    scheduler.step()
+    checkpoint.save_checkpoint(
+        model, optimizer, scheduler, 1, path, ctx, _training_args(save_training_state=True, async_save=False),
+    )
+
+    resumed_model = _model()
+    resumed_optimizer = _build(resumed_model, _muon_factory, policy)
+    resumed_scheduler = torch.optim.lr_scheduler.StepLR(resumed_optimizer, step_size=1, gamma=0.5)
+    checkpoint.resume_training_state(
+        resumed_model, resumed_optimizer, resumed_scheduler, os.path.join(path, "steps_1"), ctx,
+    )
+
+    for current_model, current_optimizer, current_scheduler in (
+        (model, optimizer, scheduler),
+        (resumed_model, resumed_optimizer, resumed_scheduler),
+    ):
+        _train(current_model, current_optimizer, steps=1, start=1)
+        current_scheduler.step()
+
+    assert resumed_scheduler.state_dict() == scheduler.state_dict(), f"rank {rank}"
+    assert [group["lr"] for group in resumed_optimizer.param_groups] == scheduler.get_last_lr()
+
+
+def test_dcp_resume_preserves_rank_local_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DCP resumes each rank's schedule when Muon and AdamW groups differ."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with tempfile.TemporaryDirectory() as path:
+        _run(_worker_dcp_scheduler_resume, path)
+
+
 def _worker_rejects_other_precision(rank, path):
     ctx = _checkpoint_ctx(rank)
     kwargs = dict(gradient_reduce_dtype="bf16")
@@ -715,37 +884,31 @@ def test_policy_rejects_a_bare_string_marker():
         ParameterClassPolicy(compute_fp32_markers="inp")
 
 
-def _training_args(**overrides):
-    args = dict(
-        trainer_type="LingbotVlaV2Trainer",
-        optimizer="AdamW",
+def _training_args(**overrides: bool | int | str) -> TrainingArgs:
+    training_args = TrainingArgs(
+        use_tensor_wise_optimizer=True,
         distributed_strategy="ddp",
-        zero_optimizer=False,
-        fp8=False,
-        init_on_meta=False,
-        lr_group=None,
         save_interval=0,
         save_training_state=False,
-        use_lora=False,
         save_format="dcp",
     )
-    args.update({name: None for name in validation._DDP_ONLY_ARGS})
-    args.update(overrides)
-    return SimpleNamespace(**args)
+    return replace(training_args, **overrides)
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
-        dict(),
-        dict(optimizer="muon"),
         dict(save_interval=10, save_training_state=True),
-        # Other trainers are not checked here.
-        dict(trainer_type="FinetuneTrainer", distributed_strategy="fsdp", fp8=True),
+        dict(use_tensor_wise_optimizer=False, optimizer="AdamW", ddp_bucket_cap_mb=25, zero_optimizer=True),
+        dict(use_tensor_wise_optimizer=False, optimizer="muon", ddp_bucket_cap_mb=25),
     ],
 )
-def test_validation_accepts_supported_combinations(overrides):
-    validation.validate_tensor_wise_args(_training_args(**overrides))
+def test_finetune_trainer_accepts_supported_options(overrides: dict[str, bool | int | str]) -> None:
+    from loongforge.training.embodied.sft import FinetuneTrainer
+
+    training_args = _training_args(**overrides)
+    trainer = FinetuneTrainer(training_args, SimpleNamespace(model_type="pi05"), None)
+    assert trainer.training_args is training_args
 
 
 @pytest.mark.parametrize(
@@ -753,42 +916,34 @@ def test_validation_accepts_supported_combinations(overrides):
     [
         (dict(distributed_strategy="fsdp"), "requires --distributed-strategy=ddp"),
         (dict(zero_optimizer=True), "incompatible with --zero-optimizer"),
-        (dict(ddp_bucket_cap_mb=25), "remove: --ddp-bucket-cap-mb"),
+        (dict(ddp_bucket_cap_mb=25), "Remove: --ddp-bucket-cap-mb"),
         (dict(fp8=True), "--fp8 is not supported"),
         (dict(init_on_meta=True), "--init-on-meta is not supported"),
-        (dict(trainer_type="TensorWiseTrainer", zero_optimizer=True), "incompatible with --zero-optimizer"),
         (dict(save_interval=10, save_training_state=True, save_format="hf"), "--save-format=dcp"),
         (dict(save_interval=10, save_training_state=True, use_lora=True), "--save-format=dcp"),
     ],
 )
-def test_validation_rejects_unsupported_combinations(overrides, match):
+def test_finetune_trainer_rejects_unsupported_options(overrides: dict[str, bool | int | str], match: str) -> None:
+    from loongforge.training.embodied.sft import FinetuneTrainer
+
     with pytest.raises(ValueError, match=re.escape(match)):
-        validation.validate_tensor_wise_args(_training_args(**overrides))
+        FinetuneTrainer(_training_args(**overrides), SimpleNamespace(model_type="pi05"), None)
 
 
-@pytest.mark.parametrize("trainer_type", ["FinetuneTrainer", "LingbotVlaV2Trainer"])
-def test_muon_validation_accepts_ddp(trainer_type):
-    from loongforge.embodied.train.validators import validate_muon_args
-
-    validate_muon_args(_training_args(trainer_type=trainer_type, optimizer="muon"))
-    validate_muon_args(_training_args(trainer_type=trainer_type, distributed_strategy="fsdp"))
-
-
-@pytest.mark.parametrize("trainer_type", ["FinetuneTrainer", "LingbotVlaV2Trainer"])
 @pytest.mark.parametrize(
     "overrides, match",
     [
-        (dict(distributed_strategy="fsdp"), "add --distributed-strategy ddp"),
+        (dict(use_tensor_wise_optimizer=False, distributed_strategy="fsdp"), "add --distributed-strategy ddp"),
         (dict(zero_optimizer=True), "incompatible with --zero-optimizer"),
         (dict(lr_group="model.vlm=1e-5"), "--lr-group is not supported"),
     ],
 )
-def test_muon_validation_rejects_unsupported_combinations(trainer_type, overrides, match):
-    from loongforge.embodied.train.validators import validate_muon_args
-
-    args = _training_args(trainer_type=trainer_type, optimizer="muon", **overrides)
+def test_muon_validation_rejects_unsupported_combinations(
+    overrides: dict[str, bool | int | str], match: str,
+) -> None:
+    training_args = _training_args(optimizer="muon", **overrides)
     with pytest.raises(ValueError, match=re.escape(match)):
-        validate_muon_args(args)
+        validate_muon_args(training_args)
 
 
 # -- fp8 codec ------------------------------------------------------------------
@@ -796,7 +951,7 @@ def test_muon_validation_rejects_unsupported_combinations(trainer_type, override
 
 @pytest.mark.parametrize("numel", [1, 127, 128, 129, 1000])
 def test_block_rows_pad_to_whole_scale_blocks(numel):
-    from loongforge.embodied.optimizer.tensor_wise_optimizer import parameter_sync as sync
+    from loongforge.engines.torch.optimizer.tensor_wise_optimizer import parameter_sync as sync
 
     rows = sync._as_block_rows(torch.arange(numel, dtype=torch.float32) + 1)
     assert rows.shape == (sync._fp8_scale_count(numel), sync.FP8_BLOCK)
@@ -807,7 +962,7 @@ def test_block_rows_pad_to_whole_scale_blocks(numel):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FP8 codec needs CUDA")
 @pytest.mark.parametrize("numel", [1, 129, 1000, 1 << 20])
 def test_fp8_codec_round_trip_keeps_wire_sizes(numel):
-    from loongforge.embodied.optimizer.tensor_wise_optimizer import parameter_sync as sync
+    from loongforge.engines.torch.optimizer.tensor_wise_optimizer import parameter_sync as sync
 
     if not sync._fp8_is_available():
         pytest.skip("TransformerEngine blockwise quantizer unavailable")
