@@ -19,6 +19,7 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from ...batch_inputs import BatchInputHook
 from ...diffusion.loss import (
     Bsmntw,
     CosineDistance,
@@ -71,15 +72,23 @@ SEMANTIC_TEACHER_LAYER = 20
 _INTERNW0_DELTA_STREAM_SCALARS: dict[str, int] = {}
 """InternW0-Delta's two streams match the family defaults field by field."""
 
-_ACTION_CELL_MASK = LossMaskSpec(
-    "action_is_pad", valid_key="action_mask", dim_pad_key="action_dim_is_pad",
-)
-_ATTENTION_MASK_KEYS = (
-    "image_is_pad",
+_VIDEO_FRAME_PAD_KEY = "image_is_pad"
+_VIDEO_CANVAS_KEY = "video_spatial_valid_mask"
+_MEMORY_FRAME_PAD_KEYS = (
     "memory_video_anchor_is_pad",
     "memory_video_recent_is_pad",
-    "action_mask",
-    "action_is_pad",
+)
+_ACTION_PAD_KEY = "action_is_pad"
+_ACTION_VALID_KEY = "action_mask"
+_ACTION_CELL_MASK = LossMaskSpec(
+    _ACTION_PAD_KEY, valid_key=_ACTION_VALID_KEY, dim_pad_key="action_dim_is_pad",
+)
+_ACTION_CELL_INPUTS = tuple((key, torch.bool) for key in _ACTION_CELL_MASK.batch_keys)
+_ATTENTION_MASK_KEYS = (
+    _VIDEO_FRAME_PAD_KEY,
+    *_MEMORY_FRAME_PAD_KEYS,
+    _ACTION_VALID_KEY,
+    _ACTION_PAD_KEY,
 )
 
 
@@ -93,7 +102,7 @@ def _internw0_attention_masks(
     video, action = clean_streams["video"], clean_streams["action"]
     geometry = spec.geometry
 
-    spatial = latent_canvas_valid(batch, video)
+    spatial = latent_canvas_valid(batch, video, key=_VIDEO_CANVAS_KEY)
     token_valid = (
         None if spatial is None else patch_canvas_valid(spatial, geometry.patch_size[1:])
     )
@@ -106,7 +115,7 @@ def _internw0_attention_masks(
     size = video.shape[0]
     ones = torch.ones((size, 1), device=video.device, dtype=torch.bool)
     memory_valid: list[Tensor] = []
-    for name in ("memory_video_anchor_is_pad", "memory_video_recent_is_pad"):
+    for name in _MEMORY_FRAME_PAD_KEYS:
         pad = batch.get(name)
         if isinstance(pad, Tensor) and pad.shape == (size,):
             pad = pad.unsqueeze(1)
@@ -115,9 +124,9 @@ def _internw0_attention_masks(
         memory_valid.append(ones if pad is None else ~pad.to(ones))
     window_frames = video.shape[2] - len(memory_valid)
     window_pad = fold_causal_frame_padding(
-        batch.get("image_is_pad"),
+        batch.get(_VIDEO_FRAME_PAD_KEY),
         video,
-        key="image_is_pad",
+        key=_VIDEO_FRAME_PAD_KEY,
         stream="video",
         latent_frames=window_frames,
         temporal_stride=geometry.vae_temporal_stride,
@@ -127,18 +136,18 @@ def _internw0_attention_masks(
     video_keys, video_queries = video_token_masks(
         geometry, frames, token_valid=token_valid, appended_frames=1,
     )
-    if batch.get("action_mask") is not None:
+    if batch.get(_ACTION_VALID_KEY) is not None:
         resolved_action = _ACTION_CELL_MASK.valid(batch, action, stream="action")
         action_keys = (
             ones.expand(-1, action.shape[1])
             if resolved_action is None else resolved_action.any(dim=-1)
         )
     else:
-        step_pad = batch.get("action_is_pad")
+        step_pad = batch.get(_ACTION_PAD_KEY)
         action_keys = (
             ones.expand(-1, action.shape[1])
             if step_pad is None
-            else ~mask_columns(step_pad, action, key="action_is_pad", stream="action")
+            else ~mask_columns(step_pad, action, key=_ACTION_PAD_KEY, stream="action")
         )
     return AttentionMasks.from_stream_masks(
         layout,
@@ -253,10 +262,15 @@ def _internw0_delta(config: Any = None, *,
         stream_noising={
             "video": StreamNoisingSpec(
                 frame_start=2,
-                value_mask=partial(video_canvas_valid, key="video_spatial_valid_mask"),
+                value_mask=BatchInputHook(
+                    partial(video_canvas_valid, key=_VIDEO_CANVAS_KEY),
+                    ((_VIDEO_CANVAS_KEY, torch.bool),),
+                ),
             ),
             "action": StreamNoisingSpec(
-                value_mask=partial(_ACTION_CELL_MASK.valid, stream="action"),
+                value_mask=BatchInputHook(
+                    partial(_ACTION_CELL_MASK.valid, stream="action"), _ACTION_CELL_INPUTS,
+                ),
             ),
         },
     )
@@ -381,7 +395,15 @@ def _internw0_delta(config: Any = None, *,
             label_overrides={"phase": Phase.DELTA, "frame": -1},
             copy_from_prefix=True,
         ),
-        attention_masks=_internw0_attention_masks,
+        attention_masks=BatchInputHook(
+            _internw0_attention_masks,
+            (
+                *((key, torch.bool) for key in _MEMORY_FRAME_PAD_KEYS),
+                (_VIDEO_FRAME_PAD_KEY, torch.bool),
+                (_VIDEO_CANVAS_KEY, torch.bool),
+                *_ACTION_CELL_INPUTS,
+            ),
+        ),
         attention_backend="flex",
         attention_block_size=128,
     )

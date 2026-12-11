@@ -92,7 +92,7 @@ class DualStreamWanBase(ArchModelBase):
     """Optional non-tower condition hook ``fn(model, cond_spec, value, sample, device) -> Tensor``."""
 
     passthrough_keys: Tuple[str, ...] | Mapping[str, Optional[torch.dtype]] = ()
-    """Extra sample keys ``encode_batch`` forwards to the core as-is.
+    """Legacy sample keys ``encode_batch`` forwards if still absent from the batch.
 
     Accepts either a tuple of boolean mask keys (all cast to ``torch.bool`` on
     the latents' device) or a mapping ``key -> target_dtype`` where ``None``
@@ -125,13 +125,8 @@ class DualStreamWanBase(ArchModelBase):
     def encode_batch(self, sample: Mapping[str, Any]) -> Dict[str, Any]:
         """Map a pixel-space sample onto the keys the spec declares.
 
-        Three kinds of keys come out: one raw tensor per stream, named by
-        ``StreamSpec.batch_key``; one per enabled ``ConditionSpec``, named by
-        its ``source_key``; and the masks the spec declares, passed through
-        as bool when the sample has them (see ``ArchModelBase._mask_keys``).
-        All three lists are read off the spec, so adding a condition to a
-        provider does not require editing this method unless the new
-        condition needs an encoder that does not exist yet.
+        The spec identifies the encoded streams and conditions, extra batch
+        inputs with fixed dtype policies, and explicit loss targets.
 
         Args:
             sample: Collated batch in pixel space. ``video`` is
@@ -185,13 +180,18 @@ class DualStreamWanBase(ArchModelBase):
                 continue
             encoded_batch[cond_spec.source_key] = self._condition_value(
                 cond_spec, sample, clips, video_latents)
-        for mask_key in self._mask_keys():
-            mask = sample.get(mask_key)
-            if mask is not None:
-                encoded_batch[mask_key] = mask.to(
-                    device=video_latents.device, dtype=torch.bool,
-                    non_blocking=True)
-        for target_key in self._target_keys():
+        for key, target_dtype in self.spec.batch_inputs.items():
+            # Explicit targets retain precedence on keys also used by legacy masks.
+            if key in self.spec.target_keys:
+                continue
+            value = sample.get(key)
+            if value is not None:
+                encoded_batch[key] = (
+                    value if target_dtype is None
+                    else value.to(
+                        device=video_latents.device, dtype=target_dtype, non_blocking=True)
+                )
+        for target_key in self.spec.target_keys:
             target = sample.get(target_key)
             if target is not None:
                 target_dtype = (

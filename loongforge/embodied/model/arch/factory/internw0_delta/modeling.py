@@ -62,15 +62,6 @@ class InternW0DeltaArchModel(DualStreamWanBase):
         ),
     }
     allow_latent_video = True
-    passthrough_keys = {
-        "memory_video_anchor_is_pad": torch.bool,
-        "memory_video_recent_is_pad": torch.bool,
-        "action_loss_weighted_valid_cells": torch.bool,
-        "action_loss_weighted_valid_cells_pool": torch.bool,
-        "action_dim_loss_weight": torch.float32,
-        "action_loss_weight": torch.float32,
-        "action_loss_pool_count": None,
-    }
     _validated_action_pool_count: Optional[int] = None
 
     @classmethod

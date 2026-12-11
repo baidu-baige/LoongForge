@@ -27,9 +27,11 @@ import torch
 
 from ...diffusion.timesteps import UniformShift
 
-__all__ = ["action_loss_is_pad", "require_context_mask",
+__all__ = ["ACTION_LOSS_PAD_KEY", "action_loss_is_pad", "require_context_mask",
            "validate_vpp2_action_spec", "vpp2_condition_clips",
            "vpp2_target_latents"]
+
+ACTION_LOSS_PAD_KEY = "action_loss_is_pad"
 
 
 def _logical_frames(model, sample) -> None:
@@ -120,6 +122,10 @@ def vpp2_condition_clips(model, sample, video):
 
 def validate_vpp2_action_spec(spec):
     """Check VPP2's action-stage invariants before training starts."""
+    if spec.batch_inputs.get(ACTION_LOSS_PAD_KEY, torch.bool) != torch.bool:
+        raise ValueError(
+            f"VPP2 batch input {ACTION_LOSS_PAD_KEY!r} requires torch.bool on the latent device"
+        )
     sampler = spec.diffusion.sampler_for("action")
     if not isinstance(sampler.distribution, UniformShift):
         raise ValueError("VPP2 action requires shifted-uniform sampling")
@@ -153,7 +159,7 @@ def action_loss_is_pad(batch):
         if bool((terminal & ~action_is_pad.bool()).any()):
             raise ValueError("action_terminal_mask must be a subset of action_is_pad")
         loss_is_pad = action_is_pad.bool() & ~terminal
-    explicit = batch.get("action_loss_is_pad")
+    explicit = batch.get(ACTION_LOSS_PAD_KEY)
     if explicit is not None:
         if (loss_is_pad is None or explicit.shape != loss_is_pad.shape
                 or not torch.equal(explicit.bool(), loss_is_pad.bool())):

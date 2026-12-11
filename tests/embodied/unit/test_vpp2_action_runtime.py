@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
 from loongforge.embodied.model.arch.builder import DiffusionDraw, WorldModel
 from vpp2_action_reference import (
     WanActionScheduler,
@@ -16,9 +17,11 @@ from vpp2_action_reference import (
 from loongforge.embodied.model.arch.factory.vpp2.config import Vpp2Config
 from loongforge.embodied.model.arch.factory.vpp2.modeling import Vpp2ArchModel
 from loongforge.embodied.model.arch.factory.vpp2.preprocess import (
+    ACTION_LOSS_PAD_KEY,
     action_loss_is_pad as _action_loss_is_pad,
 )
 from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
+from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
 from test_arch_blocks import tiny_spec
 from test_arch_world_model import fake_batch
 
@@ -212,6 +215,39 @@ def test_runtime_rejects_invalid_action_masks(invalid):
         sample["action_loss_is_pad"] = torch.ones(2, 4, dtype=torch.bool)
     with pytest.raises(ValueError):
         shell.encode_batch(sample)
+
+
+def _spec_with_action_loss_pad_input(dtype):
+    spec = tiny_spec("vpp2")
+    mask = BatchInputHook(
+        lambda batch, raw: ~batch[ACTION_LOSS_PAD_KEY].unsqueeze(-1),
+        ((ACTION_LOSS_PAD_KEY, dtype),),
+    )
+    return replace(spec, diffusion=replace(
+        spec.diffusion, stream_noising={"action": StreamNoisingSpec(value_mask=mask)},
+    ))
+
+
+@pytest.mark.parametrize("dtype", (None, torch.float32))
+def test_runtime_rejects_conflicting_action_loss_pad_input_at_construction(dtype):
+    from test_arch_gate import make_shell
+
+    with pytest.raises(ValueError, match="action_loss_is_pad.*torch.bool"):
+        make_shell(_spec_with_action_loss_pad_input(dtype))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required to test cross-device encoding")
+def test_declared_action_loss_pad_is_encoded_on_latent_device():
+    from test_arch_gate import make_shell, pixel_batch
+
+    shell = make_shell(_spec_with_action_loss_pad_input(torch.bool)).cuda()
+    sample = pixel_batch(shell)
+    sample["video"] = sample["video"].cuda()
+    sample["action_is_pad"][:, -1] = True
+    sample[ACTION_LOSS_PAD_KEY] = sample["action_is_pad"].to(torch.uint8)
+    encoded = shell.encode_batch(sample)
+    expected = sample["action_is_pad"].to(encoded["video"].device)
+    torch.testing.assert_close(encoded[ACTION_LOSS_PAD_KEY], expected)
 
 
 def test_terminal_mask_does_not_infer_tail_supervision():

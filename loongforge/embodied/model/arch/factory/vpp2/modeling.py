@@ -19,7 +19,7 @@ from loongforge.embodied.model.registry import register_model
 from ..checkpoint import SplitCheckpointMixin
 from ..families import DualStreamWanBase
 from .config import Vpp2Config
-from .preprocess import (action_loss_is_pad, require_context_mask,
+from .preprocess import (ACTION_LOSS_PAD_KEY, action_loss_is_pad, require_context_mask,
                          validate_vpp2_action_spec, vpp2_condition_clips,
                          vpp2_target_latents)
 from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
@@ -37,7 +37,7 @@ class Vpp2ArchModel(SplitCheckpointMixin, DualStreamWanBase):
     frozen_streams = ("video",)
     active_streams = ("action",)
     tower_dtypes = {"vae": torch.float32, "image_encoder": torch.float16}
-    passthrough_keys = ("action_is_pad", "action_loss_is_pad",
+    passthrough_keys = ("action_is_pad", ACTION_LOSS_PAD_KEY,
                         "action_terminal_mask", "context_mask")
 
     # Preprocessing hooks: bound as methods, so each receives the model.

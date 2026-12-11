@@ -26,8 +26,10 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
+import torch
 from torch import Tensor
 
+from ..batch_inputs import DeclaresBatchInputs
 from ..diffusion.loss import (
     LossSpec,
     UniformWeight,
@@ -95,6 +97,9 @@ class WorldModelSpec:
             rejected by the L1 check.
         attention_block_size: Only meaningful for ``backend="flex"``; it must
             equal the ``Scenario.block_size`` used during negotiation.
+        batch_inputs: Resolved dtype policies for masks and extra hook inputs.
+        target_keys: Explicit loss targets, cast according to the shell's
+            model dtype for floating-point values.
     """
 
     model_type: str
@@ -116,6 +121,8 @@ class WorldModelSpec:
     attention_backend: str = "dense"    # [YAML] resolved backend, not "auto"
     attention_block_size: int | None = None
     # Only meaningful for backend="flex"; must match Scenario.block_size.
+    batch_inputs: Mapping[str, torch.dtype | None] = field(init=False, repr=False, compare=False)
+    target_keys: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._validate_stream_layer()
@@ -143,6 +150,70 @@ class WorldModelSpec:
                            MappingProxyType(dict(self.loss_masks)))
         object.__setattr__(self, "visibility",
                            MappingProxyType(dict(self.visibility)))
+        object.__setattr__(self, "target_keys", tuple(dict.fromkeys(
+            loss.target_key for loss in self.losses if loss.target_key is not None)))
+        object.__setattr__(self, "batch_inputs", self._resolve_batch_inputs())
+
+    def _resolve_batch_inputs(self) -> Mapping[str, torch.dtype | None]:
+        reserved = {"global_step": "the trainer step"}
+        for stream in self.streams:
+            reserved.setdefault(stream.batch_key, f"stream {stream.name!r}")
+        for cond in self.conditions:
+            if cond.enabled:
+                reserved.setdefault(cond.source_key, f"condition {cond.name!r}")
+        for loss in self.losses:
+            if loss.target_key is not None:
+                reserved.setdefault(loss.target_key, f"target_key of loss {loss.name!r}")
+
+        inputs: dict[str, torch.dtype | None] = {}
+        sources: dict[str, str] = {}
+
+        def add(key: str, dtype: torch.dtype | None, source: str) -> None:
+            if key in inputs:
+                if inputs[key] != dtype:
+                    raise ValueError(
+                        f"batch input {key!r} has conflicting dtype policies: "
+                        f"{sources[key]} declares {inputs[key]}, {source} declares {dtype}"
+                    )
+                return
+            inputs[key] = dtype
+            sources[key] = source
+
+        def add_mask(keys: tuple[str, ...], source: str) -> None:
+            for key in keys:
+                add(key, torch.bool, source)
+
+        def add_hook(hook: object, source: str) -> None:
+            if not isinstance(hook, DeclaresBatchInputs):
+                return
+            for key, dtype in hook.batch_inputs:
+                if not isinstance(key, str) or not key:
+                    raise ValueError(f"{source} declares invalid batch input key {key!r}")
+                if dtype is not None and not isinstance(dtype, torch.dtype):
+                    raise TypeError(f"{source} declares invalid dtype {dtype!r} for batch input {key!r}")
+                if key in reserved:
+                    raise ValueError(
+                        f"batch input {key!r} declared by {source} is reserved for {reserved[key]}"
+                    )
+                add(key, dtype, source)
+
+        for stream, mask in self.loss_masks.items():
+            add_mask(mask.batch_keys, f"loss_masks[{stream!r}]")
+        for loss in self.losses:
+            source = f"loss {loss.name!r}"
+            if loss.loss_mask is not None:
+                add_mask(loss.loss_mask.batch_keys, f"{source}.loss_mask")
+            if loss.gate is not None:
+                add_mask(loss.gate.batch_keys, f"{source}.gate")
+            add_hook(loss.reducer, f"{source}.reducer")
+        for cond in self.conditions:
+            if cond.enabled and cond.mask_key is not None:
+                add(cond.mask_key, torch.bool, f"condition {cond.name!r}.mask_key")
+        add_hook(self.attention_masks, "attention_masks")
+        if self.diffusion is not None:
+            for stream, policy in self.diffusion.stream_noising.items():
+                add_hook(policy.value_mask, f"stream_noising[{stream!r}].value_mask")
+        return MappingProxyType(inputs)
 
     # ---- queries ----
 

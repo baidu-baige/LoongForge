@@ -1145,8 +1145,115 @@ def test_internw0_respects_core_loss_group_and_pool_schema_without_online_vlm(cu
     encoded = model.encode_batch(batch)
     assert model.core.loss_process_group is group
     assert encoded["action_loss_pool_count"] == 2
+    assert "action_loss_pool_order" not in encoded
     assert model._validated_action_pool_count == 2
     assert not model._lazy_towers["vlm"].has_factory and model._lazy_towers["vlm"].cached is None
+
+
+def _latent_shell_sample(model, *, masked):
+    sample = _batch(model.core, torch.float32, masked=masked)
+    video = sample.pop("video")
+    sample.update(
+        video_latents=video[:, :, 2:],
+        memory_video_anchor_latents=video[:, :, :1],
+        memory_video_recent_latents=video[:, :, 1:2],
+        context=torch.ones(6, 5, model.spec.condition("text").width),
+        proprio=torch.zeros(6, model.spec.condition("proprio").source_width),
+    )
+    return sample
+
+
+@pytest.mark.parametrize("device", (
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(
+        not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason="CUDA BF16 required",
+    )),
+))
+def test_bf16_shell_preserves_reducer_input_policies_and_target_dtypes(device):
+    cfg = InternW0DeltaConfig(dtype="bfloat16")
+    base = _tiny_spec()
+    spec = replace(base, losses=tuple(
+        replace(loss, target_key="action_teacher", loss_mask=LossMaskSpec("action_teacher"))
+        if loss.name == "action_flow"
+        else replace(loss, target_key="video_teacher") if loss.name == "video_flow"
+        else loss
+        for loss in base.losses
+    ))
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg).to(device=device, dtype=torch.bfloat16)
+    model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
+    sample = _latent_shell_sample(model, masked=False)
+    sample.update(
+        action_dim_loss_weight=torch.full((6, 3), 0.3, dtype=torch.float64),
+        action_loss_weight=torch.full((6,), 1.001, dtype=torch.float32),
+        action_loss_weighted_valid_cells=torch.zeros(6, dtype=torch.uint8),
+        action_loss_weighted_valid_cells_pool=None,
+        action_loss_pool_order=(),
+        memory_video_anchor_is_pad=torch.arange(6, dtype=torch.uint8),
+        action_teacher=torch.full((6, 3), 0.25),
+        video_teacher=torch.tensor([1, 2], dtype=torch.int32),
+        global_step=0,
+        unused=object(),
+    )
+    before = {key: value.clone() if isinstance(value, torch.Tensor) else value for key, value in sample.items()}
+    encoded = model.encode_batch(sample)
+    latent_device = encoded["video"].device
+    assert encoded["video"].dtype == torch.bfloat16
+    for key in ("action_dim_loss_weight", "action_loss_weight"):
+        torch.testing.assert_close(encoded[key], sample[key].to(latent_device, torch.float32), rtol=0, atol=0)
+    for key in ("action_loss_weighted_valid_cells", "memory_video_anchor_is_pad"):
+        torch.testing.assert_close(encoded[key], sample[key].to(latent_device, torch.bool))
+    # A teacher key also used as a legacy mask still follows the target dtype policy.
+    torch.testing.assert_close(encoded["action_teacher"], sample["action_teacher"].to(latent_device, torch.bfloat16))
+    torch.testing.assert_close(encoded["video_teacher"], sample["video_teacher"].to(latent_device))
+    assert type(encoded["action_loss_pool_count"]) is int and encoded["action_loss_pool_count"] == 0
+    assert type(encoded["global_step"]) is int and encoded["global_step"] == 0
+    assert not {
+        "action_loss_pool_order", "action_loss_weighted_valid_cells_pool", "memory_video_recent_is_pad", "unused",
+    }.intersection(encoded)
+    assert sample.keys() == before.keys()
+    for key, value in sample.items():
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(value, before[key], rtol=0, atol=0)
+        else:
+            assert value is before[key]
+
+
+@pytest.mark.parametrize("consumer", ("attention", "noising"))
+def test_internw0_mask_hooks_receive_batch_inputs_without_loss_masks(consumer):
+    base = _tiny_spec()
+    diffusion = base.diffusion
+    if consumer == "attention":
+        diffusion = replace(diffusion, stream_noising={
+            stream: replace(policy, value_mask=None) for stream, policy in diffusion.stream_noising.items()
+        })
+    spec = replace(
+        base, loss_masks={}, losses=tuple(replace(loss, loss_mask=None) for loss in base.losses),
+        attention_masks=base.attention_masks if consumer == "attention" else None, diffusion=diffusion,
+    )
+    cfg = InternW0DeltaConfig(dtype="float32")
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
+    model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
+    sample = _latent_shell_sample(model, masked=True)
+    sample["memory_video_anchor_is_pad"] = torch.tensor([1, 0, 0, 0, 0, 0], dtype=torch.uint8)
+    encoded = model.encode_batch(sample)
+    for key in ("video_spatial_valid_mask", "action_mask", "action_is_pad", "action_dim_is_pad"):
+        torch.testing.assert_close(encoded[key], sample[key].bool())
+
+    runtime = core.add_noise(encoded, core.draw(encoded))
+    if consumer == "attention":
+        assert encoded["memory_video_anchor_is_pad"].dtype == torch.bool
+        assert "image_is_pad" in encoded
+        assert runtime.key_valid is not None and not runtime.key_valid[0, 0]
+        masks = spec.attention_masks(
+            {"action_dim_is_pad": encoded["action_dim_is_pad"]},
+            spec, spec.build_layout(), {"video": encoded["video"], "action": encoded["action"]},
+        )
+        assert masks.key_valid is None and not masks.query_valid
+    else:
+        assert "image_is_pad" not in encoded and "memory_video_anchor_is_pad" not in encoded
+        spatial, _, _ = _expected_masks()
+        assert not runtime.noised["video"].masked_select(~spatial[:, None, None]).any()
+        assert not runtime.noised["action"].masked_select(~_valid_action(encoded, encoded["action"])).any()
 
 
 def test_masked_mean_has_exact_value_gradient_empty_behavior_and_shape_check():

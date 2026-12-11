@@ -9,7 +9,7 @@ Covers the four Lane C v2 §1.17 contracts:
      ``diffusion=None`` whenever any stream declares ``needs_timestep=True``.
   2. ``LossSpec.target_key`` reads explicit targets from the batch and supports
      per-term ``LossSpec.loss_mask`` (taking precedence over stream-level masks),
-     with ``ArchModelBase._target_keys`` / ``_mask_keys`` forwarding them.
+     with ``WorldModelSpec`` collecting both for the shell.
   3. ``LossSpec.gate`` (both built-in ``BatchGate`` and a timestep-based custom
      ``LossGate``) averages only active samples, logs detached 0-D
      ``loss_<name>_active`` metrics, and preserves autograd gradients on an
@@ -22,10 +22,12 @@ Covers the four Lane C v2 §1.17 contracts:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 import pytest
 import torch
 
+from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.builder import WorldModel
 from loongforge.embodied.model.arch.loss_proto import ReducerContext
@@ -43,6 +45,7 @@ from loongforge.embodied.model.arch.diffusion.loss import (
     VideoLossMask,
     unfold_frame_delta,
 )
+from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
 from loongforge.embodied.model.arch.factory.internw0_delta.losses import (
     PooledMaskedMean,
     validate_pool_order,
@@ -346,35 +349,107 @@ def test_reducer_receives_unreduced_error_and_per_frame_weights():
     assert torch.allclose(loss, expected)
 
 
-def test_shell_collects_mask_gate_and_target_keys():
-    """``ArchModelBase._mask_keys`` and ``_target_keys`` pick up ``loss_masks``,
-    ``LossSpec.loss_mask``, ``LossSpec.gate.batch_keys`` and ``LossSpec.target_key``."""
-    from loongforge.embodied.model.arch.factory.base import ArchModelBase
-
+def test_spec_collects_batch_input_policies_and_target_keys():
     base = tiny_spec("vpp2")
+    reducer = PooledMaskedMean(
+        dim_weight_key="dim_weight", sample_weight_key="sample_weight",
+        weighted_cells_key="policy", pool_key="membership", pool_count_key="count",
+    )
+    noiser = partial(lambda batch, raw, *, key: batch.get(key), key="aux_is_pad")
     spec = replace(
         base,
         losses=(
-            LossSpec(name="video_flow", head="video_flow", enabled=False),
             LossSpec(
                 name="action_flow",
                 head="action_flow",
                 target_key="teacher_action",
                 loss_mask=LossMaskSpec("aux_is_pad"),
                 gate=BatchGate("has_real_action"),
+                enabled=False,
+                reducer=reducer,
             ),
         ),
+        attention_masks=BatchInputHook(
+            lambda batch, spec, layout, clean_streams: None,
+            (("context_mask", torch.bool), ("memory_pad", torch.bool)),
+        ),
+        diffusion=replace(base.diffusion, stream_noising={"action": StreamNoisingSpec(
+            value_mask=BatchInputHook(noiser, (("aux_is_pad", torch.bool), ("canvas", torch.bool))),
+        )}),
     )
 
-    class _ProbeShell:
-        def __init__(self, s):
-            self.spec = s
+    assert tuple(spec.batch_inputs.items()) == (
+        ("action_is_pad", torch.bool),
+        ("action_terminal_mask", torch.bool),
+        ("aux_is_pad", torch.bool),
+        ("has_real_action", torch.bool),
+        ("dim_weight", torch.float32),
+        ("sample_weight", torch.float32),
+        ("policy", torch.bool),
+        ("membership", torch.bool),
+        ("count", None),
+        ("context_mask", torch.bool),
+        ("memory_pad", torch.bool),
+        ("canvas", torch.bool),
+    )
+    assert spec.target_keys == ("teacher_action",)
+    with pytest.raises(TypeError):
+        spec.batch_inputs["count"] = torch.bool
 
-    probe = _ProbeShell(spec)
-    mask_keys = ArchModelBase._mask_keys(probe)
-    target_keys = ArchModelBase._target_keys(probe)
-    assert mask_keys == ("action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask")
-    assert target_keys == ("teacher_action",)
+    loss, = spec.losses
+    updated = replace(spec, losses=(replace(
+        loss, reducer=replace(reducer, dim_weight_key="renamed"), target_key="new_teacher",
+    ),))
+    assert updated.batch_inputs["renamed"] == torch.float32
+    assert "dim_weight" not in updated.batch_inputs and "dim_weight" in spec.batch_inputs
+    assert updated.target_keys == ("new_teacher",)
+
+    def bare_attention(batch, spec, layout, clean_streams):
+        return None
+
+    bare_spec = replace(
+        spec,
+        losses=(replace(loss, reducer=lambda error, **kwargs: error.mean()),),
+        attention_masks=bare_attention,
+        diffusion=replace(base.diffusion, stream_noising={"action": StreamNoisingSpec(value_mask=noiser)}),
+    )
+    assert tuple(bare_spec.batch_inputs) == (
+        "action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask",
+    )
+    mask = torch.tensor([False, True])
+    assert spec.diffusion.stream_noising["action"].value_mask({"aux_is_pad": mask}, mask) is mask
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, None))
+def test_batch_input_conflict_with_stream_mask_names_both_sources(dtype):
+    base = tiny_spec("vpp2")
+    hook = BatchInputHook(lambda *args: None, (("action_is_pad", dtype),))
+    with pytest.raises(ValueError, match="action_is_pad.*loss_masks.*attention_masks"):
+        replace(base, attention_masks=hook)
+
+
+def test_batch_input_conflict_from_aliased_reducer_keys():
+    base = tiny_spec("vpp2")
+    reducer = PooledMaskedMean(dim_weight_key="shared", pool_count_key="shared")
+    loss = LossSpec(name="action_flow", head="action_flow", reducer=reducer)
+    with pytest.raises(ValueError, match="shared.*torch.float32.*action_flow.*None"):
+        replace(base, losses=(loss,))
+
+
+@pytest.mark.parametrize("source", ("trainer step", "stream", "condition", "target_key"))
+def test_hook_batch_inputs_cannot_claim_keys_with_existing_encoding(source):
+    base = tiny_spec("vpp2")
+    keys = {
+        "trainer step": "global_step",
+        "stream": base.stream("action").batch_key,
+        "condition": next(cond.source_key for cond in base.conditions if cond.enabled),
+        "target_key": "teacher_action",
+    }
+    key = keys[source]
+    hook = BatchInputHook(lambda *args: None, ((key, None),))
+    loss = LossSpec(name="action_flow", head="action_flow", target_key="teacher_action")
+    with pytest.raises(ValueError, match=f"batch input {key!r}.*attention_masks.*{source}"):
+        replace(base, losses=(loss,), attention_masks=hook)
 
 
 def test_loss_spec_and_gate_validation_errors():

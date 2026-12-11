@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from ...batch_inputs import BatchInputs, DeclaresBatchInputs
 from ...diffusion.loss import (
     distributed_straight_through,
     sum_detached_loss_statistics,
@@ -41,7 +42,7 @@ def validate_pool_order(
 
 
 @dataclass(frozen=True)
-class PooledMaskedMean:
+class PooledMaskedMean(DeclaresBatchInputs):
     """Mix per-sample means with source-weighted family cell means across DP ranks.
 
     Packs ``2 + 3 * K`` statistics into one DP ``all_reduce`` collective so
@@ -75,6 +76,16 @@ class PooledMaskedMean:
                 raise ValueError(
                     f"PooledMaskedMean.{field_name} must be a non-empty string, got {value!r}"
                 )
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return (
+            (self.dim_weight_key, torch.float32),
+            (self.sample_weight_key, torch.float32),
+            (self.weighted_cells_key, torch.bool),
+            (self.pool_key, torch.bool),
+            (self.pool_count_key, None),
+        )
 
     def __call__(
         self, raw: Tensor, *, weight: Tensor | None = None, valid: Tensor | None = None,
