@@ -11,8 +11,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
+
+from policy_config_example import example_config
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("phase0_check_config", TOOL_ROOT / "scripts/check_config.py")
@@ -23,7 +26,7 @@ SPEC.loader.exec_module(CHECKER)
 
 class ConfigTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = json.loads(CHECKER.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        self.config = example_config()
 
     def test_example_structure(self) -> None:
         CHECKER.validate_config(self.config)
@@ -112,10 +115,14 @@ class ConfigTests(unittest.TestCase):
                 CHECKER.validate_config(config)
 
     def test_cli_rejects_deployment_example(self) -> None:
-        result = subprocess.run(
-            [sys.executable, "-B", str(TOOL_ROOT / "scripts/check_config.py"), "--require-deployment-ready"],
-            capture_output=True, text=True, check=False,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps(self.config), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", str(TOOL_ROOT / "scripts/check_config.py"),
+                 str(config_path), "--require-deployment-ready"],
+                capture_output=True, text=True, check=False,
+            )
         self.assertEqual(result.returncode, 1)
         self.assertIn("unconfirmed action limit", result.stdout)
 

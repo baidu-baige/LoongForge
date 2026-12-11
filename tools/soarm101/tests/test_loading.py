@@ -15,8 +15,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from policy_config_example import example_config
+
 TOOL_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = TOOL_ROOT / "tests/fixtures/loongforge_policy"
 CONTROL_AVAILABLE = importlib.util.find_spec("lerobot") is not None
 
 if CONTROL_AVAILABLE:
@@ -33,12 +34,17 @@ class LoadingTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         register_third_party_plugins()
 
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.config_path = Path(directory)
+        (self.config_path / "config.json").write_text(json.dumps(example_config()), encoding="utf-8")
+
     def load_config(self):
-        return PreTrainedConfig.from_pretrained(CONFIG_PATH)
+        return PreTrainedConfig.from_pretrained(self.config_path)
 
     def load_policy(self):
         config = self.load_config()
-        return get_policy_class(config.type).from_pretrained(CONFIG_PATH, config=config)
+        return get_policy_class(config.type).from_pretrained(self.config_path, config=config)
 
     def test_fresh_process_automatic_discovery(self) -> None:
         # No manual plugin import or registry edits: exercise installed-distribution discovery.
@@ -80,13 +86,13 @@ print('PASS: native third-party discovery')
         self.assertIsNone(config.reward_delta_indices)
 
     def test_only_config_is_required_no_weights_or_network(self) -> None:
-        self.assertEqual({p.name for p in CONFIG_PATH.iterdir()}, {"config.json"})
+        self.assertEqual({p.name for p in self.config_path.iterdir()}, {"config.json"})
         policy_class = get_policy_class("loongforge")
         # These mocks are test guards only, not production monkey patches.
         with patch("socket.socket.connect", side_effect=AssertionError("unexpected network")), patch.object(
             policy_class, "_resolve_weight_files", side_effect=AssertionError("unexpected weight load"),
         ):
-            policy = policy_class.from_pretrained(CONFIG_PATH)
+            policy = policy_class.from_pretrained(self.config_path)
         self.assertEqual(len(policy.state_dict()), 0)
         self.assertFalse(policy.training)
         self.assertEqual(policy.count_queued_actions(), 0)
@@ -115,7 +121,7 @@ print('PASS: native third-party discovery')
                 get_policy_class("loongforge").from_pretrained(directory)
 
     def test_invalid_json_config_is_rejected(self) -> None:
-        raw = json.loads((CONFIG_PATH / "config.json").read_text(encoding="utf-8"))
+        raw = json.loads((self.config_path / "config.json").read_text(encoding="utf-8"))
         raw["request_timeout_s"] = -1
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -153,7 +159,7 @@ print('PASS: native third-party discovery')
             with self.subTest(option=option), self.assertRaises(ValueError):
                 config_class(**option)
         with self.assertRaisesRegex(ValueError, "trust_remote_code"):
-            get_policy_class("loongforge").from_pretrained(CONFIG_PATH, trust_remote_code=True)
+            get_policy_class("loongforge").from_pretrained(self.config_path, trust_remote_code=True)
 
     def test_training_and_chunk_interfaces_reject(self) -> None:
         policy = self.load_policy()
@@ -191,7 +197,7 @@ print('PASS: native third-party discovery')
         config = self.load_config()
         pre, post = make_pre_post_processors(
             config,
-            pretrained_path=CONFIG_PATH,
+            pretrained_path=self.config_path,
             dataset_stats={"action": {"mean": torch.ones(6) * 100, "std": torch.ones(6) * 50}},
             preprocessor_overrides={
                 "device_processor": {"device": "cpu"},
@@ -221,7 +227,7 @@ print('PASS: native third-party discovery')
     def test_processor_rejects_accelerator_and_normalizer_overrides(self) -> None:
         for override in ({"device_processor": {"device": "cuda"}}, {"normalizer_processor": {}}):
             with self.assertRaises(ValueError):
-                make_pre_post_processors(self.load_config(), pretrained_path=CONFIG_PATH, preprocessor_overrides=override)
+                make_pre_post_processors(self.load_config(), pretrained_path=self.config_path, preprocessor_overrides=override)
 
 
 if __name__ == "__main__":

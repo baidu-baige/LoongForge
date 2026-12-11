@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG = TOOL_ROOT / "tests/fixtures/loongforge_policy/config.json"
 # Load only the standard-library contract module: importing the package would
 # register the LeRobot config when control dependencies are available.
 _spec = importlib.util.spec_from_file_location(
@@ -26,7 +25,7 @@ validate_config = _contract.validate_config
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", nargs="?", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("config", type=Path)
     parser.add_argument("--require-deployment-ready", action="store_true")
     args = parser.parse_args()
     try:
