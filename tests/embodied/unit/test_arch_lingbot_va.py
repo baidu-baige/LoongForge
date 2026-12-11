@@ -21,9 +21,6 @@ from loongforge.embodied.model.arch.factory import (
     SingleStreamSpec,
     lingbot_va_to_arch,
 )
-from loongforge.embodied.model.arch.factory.families.single_stream import (
-    build_interleaved_chunk_mask,
-)
 from loongforge.embodied.model.arch.spec.core import get_provider, provider_names
 from loongforge.embodied.model.arch.streams.blocks.wan_dit import (
     assemble_freqs_3d,
@@ -174,20 +171,85 @@ def test_fractional_action_rope_matches_legacy_get_mesh_id():
     torch.testing.assert_close(arch_video.imag, legacy_video.imag, atol=1e-6, rtol=1e-6)
 
 
+def _visibility_mask(latent_shape, action_shape, *, padded_length, chunk_size,
+                     window_size, patch_size):
+    """Build the single-stream mask through ``arch.visibility`` (dense ``[L, L]``)."""
+    from torch.nn import functional as F
+
+    from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+    from loongforge.embodied.model.arch.visibility.mask import AttentionPlan
+    from loongforge.embodied.model.arch.visibility.rules import (
+        chunk_causal,
+        frame_causal,
+        label_edge,
+        same_sample,
+    )
+
+    batch, _, latent_frames, latent_height, latent_width = latent_shape
+    _, _, action_frames, action_height, action_width = action_shape
+    pt, ph, pw = patch_size
+    latent_tokens = (latent_frames // pt) * (latent_height // ph) * (latent_width // pw)
+    action_tokens = action_frames * action_height * action_width
+
+    sample_ids = torch.cat(
+        [torch.arange(batch).repeat_interleave(latent_tokens)] * 2
+        + [torch.arange(batch).repeat_interleave(action_tokens)] * 2)
+    latent_frame_ids = (torch.arange(latent_frames).view(1, -1, 1, 1)
+                        .expand(batch, -1, latent_height // ph, latent_width // pw)
+                        .flatten())
+    action_frame_ids = (torch.arange(action_frames).view(1, -1, 1, 1)
+                        .expand(batch, -1, action_height, action_width).flatten())
+    chunk_ids = torch.cat(
+        [latent_frame_ids.div(chunk_size, rounding_mode="floor") * 2] * 2
+        + [action_frame_ids.div(chunk_size, rounding_mode="floor") * 2 + 1] * 2)
+    noise_ids = torch.cat([
+        torch.zeros_like(latent_frame_ids), torch.ones_like(latent_frame_ids),
+        torch.zeros_like(action_frame_ids), torch.ones_like(action_frame_ids)])
+    if padded_length:
+        sample_ids = F.pad(sample_ids, (0, padded_length), value=-1)
+        chunk_ids = F.pad(chunk_ids, (0, padded_length), value=-1)
+        noise_ids = F.pad(noise_ids, (0, padded_length), value=-1)
+
+    lv, la = batch * latent_tokens, batch * action_tokens
+    segments = [
+        SegmentRange("video_noisy", 0, lv),
+        SegmentRange("video_cond", lv, 2 * lv),
+        SegmentRange("action_noisy", 2 * lv, 2 * lv + la),
+        SegmentRange("action_cond", 2 * lv + la, 2 * lv + 2 * la),
+    ]
+    if padded_length:
+        segments.append(SegmentRange("pad", 2 * lv + 2 * la,
+                                     2 * lv + 2 * la + padded_length))
+    layout = TokenLayout(segments=tuple(segments), labels={
+        "sample_id": sample_ids, "chunk": chunk_ids,
+        "frame": chunk_ids, "noise": noise_ids,
+    })
+    visibility = (
+        same_sample()
+        & ((label_edge("noise", [1], [1]) & chunk_causal())
+           | (label_edge("noise", [1], [0]) & chunk_causal()
+              & ~frame_causal(window=1))
+           | (label_edge("noise", [0], [0]) & frame_causal(window=1)))
+        & frame_causal(window=window_size + 1)
+    )
+    key_valid = (sample_ids >= 0).unsqueeze(0)
+    return AttentionPlan.from_visibility(
+        visibility, layout, key_valid=key_valid).dense_bool()[0, 0]
+
+
 def test_interleaved_chunk_mask_semantics():
     """Verify 2c/2c+1 interleaving, 3 edge rules, window bound, and padding."""
     # B=2, latent (F=2, H=2, W=2) with patch (1,2,2) -> 2 video tokens/sample.
     # action (F=2, H=2, W=1) -> 4 action tokens/sample.
     # Total = 2*(2+2+4+4) = 24 tokens; pad_length = 4 -> 28.
-    mask = build_interleaved_chunk_mask(
+    mask = _visibility_mask(
         (2, 4, 2, 2, 2),
         (2, 6, 2, 2, 1),
         padded_length=4,
         chunk_size=1,
         window_size=2,
         patch_size=(1, 2, 2),
-        device=torch.device("cpu"),
-    )[0, 0]
+    )
     assert mask.shape == (28, 28)
     # Tail padding rows/cols are completely masked out.
     assert not mask[24:, :].any()

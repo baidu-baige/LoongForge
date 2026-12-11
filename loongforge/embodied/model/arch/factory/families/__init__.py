@@ -10,7 +10,7 @@ shell owns. ``factory/<model_name>/`` then adds only its registry key, its
 ``config_cls`` and its ``transfer`` table.
 """
 
-from .dual_stream_wan import DualStreamWanBase, DualStreamWanConfig
+from .dual_stream import DualStreamWanBase, DualStreamWanConfig
 from .single_stream import (SingleStreamBase, SingleStreamConfig,
                             SingleStreamCore, SingleStreamSpec)
 
