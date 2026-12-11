@@ -301,13 +301,17 @@ def _run_robodojo_once(config: Dict[str, Any], config_path: str = "") -> Dict[st
     random_init = bool(server_cfg.get("random_init", model.get("random_init", False)))
     if not args.policy_ckpt_path and not random_init:
         raise ValueError("policy checkpoint must be set by server.ckpt_path in YAML unless server.random_init is true")
-    if not args.task_name:
+    # A Kit group has no single task: each unit carries its own (benchmark.kit_units).
+    if not args.task_name and not (getattr(args, "kit_units", None) and len(args.kit_units) > 1):
         raise ValueError("task name must be set by benchmark.task_name in YAML")
 
     server = ManagedServer(_server_args(config, config_path))
     try:
         server.start()
-        result = robodojo_runner.run_evaluation(args)
+        if getattr(args, "kit_units", None) and len(args.kit_units) > 1:
+            result = robodojo_runner.run_kit_group(args, args.kit_units)
+        else:
+            result = robodojo_runner.run_evaluation(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result["returncode"] != 0:
             raise SystemExit(result["returncode"])

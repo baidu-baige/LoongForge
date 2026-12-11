@@ -1022,3 +1022,114 @@ def test_run_starts_its_own_servers_without_external_urls(monkeypatch: Any, tmp_
     result = coord.run(_mini_config(str(tmp_path / "out")), "")
 
     assert len(started) == 1 and result["external_urls"] == []
+
+
+@pytest.mark.parametrize("process_rc", [0, 1])
+def test_actual_batch_retries_rejected_full_records(tmp_path, monkeypatch, process_rc):
+    import json
+    import subprocess
+    import sys
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    launches = []
+    def launch(config, shard, index, url, output_dir, temporary, **kwargs):
+        worker = output_dir / f"worker_{index}"
+        worker.mkdir(exist_ok=True)
+        rows = [{"episode_id": f"robodojo/t/layout{i}", "layout_id": i,
+                 "success": False, "failure_reason": "not_successful"} for i in (4, 5)]
+        (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (worker / "robodojo_summary.json").write_text(
+            json.dumps({"completed": False, "returncode": 1, "error": "completion rejected"}))
+        process = subprocess.Popen([sys.executable, "-c", f"raise SystemExit({process_rc})"])
+        launches.append(process)
+        return process
+    monkeypatch.setattr(coord, "_launch_unit", launch)
+    shard = {"id": "t/eps=0-1", "expected": 2,
+             "overrides": {"benchmark": {"layout_ids": [4, 5], "episode_offset": 0}}}
+    rc, failed = coord._run_batch({}, [shard], [0], [("unused", 0)], tmp_path, tmp_path)
+    assert rc[0] != 0 and failed == [0]
+    assert len(launches) == coord.MAX_ATTEMPTS
+    assert len((tmp_path / "worker_0" / "results.jsonl").read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("mode,ok", [
+    ("rejected_full", False), ("retry_recovers", True),
+    ("partial_repair_recovers", True), ("repair_rejected_full", False),
+])
+def test_public_normal_completion_gate_preserves_partial_recovery(tmp_path, monkeypatch, mode, ok):
+    import json
+    import subprocess
+    import sys
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    monkeypatch.setattr(coord, "start_server", lambda *a, **kw: _FakeProc(None))
+    monkeypatch.setattr(coord, "wait_healthz", lambda *a, **kw: None)
+    attempts = {}
+    def launch(config, shard, index, url, output_dir, temporary, **kwargs):
+        attempts[index] = attempts.get(index, 0) + 1
+        patch = shard["overrides"]["benchmark"]
+        layouts = list(patch["layout_ids"])
+        completed = mode == "retry_recovers" and attempts[index] > 1
+        if mode in ("partial_repair_recovers", "repair_rejected_full"):
+            if index == 0:
+                layouts = [5]
+            else:
+                completed = mode == "partial_repair_recovers"
+        worker = output_dir / f"worker_{index}"
+        worker.mkdir(exist_ok=True)
+        rows = [{"benchmark": "robodojo", "episode_id": f"robodojo/t/layout{i}",
+                 "layout_id": i, "episode_idx": list(patch["layout_ids"]).index(i) + patch["episode_offset"],
+                 "success": False, "score": 0.4, "failure_reason": "not_successful"} for i in layouts]
+        (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        (worker / "robodojo_summary.json").write_text(json.dumps({
+            "benchmark": "robodojo", "completed": completed, "returncode": 0 if completed else 1,
+            "error": "" if completed else "official completion rejected",
+        }))
+        return subprocess.Popen([sys.executable, "-c", f"raise SystemExit({0 if completed else 1})"])
+    monkeypatch.setattr(coord, "_launch_unit", launch)
+    config = {
+        "benchmark": {"name": "robodojo", "task_episodes": {"t": 2},
+                      "task_layout_ids": {"t": [4, 5]}, "episodes_per_chunk": 2, "kit_group_units": 1},
+        "servers": [{"gpus": [0]}], "pools": {"gpu_sim": {"n_sims_per_server": 1}},
+        "run": {"output_dir": str(tmp_path), "run_id": "normal_test"},
+    }
+    result = coord.run(config)
+    assert result["validation"]["ok"] is ok
+    assert result["summary"]["n_episodes"] == 2
+    assert result["summary"]["successes"] == 0
+    if mode == "rejected_full":
+        assert attempts == {0: coord.MAX_ATTEMPTS} and result["failed_units"] == [0]
+        assert result["validation"]["completion_failed_shards"]
+    elif mode == "retry_recovers":
+        assert attempts == {0: 2} and result["failed_units"] == []
+        assert result["validation"]["completion_failed_shards"] == []
+    elif mode == "partial_repair_recovers":
+        assert attempts == {0: 2, 1: 1}
+        assert result["failed_units"] == [0]  # Historical failure, not a permanent veto.
+        assert result["validation"]["completion_failed_shards"] == []
+    else:
+        assert attempts == {0: 2, 1: 2} and result["failed_units"] == [0, 1]
+        assert result["validation"]["completion_failed_shards"]
+    assert not any(json.loads(line).get("skipped") for path in tmp_path.glob("worker_*/results.jsonl")
+                   for line in path.read_text().splitlines())
+
+
+@pytest.mark.parametrize("summary,rejected", [
+    ({"completed": False, "returncode": 1}, True),
+    ({"completed": True, "returncode": 0}, False),
+    (None, False), ("invalid JSON", False), ([], False),
+    ({"completed": "false"}, False),
+])
+def test_unit_complete_respects_only_explicit_robodojo_rejection(tmp_path, summary, rejected):
+    import json
+    from loongforge.embodied.eval.orchestrator import coordinator as coord
+
+    worker = tmp_path / "worker_0"
+    worker.mkdir()
+    rows = [{"episode_id": f"robotwin/task/ep{i}", "success": 0,
+             "failure_reason": "not_successful_within_max_steps"} for i in range(2)]
+    (worker / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if summary is not None:
+        (worker / "robodojo_summary.json").write_text(
+            summary if isinstance(summary, str) else json.dumps(summary))
+    assert coord._unit_completed(tmp_path, 0, 2) is (not rejected)

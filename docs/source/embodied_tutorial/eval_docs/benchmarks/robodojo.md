@@ -107,6 +107,17 @@ about 10 GB plus the policy server's own footprint, so a 96 GB card fits roughly
 `None`, it is only marked done), so the runner never creates more envs than the run has
 episodes.
 
+### Seed refill (abandoned / unstable layouts)
+
+The official client walks the task's whole layout directory and, when a seed is abandoned
+(PhysX) or unstable, pulls the next unused seed from that pool instead of skipping the
+episode. LoongForge hands each unit the task's unused layout ids as
+`benchmark.fallback_layout_ids` (planner switch `benchmark.layout_fallback`, default on),
+so a sharded sweep reaches the same episode count and layout set as the unsharded client.
+The last shard of a multi-shard task carries the pool, so a shard never refills from
+another shard's main range. `layout_fallback: false` restores the skip-and-repair behaviour
+used by the performance rounds, where a fixed amount of work mattered more than refilling.
+
 ## Verification
 
 Full sweep, 54 configurations × seed 0 (2,100 episodes), LoongForge versus the benchmark's own
@@ -150,3 +161,97 @@ the offline parity check reads.
 
 A client that exits 0 without its `(eval completed)` line counts as failed: the official
 client also exits 0 when it fails while building the environment.
+
+## Performance Optimization & 8-GPU Benchmarks
+
+When running the full 54-configuration (2,100-episode) sweep on 8×96 GB GPUs, LoongForge combines resident Kit process reuse (`kit_group_units`), `chunk_start_obs_only` with `stride=1` intermediate render-sync flush (`ObsManager.render_for_capture()` without GPU-to-CPU readback or intermediate `ffmpeg`/`deepcopy`/`update_obs_batch` RPC), non-essential USD listener muting (`usd_extra_listeners_off`), `joint_state_nocopy`, and LPT task scheduling (`plan_order: lpt_long`). The three sim patches are on by default (see the switch table below). A 600 s cold-start watchdog kills and re-dispatches units that make no step progress, removing deadlock tails. `unpaced_render` is available but opt-in: at 8-GPU saturation a single `k4e10` `flush_render` already costs ~183 ms, far above the 40 ms pacing budget, so the limiter has no sleep to remove; it can help at low concurrency where a render finishes under 40 ms.
+
+### Optimization switches
+
+Every optimization is a config field, so a run records exactly what it used. The defaults keep
+the official call order and the official epic-level semantics; a switch changes throughput or
+media granularity, never how success is judged.
+
+| Switch | Default | Effect | Measured gain (full sweep at saturation) | Human-observable impact |
+|---|---|---|---|---|
+| `benchmark.eval_batch` + `benchmark.num_envs` | `false` / native | Several envs in one Isaac Sim process | The largest step (enables the `k×e` recipes below) | None: one video per env |
+| `benchmark.kit_group_units` | `1` (off) | One Kit process runs consecutive units | ~7% (removes per-unit Kit restarts) | None |
+| `benchmark.plan_order: lpt_long` | `task` (use `lpt_long` for full sweeps) | Longest units start first; needs `task_est_sec` for large sweeps | Less tail idle on a shared queue | None |
+| `benchmark.sim_patches` | `[joint_state_nocopy, usd_ui_listeners_off, usd_extra_listeners_off]` | In-process patches: joint-state views instead of copies, non-essential USD listeners muted | `take_action` −8.5% / −9.7% / −3.1% | UI panels and viewport do not refresh in GUI debugging; headless runs are unaffected |
+| `benchmark.chunk_start_obs_only` | on when `eval_batch: true` | Observe only at chunk start; intermediate steps still call `render_for_capture()` every step (`chunk_obs_render_stride: 1`) so RTX temporal buffers stay clean | Removes 59–69% of the per-step observation cost | Episode videos keep one frame per chunk instead of one per step |
+| `benchmark.batch_parallel` | `false` | Send each env's chunk request on its own connection; the server batches what arrives together (its ceiling comes from the model's server config) | pi0.5 +17% at the same `k` | None |
+| `sim_patches: [unpaced_render]` | off (opt-in) | Disable Kit wall-clock rate limiting inside `BaseEnv.render()` | Neutral at 8-GPU saturation (a render already costs ~183 ms vs the 40 ms pacing budget); may help at low concurrency | None |
+| `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | A unit with no `step:` progress for 600 s is killed and re-dispatched | Removes cold-start deadlock tails (one X-VLA sweep: −2,004 s wall) | None |
+| `benchmark.layout_fallback` | `true` | Give each unit the task's unused layout ids; an abandoned or unstable seed is refilled from the next layout, as the unsharded official client does | Same episode count as the official client (no skipped layouts) | None |
+
+The three default sim patches are hardware-independent, leave the call order unchanged, and
+refuse to load when the RoboDojo source no longer matches their fingerprints. `sim_patches: []`
+turns them off. `chunk_start_obs_only: false` restores per-step observations and per-step
+videos. Everything else (`eval_batch`, `num_envs`, `kit_group_units`, `batch_parallel`) depends
+on the GPU: keep them explicit so a small card fails with a clear OOM instead of silently
+running slower.
+
+### Human-in-the-loop mode
+
+For debugging with the Isaac Sim GUI or when per-step videos are required, turn the
+media-visible switches off:
+
+```yaml
+benchmark:
+  eval_batch: false        # one env per process
+  chunk_start_obs_only: false
+  sim_patches: []          # restore USD listeners / joint-state copies
+```
+
+This costs throughput only; evaluation logic and success criteria are identical.
+
+### How to tune `k` (Kits per GPU) and `e` (envs per Kit) on your GPUs
+
+`k` is the number of resident Isaac Sim processes per GPU and `e` is `benchmark.num_envs`, the
+envs each of them drives. Tune them on one GPU before a full sweep:
+
+1. **Fix `e` at the official batch size (10) and sweep `k` from 2 upward.** Each Kit costs a
+   fixed ~10 GB plus ~1–2 GB per env in ARX X5 scenes; heavy scenes (`make_toast*`) push one
+   Kit to ~17–19 GB. Pick the highest `k` whose peak stays below ~95% of the card and whose
+   episodes/hour stops improving; a run that aborts with CUDA OOM means `k` is one step too
+   high (watch `torch.cuda.max_memory_allocated` per Kit, not the whole-GPU number, to tell
+   "one Kit grew" from "too many Kits").
+2. **Then sweep `e` around the chosen `k`** (5 vs 10). More envs amortize one Kit's fixed cost
+   but grow memory linearly; keep enough headroom for the heaviest task in the sweep, not for
+   the average.
+3. **Stagger the start** (`coordinator.launch_stagger_sec: 35..40`, seconds between unit
+   launches on the same sim GPU). Cold shader caches and CUDA graph capture make the first
+   minute spiky; staggering avoids the artificial peak that otherwise caps `k`.
+4. **Keep `OMP_NUM_THREADS=6` on 8-GPU hosts.** At 24–32 resident Kits the CPUs are the shared
+   bottleneck; the default 8 threads per Kit oversubscribes and slows every Kit down.
+5. **Validate with the heaviest tasks** (`make_toast*`, `imitate_sorting_sequence`,
+   `store_tools_in_toolbox`) and at least one full task before declaring a recipe stable. A
+   recipe that only ran `stack_bowls` can still OOM on the 54-task sweep.
+
+The recipes below were tuned this way on 8×96 GB GPUs; on 80 GB cards start from `k2e5` for
+the heavy models and `k3e10` for FastWAM, and re-run step 1.
+
+### Recommended 8×96 GB GPU Concurrency & Optimization Parameters
+
+| Model | Official Optimal (`eval_batch`) | LoongForge Optimal (`k×e`) | LoongForge recipe (`OMP_NUM_THREADS=6`) |
+|---|---|---|---|
+| **FastWAM** | `k2e10` (`FastWAM_EvalBatch`, `eval_batch=true`) | `k3e10` (`launch_stagger_sec: 40`) | `eval_batch: true`, `num_envs: 10`, `kit_group_units: 2`, default `sim_patches`, `chunk_start_obs_only` (auto), `plan_order: lpt_long` |
+| **pi0.5** | `k2e10` (native `eval_batch=true`, `XLA_MEM=0.3`) | `k4e10` (`launch_stagger_sec: 35`) | Same as above + `batch_parallel: true` with `server.batching.max_batch_size: 16`; heavy 54-task scenes (`~17–19 GB/Kit`) make `k5e10` OOM |
+| **X-VLA** | `k4e10` (native `eval_batch=true`) | `k4e10` (`launch_stagger_sec: 35`) | Same as FastWAM (`k5e10` similarly hits heavy-scene VRAM limit) |
+| **GR00T-N1.7** | `k4e10` (`GR00T_N17_EvalBatch`, `eval_batch=true`) | `k4e10` (`launch_stagger_sec: 35`) | Same as FastWAM |
+| **LingBot-VA** | `k2e1` (`eval_batch=false` required) | `k2e1` | `eval_batch: false`, `chunk_start_obs_only: false`, `kit_group_units: 2`, default `sim_patches`, `plan_order: lpt_long` |
+
+### 8-GPU 2,100-Episode Fair Speedup & Precision Comparison
+
+Both sides are tuned to their empirical maximum stable concurrency per 96 GB GPU with `eval_batch=true` enabled on all batch-capable baselines:
+
+| Model | Official Wall Time | LoongForge Wall Time | Fair Speedup | 2,100-ep Precision (95% CI) |
+|---|---|---|---|---|
+| **FastWAM** | `13,053.5 s` (3.63 h, `k2e10`, peak 87.5 GB) | `6,623.07 s` (1.84 h, `k3e10`, peak ~85 GB)¹ | **1.97×** (−49.3%) | `23/2092` vs `28/2099` (−0.24 ± 0.66 pp, within CI) |
+| **pi0.5** | `12,157.17 s` (3.38 h, `k2e10`, peak 95.6 GB) | `6,328.07 s` (1.76 h, `k4e10`; `k3e10` `6,636.06 s`) | **1.92×** (−47.9%) | `172/2085 (8.25%)` vs `193/2078 (9.29%)` (−1.04 ± 1.72 pp, within CI)² |
+| **X-VLA** | `12,971.73 s` (3.60 h, `k4e10`, peak 86.3 GB) | `7,131.49 s` (1.98 h, `k4e10`)³ | **1.82×** (−45.0%) | `143/2089 (6.84%)` vs `146/2077 (7.03%)` (−0.18 ± 1.54 pp, within CI) |
+| **GR00T-N1.7** | `11,553.39 s` (3.21 h, `k4e10`, peak 95.0 GB) | `6,366.50 s` (1.77 h, `k4e10`, 2,100 covered) | **1.81×** (−44.9%) | `13/2087 (0.62%)` vs `21/2096 (1.00%)` (−0.38 ± 0.54 pp, within CI) |
+
+1. FastWAM was re-measured with the same `stride=1` render-sync flush (`fastwam_phase2_k3e10_flush_unpaced_20261208`: `perf_clean=true`, 2,100 layouts covered, watchdog never fired). The earlier Phase-1 number (`4,920.66 s`, without `stride=1`) is superseded.
+2. Two independent official `Pi_05` full runs scored `9.29%` (`193/2078`) and `7.76%` (`163/2100`); LoongForge `k4e10` (`8.25%`) and `k3e10` (`8.41%`) fall in between.
+3. X-VLA run `xvla_phase2_k4e10_flush_unpaced_20261209`: `valid=true`, `perf_clean=true`, 2,100/2,100 covered. The 600 s cold-start watchdog killed and re-dispatched two hung units (rc=137 at +3,711 s and +5,479 s) and the sweep still finished in `7,131.49 s`. `unpaced_render` was applied to all 44 env instances and measured neutral against the Phase-2 baseline (`flush_render` 180.61 → 182.58 ms/call, +1.1%, i.e. noise).

@@ -18,12 +18,20 @@ and one planner per benchmark family produces them. The family key comes from
 from __future__ import annotations
 
 import pathlib
-from typing import Any, Callable, Dict, List, Tuple
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
 Shard = Dict[str, Any]
 Planner = Callable[[Dict[str, Any], int], List[Shard]]
+
+#: ``benchmark.kit_group_units``: units one simulator process runs back to back
+#: (1 = today's one-unit-per-process behaviour). A group is itself a shard whose
+#: ``benchmark`` override carries ``kit_units`` -- the per-unit patches the runner expands.
+KIT_GROUP_UNITS_KEY = "kit_group_units"
+KIT_UNITS_KEY = "kit_units"
+
 
 
 def benchmark_family(config: Dict[str, Any]) -> str:
@@ -390,6 +398,141 @@ def plan_calvin(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     ]
 
 
+def robodojo_task_episodes(config: Dict[str, Any]) -> List[Tuple[str, int]]:
+    """``(task, episodes)`` for a RoboDojo run.
+
+    ``benchmark.task_episodes`` (a mapping, insertion order kept) gives a per-task count;
+    ``benchmark.tasks`` (a list) uses ``benchmark.eval_num`` for every task; a single
+    ``benchmark.task_name`` is the one-task case.
+    """
+    benchmark = _benchmark(config)
+    default = int(benchmark.get("eval_num") or benchmark.get("episodes_per_task") or 1)
+    mapping = benchmark.get("task_episodes")
+    if mapping:
+        return [(str(task), int(count)) for task, count in mapping.items()]
+    tasks = benchmark.get("tasks")
+    if isinstance(tasks, str):
+        tasks = [tasks]
+    if not tasks and benchmark.get("task_name"):
+        tasks = [benchmark["task_name"]]
+    if not tasks:
+        raise ValueError("robodojo planning needs benchmark.task_name, benchmark.tasks or benchmark.task_episodes")
+    return [(str(task), default) for task in tasks]
+
+
+def _robodojo_layout_pool(config: Dict[str, Any], task: str, exclude: List[int]) -> List[int]:
+    """Layout ids the official client can fall back to for ``task`` (official refill pool).
+
+    The official client walks the task's whole layout directory and, when a seed is
+    abandoned or unstable, pulls the next unused seed from that pool. A sharded run
+    must hand the same fallback ids to a unit; otherwise a bad seed silently shrinks
+    the sweep. ``benchmark.task_layout_pool`` (a list or a count) overrides the
+    directory listing; otherwise ``env.robodojo_root`` is scanned.
+    """
+    benchmark = _benchmark(config)
+    explicit = (benchmark.get("task_layout_pool") or {}).get(task)
+    if explicit is not None:
+        ids = [int(i) for i in explicit] if isinstance(explicit, (list, tuple)) else list(range(int(explicit)))
+    else:
+        env = config.get("env") or {}
+        root = env.get("robodojo_root")
+        env_cfg_type = benchmark.get("env_cfg_type")
+        if not root or not env_cfg_type:
+            return []
+        directory = (
+            pathlib.Path(str(root)).resolve()
+            / "Assets" / "Eval_Layout" / "RoboDojo" / str(env_cfg_type) / str(benchmark.get("seed", 0))
+        )
+        pattern = re.compile(rf"{re.escape(task)}_(\d+)\.json")
+        try:
+            ids = sorted(
+                int(match.group(1))
+                for match in (pattern.fullmatch(path.name) for path in directory.iterdir())
+                if match
+            )
+        except OSError:
+            return []
+    excluded = set(exclude)
+    return [i for i in sorted(set(ids)) if i not in excluded]
+
+
+def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """RoboDojo: task x layout range. A shard is one official client run over explicit layout ids.
+
+    Layout ids default to ``0 .. episodes-1`` per task (``benchmark.task_layout_ids`` overrides
+    them, e.g. with the ids an unsharded run actually evaluated). The runner restricts the
+    official client to the shard's ids; with ``layout_fallback`` (default on) the task's
+    remaining layout ids go to the shard as a fallback pool, so an abandoned or unstable
+    seed is refilled from the next layout like the unsharded official client does. In a
+    multi-shard task the fallback pool goes to the last shard: a shard never refills from
+    another shard's main range.
+
+    Ordering: ``plan_order`` ``task`` / ``interleave`` / ``lpt`` / ``lpt_long`` as for RoboTwin,
+    with a task's expected duration taken from ``benchmark.task_est_sec`` (seconds per
+    episode, from a previous run) instead of a step-limit file. ``lpt_long`` puts every shard
+    of the tasks with ``task_est_sec >= long_task_est_sec`` first and can give them a finer
+    ``long_task_episodes_per_chunk``.
+    """
+    benchmark = _benchmark(config)
+    tasks = robodojo_task_episodes(config)
+    explicit_ids = benchmark.get("task_layout_ids") or {}
+    est = {str(k): float(v) for k, v in (benchmark.get("task_est_sec") or {}).items()}
+    long_est = float(benchmark.get("long_task_est_sec") or 0)
+    long_chunk = int(benchmark.get("long_task_episodes_per_chunk") or 0)
+    total = sum(count for _, count in tasks)
+    chunk_default = int(benchmark.get("episodes_per_chunk") or 0) or chunk_size(total, total_workers)
+
+    def _is_long(task: str) -> bool:
+        return long_est > 0 and est.get(task, 0.0) >= long_est
+
+    per_task: List[List[Shard]] = []
+    fallback_enabled = bool(benchmark.get("layout_fallback", True))
+    for task, count in tasks:
+        ids = [int(i) for i in explicit_ids.get(task, range(count))]
+        if len(ids) != count:
+            raise ValueError(f"task_layout_ids[{task!r}] has {len(ids)} ids, task_episodes says {count}")
+        chunk = long_chunk if (long_chunk > 0 and _is_long(task)) else chunk_default
+        ranges = list(_ranges(0, count, chunk))
+        fallback = _robodojo_layout_pool(config, task, ids) if fallback_enabled else []
+        shards = []
+        for position, (offset, size) in enumerate(ranges):
+            patch = {
+                "task_name": task,
+                "layout_ids": ids[offset:offset + size],
+                "episode_offset": offset,
+                "eval_num": size,
+            }
+            if fallback and position == len(ranges) - 1:
+                patch["fallback_layout_ids"] = fallback
+            shards.append(
+                {
+                    "id": f"{task}/eps={offset}-{offset + size - 1}",
+                    "overrides": {"benchmark": patch},
+                    "expected": size,
+                }
+            )
+        per_task.append(shards)
+    order = str(benchmark.get("plan_order") or "task").strip().lower()
+    if order == "task":
+        return [shard for items in per_task for shard in items]
+    if order == "interleave":
+        return _interleave(per_task)
+    if order in ("lpt", "lpt_long"):
+        def _task(items: List[Shard]) -> str:
+            return items[0]["overrides"]["benchmark"]["task_name"]
+
+        counts = dict(tasks)
+        per_task.sort(key=lambda items: -est.get(_task(items), 0.0) * counts[_task(items)])
+        if order == "lpt":
+            return _interleave(per_task)
+        head = _interleave([items for items in per_task if _is_long(_task(items))])
+        tail = _interleave([items for items in per_task if not _is_long(_task(items))])
+        return head + tail
+    raise ValueError(
+        f"benchmark.plan_order must be one of ['task', 'interleave', 'lpt', 'lpt_long'], got {order!r}"
+    )
+
+
 def robolab_tasks(config: Dict[str, Any]) -> List[str]:
     """Resolve the RoboLab task list from ``benchmark.tasks`` or ``benchmark.task_name``."""
     benchmark = _benchmark(config)
@@ -452,18 +595,103 @@ PLANNERS: Dict[str, Planner] = {
     "robotwin": plan_robotwin,
     "simplerenv": plan_episode_indexed,
     "maniskill": plan_episode_indexed,
+    "robodojo": plan_robodojo,
     "robolab": plan_robolab,
     "molmospaces": plan_episode_indexed,
 }
 
+#: ``benchmark.kit_group_units``: RoboDojo units one Isaac Sim process runs back to back.
+
+
+def kit_group_units(config: Dict[str, Any]) -> int:
+    """Units per sim process; ``1`` (the default) keeps one unit per process."""
+    raw = _benchmark(config).get(KIT_GROUP_UNITS_KEY)
+    if raw is None:
+        return 1
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"benchmark.{KIT_GROUP_UNITS_KEY} must be an integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"benchmark.{KIT_GROUP_UNITS_KEY} must be >= 1, got {value}")
+    return value
+
+
+def shard_kit_units(shard: Shard) -> List[Dict[str, Any]]:
+    """The unit patches of a grouped shard (empty for an ordinary one-unit shard)."""
+    return list(((shard.get("overrides") or {}).get("benchmark") or {}).get(KIT_UNITS_KEY) or [])
+
+
+def _shard_weight(config: Dict[str, Any], shard: Shard) -> float:
+    """Expected seconds of one shard, from ``benchmark.task_est_sec`` x its episode count."""
+    patch = (shard.get("overrides") or {}).get("benchmark") or {}
+    est = float((_benchmark(config).get("task_est_sec") or {}).get(str(patch.get("task_name")), 0.0) or 0.0)
+    return max(1.0, est * int(shard.get("expected") or 1))
+
+
+def group_kit_units(
+    shards: List[Shard],
+    units_per_group: int,
+    total_workers: int = 0,
+    weight: Optional[Callable[[Shard], float]] = None,
+) -> List[Shard]:
+    """Pack shards into chains one Isaac Sim process can run back to back.
+
+    RoboDojo pays one Kit start per *process*, so a chain saves one start per extra member.
+    With ``total_workers`` the chains are balanced for that many slots: exactly
+    ``min(total_workers, len(shards))`` groups, longest-expected-first, so every slot gets
+    one process and the wall clock is the heaviest chain -- packing *consecutive* shards
+    instead is much worse (a plan of 74 units and 24 slots produced 25 groups, one slot ran
+    two of them and the best possible makespan grew by ~58%; measured 12-02).
+
+    Without ``total_workers`` the historical even contiguous split is kept (small groups in
+    dispatch order), which is what a single-slot probe wants. A group of one is left as it
+    was, so ``units_per_group == 1`` is byte-for-byte the previous plan.
+    """
+    if units_per_group <= 1 or len(shards) <= 1:
+        return shards
+    if total_workers and total_workers > 1:
+        n_groups = min(int(total_workers), len(shards))
+        order = sorted(range(len(shards)), key=lambda i: -(weight(shards[i]) if weight else 1.0))
+        chains: List[List[Shard]] = [[] for _ in range(n_groups)]
+        load = [0.0] * n_groups
+        for index in order:
+            target = min(range(n_groups), key=lambda g: (load[g], len(chains[g])))
+            chains[target].append(shards[index])
+            load[target] += weight(shards[index]) if weight else 1.0
+        members_order = [chains[g] for g in range(n_groups)]
+    else:
+        n_groups = -(-len(shards) // units_per_group)  # ceil: never exceed the cap
+        base, extra = divmod(len(shards), n_groups)
+        members_order, position = [], 0
+        for index in range(n_groups):
+            size = base + (1 if index < extra else 0)
+            members_order.append(shards[position:position + size])
+            position += size
+    groups: List[Shard] = []
+    for members in members_order:
+        if len(members) == 1:
+            groups.append(members[0])
+            continue
+        groups.append(
+            {
+                "id": f"kit[{members[0]['id']}..{members[-1]['id']}]",
+                "overrides": {
+                    "benchmark": {
+                        KIT_UNITS_KEY: [
+                            {**((member.get("overrides") or {}).get("benchmark") or {}), "unit_id": member["id"]}
+                            for member in members
+                        ]
+                    }
+                },
+                "expected": sum(int(member.get("expected") or 0) for member in members),
+            }
+        )
+    return groups
+
+
 
 def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> None:
-    """Reject a plan that spreads one task over several processes in ``per_task`` mode.
-
-    The planner already keeps one task per shard here; this is the backstop for a
-    hand-built or future planner, where the split would silently change scenes.
-    A configured snapshot directory makes the split safe, so it is allowed.
-    """
     if _scene_snapshot_dir(config):
         return
     seen = set()
@@ -483,9 +711,16 @@ def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> N
 
 
 def plan_shards(config: Dict[str, Any], total_workers: int) -> List[Shard]:
-    """Shards for this config, via the planner for its benchmark family."""
+    """Shards for this config, via the planner for its benchmark family.
+
+    For RoboDojo, ``benchmark.kit_group_units`` packs consecutive units into groups that one
+    Isaac Sim process runs back to back (see :func:`group_kit_units`); the coordinator then
+    dispatches one sim process per group without knowing about the grouping.
+    """
     family = benchmark_family(config)
     shards = PLANNERS[family](config, total_workers)
     if family == "libero":
         _assert_per_task_not_split(config, shards)
+    if family == "robodojo":
+        kit_group_units(config)  # validate the switch; resident dispatch needs original shards
     return shards
