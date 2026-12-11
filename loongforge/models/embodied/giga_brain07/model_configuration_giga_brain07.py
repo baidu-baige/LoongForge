@@ -10,7 +10,7 @@ only needs to carry the pretrained path plus the handful of switches the
 LoongForge trainer reads back (optimizer hyper-params, loss weight, activation
 checkpoint classes).
 
-Mirrors the pi05 style (model/pi05/model_configuration_pi05.py): a frozen
+Mirrors the pi05 style (../pi05/model_configuration_pi05.py): a frozen
 dataclass whose defaults are the single source of truth, overridable by the
 YAML ``model:`` section.
 """

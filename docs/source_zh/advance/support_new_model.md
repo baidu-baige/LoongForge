@@ -113,7 +113,7 @@ model:
 ```
 
 ### 2.4 模型注册
-你需要在 loongforge/models/catalog.py 中注册。打开 loongforge/models/catalog.py 并向 MODEL_CONFIG_REGISTRY 字典中添加条目：
+你需要在 loongforge/models/catalog.py 中注册。打开 catalog.py 并向 MODEL_CONFIG_REGISTRY 字典中添加条目：
 
 ```python
 MODEL_CONFIG_REGISTRY = {

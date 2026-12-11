@@ -67,7 +67,7 @@ model:
   obs_cam_keys: [primary, wrist]
   # The shared LIBERO adapter emits raw[::-1, ::-1] (180 deg) while the official
   # client emits raw[::-1] (vertical only); this undoes the extra horizontal
-  # flip. See loongforge/evaluation/embodied/adapters/libero.py:80.
+  # flip. See loongforge/evaluation/embodied/adapters/libero.py:131.
   image_hflip: true
   # Action space + dataset quantiles (official norm_stat; unused channels are 0).
   used_action_channel_ids: [0, 1, 2, 3, 4, 5, 6]

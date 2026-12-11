@@ -3,7 +3,7 @@
 
 """GigaBrain07 model entry -- xvla-style single modeling file.
 
-Mirrors model/xvla/modeling_xvla.py: this one module holds the policy
+Mirrors ../xvla/modeling_xvla.py: this one module holds the policy
 definition (GigaBrain07Policy, a diffusers ModelMixin/ConfigMixin VLA on the
 PaliGemma2-with-expert backbone), the xvla-style training contract
 forward(batch) -> (loss, log_dict) (core network forward is _forward_network,

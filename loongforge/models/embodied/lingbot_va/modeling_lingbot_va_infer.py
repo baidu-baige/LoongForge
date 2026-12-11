@@ -111,7 +111,7 @@ class LingBotVAInferenceConfig:
     obs_cam_keys: List[str] = field(default_factory=lambda: ["primary", "wrist"])
     # Undoes an extra horizontal flip applied upstream of the model. Upstream's LIBERO client
     # hands the model ``raw[::-1]`` (vertical only), while this repo's shared LIBERO adapter
-    # emits ``raw[::-1, ::-1]`` — a 180 degree rotation (``eval/adapters/libero.py:80``). So
+    # emits ``raw[::-1, ::-1]`` — a 180 degree rotation (``loongforge/evaluation/embodied/adapters/libero.py:131``). So
     # LIBERO must set this True; otherwise the model sees mirrored images, which degrades it
     # silently rather than erroring. Left False by default so every benchmark's adapter gets
     # checked instead of inheriting a value that only happens to suit LIBERO.

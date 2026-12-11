@@ -467,7 +467,7 @@ runner semantics: when `benchmark.max_steps > 0`, it takes precedence over the s
 
 ## 6. Development notes
 
-- Keep model framework logic in `eval/factories/<model>_factory.py`. Do not add model-specific code to `loongforge_server.py`.
+- Keep model framework logic in `loongforge/evaluation/embodied/factories/<model>_factory.py`. Do not add model-specific code to `loongforge_server.py`.
 - Do not modify training-tree LoongForge source for eval-specific compatibility.
 - Prefer adding YAML configs over command-line parameter sprawl.
 - Use `model.backend` in YAML for backend selection and `benchmark.name` for benchmark selection.
