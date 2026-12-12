@@ -243,11 +243,10 @@ RULES = [
         "title": "Internal hardware or product codename",
         "why": "Non-public chip/cluster/product codenames disclose the internal "
                "hardware fleet and roadmap.",
-        # Datacenter codenames come as a `<letters>zz<digit>` family (Bzz2, Hzz2,
-        # ...), so match the shape rather than the one member that happened to
-        # be known first; spelling out only BZZ let sibling names through.
-        "pattern": r"(?i)\bBZZ\d?\b|\b[A-Z]{1,3}ZZ\d{1,2}\b"
-                   r"|\bP(?:6K)\b|\bDECK_STD\w*\b|\bqianfan\b|\bwenxin\b",
+        # Match the private naming family by shape, not by individual members.
+        "pattern": r"(?i:\b[A-Z]ZZ\b|\b[A-Z]{1,3}ZZ\d{1,2}\b)"
+                   r"|\bP(?!2P)[1-9][A-Z]\b"
+                   r"|(?i:\bDECK_STD\w*\b|\bqianfan\b|\bwenxin\b)",
         "hint": "Use a public model designation, or parameterize it.",
     },
     {
