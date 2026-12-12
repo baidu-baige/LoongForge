@@ -138,7 +138,7 @@ model:
 
 注释调整主要解释 spec 构造与运行时组装的职责、标量时间步与嵌入的区别、能力协商和推理尚未接入的部分，以及 InternW0-Delta 现有表示限制。它们没有实现新的模型能力。
 
-损失配置名称回滚后的首次定向测试发现 `HeadSpec.weight` 定义遗漏。恢复重命名前已有的字段和负值校验后，在 `zhangqiu_pro6000` 中重新运行完整 arch 单元测试：
+损失配置名称回滚后的首次定向测试发现 `HeadSpec.weight` 定义遗漏。恢复重命名前已有的字段和负值校验后，在 `开发节点` 中重新运行完整 arch 单元测试：
 
 ```bash
 pytest -q tests/embodied/unit/test_arch*.py
