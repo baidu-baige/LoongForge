@@ -28,7 +28,7 @@ dsa_indexer_head_dim: 128
 dsa_indexer_topk: 2048
 # Follows Megatron-Bridge's GLM-5.x bridge (glm5_bridge.py:120-121), which is the only
 # GLM-5-specific published value. Other references for contrast: upstream mcore's DSA
-# functional test uses 0.01, Bridge's DeepSeek-V4 GB300 perf recipe uses 0.01 while its
+# functional test uses 0.01, Bridge's DeepSeek-V4 Blackwell-class perf recipe uses 0.01 while its
 # convergence recipes set 0.0, and slime's GLM-5.2 RL recipe freezes the indexer outright.
 # mcore itself has no default (the field is Optional[float] = None).
 dsa_indexer_loss_coeff: 0.001
