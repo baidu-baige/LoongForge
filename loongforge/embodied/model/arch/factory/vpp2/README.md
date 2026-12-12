@@ -135,7 +135,7 @@ weighting/reduction 和 head 行为进行对照，但完整 transformer forward/
 
 ## 实际验证证据
 
-在 `zhangqiu_pro6000` 的 GPU 4、5、6、7 上，master 和 Arch 各运行 100 iter：
+在 `开发节点` 的 GPU 4、5、6、7 上，master 和 Arch 各运行 100 iter：
 
 - world size 4，每卡 batch size 1；
 - trainer seed 42；
