@@ -76,3 +76,7 @@ def test_packed_context_preserves_values_order_and_shared_storage():
     image, text = views["image"], views["text"]
     assert image.untyped_storage().data_ptr() == text.untyped_storage().data_ptr()
     assert text.storage_offset() == image.numel() // image.shape[0]
+
+    mixed_slots = {**slots, "text": torch.full((2, 5, 6), 2.0)}
+    mixed_state = StreamState("video", state.hidden, extras={"cross_kv": mixed_slots})
+    assert pack_cross_kv(mixed_state) is mixed_state

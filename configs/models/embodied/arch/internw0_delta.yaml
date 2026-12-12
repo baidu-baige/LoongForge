@@ -1,36 +1,34 @@
-# InternW0-Δ — dual-stream world model with five supervision terms, on the
+# InternW0-Δ — dual-stream world model with four base supervision terms, on the
 # five-layer ``arch`` spec.
 #
-# Launch:
-#   torchrun ... loongforge/train.py --model-name internw0_delta \
-#       --training-phase sft --pretrained-checkpoint <internw0 .pt>
-#
-# Status: the provider builds, but the ``track_align`` head's implementation is
-# still a stub, so construction raises ``NotImplementedError``. The row is
-# registered and this file is complete so that the gate, the config merge and
-# the schema are exercised now rather than when the head lands.
+# The training core accepts the community's encoded window, anchor, recent,
+# T5 context, and frozen action VLM cache. The data adapter must supply them.
 #
 # As with vpp2, nothing below names the model (identity is ``--model-name``) and
-# nothing below changes topology: the five heads, the extra visibility rules and
+# nothing below changes topology: the four heads, the extra visibility rules and
 # the per-frame timestep shape are defined by Python providers, primarily
-# ``model/arch/spec/providers/internw0_delta/spec.py`` and shared helpers in
-# ``model/arch/spec/providers/dual_stream_wan.py``.
+# ``model/arch/factory/internw0_delta/spec.py`` and shared helpers in
+# ``model/arch/factory/families/dual_stream_wan_stream_specs.py``.
 
 model:
-  # Wan2.2 generation: 48 latent channels, /16 spatial stride. Only the encoder
-  # stack (VAE + CLIP) is read from here; DiT weights come from
-  # ``--pretrained-checkpoint``.
+  # Wan2.2 VAE source. Joint DiT weights come from the policy checkpoint.
   model_id: Wan-AI/Wan2.2-TI2V-5B
+  # Required for raw-pixel training; set a local .pth/.safetensors file or directory.
+  vae_weight_path: null
+  require_vae_weights: true
   dtype: bfloat16
   tokenizer_max_len: 128
 
   geometry:
-    # ``num_frames`` must equal ``data.num_video_frames``: it is the pixel frame
-    # count handed to the VAE. 9 pixel frames → 1 + 8/4 = 3 latent frames.
-    frame_height: 192
+    # Aggregate latent geometry: anchor 1 + recent 1 + window 3 = 5.
+    # 17 is its equivalent pre-compression count, not the VAE window length.
+    frame_height: 384
     frame_width: 256
-    num_frames: 9
-    num_views: 2
+    num_frames: 17
+    num_views: 1
+    # VAE temporal compression. This is distinct from action sampling cadence
+    # below even though both are four in the base recipe.
+    vae_temporal_stride: 4
     action_horizon: 32
     action_video_freq_ratio: 4
 
@@ -44,13 +42,9 @@ model:
     video:  {shift: 6.0}
     action: {shift: 1.0}
 
-  # Five terms in one flat table. In the pre-refactor config these weights lived
-  # at three nesting levels and one of them in a different file
-  # (``configs/task/4D_distillation.yaml``); here each one is the single source
-  # for the loss term that consumes the head of the same name.
+  # Four base terms. Track distillation uses a separate, later recipe.
   heads: {video_flow: {weight: 0.5}, action_flow: {weight: 1.0},
-          future_delta: {weight: 0.5}, semantic_future: {weight: 0.1},
-          track_align: {weight: 0.1, warmup_steps: 2000}}
+          future_delta: {weight: 0.5}, semantic_future: {weight: 0.1}}
 
   # The only member of this family that uses flex attention. The block size is
   # not a knob here: it has to agree with the value the visibility/backend
@@ -59,20 +53,25 @@ model:
 
   inference_steps: 10
   proprio_dim: 80
+  # RynnBrain1.1-2B text hidden width, as stored in the Base policy's action K/V.
+  action_vlm_context_width: 2048
 
 data:
-  # Must equal model.geometry.num_frames (see the comment there).
+  # Native pretraining uses data.native_pretrain=true with --dataset-path
+  # set to a resolved source manifest (source fields, statistics and mixture).
+  # Posttraining uses data.native_posttrain_recipe=libero, robotwin,
+  # robodojo, ebench or ebench_joint_ee with the corresponding LeRobot roots.
+  # Supply data.norm_stats_path and data.text_embedding_cache_dir for that recipe.
+  # Configure the same weighted pools on all ranks for pretraining.
+  # data.action_loss_pool_families=[ego,ego2robot]
+  # data.require_vlm_cache=false and model.action_vlm_encoder.model_path
+  # enable the rank-local frozen VLM.
+  # Window RGB frames only; anchor/recent are each encoded separately.
   num_video_frames: 9
-  image_size: 224
   image_normalize_mode: siglip
   image_resize_strategy: center_crop
   text_embedding_cache_dir: data/text_embeds_cache/internw0
+  text_cache_attend_zero_padding: true
   use_image_transform: true
-  normalization_mode: q99
   norm_stats_path: null
-  fastwam_norm_mode: min/max
-  # Null rather than a 80-long list: the whole-body action vector here is not
-  # the LIBERO eef-delta layout, so no dimension is marked as a delta dim.
-  delta_action_dim_mask: null
   action_padding_strategy: zero
-  action_video_freq_ratio: 4

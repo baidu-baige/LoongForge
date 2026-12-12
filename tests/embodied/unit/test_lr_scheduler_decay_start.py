@@ -76,3 +76,56 @@ def test_nonzero_decay_start_holds_peak_then_differs():
     assert held(20000) == 1.0
     assert held(20001) < 1.0
     assert math.isclose(held(TRAIN_ITERS), MIN_LR / PEAK_LR, rel_tol=1e-9)
+
+
+def test_warmup_start_factor_rejects_zero_effective_warmup_in_validator_and_scheduler():
+    import pytest
+    from loongforge.embodied.train.training_args import TrainingArgs
+    from loongforge.embodied.train.validators import validate
+
+    model_cfg = SimpleNamespace(model_type="internw0_delta")
+    data_cfg = SimpleNamespace()
+    for warmup_iters, train_iters in ((0, 100), (5, 1)):
+        args = TrainingArgs(
+            lr_decay_style="linear_warmup_cosine_annealing",
+            lr_warmup_iters=warmup_iters,
+            train_iters=train_iters,
+            lr_warmup_start_factor=0.1,
+        )
+        with pytest.raises(ValueError, match="effective warmup steps"):
+            validate(args, model_cfg, data_cfg)
+        optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
+        with pytest.raises(ValueError, match="effective warmup steps"):
+            build_scheduler(optimizer, args)
+    non_cosine = TrainingArgs(
+        lr_decay_style="cosine_decay_with_warmup",
+        lr_warmup_iters=10,
+        train_iters=100,
+        lr_warmup_start_factor=0.1,
+    )
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
+    with pytest.raises(ValueError, match="linear_warmup_cosine_annealing"):
+        build_scheduler(optimizer, non_cosine)
+    bool_factor = TrainingArgs(
+        lr_decay_style="linear_warmup_cosine_annealing",
+        lr_warmup_iters=10,
+        train_iters=100,
+        lr_warmup_start_factor=True,
+    )
+    with pytest.raises(ValueError, match="linear_warmup_cosine_annealing"):
+        validate(bool_factor, model_cfg, data_cfg)
+    with pytest.raises(ValueError, match="linear_warmup_cosine_annealing"):
+        build_scheduler(optimizer, bool_factor)
+    # lambda_linear must not require train_iters / lr_decay_iters when start_factor is None.
+    lambda_args = SimpleNamespace(
+        lr_decay_style="lambda_linear",
+        lr_warmup_iters=10,
+        lambda_f_min=0.1,
+        lambda_f_max=1.0,
+        lambda_f_start=0.01,
+        lambda_cycle_length=100,
+    )
+    assert build_scheduler(optimizer, lambda_args) is not None
+    bad_str = SimpleNamespace(**vars(lambda_args), lr_warmup_start_factor="0.5")
+    with pytest.raises(ValueError, match="linear_warmup_cosine_annealing"):
+        build_scheduler(optimizer, bad_str)

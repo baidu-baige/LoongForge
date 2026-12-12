@@ -21,9 +21,12 @@ import math
 import pytest
 import torch
 
+from loongforge.embodied.model.arch.geometry import GeometrySpec
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
 from loongforge.embodied.model.arch.visibility.mask import (
-    KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask, Scenario)
+    KNOWN_BACKENDS, AttentionMasks, AttentionPlan, Capability, CompiledMask,
+    Scenario, fold_causal_frame_padding, latent_canvas_valid, mask_columns,
+    patch_canvas_valid, video_canvas_valid, video_token_masks)
 from loongforge.embodied.model.arch.visibility.rules import (
     frame_causal, same_stream, stream_edge)
 
@@ -334,3 +337,117 @@ def test_supports_negotiation_table():
         same_stream(), Scenario(phase="train",
                                 backend="varlen")) is Capability.EXACT
     assert cap(backend="flash") is Capability.UNSUPPORTED
+
+
+def test_canvas_validity_projection_helpers():
+    """``latent_canvas_valid`` and ``patch_canvas_valid`` require full-cell coverage."""
+    video = torch.zeros(2, 4, 3, 4, 4)
+    pixel = torch.ones(2, 8, 8, dtype=torch.bool)
+    pixel[0, 6:, :] = False
+    pixel[1, 7, 7] = False
+    spatial = latent_canvas_valid({"video_spatial_valid_mask": pixel}, video)
+    assert spatial is not None
+    assert spatial.shape == (2, 4, 4)
+    assert spatial[0, :3].all() and not spatial[0, 3].any()
+    assert spatial[1, 3, 3].item() is False
+    tokens = patch_canvas_valid(spatial, (2, 2))
+    assert tokens.tolist() == [
+        [True, True, False, False],
+        [True, True, True, False],
+    ]
+    assert latent_canvas_valid({}, video) is None
+    with pytest.raises(ValueError, match="video_spatial_valid_mask"):
+        latent_canvas_valid({"video_spatial_valid_mask": torch.ones(2, 8)}, video)
+
+    broadcast = video_canvas_valid({"video_spatial_valid_mask": pixel}, video)
+    assert broadcast is not None and broadcast.shape == (2, 1, 1, 4, 4)
+    assert torch.equal(broadcast[:, 0, 0], spatial)
+    assert video_canvas_valid({}, video) is None
+
+
+def test_mask_columns_folding_video_tokens_and_from_stream_masks():
+    """Shared L1 folding, video-token expansion and layout-ordered mask assembly."""
+    video = torch.zeros(2, 4, 3, 4, 4)
+    assert fold_causal_frame_padding(
+        None, video, key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+    ) is None
+    pixel_pad = torch.tensor([
+        [False, True, True, True, True, False, True, True, True],
+        [True, False, False, False, False, True, True, True, True],
+    ])
+    folded = fold_causal_frame_padding(
+        pixel_pad, video, key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+    )
+    assert folded is not None and folded.tolist() == [[False, True, False], [True, False, True]]
+    with pytest.raises(ValueError, match="image_is_pad"):
+        fold_causal_frame_padding(
+            torch.zeros(2, 5, dtype=torch.bool), video,
+            key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+        )
+    with pytest.raises(ValueError, match="action_is_pad"):
+        mask_columns("not-a-tensor", video, key="action_is_pad", stream="action")
+
+    geo = GeometrySpec(
+        frame_height=32, frame_width=32, num_frames=9, num_views=1,
+        vae_spatial_stride=8, vae_temporal_stride=4, patch_size=(1, 2, 2),
+        latent_channels=4, align_to=8, action_horizon=4,
+        action_video_freq_ratio=2, action_dim=3,
+    )
+    # latent_grid=(3,4,4), tokens_per_frame=4, video_seq_len=12, padded_seq_len=16 (align=4)
+    frame_valid = torch.tensor([[True, False, True], [True, True, False]])
+    token_valid = torch.tensor([[True, True, False, False], [True, False, True, True]])
+    v_keys, v_queries = video_token_masks(geo, frame_valid, token_valid=token_valid, appended_frames=1)
+    assert v_keys.shape == (2, 20) and v_queries is not None and v_queries.shape == (2, 20)
+    assert not v_keys[:, 12:16].any() and not v_queries[:, 12:16].any()
+    assert torch.equal(v_keys[:, 16:], token_valid)
+    assert torch.equal(v_queries[:, 16:], token_valid)
+    v_keys_only, v_queries_none = video_token_masks(geo, frame_valid, appended_frames=1)
+    assert v_queries_none is None and v_keys_only[:, 16:].all()
+    with pytest.raises(ValueError, match="frame_valid"):
+        video_token_masks(geo, torch.ones(2, 2, dtype=torch.bool))
+    with pytest.raises(ValueError, match="token_valid"):
+        video_token_masks(geo, frame_valid, token_valid=torch.ones(2, 3, dtype=torch.bool))
+
+    layout = TokenLayout(
+        segments=(SegmentRange("video", 0, 20), SegmentRange("action", 20, 24)),
+        labels={"stream_id": torch.zeros(24, dtype=torch.long)},
+    )
+    action_keys = torch.ones(2, 4, dtype=torch.bool)
+    assembled = AttentionMasks.from_stream_masks(
+        layout, {"action": action_keys, "video": v_keys}, query_valid={"video": v_queries},
+    )
+    assert assembled.key_valid is not None
+    assert torch.equal(assembled.key_valid, torch.cat((v_keys, action_keys), dim=1))
+    assert assembled.query_valid == {"video": v_queries}
+
+    query_only = AttentionMasks.from_stream_masks(layout, query_valid={"video": v_queries})
+    assert query_only.key_valid is None and torch.equal(query_only.query_valid["video"], v_queries)
+    assert AttentionMasks.from_stream_masks(layout) == AttentionMasks()
+
+    with pytest.raises(ValueError, match="unknown streams"):
+        AttentionMasks.from_stream_masks(layout, {"video": v_keys, "action": action_keys, "extra": action_keys})
+    with pytest.raises(KeyError, match="missing stream 'action'"):
+        AttentionMasks.from_stream_masks(layout, {"video": v_keys})
+    with pytest.raises(ValueError, match="must be bool"):
+        AttentionMasks.from_stream_masks(layout, {"video": v_keys.float(), "action": action_keys})
+    with pytest.raises(ValueError, match="batch size mismatch"):
+        AttentionMasks.from_stream_masks(
+            layout, query_valid={"video": v_queries, "action": torch.ones(1, 4, dtype=torch.bool)},
+        )
+
+
+def test_append_stream_tokens_rejects_unknown_label_overrides_and_require_mask():
+    """``append_stream_tokens`` rejects typos and ``ConditionSpec.materialize`` enforces ``require_mask``."""
+    from loongforge.embodied.model.arch.streams.conditions import ConditionSpec, InjectionKind
+    from test_arch_blocks import tiny_spec
+
+    layout = tiny_spec("vpp2").build_layout()
+    with pytest.raises(KeyError, match="unknown label_overrides"):
+        layout.append_stream_tokens("video", 1, label_overrides={"typo_label": 0})
+
+    cond = ConditionSpec(
+        name="vlm", kind=InjectionKind.CROSS_ATTENTION, targets=("action",),
+        width=8, source_key="vlm", mask_key="vlm_mask", require_mask=True,
+    )
+    with pytest.raises(ValueError, match="require_mask=True"):
+        cond.materialize(torch.zeros(2, 3, 8), key_valid=None)

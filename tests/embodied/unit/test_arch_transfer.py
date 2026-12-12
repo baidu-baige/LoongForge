@@ -9,9 +9,9 @@ zero missing and zero unexpected keys, run one training forward producing a
 fails with a different symptom, which is why they are four test cases and not
 one.
 
-All three ``dual_stream_wan`` members are covered, VPP2 in full and the other
-two in the last section. The bar is reached in full by VPP2 and fastwam;
-InternW0-Delta stops after the load, for reasons its own section records.
+This file covers transfer for all three ``dual_stream_wan`` members and
+training steps for VPP2 and FastWAM. InternW0-Delta's joint training step is
+covered in ``test_arch_internw0_delta_training.py``.
 
 No real 14B checkpoint is needed: the source-side key names are generated from
 ``model.state_dict()`` by the **inverse** of the rule table (``_to_legacy``).
@@ -33,13 +33,14 @@ import re
 
 import pytest
 import torch
+from torch import nn
 
 from loongforge.embodied.model.arch.factory import (
     FUTURE_DELTA_QUERY_PREFIX, INTERNW0_DELTA_REJECTED, PROPRIO_PAYLOAD_KEY,
+    InternW0DeltaArchModel, InternW0DeltaConfig,
     VPP2_VIDEO_TOKEN_PREFIXES, fastwam_to_arch,
     internw0_delta_to_arch, remap_state_dict, vpp2_to_arch)
 
-from arch_parity import drop_heads
 from test_arch_blocks import tiny_spec
 from test_arch_world_model import fake_batch, world
 
@@ -341,42 +342,17 @@ INTERNW0_DELTA_LEGACY_RULES = FUTURE_DELTA_LEGACY_RULES + LEGACY_RULES
 
 
 def loadable_internw0_delta():
-    """``tiny_spec("internw0_delta")`` minus the head that cannot be built.
-
-    ``track_align`` is a decoder with learned queries, so its impl
-    ``track_query_head`` raises ``NotImplementedError``
-    (``providers/internw0_delta/spec.py``) and the whole model cannot be
-    assembled -- which is why this model is absent from ``BUILDABLE`` in
-    ``test_arch_world_model``. The loss term that consumes it goes with it,
-    because V6 requires every ``LossSpec.head`` to name a head that exists.
-
-    The remaining four heads do build, and that is enough for the part of the
-    bar this model can reach: remap, strict load, values. The **forward** is
-    still out of reach, and not for a loading reason -- ``future_delta``
-    predicts the 96 delta tokens, which have no declared position in
-    ``GeometrySpec``, so its output is compared against the whole video
-    tensor and the shapes disagree. The same gap the head's own comment
-    records; it closes when Lane A adds the condition-frame and delta fields.
-    """
-    spec = tiny_spec("internw0_delta")
-    return drop_heads(spec, ("track_align",))
+    """Default four-head spec; this fixture tests transfer, not full training."""
+    return tiny_spec("internw0_delta")
 
 
 def internw0_delta_payload(model) -> dict[str, object]:
-    """A legacy payload including the future-delta queries a real ckpt has.
-
-    They are injected rather than derived: the new architecture has no
-    parameter for them, so the inverse table cannot produce them, and a
-    fixture without them would never exercise the ``drop`` declaration that
-    every real ckpt needs.
-    """
-    payload = legacy_payload(model, INTERNW0_DELTA_LEGACY_RULES)
-    mot_tree(payload)[FUTURE_DELTA_QUERY_PREFIX] = torch.zeros(1, 4, 32)
-    return payload
+    """A legacy payload including the learned future-delta queries."""
+    return legacy_payload(model, INTERNW0_DELTA_LEGACY_RULES)
 
 
 def test_internw0_delta_remapped_keys_equal_the_model_state_dict_exactly():
-    """Set equality for the four buildable heads, delta queries declared away.
+    """Set equality including the delta query parameter and the delta head.
 
     The one key class this model adds over fastwam is the future-delta head,
     and it is the second **cross-layer move** in the table: legacy grows it
@@ -386,20 +362,14 @@ def test_internw0_delta_remapped_keys_equal_the_model_state_dict_exactly():
     here as two missing and two unexpected keys at once.
     """
     model = world(loadable_internw0_delta())
-    remapped = internw0_delta_to_arch(internw0_delta_payload(model),
-                                      drop=(FUTURE_DELTA_QUERY_PREFIX,))
+    remapped = internw0_delta_to_arch(internw0_delta_payload(model))
     assert set(remapped) == set(model.state_dict())
 
 
 def test_internw0_delta_loads_strictly_and_the_values_land():
-    """Strict load with both lists empty, and every tensor transferred.
-
-    Stops one step short of the full bar on purpose; ``loadable_internw0_delta``
-    records why the forward is unreachable.
-    """
+    """Strict load with both lists empty, and every tensor transferred."""
     model = world(loadable_internw0_delta())
-    remapped = internw0_delta_to_arch(internw0_delta_payload(model),
-                                      drop=(FUTURE_DELTA_QUERY_PREFIX,))
+    remapped = internw0_delta_to_arch(internw0_delta_payload(model))
     report = model.load_state_dict(remapped, strict=True)
     assert not report.missing_keys
     assert not report.unexpected_keys
@@ -407,32 +377,23 @@ def test_internw0_delta_loads_strictly_and_the_values_land():
         assert torch.equal(model.state_dict()[key], value), key
 
 
-def test_internw0_delta_future_delta_queries_must_be_declared():
-    """Not declaring the delta queries raises instead of silently passing them.
-
-    Without the ``drop`` the catch-all rule would happily rename them to
-    ``blocks.video.future_delta_queries``, which no module owns, and the
-    symptom would be one unexpected key at load time with nothing to say why.
-    That is what the explicit check buys: the discard has to be a decision the
-    caller writes down.
-    """
+def test_internw0_delta_future_delta_queries_land_on_the_video_expert():
+    """The query bank is a learned parameter under the video expert."""
     model = world(loadable_internw0_delta())
-    with pytest.raises(ValueError, match="future_delta_queries"):
-        internw0_delta_to_arch(internw0_delta_payload(model))
+    payload = internw0_delta_payload(model)
+    queries = mot_tree(payload)[FUTURE_DELTA_QUERY_PREFIX]
+    remapped = internw0_delta_to_arch(payload)
+    assert remapped["blocks.video.future_delta_queries"] is queries
 
 
 @pytest.mark.parametrize("sibling", sorted(INTERNW0_DELTA_REJECTED))
 def test_internw0_delta_refuses_the_siblings_with_no_module(sibling):
     """Each refused sibling is named, with its reason, before any remapping.
 
-    All three are real top-level payload keys under their own config gates, and
-    for each one the new architecture has no module at all -- not a renaming
-    gap. Refusing here rather than at ``strict=True`` is the difference between
-    a sentence saying which component is missing and a list of tensor names.
+    Both are top-level keys outside the MoT subtree that strict load receives.
 
     An **empty** sibling counts as absent, which is the normal shape of
-    ``understanding`` when the tower is off: it is written as ``{}`` rather
-    than omitted.
+    ``understanding`` when the tower is frozen.
     """
     model = world(loadable_internw0_delta())
     payload = internw0_delta_payload(model)
@@ -444,23 +405,91 @@ def test_internw0_delta_refuses_the_siblings_with_no_module(sibling):
         internw0_delta_to_arch(payload, drop=(FUTURE_DELTA_QUERY_PREFIX,))
 
 
-def test_proprio_type_embedding_is_folded_into_the_bias():
-    """InternW0-Delta's third proprio parameter folds exactly into the bias.
-
-    ``ProprioContextEncoder.forward`` is ``Linear(x) + type_embedding``
-    (``proprio_encoder.py:16-17``) with nothing non-linear between the two
-    additions, so the two biases are one. Folding keeps the arch's encoder a
-    plain ``nn.Linear``; the alternative would be a parameter whose only job
-    is to be added to another parameter. The fold must be exact, which is what
-    this checks -- the earlier set-equality tests would pass just as well if
-    ``type_embedding`` were silently dropped.
-    """
+def test_internw0_delta_transfers_proprio_bias_and_type_embedding_separately():
+    """Keep both affine parameters so they retain their own optimizer state."""
     model = world(loadable_internw0_delta())
     payload = internw0_delta_payload(model)
     encoder = payload[PROPRIO_PAYLOAD_KEY]
     encoder["type_embedding"] = torch.randn_like(encoder["bias"])
-    remapped = internw0_delta_to_arch(payload,
-                                      drop=(FUTURE_DELTA_QUERY_PREFIX,))
-    assert "condition_encoders.proprio.type_embedding" not in remapped
-    assert torch.equal(remapped["condition_encoders.proprio.bias"],
-                       encoder["bias"] + encoder["type_embedding"])
+    remapped = internw0_delta_to_arch(payload)
+    assert remapped["condition_encoders.proprio.bias"] is encoder["bias"]
+    assert remapped["condition_encoders.proprio.type_embedding"] is encoder["type_embedding"]
+
+
+def test_internw0_delta_transfers_cached_vlm_action_keys():
+    """Use community key names without importing the community checkout."""
+    k_weight, v_weight = torch.randn(16, 20), torch.randn(16, 20)
+    norm_k = torch.randn(16)
+    video_k = torch.randn(16, 32)
+    action_text = torch.randn(16, 24)
+    action_proprio = {"weight": torch.randn(20, 80), "bias": torch.randn(20), "type_embedding": torch.randn(20)}
+    payload = {
+        "mot": {
+            "mixtures.action.blocks.0.cross_attn.k.weight": k_weight,
+            "mixtures.action.blocks.0.cross_attn.v.weight": v_weight,
+            "mixtures.action.blocks.0.cross_attn.norm_k.weight": norm_k,
+            "mixtures.action.text_embedding.0.weight": action_text,
+            "mixtures.video.blocks.0.cross_attn.k.weight": video_k,
+        },
+        "action_proprio_encoder": action_proprio,
+        "understanding": {},
+    }
+    remapped = internw0_delta_to_arch(payload)
+    expected = {
+        "blocks.action.blocks.0.cross_attn.kv.vlm.k.weight": k_weight,
+        "blocks.action.blocks.0.cross_attn.kv.vlm.v.weight": v_weight,
+        "blocks.action.blocks.0.cross_attn.kv.vlm.norm_k.weight": norm_k,
+        "blocks.video.blocks.0.cross_attn.kv.text.k.weight": video_k,
+        **{f"condition_encoders.action_proprio.{key}": value for key, value in action_proprio.items()},
+    }
+    assert remapped.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert remapped[key] is tensor
+
+
+@pytest.mark.parametrize(("recipe_width", "checkpoint_width", "kv_width", "message"), [
+    pytest.param(None, 16, 16, r"uses VLM.*recipe uses T5.*model\.action_vlm_context_width=None", id="vlm-to-t5"),
+    pytest.param(16, None, 16, r"uses T5.*recipe uses VLM.*model\.action_vlm_context_width=16", id="t5-to-vlm"),
+    pytest.param(20, 20, 24, r"kv\.vlm\.v\.weight.*width 20.*model\.action_vlm_context_width", id="vlm-kv-width"),
+    pytest.param(20, 24, 20, r"action_proprio\.weight.*width 20.*model\.action_vlm_context_width", id="proprio-width"),
+    pytest.param(
+        None, None, 24, r"kv\.text\.v\.weight.*width 16.*model\.streams\.action\.residual_width", id="t5-width",
+    ),
+])
+def test_internw0_delta_rejects_incompatible_action_condition_before_loading(
+    tmp_path, monkeypatch, recipe_width, checkpoint_width, kv_width, message,
+):
+    spec = tiny_spec("internw0_delta", action_vlm_context_width=recipe_width)
+    cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=recipe_width)
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
+    model = InternW0DeltaArchModel(
+        cfg, core, vae=nn.Identity(), image_encoder=None,
+    )
+    payload = {"mot": {"mixtures.action.blocks.0.cross_attn.v.weight": torch.randn(16, kv_width)}}
+    if checkpoint_width is not None:
+        proprio_width = spec.condition("proprio").source_width
+        payload["action_proprio_encoder"] = {"weight": torch.randn(checkpoint_width, proprio_width)}
+    path = tmp_path / "source.pt"
+    torch.save(payload, path)
+
+    def fail_on_copy(*args, **kwargs):
+        pytest.fail("action conditioning must be validated before copying checkpoint weights")
+
+    monkeypatch.setattr(core, "load_state_dict", fail_on_copy)
+    with pytest.raises(ValueError, match=message):
+        model.load_pretrained(str(path))
+
+
+def test_internw0_delta_strict_load_checks_later_action_kv_weights(tmp_path):
+    spec = loadable_internw0_delta()
+    cfg = InternW0DeltaConfig(dtype="float32")
+    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
+    model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
+    payload = internw0_delta_payload(core)
+    key = "mixtures.action.blocks.1.cross_attn.v.weight"
+    payload["mot"][key] = payload["mot"][key][:, :-1].contiguous()
+    path = tmp_path / "source.pt"
+    torch.save(payload, path)
+
+    with pytest.raises(RuntimeError, match=r"size mismatch for blocks.action.blocks.1.cross_attn.kv.text.v"):
+        model.load_pretrained(str(path))

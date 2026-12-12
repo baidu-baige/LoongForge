@@ -15,8 +15,8 @@ first half of the three, and neither YAML nor the launch arguments can name it
 
 from __future__ import annotations
 
+from ...streams.blocks import WanVaeEncoder
 from ...streams.spec import StreamSpec, TokenTimestep
-from ...towers import build_wan_vae
 from ...spec.core import Spec
 
 
@@ -36,6 +36,7 @@ def _dual_stream_wan_streams(
     cross_kv_slots: tuple[str, ...] = ("text",),
     video_cross_kv_slots: tuple[str, ...] | None = None,
     video_token_timestep: TokenTimestep | None = None,
+    video_source_encoder: Spec | None = None,
     timestep_embed_width: int = 256,
 ) -> tuple[StreamSpec, StreamSpec]:
     """Build the two streams shared by the three providers in the family.
@@ -102,6 +103,8 @@ def _dual_stream_wan_streams(
             three action streams in the family are per-sample
             (``action_dit.py`` builds ``t_mod`` with ``unflatten(1, ...)``),
             while two of the three video streams are per-token.
+        video_source_encoder: Frozen video VAE ``Spec`` override, defaulting to
+            ``Spec(WanVaeEncoder)``.
         timestep_embed_width: 256 for both streams, the ``freq_dim`` at
             ``wan_video_dit.py:326`` and ``action_dit.py:259-260``, which both
             read from the same config entry. It is a family constant rather
@@ -142,8 +145,9 @@ def _dual_stream_wan_streams(
             writable=True,
             # All three family members read pixels, so the frozen Wan VAE is a
             # family-level fact rather than a per-model one. Which generation
-            # gets built is decided inside the builder from the geometry.
-            source_encoder=Spec(build_wan_vae),
+            # gets built is decided inside ``WanVaeEncoder`` from the geometry.
+            source_encoder=(Spec(WanVaeEncoder) if video_source_encoder is None
+                            else video_source_encoder),
         ),
         StreamSpec(
             name="action",

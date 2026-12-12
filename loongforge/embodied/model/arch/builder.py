@@ -26,13 +26,15 @@ from types import MappingProxyType
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
-from .diffusion.spec import DiffusionSpec
+from .diffusion.spec import DiffusionSpec, StreamNoisingSpec
 from .diffusion.loss import LossSpec
 from .heads.spec import HeadSpec
 from .layout import LabelView, TokenLayout
+from .loss_proto import ReducerContext
 from .spec.core import build
 from .spec.world import WorldModelSpec
 from .streams.conditions import ConditionBus, ConditionSpec
@@ -124,7 +126,10 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
         mask: Tensor | None = None
         if spec.mask_key is not None:
             raw_mask = batch.get(spec.mask_key)
-            if raw_mask is not None:
+            if raw_mask is None:
+                if spec.require_mask:
+                    raise ValueError(f"{spec.mask_key} is required with {spec.source_key}")
+            else:
                 mask = raw_mask.to(device=value.device, dtype=torch.bool)
         bus.add(spec.materialize(value, key_valid=mask))
     return bus
@@ -212,11 +217,17 @@ class DiffusionRuntime:
             ``sigma * num_train_timesteps`` after the ``RngPolicy`` cast. The
             engine hands it to the time embeddings and ``LossSpec.weight_of``
             reads it (Lane C v2 ``NoisedStream.t``).
-        loss_valid: Stream name to a bool [B, T] of positions that count in
-            that stream's flow losses (True counts), over the units left after
-            the clean prefix frames. ``add_noise`` fills it from
+        loss_valid: Stream name to a bool validity mask of positions that count
+            in that stream's flow losses (True counts), over the units left
+            after the clean prefix frames. ``add_noise`` fills it from
             ``WorldModelSpec.loss_masks``; a stream without an entry counts
             everything.
+        key_valid: Optional ``[B, total]`` bool key-validity mask overlaid onto
+            each attention group's ``AttentionPlan``.
+        query_valid: Optional per-stream ``[B, L]`` bool residual-zeroing masks
+            forwarded on ``AttentionPlan.query_valid``.
+        derived_targets: Loss name to supervision tensor produced by
+            ``LossSpec.target_fn``.
     """
 
     timesteps: dict[str, Tensor]
@@ -225,6 +236,9 @@ class DiffusionRuntime:
     targets: dict[str, Tensor]
     model_timesteps: dict[str, Tensor] = field(default_factory=dict)
     loss_valid: dict[str, Tensor] = field(default_factory=dict)
+    key_valid: Tensor | None = None
+    query_valid: dict[str, Tensor] = field(default_factory=dict)
+    derived_targets: dict[str, Tensor] = field(default_factory=dict)
 
     def require(self, stream: str) -> tuple[Tensor, Tensor, Tensor]:
         """Return (x_t, target, timestep) for one stream.
@@ -256,11 +270,14 @@ class DiffusionDraw:
         sigma: Stream name to [B, *axes] noising coefficients in [0, 1].
         model_timesteps: Stream name to the training timesteps
             ``sigma * num_train_timesteps`` (see ``RngPolicy.quantize``).
+        value_masks: Optional cached results of ``StreamNoisingSpec.value_mask``
+            evaluated once during ``draw()`` and reused by ``add_noise()``.
     """
 
     noise: dict[str, Tensor]
     sigma: dict[str, Tensor]
     model_timesteps: dict[str, Tensor]
+    value_masks: dict[str, Tensor | None] = field(default_factory=dict)
 
 
 # What ``WorldModel.register_step_hook`` reports, in the order of one forward.
@@ -290,12 +307,15 @@ class WorldModel(nn.Module):
     def __init__(self, spec: WorldModelSpec, *,
                  engine: StreamEngine,
                  layout: TokenLayout,
+                 block_options: Mapping[str, Mapping[str, Any]] | None = None,
                  frozen_streams: Collection[str] | None = None,
-                 active_streams: Collection[str] | None = None) -> None:
+                 active_streams: Collection[str] | None = None,
+                 loss_process_group: dist.ProcessGroup | None = None) -> None:
         super().__init__()
         self.spec = spec
         self.engine = engine
         self.layout = layout
+        self.loss_process_group = loss_process_group
         if frozen_streams is not None:
             self.frozen_streams = tuple(frozen_streams)
         # OrderedDict, not dict: RemovableHandle keeps a weak reference to it.
@@ -310,9 +330,17 @@ class WorldModel(nn.Module):
         #    at once. Without it, every stream would walk the condition table
         #    itself and the "slot name to width" map would have N
         #    implementations.
+        per_block = dict(block_options or {})
+        unknown_blocks = sorted(set(per_block) - set(spec.stream_names))
+        if unknown_blocks:
+            raise ValueError(
+                f"WorldModel: block_options names unknown streams {unknown_blocks}; "
+                f"streams are {list(spec.stream_names)}"
+            )
         self.blocks = nn.ModuleDict({
             stream.name: build(stream.impl, spec=stream,
-                               geometry=spec.geometry, world=spec)
+                               geometry=spec.geometry, world=spec,
+                               **dict(per_block.get(stream.name, ())))
             for stream in spec.streams
         })
 
@@ -368,8 +396,11 @@ class WorldModel(nn.Module):
     @classmethod
     def from_spec(cls, spec: WorldModelSpec, *,
                   engine_cls: type | None = None,
+                  engine_options: Mapping[str, Any] | None = None,
+                  block_options: Mapping[str, Mapping[str, Any]] | None = None,
                   frozen_streams: Collection[str] | None = None,
-                  active_streams: Collection[str] | None = None
+                  active_streams: Collection[str] | None = None,
+                  loss_process_group: dist.ProcessGroup | None = None,
                   ) -> WorldModel:
         """Build the core on ``engine_cls``, checking it before allocating.
 
@@ -382,8 +413,12 @@ class WorldModel(nn.Module):
             spec: The spec built from the config.
             engine_cls: The ``StreamEngine`` the family's topology runs on,
                 passed through the shell's ``core_options``.
+            engine_options: Optional extra keyword arguments for ``engine_cls``.
+            block_options: Optional per-stream constructor kwargs forwarded to
+                each stream block's ``build(...)`` call.
             frozen_streams: Streams kept frozen and in eval mode.
             active_streams: Streams whose heads are supervised.
+            loss_process_group: Optional DP group used by distributed reducers.
 
         Returns:
             The assembled core.
@@ -407,10 +442,13 @@ class WorldModel(nn.Module):
                 f"{engine_cls.__name__}, the engine this family runs on; "
                 f"it supports {list(supported)}")
         engine = engine_cls(backend=spec.attention_backend,
-                            block_size=spec.attention_block_size)
+                            block_size=spec.attention_block_size,
+                            **dict(engine_options or {}))
         return cls(spec, engine=engine, layout=spec.build_layout(),
+                   block_options=block_options,
                    frozen_streams=frozen_streams,
-                   active_streams=active_streams)
+                   active_streams=active_streams,
+                   loss_process_group=loss_process_group)
 
     def frozen_module_paths(self) -> tuple[str, ...]:
         """Submodules kept frozen: ``frozen_streams`` blocks, inactive heads."""
@@ -615,21 +653,113 @@ class WorldModel(nn.Module):
         noise: dict[str, Tensor] = {}
         sigma: dict[str, Tensor] = {}
         model_timesteps: dict[str, Tensor] = {}
+        value_masks: dict[str, Tensor | None] = {}
         for name, timestep_sampler in self.spec.diffusion.timesteps.items():
             raw = self._raw_tensor(batch, self.spec.stream(name))
+            policy = self.spec.diffusion.stream_noising.get(name)
+            if policy is not None and policy.frame_start is not None:
+                self._clean_prefix(name, raw)
+                self._validate_frame_start(name, raw, policy.frame_start)
+            valid = (
+                None if policy is None or policy.value_mask is None
+                else policy.value_mask(batch, raw)
+            )
+            if policy is not None and policy.value_mask is not None:
+                value_masks[name] = valid
             dtype = raw.dtype if raw.is_floating_point() else torch.float32
             axis_sizes = tuple(int(self.layout.labels_of(axis).max()) + 1
                                for axis in timestep_sampler.broadcast.axes)
             for kind in timestep_sampler.rng.draws:
                 if kind == "noise":
-                    noise[name] = torch.randn_like(raw)
+                    noise[name] = self._draw_stream_noise(name, raw, policy, valid)
                     continue
                 drawn = timestep_sampler.sample(
                     int(raw.shape[0]), device=raw.device, dtype=torch.float32,
                     axis_sizes=axis_sizes)
                 sigma[name], model_timesteps[name] = timestep_sampler.rng.quantize(
                     drawn, num_train_timesteps=steps, sample_dtype=dtype)
-        return DiffusionDraw(noise=noise, sigma=sigma, model_timesteps=model_timesteps)
+        return DiffusionDraw(noise=noise, sigma=sigma, model_timesteps=model_timesteps,
+                             value_masks=value_masks)
+
+    @staticmethod
+    def _validate_frame_start(name: str, raw: Tensor, start: int) -> None:
+        if raw.ndim != 5 or start >= raw.shape[2]:
+            raise ValueError(
+                f"stream {name!r}: StreamNoisingSpec.frame_start={start} requires "
+                f"a 5-D [B,C,F,H,W] tensor with F > {start}, got {tuple(raw.shape)}"
+            )
+
+    @staticmethod
+    def _align_noise_mask(
+        name: str,
+        mask: Tensor | None,
+        raw: Tensor,
+        frame_start: int | None,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        """Align a ``NoiseMasker`` output to ``(full_mask, window_mask)``."""
+        if mask is None:
+            return None, None
+        if mask.ndim > raw.ndim:
+            raise ValueError(
+                f"stream {name!r}: StreamNoisingSpec.value_mask rank {mask.ndim} "
+                f"exceeds raw tensor shape {tuple(raw.shape)}"
+            )
+        aligned = mask.to(device=raw.device, dtype=torch.bool).reshape(
+            (1,) * (raw.ndim - mask.ndim) + tuple(mask.shape)
+        )
+        for axis, (dim, expected) in enumerate(zip(aligned.shape, raw.shape)):
+            if frame_start is not None and axis == 2:
+                continue
+            if dim not in (1, expected):
+                raise ValueError(
+                    f"stream {name!r}: StreamNoisingSpec.value_mask shape {tuple(mask.shape)} "
+                    f"is not broadcastable to {tuple(raw.shape)}"
+                )
+        if frame_start is None:
+            return aligned, aligned
+        total_frames = raw.shape[2]
+        window_frames = total_frames - frame_start
+        mask_frames = aligned.shape[2]
+        if mask_frames == 1:
+            return aligned, aligned
+        if mask_frames == total_frames:
+            return aligned, aligned[:, :, frame_start:]
+        if mask_frames == window_frames:
+            return None, aligned
+        raise ValueError(
+            f"stream {name!r}: StreamNoisingSpec.value_mask frame dim {mask_frames} "
+            f"must be 1, {total_frames}, or window length {window_frames}"
+        )
+
+    @staticmethod
+    def _splice_frames(prefix: Tensor, window: Tensor, frame_start: int | None) -> Tensor:
+        """Re-attach leading ``[:frame_start]`` frames when ``frame_start > 0``."""
+        if not frame_start:
+            return window
+        return torch.cat((prefix, window), dim=2)
+
+    @classmethod
+    def _draw_stream_noise(
+        cls,
+        name: str,
+        raw: Tensor,
+        policy: StreamNoisingSpec | None,
+        valid: Tensor | None,
+    ) -> Tensor:
+        """Draw epsilon for one stream, honoring optional ``StreamNoisingSpec``."""
+        if policy is None:
+            return torch.randn_like(raw)
+        frame_start = policy.frame_start
+        if frame_start is not None:
+            cls._validate_frame_start(name, raw, frame_start)
+        _, active_mask = cls._align_noise_mask(name, valid, raw, frame_start)
+        active_raw = raw if frame_start is None else raw[:, :, frame_start:]
+        eps = torch.randn_like(active_raw.contiguous())
+        if active_mask is not None:
+            eps = eps.masked_fill(~active_mask, 0.0)
+        if frame_start is None:
+            return eps
+        return cls._splice_frames(torch.zeros_like(raw[:, :, :frame_start]), eps, frame_start)
 
     def build_conditions(self, batch: Mapping[str, Any]) -> ConditionBus:
         """Extension point 2, step 2. Materializes each ``ConditionSpec``."""
@@ -662,18 +792,27 @@ class WorldModel(nn.Module):
             that are not padding (or are kept), minus the clean prefix.
         """
         if self.spec.diffusion is None:
-            noised = {spec.name: self._raw_tensor(batch, spec) for spec in self.spec.streams}
+            clean_streams = {spec.name: self._raw_tensor(batch, spec) for spec in self.spec.streams}
+            noised = dict(clean_streams)
+            targets: dict[str, Tensor] = {}
+            derived_targets: dict[str, Tensor] = {}
             loss_valid: dict[str, Tensor] = {}
-            for name, clean in noised.items():
+            for name, clean in clean_streams.items():
                 valid = self._loss_valid(batch, name, clean, prefix=0)
                 if valid is not None:
                     loss_valid[name] = valid
+            self._build_derived_targets(batch, clean_streams, derived_targets)
+            key_valid, query_valid = self._apply_attention_masks(batch, clean_streams)
             return DiffusionRuntime(timesteps={}, noised=noised, noise={},
-                                    targets={}, model_timesteps={},
-                                    loss_valid=loss_valid)
+                                    targets=targets, derived_targets=derived_targets,
+                                    model_timesteps={}, loss_valid=loss_valid,
+                                    key_valid=key_valid, query_valid=query_valid)
         schedule = self.spec.diffusion.schedule
+        clean_streams: dict[str, Tensor] = {}
         noised = {}
+        noise = dict(draw.noise)
         targets: dict[str, Tensor] = {}
+        derived_targets: dict[str, Tensor] = {}
         loss_valid = {}
         for name, timestep_sampler in self.spec.diffusion.timesteps.items():
             if not timestep_sampler.broadcast.is_per_sample:
@@ -697,27 +836,99 @@ class WorldModel(nn.Module):
                     f"stream {name!r} timestep batch is {sigma.shape[0]}, "
                     f"while the raw tensor batch is {clean.shape[0]}"
                 )
+            prefix = self._clean_prefix(name, clean)
+            policy = self.spec.diffusion.stream_noising.get(name)
+            frame_start = None if policy is None else policy.frame_start
+            if frame_start is not None:
+                self._validate_frame_start(name, clean, frame_start)
+            if policy is None or policy.value_mask is None:
+                valid_mask = None
+            elif name in draw.value_masks:
+                valid_mask = draw.value_masks[name]
+            else:
+                valid_mask = policy.value_mask(batch, clean)
+            full_mask, active_mask = self._align_noise_mask(
+                name, valid_mask, clean, frame_start
+            )
+            if full_mask is not None:
+                clean = clean.masked_fill(~full_mask, 0.0)
             shaped = sigma.to(dtype=clean.dtype).view(-1, *([1] * (clean.ndim - 1)))
             eps = draw.noise[name]
-            x_t = schedule.add_noise(clean, eps, shaped)
-            prefix = self._clean_prefix(name, clean)
-            if prefix:
-                x_t = torch.cat([clean[:, :, :prefix], x_t[:, :, prefix:]], dim=2)
-            noised[name] = x_t
-            targets[name] = schedule.target(clean, eps, shaped)
+            active_clean = clean if frame_start is None else clean[:, :, frame_start:]
+            active_eps = eps if frame_start is None else eps[:, :, frame_start:]
+            if active_mask is not None:
+                if full_mask is None:
+                    active_clean = active_clean.masked_fill(~active_mask, 0.0)
+                    clean = self._splice_frames(clean[:, :, :frame_start], active_clean, frame_start)
+                active_eps = active_eps.masked_fill(~active_mask, 0.0)
+                noise[name] = (
+                    active_eps if frame_start is None
+                    else self._splice_frames(eps[:, :, :frame_start], active_eps, frame_start)
+                )
+            clean_streams[name] = clean
+            x_t = schedule.add_noise(active_clean, active_eps, shaped)
+            target = schedule.target(active_clean, active_eps, shaped)
+            if active_mask is not None:
+                x_t = x_t.masked_fill(~active_mask, 0.0)
+                target = target.masked_fill(~active_mask, 0.0)
+            clean_in_active = max(prefix - (frame_start or 0), 0)
+            if clean_in_active:
+                x_t = torch.cat(
+                    (active_clean[:, :, :clean_in_active], x_t[:, :, clean_in_active:]),
+                    dim=2,
+                )
+            if frame_start is not None:
+                noised[name] = self._splice_frames(clean[:, :, :frame_start], x_t, frame_start)
+                targets[name] = self._splice_frames(
+                    torch.zeros_like(clean[:, :, :frame_start]), target, frame_start
+                )
+            else:
+                noised[name] = x_t
+                targets[name] = target
             valid = self._loss_valid(batch, name, clean, prefix)
             if valid is not None:
                 loss_valid[name] = valid
         for spec in self.spec.streams:
-            if spec.name not in noised and spec.name in self.spec.loss_masks:
+            if spec.name in clean_streams:
+                continue
+            if spec.batch_key in batch or spec.name in self.spec.loss_masks:
                 clean = self._raw_tensor(batch, spec)
-                valid = self._loss_valid(batch, spec.name, clean, prefix=0)
-                if valid is not None:
-                    loss_valid[spec.name] = valid
+                clean_streams[spec.name] = clean
+                if spec.name in self.spec.loss_masks:
+                    valid = self._loss_valid(batch, spec.name, clean, prefix=0)
+                    if valid is not None:
+                        loss_valid[spec.name] = valid
+        self._build_derived_targets(batch, clean_streams, derived_targets)
+        key_valid, query_valid = self._apply_attention_masks(batch, clean_streams)
         return DiffusionRuntime(timesteps=dict(draw.sigma), noised=noised,
-                                noise=dict(draw.noise), targets=targets,
+                                noise=noise, targets=targets,
+                                derived_targets=derived_targets,
                                 model_timesteps=dict(draw.model_timesteps),
-                                loss_valid=loss_valid)
+                                loss_valid=loss_valid, key_valid=key_valid,
+                                query_valid=query_valid)
+
+    def _build_derived_targets(
+        self,
+        batch: Mapping[str, Any],
+        clean_streams: Mapping[str, Tensor],
+        derived_targets: dict[str, Tensor],
+    ) -> None:
+        """Populate ``runtime.derived_targets`` entries declared via ``LossSpec.target_fn``."""
+        for loss in self.spec.losses:
+            if loss.target_fn is None:
+                continue
+            derived_targets[loss.name] = loss.target_fn(batch, clean_streams, self.spec)
+
+    def _apply_attention_masks(
+        self,
+        batch: Mapping[str, Any],
+        clean_streams: Mapping[str, Tensor],
+    ) -> tuple[Tensor | None, dict[str, Tensor]]:
+        """Evaluate ``WorldModelSpec.attention_masks`` when declared."""
+        if self.spec.attention_masks is None:
+            return None, {}
+        masks = self.spec.attention_masks(batch, self.spec, self.layout, clean_streams)
+        return masks.key_valid, dict(masks.query_valid)
 
     def _clean_prefix(self, stream: str, raw: Tensor) -> int:
         """Leading latent frames of ``stream`` that are clean conditioning.
@@ -762,17 +973,22 @@ class WorldModel(nn.Module):
                 losses slice the prefix frames off before reducing.
 
         Returns:
-            bool ``[B, units - prefix]``, True where the unit counts; None
-            when the stream declares no padding or the batch carries none.
+            bool validity mask aligned with the post-prefix target (``[B, units - prefix]``,
+            ``[B, T, D]``, or ``[B, C, F - prefix, H, W]``), True where the element counts;
+            ``None`` when the stream declares no mask or the batch carries none.
         """
         loss_mask = self.spec.loss_masks.get(stream)
         if loss_mask is None:
             return None
-        padded = loss_mask.padded(batch, raw, stream=stream,
+        valid = loss_mask.valid(batch, raw, stream=stream,
                                 temporal_stride=self.spec.geometry.vae_temporal_stride)
-        if padded is None:
-            return None
-        return ~padded[:, prefix:]
+        if valid is None or not prefix:
+            return valid
+        if valid.ndim == 2:
+            return valid[:, prefix:]
+        if valid.ndim >= 3 and valid.shape[2] == raw.shape[2]:
+            return valid[:, :, prefix:]
+        return valid
 
     def stream_inputs(self, runtime: DiffusionRuntime) -> dict[str, Tensor]:
         """Extension point 4, step 4. Picks the **raw tensor** each stream feeds.
@@ -817,6 +1033,14 @@ class WorldModel(nn.Module):
         do not work around it).
         """
         index = self.spec.attention_groups.index(group)
+        plan = self.plans[index]
+        plan_updates: dict[str, Any] = {}
+        if runtime.key_valid is not None:
+            plan_updates["key_valid"] = runtime.key_valid
+        if runtime.query_valid:
+            plan_updates["query_valid"] = dict(runtime.query_valid)
+        if plan_updates:
+            plan = replace(plan, **plan_updates)
         captures = {name: layers for name, layers in self.captures.items()
                     if name in group.stream_names}
         frozen = tuple(name for name in self.frozen_streams
@@ -827,7 +1051,7 @@ class WorldModel(nn.Module):
         return self.engine.run(
             group, {name: inputs[name] for name in group.stream_names},
             {name: self.blocks[name] for name in group.stream_names},
-            self.plans[index], self.layout, conditions=conditions,
+            plan, self.layout, conditions=conditions,
             timesteps={name: runtime.model_timesteps.get(name)
                        for name in group.stream_names},
             **kwargs)
@@ -868,6 +1092,14 @@ class WorldModel(nn.Module):
                         "[0, 1]"
                     )
                 timestep_embedding = extras["t_embed"]
+                if head.source.token_range is not None and timestep_embedding.ndim == 3:
+                    start, stop = head.source.token_range
+                    if timestep_embedding.shape[1] < stop:
+                        raise ValueError(
+                            f"head {head.name!r} token_range={head.source.token_range} "
+                            f"exceeds timestep_embedding shape {tuple(timestep_embedding.shape)}"
+                        )
+                    timestep_embedding = timestep_embedding[:, start:stop]
             out[head.name] = self.heads[head.name](hidden, timestep_embedding=timestep_embedding,
                                                    conditions=None)
         return out
@@ -877,8 +1109,9 @@ class WorldModel(nn.Module):
                      batch: Mapping[str, Any] | None = None) -> tuple[Tensor, bool]:
         """Resolve ``(target, from_stream_flow)`` for ``loss`` in fixed order:
         1. ``batch[loss.target_key]`` when ``target_key`` is declared;
-        2. ``runtime.targets[loss.head]`` for subclass-injected head targets;
-        3. ``runtime.targets[head.source_stream]`` for flow targets."""
+        2. ``runtime.derived_targets[loss.name]`` for ``LossSpec.target_fn``;
+        3. ``runtime.targets[loss.head]`` for subclass-injected head targets;
+        4. ``runtime.targets[head.source_stream]`` for flow targets."""
         if loss.target_key is not None:
             if batch is None or loss.target_key not in batch:
                 present = sorted(batch) if batch is not None else []
@@ -886,6 +1119,8 @@ class WorldModel(nn.Module):
                     f"LossSpec({loss.name!r}) reads its target from "
                     f"batch[{loss.target_key!r}], but batch only has {present}")
             return batch[loss.target_key], False
+        if loss.name in runtime.derived_targets:
+            return runtime.derived_targets[loss.name], False
         if loss.head in runtime.targets:
             return runtime.targets[loss.head], False
         if head.source_stream in runtime.targets:
@@ -915,31 +1150,35 @@ class WorldModel(nn.Module):
     def _loss_value(self, loss: LossSpec, runtime: DiffusionRuntime,
                     outputs: Mapping[str, Tensor], *,
                     batch: Mapping[str, Any] | None = None,
-                    active: Tensor | None = None) -> Tensor:
+                    active: Tensor | None = None,
+                    engine_output: EngineOutput | None = None) -> Tensor:
         """One head loss term before ``LossSpec.weight_at``."""
         head = self.spec.head(str(loss.head))
         stream = head.source_stream
         prediction = outputs[head.name]
-        target, is_stream_target = self._loss_target(loss, head, runtime, batch)
+        if loss.target_ref is not None:
+            if engine_output is None:
+                raise ValueError(f"LossSpec({loss.name!r}).target_ref requires engine outputs")
+            target = loss.target_ref.resolve(engine_output)
+            is_stream_target = False
+        else:
+            target, is_stream_target = self._loss_target(loss, head, runtime, batch)
         target = target.to(device=prediction.device)
-        valid = None
-        if loss.loss_mask is not None:
-            if batch is not None:
-                padded = loss.loss_mask.padded(
-                    batch, target, stream=loss.name,
-                    temporal_stride=self.spec.geometry.vae_temporal_stride)
-                if padded is not None:
-                    valid = ~padded
-        elif is_stream_target:
+        if is_stream_target:
             prefix = self._clean_prefix(stream, target)
             if prefix:
                 prediction, target = prediction[:, :, prefix:], target[:, :, prefix:]
-            valid = runtime.loss_valid.get(stream)
-        elif loss.target_key is not None and stream not in (
-                self.spec.diffusion.timesteps if self.spec.diffusion is not None else ()):
+        valid = None
+        if loss.loss_mask is not None:
+            if batch is not None:
+                valid = loss.loss_mask.valid(
+                    batch, target, stream=loss.name,
+                    temporal_stride=self.spec.geometry.vae_temporal_stride)
+        elif self.spec.effective_loss_mask(loss, is_stream_target=is_stream_target) is not None:
             valid = runtime.loss_valid.get(stream)
         weight = None
-        if self.spec.diffusion is not None and stream in self.spec.diffusion.timesteps:
+        if (self.spec.diffusion is not None
+                and stream in self.spec.diffusion.timesteps):
             weight = loss.weight_of(
                 runtime.model_timesteps[stream], sampler=self.spec.diffusion.sampler_for(stream),
                 num_train_timesteps=self.spec.diffusion.schedule.num_train_timesteps)
@@ -947,8 +1186,11 @@ class WorldModel(nn.Module):
             unreduced_fn = getattr(loss.objective, "unreduced", None)
             error = (unreduced_fn(prediction, target) if callable(unreduced_fn)
                      else loss.objective(prediction, target, valid=valid))
-            reduced = loss.reducer(error, weight=weight, valid=valid,
-                                   active=active, layout=self.layout)
+            context = ReducerContext(group=self.loss_process_group, batch=batch)
+            reduced = loss.reducer(
+                error, weight=weight, valid=valid, active=active,
+                layout=self.layout, context=context,
+            )
             if active is not None:
                 reduced = reduced + 0.0 * prediction.reshape(-1)[:1].sum().float()
             return reduced
@@ -968,7 +1210,6 @@ class WorldModel(nn.Module):
                        step: int,
                        batch: Mapping[str, Any] | None = None) -> tuple[Tensor, dict[str, Any]]:
         """Extension point 6, step 7. Weighted sum over ``WorldModelSpec.losses``."""
-        del output              # Heads already ran in step 6; only outputs used
         terms: list[Tensor] = []
         metrics: dict[str, Any] = {}
         for loss in self.spec.losses:
@@ -990,14 +1231,17 @@ class WorldModel(nn.Module):
                 )
             head = self.spec.head(str(loss.head))
             active = self._gate_mask(loss, batch, runtime, outputs[head.name])
-            value = self._loss_value(loss, runtime, outputs, batch=batch, active=active)
+            value = self._loss_value(loss, runtime, outputs, batch=batch, active=active, engine_output=output)
             weight = loss.weight_at(step)
             terms.append(weight * value)
             metrics[f"loss_{loss.name}"] = value.detach()
             metrics[f"{loss.name}/weight"] = weight
             if active is not None:
                 metrics[f"loss_{loss.name}_active"] = active.float().mean().detach()
-        total = torch.stack(terms).sum()
+        # Left-to-right accumulation preserves deterministic multi-term float sum order.
+        total = terms[0]
+        for term in terms[1:]:
+            total = total + term
         metrics["loss"] = total.detach()
         return total, metrics
 

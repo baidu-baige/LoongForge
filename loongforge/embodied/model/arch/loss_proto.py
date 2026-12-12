@@ -15,15 +15,48 @@ implement a protocol without an import cycle.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from torch import Tensor
 
 if TYPE_CHECKING:
+    import torch.distributed as dist
+
     from .diffusion.timesteps import TimestepSampler
     from .layout import TokenLayout
+    from .spec.world import WorldModelSpec
 
-__all__ = ["LossGate", "LossObjective", "Reducer", "TimestepWeight"]
+__all__ = [
+    "LossGate", "LossMask", "LossObjective", "MaskCheckableObjective",
+    "Reducer", "ReducerContext", "SpecCheckable", "TargetBuilder",
+    "TimestepWeight", "TypedLossMask",
+]
+
+
+@runtime_checkable
+class SpecCheckable(Protocol):
+    """Optional construction-time spec check implemented by targets or gates."""
+
+    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+        ...
+
+
+@runtime_checkable
+class MaskCheckableObjective(Protocol):
+    """Optional construction-time mask compatibility check on a ``LossObjective``."""
+
+    def check_mask(self, mask: LossMask, *, loss: str, stream: str) -> None:
+        ...
+
+
+@runtime_checkable
+class TypedLossMask(Protocol):
+    """Optional mask-granularity declaration on a ``LossMask``."""
+
+    @property
+    def mask_kind(self) -> Literal["unit", "element"]:
+        ...
 
 
 class LossObjective(Protocol):
@@ -52,6 +85,14 @@ class LossObjective(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class ReducerContext:
+    """Per-step DP group and encoded batch forwarded uniformly to every ``Reducer``."""
+
+    group: dist.ProcessGroup | None = None
+    batch: Mapping[str, Any] | None = None
+
+
 class Reducer(Protocol):
     """Reduces an uncollapsed error tensor to a 0-D scalar term (Lane C v2 §1.5).
 
@@ -64,8 +105,32 @@ class Reducer(Protocol):
                  weight: Tensor | None = None,
                  valid: Tensor | None = None,
                  active: Tensor | None = None,
-                 layout: TokenLayout | None = None) -> Tensor:
+                 layout: TokenLayout | None = None,
+                 context: ReducerContext | None = None) -> Tensor:
         """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
+        ...
+
+
+@runtime_checkable
+class LossMask(Protocol):
+    """Per-term validity mask for a ``LossSpec`` (L3 supervision).
+
+    Returns a bool validity mask aligned with the loss target/error layout
+    (True counts), or ``None`` when every unit in the batch is valid.
+    """
+
+    @property
+    def batch_keys(self) -> tuple[str, ...]:
+        """Batch keys the shell should forward into ``WorldModel`` when present."""
+        ...
+
+    def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
+              temporal_stride: int = 1) -> Tensor | None:
+        """Compute a bool validity mask aligned with ``raw`` (True counts), or ``None`` when unmasked.
+
+        Only reads batch mask flags and aligns them to ``raw``'s shape/device; shape checks
+        prevent silent broadcasting and never inspect tensor values or mutate inputs.
+        """
         ...
 
 
@@ -105,4 +170,19 @@ class TimestepWeight(Protocol):
     def __call__(self, t: Tensor, *, sampler: TimestepSampler,
                  num_train_timesteps: int) -> Tensor | None:
         """Training timesteps -> weights, or ``None`` for no weighting."""
+        ...
+
+
+class TargetBuilder(Protocol):
+    """Builds a derived supervision target from clean stream tensors (Lane C).
+
+    Called by ``WorldModel.add_noise`` with the batch, the (value-masked) clean
+    stream tensors, and the active ``WorldModelSpec`` so derived targets such as
+    inter-frame deltas live on ``LossSpec.target_fn`` rather than in a
+    ``WorldModel`` subclass.
+    """
+
+    def __call__(self, batch: Mapping[str, Any], clean_streams: Mapping[str, Tensor],
+                 spec: WorldModelSpec) -> Tensor:
+        """Return the supervision target tensor for one ``LossSpec``."""
         ...

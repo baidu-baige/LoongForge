@@ -34,11 +34,8 @@ __all__ = [
 class Phase(IntEnum):
     """Phase codes carried by the ``phase`` label.
 
-    The first four partition the video stream; ``DELTA`` and ``ACTION`` name
-    the other streams so one label covers the whole joint sequence. ``DELTA``
-    is declared but unused today: the architecture has no delta tokens yet
-    (ruling 2 of §2.2.2, segment-versus-stream, is still open), and reserving
-    the code now keeps the value set stable when they land.
+    The first four partition real video. ``DELTA`` labels auxiliary video
+    queries, and ``ACTION`` labels the action stream.
     """
 
     ANCHOR = 0

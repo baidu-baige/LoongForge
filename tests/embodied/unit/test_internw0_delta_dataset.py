@@ -1,0 +1,430 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native v2/v3 queries, multi-root indices and reader integration."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+from loongforge.embodied.data.datasets.internw0_delta.internw0_delta_dataset import (
+    _InternW0EpisodeQuery,
+    build_internw0_delta_dataset,
+)
+from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+    InternW0DataConfig,
+)
+from loongforge.embodied.data.datasets.lerobot_dataset import (
+    EpisodeRelativeObservationQuery,
+    LeRobotV2Dataset,
+    LeRobotV3Dataset,
+    MultiLeRobotV2Dataset,
+    MultiLeRobotV3Dataset,
+)
+from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
+
+
+class _IndexTransform:
+    def __call__(self, sample):
+        # Cache catalogs are indexed by the concatenated global sample number.
+        sample["cache_lookup_index"] = int(sample["index"])
+        sample["transform_count"] = sample.get("transform_count", 0) + 1
+        return sample
+
+
+def _v2(root, suite):
+    (root / "meta").mkdir(parents=True)
+    (root / "data/chunk-000").mkdir(parents=True)
+    state_fields = {
+        f"observation.states.{name}_state": {"dtype": "float32", "shape": [width]}
+        for name, width in (("joint", 7), ("ee", 6), ("gripper", 2))
+    }
+    (root / "meta/info.json").write_text(json.dumps({"fps": 10, "chunks_size": 1000, "features": state_fields}))
+    (root / "meta/tasks.jsonl").write_text(json.dumps({"task_index": 0, "task": f"task {suite}"}) + "\n")
+    episodes = [{"episode_index": i, "length": 4} for i in range(2)]
+    (root / "meta/episodes.jsonl").write_text("".join(json.dumps(ep) + "\n" for ep in episodes))
+    for episode in range(2):
+        pd.DataFrame(
+            {
+                "action": [np.full(7, suite + episode, np.float32)] * 4,
+                "observation.state": [np.zeros(8, np.float32)] * 4,
+                **{
+                    key: [np.full(meta["shape"], suite + episode, np.float32)] * 4 for key, meta in state_fields.items()
+                },
+                "task_index": [0] * 4,
+                "timestamp": np.arange(4) / 10,
+                "frame_index": np.arange(4),
+                "episode_index": [episode] * 4,
+                "index": np.arange(4) + episode * 4,
+            }
+        ).to_parquet(root / f"data/chunk-000/episode_{episode:06d}.parquet")
+
+
+def _v3(root, suite, *, extra=False):
+    features = {
+        "action": {"dtype": "float32", "shape": (7,), "names": None},
+        "observation.states.joint_state": {"dtype": "float32", "shape": (7,), "names": None},
+        "observation.states.ee_state": {"dtype": "float32", "shape": (6,), "names": None},
+        "observation.states.gripper_state": {"dtype": "float32", "shape": (2,), "names": None},
+    }
+    if extra:
+        features["extra_feature"] = {"dtype": "float32", "shape": (1,), "names": None}
+    dataset = LeRobotDataset.create(repo_id=f"toy/{root.name}", fps=10, root=root, features=features, use_videos=False)
+    for episode in range(2):
+        for step in range(37):
+            frame = {
+                "action": np.full(7, suite + episode, np.float32),
+                "observation.states.joint_state": np.full(7, step, np.float32),
+                "observation.states.ee_state": np.zeros(6, np.float32),
+                "observation.states.gripper_state": np.zeros(2, np.float32),
+                "task": f"task {suite}",
+            }
+            if extra:
+                frame["extra_feature"] = np.ones(1, np.float32)
+            dataset.add_frame(frame)
+        dataset.save_episode()
+    dataset.finalize()
+
+
+@pytest.fixture(scope="module")
+def roots(tmp_path_factory):
+    root = tmp_path_factory.mktemp("internw0-readers")
+    for suite in range(2):
+        _v2(root / f"v2/suite{suite}", suite)
+        _v3(root / f"v3/suite{suite}", suite, extra=suite == 0)
+    return root
+
+
+def test_shared_v2_reader_preserves_child_index_after_transform(roots):
+    dataset = MultiLeRobotV2Dataset(
+        roots=[roots / "v2/suite0", roots / "v2/suite1"],
+        transform=_IndexTransform(),
+    )
+    sample = dataset[8]
+    assert sample["task"] == "task 1"
+    assert int(sample["index"]) == sample["cache_lookup_index"] == 0
+    assert sample["transform_count"] == 1
+    assert "observation.state" in sample
+    assert "observation.states.joint_state" not in sample
+
+
+def test_v2_reader_retains_padding_for_samples_without_video_fields(roots):
+    dataset = LeRobotV2Dataset(roots / "v2/suite0", observation_delta_indices=[-2, 0, 100])
+    assert dataset[0]["image_is_pad"].tolist() == [True, False, True]
+    assert dataset[3]["image_is_pad"].tolist() == [False, False, True]
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1"])
+def test_single_root_v2_exposes_the_internw0_state_fields(roots, version):
+    args = SimpleNamespace(
+        dataset_path=str(roots / "v2/suite1"),
+        streaming=False,
+        lerobotdataset_version=version,
+        video_backend="pyav",
+    )
+    dataset = build_internw0_delta_dataset(InternW0DeltaConfig(), InternW0DataConfig(), args)
+    sample = dataset[0]
+    assert sample["observation.states.joint_state"].tolist() == [1.0] * 7
+    assert sample["action"][0].tolist() == [1.0] * 7
+    assert sample["action_is_pad"][:5].tolist() == [False, False, False, False, True]
+
+
+@pytest.mark.parametrize("version", ["v2.0", "v2.1", "v3.0"])
+def test_multi_root_transform_sees_global_cache_index_once(roots, version):
+    directory = roots / ("v3" if version == "v3.0" else "v2")
+    cfg = InternW0DataConfig(
+        require_text_embedding_cache=False,
+        normalization_mode="identity",
+        require_libero_state_fields=True,
+        memory_recent_offset=-32,
+    )
+    args = SimpleNamespace(
+        dataset_path=f"{directory}/suite0,{directory}/suite1",
+        streaming=False,
+        lerobotdataset_version=version,
+        video_backend="pyav",
+    )
+    dataset = build_internw0_delta_dataset(InternW0DeltaConfig(), cfg, args)
+    dataset._transform = _IndexTransform()
+    boundary = 74 if version == "v3.0" else 8
+    assert len(dataset) == boundary * 2
+    for index in (0, boundary - 1, boundary, boundary * 2 - 1):
+        sample = dataset[index]
+        assert sample["cache_lookup_index"] == int(sample["index"]) == index
+        assert sample["transform_count"] == 1
+        assert int(sample["dataset_index"]) == index // boundary
+        assert sample["task"] == f"task {index // boundary}"
+    if version == "v3.0":
+        assert isinstance(dataset, MultiLeRobotV3Dataset)
+        assert "extra_feature" in dataset.disabled_features
+        assert "extra_feature" not in dataset[0]
+        assert "observation.states.joint_state" in dataset.features
+        assert "observation.states.joint_state" in dataset.stats
+    else:
+        sample = dataset[boundary]
+        for name, width in (("joint", 7), ("ee", 6), ("gripper", 2)):
+            assert sample[f"observation.states.{name}_state"].tolist() == [1.0] * width
+
+
+def test_official_v3_filtered_episode_keeps_absolute_index_for_memory_queries(roots):
+    dataset = LeRobotV3Dataset(
+        repo_id="toy/suite0", root=roots / "v3/suite0", action_horizon=2, episodes=[1], video_backend="pyav"
+    )
+    query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32))
+    owner = SimpleNamespace(meta=SimpleNamespace(episodes=dataset.meta.episodes, video_keys=["camera"]))
+    assert len(dataset) == 37
+    for local, recent, pad in ((31, 37, True), (32, 37, False), (33, 38, False)):
+        sample = dataset[local]
+        assert int(sample["index"]) == 37 + local
+        assert int(sample["episode_index"]) == 1
+        indices, padding = query.query_v3(owner, int(sample["index"]), int(sample["episode_index"]))
+        assert indices["camera"][:3] == [37, recent, 37 + local]
+        assert padding["camera_is_pad"][:3] == [False, pad, False]
+        assert bool(sample["action_is_pad"].any()) is False
+
+
+def test_episode_query_includes_embedded_image_cameras():
+    dataset = SimpleNamespace(
+        meta=SimpleNamespace(
+            episodes=[{"dataset_from_index": 100, "dataset_to_index": 200}],
+            camera_keys=["observation.images.image"],
+            video_keys=[],
+        )
+    )
+    query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32))
+    indices, padding = query.query_v3(dataset, 132, 0)
+    assert indices["observation.images.image"][:3] == [100, 100, 132]
+    assert padding["observation.images.image_is_pad"][:3] == [False, False, False]
+
+
+def test_timestamps_include_image_and_video_features():
+    from loongforge.embodied.data.datasets.internw0_delta.internw0_delta_dataset import _build_internw0_delta_timestamps
+
+    offsets = [-8, -32, *range(0, 33, 4)]
+    dataset = SimpleNamespace(_strategy_kwargs={"observation_frame_offsets": offsets}, _action_horizon=32)
+    result = _build_internw0_delta_timestamps(
+        dataset,
+        {
+            "features": {
+                "observation.images.image": {"dtype": "image"},
+                "observation.images.wrist_image": {"dtype": "video"},
+            }
+        },
+        10,
+    )
+    assert result["observation.images.image"] == result["observation.images.wrist_image"] == [i / 10 for i in offsets]
+
+
+def test_v3_hook_replaces_embedded_image_indices(monkeypatch):
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    dataset = LeRobotV3Dataset.__new__(LeRobotV3Dataset)
+    dataset.meta = SimpleNamespace(
+        episodes=[{"dataset_from_index": 100, "dataset_to_index": 200}],
+        camera_keys=["observation.images.image"],
+        video_keys=[],
+    )
+    query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32))
+    dataset._observation_query_fn = query.query_v3
+    monkeypatch.setattr(LeRobotDataset, "_get_query_indices", lambda self, a, e: ({"action": [a]}, {}))
+    indices, padding = dataset._get_query_indices(132, 0)
+    assert indices["action"] == [132]
+    assert indices["observation.images.image"][:3] == [100, 100, 132]
+    assert padding["observation.images.image_is_pad"].tolist()[:3] == [False, False, False]
+
+
+@pytest.mark.parametrize("step,length,indices,padding", (
+    (0, 3, [0, 0, 0] + [2] * 8, [False, True, False] + [True] * 8),
+    (31, 100, [0, 0, 31, 35, 39, 43, 47, 51, 55, 59, 63], [False, True] + [False] * 9),
+    (32, 100, [0, 0, 32, 36, 40, 44, 48, 52, 56, 60, 64], [False] * 11),
+    (33, 70, [0, 1, 33, 37, 41, 45, 49, 53, 57, 61, 65], [False] * 11),
+))
+def test_episode_queries_preserve_memory_boundaries_and_absolute_ranges(step, length, indices, padding):
+    query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(tuple(range(0, 33, 4)), recent_lag=32))
+    assert query.query_v2(None, step, step, length) == (indices, padding)
+    dataset = SimpleNamespace(meta=SimpleNamespace(
+        episodes=[{"dataset_from_index": 100, "dataset_to_index": 100 + length}],
+        video_keys=["observation.images.camera"]))
+    actual, padded = query.query_v3(dataset, step + 100, 0)
+    assert actual["observation.images.camera"] == [100 + index for index in indices]
+    assert padded["observation.images.camera_is_pad"] == padding
+
+
+def test_anchor_order_validation_only_applies_to_relative_sampler():
+    InternW0DataConfig(memory_recent_offset=-32, episode_aware_sampling=True)
+    with pytest.raises(ValueError, match="earlier"):
+        InternW0DataConfig(memory_recent_offset=-32, episode_aware_sampling=False)
+
+
+def _per_camera_query(_episode_index: int, step_idx: int, episode_length: int):
+    return (
+        {"cam_a": [0, min(step_idx + 1, episode_length - 1)]},
+        {"cam_a": [False, step_idx + 1 >= episode_length]},
+    )
+
+
+def test_v2_dataset_explicit_state_keys_and_observation_query_without_delta_indices(roots):
+    query = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery(tuple(range(0, 5, 2)), recent_lag=2))
+    dataset = LeRobotV2Dataset(
+        roots / "v2/suite1",
+        observation_delta_indices=None,
+        observation_query_fn=query.query_v2,
+        state_keys=("observation.state", "observation.states.joint_state"),
+    )
+    sample = dataset[0]
+    assert "image_is_pad" in sample
+    assert sample["image_is_pad"].tolist() == [False, True, False, False, True]
+    assert sample["observation.states.joint_state"].tolist() == [1.0] * 7
+
+
+def test_episode_relative_observation_query_is_picklable_and_supports_v3_per_camera_override():
+    import pickle
+
+    from loongforge.embodied.data.datasets.lerobot_dataset import EpisodeRelativeObservationQuery
+
+    shared = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery((0, 4), recent_lag=2))
+    restored_v2 = pickle.loads(pickle.dumps(shared.query_v2))
+    restored_v3 = pickle.loads(pickle.dumps(shared.query_v3))
+    assert restored_v2(None, 0, 1, 5) == ([0, 0, 1, 4], [False, True, False, True])
+
+    per_cam = pickle.loads(pickle.dumps(EpisodeRelativeObservationQuery(_per_camera_query)))
+    owner = SimpleNamespace(
+        meta=SimpleNamespace(
+            episodes=[{"dataset_from_index": 50, "dataset_to_index": 55}],
+            camera_keys=["cam_a", "cam_b"],
+        )
+    )
+    indices, padding = per_cam.query_v3(owner, 54, 0)
+    assert indices == {"cam_a": [50, 54]}
+    assert padding == {"cam_a_is_pad": [False, True]}
+    v3_indices, v3_padding = restored_v3(owner, 51, 0)
+    assert v3_indices == {"cam_a": [50, 50, 51, 54], "cam_b": [50, 50, 51, 54]}
+    assert v3_padding == {"cam_a_is_pad": [False, True, False, True], "cam_b_is_pad": [False, True, False, True]}
+
+
+def test_v3_rejects_state_action_query_fn_explicitly(roots):
+    from loongforge.embodied.data.datasets.lerobot_dataset import _build_lerobot_dataset
+
+    dummy = lambda *args, **kwargs: {}
+    with pytest.raises(ValueError, match="state_action_query_fn"):
+        LeRobotV3Dataset(repo_id="toy/suite0", root=roots / "v3/suite0", state_action_query_fn=dummy)
+    with pytest.raises(ValueError, match="state_action_query_fn"):
+        MultiLeRobotV3Dataset(repo_ids=["suite0"], root=roots / "v3", state_action_query_fn=dummy)
+    with pytest.raises(ValueError, match="state_action_query_fn"):
+        _build_lerobot_dataset(
+            repo_id="toy/suite0",
+            root=roots / "v3/suite0",
+            lerobotdataset_version="v3.0",
+            state_action_query_fn=dummy,
+        )
+
+
+def test_lightweight_read_source_tasks_and_pure_runtime_validator(roots):
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+        validate_internw0_runtime_config,
+    )
+    from loongforge.embodied.data.datasets.lerobot_metadata import read_source_tasks
+
+    assert read_source_tasks(roots / "v2/suite0", "v2.1") == {0: "task 0"}
+
+    model_cfg = InternW0DeltaConfig()
+    pretrain_cfg = InternW0DataConfig(native_pretrain=True)
+    # Pretrain resolves per-source version from manifest, so CLI lerobotdataset_version is allowed.
+    validate_internw0_runtime_config(
+        SimpleNamespace(streaming=False, lerobotdataset_version="v3.0"), model_cfg, pretrain_cfg
+    )
+    with pytest.raises(ValueError, match="map-style"):
+        validate_internw0_runtime_config(
+            SimpleNamespace(streaming=True, lerobotdataset_version="v3.0"), model_cfg, pretrain_cfg
+        )
+    bimanual_cfg = InternW0DataConfig(native_posttrain_recipe="robotwin", norm_stats_path="/nonexistent/stats.json")
+    with pytest.raises(ValueError, match="v2 reader"):
+        validate_internw0_runtime_config(
+            SimpleNamespace(streaming=False, lerobotdataset_version="v3.0"), model_cfg, bimanual_cfg
+        )
+
+
+def test_multi_v3_handles_empty_partial_episodes_positional_arg_and_root_transform(roots):
+    # Empty dict and partial episode mappings leave unlisted sources unfiltered.
+    ds_empty = MultiLeRobotV3Dataset(["suite0", "suite1"], roots / "v3", {})
+    assert len(ds_empty) == 148
+    ds_partial = MultiLeRobotV3Dataset(
+        repo_ids=["suite0", "suite1"], root=roots / "v3", episodes={"suite0": [0]},
+    )
+    assert len(ds_partial) == 37 + 74
+
+    # MultiLeRobotV3Dataset always runs transform at root after disabled_features
+    # filtering and dataset_index injection; rewrite_global_index controls index.
+    seen_extra: list[bool] = []
+    seen_ds_index: list[bool] = []
+
+    def inspect_transform(sample):
+        seen_extra.append("extra_feature" in sample)
+        seen_ds_index.append("dataset_index" in sample)
+        return _IndexTransform()(sample)
+
+    ds_local = MultiLeRobotV3Dataset(
+        repo_ids=["suite0", "suite1"],
+        root=roots / "v3",
+        transform=inspect_transform,
+        rewrite_global_index=False,
+    )
+    sample_local = ds_local[0]
+    assert sample_local["transform_count"] == 1
+    assert seen_extra == [False] and seen_ds_index == [True]
+    assert ds_local[74]["cache_lookup_index"] == int(ds_local[74]["index"]) == 0
+
+    ds_global = MultiLeRobotV3Dataset(
+        repo_ids=["suite0", "suite1"],
+        root=roots / "v3",
+        transform=_IndexTransform(),
+        rewrite_global_index=True,
+    )
+    sample_global = ds_global[74]
+    assert sample_global["transform_count"] == 1
+    assert sample_global["cache_lookup_index"] == int(sample_global["index"]) == 74
+
+
+def test_episode_relative_observation_query_validates_lengths_and_avoids_aliasing():
+    bad = EpisodeRelativeObservationQuery(lambda _ep, _step, _len: ([0, 1], [False]))
+    with pytest.raises(ValueError, match="length mismatch"):
+        bad.query_v2(None, 0, 0, 4)
+
+    bad_map = EpisodeRelativeObservationQuery(lambda _ep, _step, _len: ([0, 1], {"cam": [False, False]}))
+    with pytest.raises(TypeError, match="flat"):
+        bad_map.query_v2(None, 0, 0, 4)
+
+    missing_pad = EpisodeRelativeObservationQuery(lambda _ep, _step, _len: ({"cam_a": [0]}, {}))
+    owner = SimpleNamespace(
+        meta=SimpleNamespace(
+            episodes=[{"dataset_from_index": 0, "dataset_to_index": 4}],
+            camera_keys=["cam_a", "cam_b"],
+        )
+    )
+    with pytest.raises(KeyError, match="missing padding entry"):
+        missing_pad.query_v3(owner, 1, 0)
+
+    shared = EpisodeRelativeObservationQuery(_InternW0EpisodeQuery((0, 2), recent_lag=1))
+    indices, padding = shared.query_v3(owner, 1, 0)
+    assert indices["cam_a"] is not indices["cam_b"]
+    assert padding["cam_a_is_pad"] is not padding["cam_b_is_pad"]
+
+
+def test_read_source_task_texts_and_fastwam_precompute_handle_unindexed_jsonl(tmp_path):
+    from loongforge.embodied.data.datasets.fastwam.transforms.precompute_text_embeds import _tasks_from_lerobot_root
+    from loongforge.embodied.data.datasets.lerobot_metadata import read_source_task_texts
+
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "tasks.jsonl").write_text(
+        json.dumps({"task": "pick up the mug"}) + "\n" + json.dumps({"instruction": "place on table"}) + "\n",
+        encoding="utf-8",
+    )
+    assert read_source_task_texts(tmp_path) == ["pick up the mug", "place on table"]
+    assert _tasks_from_lerobot_root(tmp_path) == ["pick up the mug", "place on table"]

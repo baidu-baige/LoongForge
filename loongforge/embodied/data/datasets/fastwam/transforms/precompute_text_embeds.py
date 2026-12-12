@@ -29,28 +29,30 @@ cache files consumable by ``FastWAMPreprocessor``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Iterable
 
 import torch
 
+from loongforge.embodied.data.datasets.lerobot_metadata import read_source_task_texts
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
+    cache_path as _cache_path,
+    encode_batch as _encode_batch,
+    format_robot_prompt,
+    load_text_encoder as _load_text_encoder,
+    model_id_to_enc_id as _model_id_to_enc_id,
+    resolve_dtype as _resolve_dtype,
+)
+
 
 DEFAULT_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B"
 DEFAULT_TOKENIZER_MODEL_ID = "Wan-AI/Wan2.1-T2V-1.3B"
-DEFAULT_PROMPT_TEMPLATE = "A video recorded from a robot's point of view executing the following instruction: {task}"
+DEFAULT_PROMPT_TEMPLATE = DEFAULT_ROBOT_PROMPT
 
 logger = logging.getLogger("precompute_fastwam_text_embeds")
-
-
-def _model_id_to_enc_id(model_id: str) -> str:
-    """Convert a HuggingFace model ID to a filesystem-safe encoder identifier."""
-    base = str(model_id).split("/")[-1]
-    enc_id = re.sub(r"[^a-z0-9]+", "", base.lower())
-    return enc_id or "textenc"
 
 
 def _read_jsonl(path: Path) -> Iterable[dict]:
@@ -63,23 +65,25 @@ def _read_jsonl(path: Path) -> Iterable[dict]:
 
 
 def _tasks_from_lerobot_root(root: Path) -> list[str]:
-    """Collect task strings from a LeRobot dataset root's meta/tasks.jsonl."""
-    task_paths = []
-    direct_tasks_path = root / "meta" / "tasks.jsonl"
-    if direct_tasks_path.exists():
-        task_paths.append(direct_tasks_path)
+    """Collect task strings from a LeRobot dataset root (v2 JSONL or v3 parquet)."""
+    candidate_roots = []
+    if (root / "meta" / "tasks.parquet").is_file() or (root / "meta" / "tasks.jsonl").is_file():
+        candidate_roots.append(root)
     else:
-        task_paths.extend(sorted(root.glob("*/meta/tasks.jsonl")))
+        seen_roots: set[Path] = set()
+        for pattern in ("*/meta/tasks.parquet", "*/meta/tasks.jsonl"):
+            for tasks_path in sorted(root.glob(pattern)):
+                ds_root = tasks_path.parent.parent
+                if ds_root not in seen_roots:
+                    seen_roots.add(ds_root)
+                    candidate_roots.append(ds_root)
 
-    if not task_paths:
+    if not candidate_roots:
         return []
 
-    tasks = []
-    for tasks_path in task_paths:
-        for item in _read_jsonl(tasks_path):
-            task = item.get("task") or item.get("instruction") or item.get("prompt")
-            if task is not None:
-                tasks.append(str(task))
+    tasks: list[str] = []
+    for ds_root in candidate_roots:
+        tasks.extend(read_source_task_texts(ds_root))
     return tasks
 
 
@@ -106,7 +110,10 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
     for root in dataset_roots:
         root_tasks = _tasks_from_lerobot_root(root)
         if not root_tasks:
-            logger.warning("No tasks found under %s/meta/tasks.jsonl or %s/*/meta/tasks.jsonl", root, root)
+            logger.warning(
+                "No tasks found under %s/meta/tasks.{parquet,jsonl} or %s/*/meta/tasks.{parquet,jsonl}",
+                root, root,
+            )
         tasks.extend(root_tasks)
     for path in prompt_files:
         tasks.extend(_tasks_from_file(path))
@@ -123,66 +130,7 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
 
 def _format_prompt(task: str) -> str:
     """Apply the prompt template to a task string, skipping already-formatted prompts."""
-    if task.startswith("A video recorded"):
-        return task
-    return DEFAULT_PROMPT_TEMPLATE.format(task=task)
-
-
-def _resolve_dtype(dtype: str):
-    """Map a dtype string (bf16/fp16/fp32 and aliases) to a torch.dtype."""
-    normalized = dtype.lower()
-    if normalized in {"bf16", "bfloat16"}:
-        return torch.bfloat16
-    if normalized in {"fp16", "float16", "half"}:
-        return torch.float16
-    if normalized in {"fp32", "float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported dtype: {dtype}")
-
-
-def _load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype):
-    """Load the Wan T5 text encoder and tokenizer from the configured model paths."""
-    from loongforge.embodied.model.fastwam.wan.loader import _load_registered_model, _resolve_configs
-    from loongforge.embodied.model.fastwam.wan.text_encoder import HuggingfaceTokenizer
-
-    _, text_config, _, tokenizer_config = _resolve_configs(
-        model_id=args.model_id,
-        tokenizer_model_id=args.tokenizer_model_id,
-        redirect_common_files=True,
-    )
-    text_config.download_if_necessary()
-    tokenizer_config.download_if_necessary()
-
-    text_encoder = _load_registered_model(
-        text_config.path,
-        "wan_video_text_encoder",
-        torch_dtype=dtype,
-        device=device,
-    ).eval()
-    tokenizer = HuggingfaceTokenizer(
-        name=tokenizer_config.path,
-        seq_len=args.context_len,
-        clean="whitespace",
-    )
-    return text_encoder, tokenizer
-
-
-def _encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length."""
-    ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
-    ids = ids.to(device)
-    mask = mask.to(device, dtype=torch.bool)
-    context = text_encoder(ids, mask)
-    seq_lens = mask.gt(0).sum(dim=1).long()
-    for index, seq_len in enumerate(seq_lens):
-        context[index, seq_len:] = 0
-    return context.cpu(), mask.cpu()
-
-
-def _cache_path(cache_dir: Path, prompt: str, context_len: int, enc_id: str) -> Path:
-    """Return the cache file path for a given prompt, context length, and encoder id."""
-    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    return cache_dir / f"{digest}.t5_len{context_len}.{enc_id}.pt"
+    return format_robot_prompt(task, DEFAULT_PROMPT_TEMPLATE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -190,7 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset-root", action="append", default=[],
-        help="LeRobot dataset root with meta/tasks.jsonl. Can be repeated.",
+        help="LeRobot dataset root with meta/tasks.{parquet,jsonl}. Can be repeated.",
     )
     parser.add_argument(
         "--prompt-file", action="append", default=[],
@@ -248,7 +196,13 @@ def main() -> None:
         logger.warning("CUDA is not available; falling back to CPU")
         args.device = "cpu"
     dtype = _resolve_dtype(args.dtype)
-    text_encoder, tokenizer = _load_text_encoder(args, args.device, dtype)
+    text_encoder, tokenizer = _load_text_encoder(
+        model_id=args.model_id,
+        tokenizer_model_id=args.tokenizer_model_id,
+        context_len=args.context_len,
+        device=args.device,
+        dtype=dtype,
+    )
 
     for start in range(0, len(pending), args.batch_size):
         batch_prompts = pending[start:start + args.batch_size]

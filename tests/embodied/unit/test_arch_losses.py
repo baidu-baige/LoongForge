@@ -9,7 +9,7 @@ Covers the four Lane C v2 §1.17 contracts:
      ``diffusion=None`` whenever any stream declares ``needs_timestep=True``.
   2. ``LossSpec.target_key`` reads explicit targets from the batch and supports
      per-term ``LossSpec.loss_mask`` (taking precedence over stream-level masks),
-     with ``ArchModelBase._target_keys`` / ``_mask_keys`` forwarding them.
+     with ``WorldModelSpec`` collecting both for the shell.
   3. ``LossSpec.gate`` (both built-in ``BatchGate`` and a timestep-based custom
      ``LossGate``) averages only active samples, logs detached 0-D
      ``loss_<name>_active`` metrics, and preserves autograd gradients on an
@@ -22,21 +22,33 @@ Covers the four Lane C v2 §1.17 contracts:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 import pytest
 import torch
 
+from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.builder import WorldModel
+from loongforge.embodied.model.arch.loss_proto import ReducerContext
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.arch.heads import HeadSpec
 from loongforge.embodied.model.arch.diffusion.loss import (
     BatchGate,
+    FrameDeltaTarget,
     LossMaskSpec,
     LossSpec,
     MeanSquaredError,
+    TimestepThresholdGate,
     TokenMeanSquaredError,
+    VideoLossMask,
+    unfold_frame_delta,
+)
+from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
+from loongforge.embodied.model.arch.factory.internw0_delta.losses import (
+    PooledMaskedMean,
+    validate_pool_order,
 )
 from loongforge.embodied.model.arch.spec import WorldModelSpec
 from loongforge.embodied.model.arch.streams.spec import StreamSpec
@@ -279,7 +291,8 @@ def test_reducer_receives_unreduced_error_and_per_frame_weights():
     """``LossSpec.reducer`` multiplies per-frame ``[B, F]`` weights before collapsing frames."""
     seen: dict[str, object] = {}
 
-    def per_frame_reducer(error, *, weight=None, valid=None, active=None, layout=None):
+    def per_frame_reducer(error, *, weight=None, valid=None, active=None, layout=None, context=None):
+        del valid, active, context
         seen["error_shape"] = tuple(error.shape)
         seen["weight_shape"] = None if weight is None else tuple(weight.shape)
         seen["has_layout"] = layout is not None
@@ -336,42 +349,416 @@ def test_reducer_receives_unreduced_error_and_per_frame_weights():
     assert torch.allclose(loss, expected)
 
 
-def test_shell_collects_mask_gate_and_target_keys():
-    """``ArchModelBase._mask_keys`` and ``_target_keys`` pick up ``loss_masks``,
-    ``LossSpec.loss_mask``, ``LossSpec.gate.batch_keys`` and ``LossSpec.target_key``."""
-    from loongforge.embodied.model.arch.factory.base import ArchModelBase
-
+def test_spec_collects_batch_input_policies_and_target_keys():
     base = tiny_spec("vpp2")
+    reducer = PooledMaskedMean(
+        dim_weight_key="dim_weight", sample_weight_key="sample_weight",
+        weighted_cells_key="policy", pool_key="membership", pool_count_key="count",
+    )
+    noiser = partial(lambda batch, raw, *, key: batch.get(key), key="aux_is_pad")
     spec = replace(
         base,
         losses=(
-            LossSpec(name="video_flow", head="video_flow", enabled=False),
             LossSpec(
                 name="action_flow",
                 head="action_flow",
                 target_key="teacher_action",
                 loss_mask=LossMaskSpec("aux_is_pad"),
                 gate=BatchGate("has_real_action"),
+                enabled=False,
+                reducer=reducer,
             ),
         ),
+        attention_masks=BatchInputHook(
+            lambda batch, spec, layout, clean_streams: None,
+            (("context_mask", torch.bool), ("memory_pad", torch.bool)),
+        ),
+        diffusion=replace(base.diffusion, stream_noising={"action": StreamNoisingSpec(
+            value_mask=BatchInputHook(noiser, (("aux_is_pad", torch.bool), ("canvas", torch.bool))),
+        )}),
     )
 
-    class _ProbeShell:
-        def __init__(self, s):
-            self.spec = s
+    assert tuple(spec.batch_inputs.items()) == (
+        ("action_is_pad", torch.bool),
+        ("action_terminal_mask", torch.bool),
+        ("aux_is_pad", torch.bool),
+        ("has_real_action", torch.bool),
+        ("dim_weight", torch.float32),
+        ("sample_weight", torch.float32),
+        ("policy", torch.bool),
+        ("membership", torch.bool),
+        ("count", None),
+        ("context_mask", torch.bool),
+        ("memory_pad", torch.bool),
+        ("canvas", torch.bool),
+    )
+    assert spec.target_keys == ("teacher_action",)
+    with pytest.raises(TypeError):
+        spec.batch_inputs["count"] = torch.bool
 
-    probe = _ProbeShell(spec)
-    mask_keys = ArchModelBase._mask_keys(probe)
-    target_keys = ArchModelBase._target_keys(probe)
-    assert mask_keys == ("action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask")
-    assert target_keys == ("teacher_action",)
+    loss, = spec.losses
+    updated = replace(spec, losses=(replace(
+        loss, reducer=replace(reducer, dim_weight_key="renamed"), target_key="new_teacher",
+    ),))
+    assert updated.batch_inputs["renamed"] == torch.float32
+    assert "dim_weight" not in updated.batch_inputs and "dim_weight" in spec.batch_inputs
+    assert updated.target_keys == ("new_teacher",)
+
+    def bare_attention(batch, spec, layout, clean_streams):
+        return None
+
+    bare_spec = replace(
+        spec,
+        losses=(replace(loss, reducer=lambda error, **kwargs: error.mean()),),
+        attention_masks=bare_attention,
+        diffusion=replace(base.diffusion, stream_noising={"action": StreamNoisingSpec(value_mask=noiser)}),
+    )
+    assert tuple(bare_spec.batch_inputs) == (
+        "action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask",
+    )
+    mask = torch.tensor([False, True])
+    assert spec.diffusion.stream_noising["action"].value_mask({"aux_is_pad": mask}, mask) is mask
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, None))
+def test_batch_input_conflict_with_stream_mask_names_both_sources(dtype):
+    base = tiny_spec("vpp2")
+    hook = BatchInputHook(lambda *args: None, (("action_is_pad", dtype),))
+    with pytest.raises(ValueError, match="action_is_pad.*loss_masks.*attention_masks"):
+        replace(base, attention_masks=hook)
+
+
+def test_batch_input_conflict_from_aliased_reducer_keys():
+    base = tiny_spec("vpp2")
+    reducer = PooledMaskedMean(dim_weight_key="shared", pool_count_key="shared")
+    loss = LossSpec(name="action_flow", head="action_flow", reducer=reducer)
+    with pytest.raises(ValueError, match="shared.*torch.float32.*action_flow.*None"):
+        replace(base, losses=(loss,))
+
+
+@pytest.mark.parametrize("source", ("trainer step", "stream", "condition", "target_key"))
+def test_hook_batch_inputs_cannot_claim_keys_with_existing_encoding(source):
+    base = tiny_spec("vpp2")
+    keys = {
+        "trainer step": "global_step",
+        "stream": base.stream("action").batch_key,
+        "condition": next(cond.source_key for cond in base.conditions if cond.enabled),
+        "target_key": "teacher_action",
+    }
+    key = keys[source]
+    hook = BatchInputHook(lambda *args: None, ((key, None),))
+    loss = LossSpec(name="action_flow", head="action_flow", target_key="teacher_action")
+    with pytest.raises(ValueError, match=f"batch input {key!r}.*attention_masks.*{source}"):
+        replace(base, losses=(loss,), attention_masks=hook)
 
 
 def test_loss_spec_and_gate_validation_errors():
-    """Invalid ``target_key``, ``loss_mask`` or ``BatchGate.key`` fail at construction."""
+    """Invalid ``target_key``, ``target_fn``, ``loss_mask`` or gate arguments fail."""
     with pytest.raises(ValueError, match="target_key"):
         LossSpec(name="x", head="h", target_key="")
-    with pytest.raises(TypeError, match="LossMaskSpec"):
+    with pytest.raises(TypeError, match="target_fn"):
+        LossSpec(name="x", head="h", target_fn="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        LossSpec(name="x", head="h", target_key="y", target_fn=lambda b, c, s: c["video"])
+    with pytest.raises(TypeError, match="LossMask"):
         LossSpec(name="x", head="h", loss_mask="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="BatchGate.key"):
         BatchGate("")
+    with pytest.raises(ValueError, match="TimestepThresholdGate.stream"):
+        TimestepThresholdGate("", 500.0)
+    with pytest.raises(ValueError, match="TimestepThresholdGate.max_timestep"):
+        TimestepThresholdGate("video", float("nan"))
+
+
+def test_loss_spec_accepts_custom_loss_mask_protocol():
+    """Any object implementing ``LossMask`` works on ``LossSpec.loss_mask``."""
+
+    @dataclass(frozen=True)
+    class _FirstHalfMask:
+        batch_keys: tuple[str, ...] = ("custom_flag",)
+
+        def valid(self, batch, raw, *, stream, temporal_stride=1):
+            del batch, stream, temporal_stride
+            mask = torch.zeros(raw.shape[:2], dtype=torch.bool, device=raw.device)
+            mask[:, : raw.shape[1] // 2] = True
+            return mask
+
+    base = tiny_spec("vpp2")
+    spec = replace(
+        base,
+        losses=(
+            LossSpec(
+                name="action_custom",
+                head="action_flow",
+                objective=TokenMeanSquaredError(axis=1),
+                loss_mask=_FirstHalfMask(),
+            ),
+        ),
+    )
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    pred = runtime.targets["action"].clone()
+    pred[:, pred.shape[1] // 2 :] += 100.0
+    loss, _ = model.compute_losses(None, runtime, {"action_flow": pred}, step=0, batch=batch)
+    assert float(loss) == 0.0
+
+
+def test_loss_spec_target_fn_derives_target_from_clean_streams():
+    """``LossSpec.target_fn`` derives a supervision target in ``add_noise``."""
+    base = tiny_spec("vpp2")
+    spec = replace(
+        base,
+        losses=(
+            LossSpec(
+                name="action_scaled",
+                head="action_flow",
+                target_fn=lambda batch, clean, s: clean["action"] * 2.0,
+            ),
+        ),
+    )
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    assert torch.equal(runtime.derived_targets["action_scaled"], batch["action"] * 2.0)
+
+
+def test_unfold_frame_delta_and_pool_count_helpers():
+    """``unfold_frame_delta``, ``validate_pool_order`` and ``PooledMaskedMean`` batch count."""
+    video = torch.arange(1 * 2 * 4 * 2 * 2, dtype=torch.float32).reshape(1, 2, 4, 2, 2)
+    delta = unfold_frame_delta(video, patch_size=(2, 2), frame_start=1)
+    assert delta.shape == (1, 2, 8)
+    expected_f0 = (video[:, :, 2] - video[:, :, 1]).reshape(1, 8)
+    expected_f1 = (video[:, :, 3] - video[:, :, 2]).reshape(1, 8)
+    assert torch.equal(delta[:, 0], expected_f0)
+    assert torch.equal(delta[:, 1], expected_f1)
+    with pytest.raises(ValueError, match="at least 2 frames"):
+        unfold_frame_delta(video, patch_size=(2, 2), frame_start=3)
+    assert validate_pool_order(("a", "b"), None) == 2
+
+    target_builder = FrameDeltaTarget(stream="video", frame_start=1)
+    assert torch.equal(
+        target_builder({}, {"video": video}, tiny_spec("vpp2")),
+        unfold_frame_delta(video, patch_size=(2, 2), frame_start=1),
+    )
+    with pytest.raises(ValueError, match="FrameDeltaTarget.stream"):
+        FrameDeltaTarget(stream="")
+    with pytest.raises(ValueError, match="FrameDeltaTarget.frame_start"):
+        FrameDeltaTarget(frame_start=-1)
+
+    reducer = PooledMaskedMean()
+    raw = torch.ones(2, 3, 4)
+    with pytest.raises(ValueError, match="action_loss_pool_count"):
+        reducer(raw, context=ReducerContext(batch={"action_loss_pool_count": True}))
+    out = reducer(
+        raw,
+        context=ReducerContext(
+            batch={
+                "action_loss_pool_count": 2,
+                "action_loss_weighted_valid_cells": torch.tensor([False, False]),
+            },
+        ),
+    )
+    assert torch.allclose(out, torch.tensor(1.0))
+
+    custom_reducer = PooledMaskedMean(
+        dim_weight_key="custom_dim_w",
+        sample_weight_key="custom_sample_w",
+        weighted_cells_key="custom_pooled",
+        pool_key="custom_pools",
+        pool_count_key="custom_pool_count",
+    )
+    custom_out = custom_reducer(
+        raw,
+        context=ReducerContext(
+            batch={
+                "custom_pool_count": 2,
+                "custom_pooled": torch.tensor([False, False]),
+                "custom_sample_w": torch.tensor([1.0, 1.0]),
+            },
+        ),
+    )
+    assert torch.allclose(custom_out, torch.tensor(1.0))
+    with pytest.raises(ValueError, match="PooledMaskedMean.pool_key"):
+        PooledMaskedMean(pool_key="")
+
+
+def test_video_loss_mask_latent_patch_defaults_and_validation():
+    """``VideoLossMask`` folds causal frame padding and projects optional canvas masks."""
+    spec = tiny_spec("fastwam")
+    geo = spec.geometry
+    frames, h, w = geo.latent_grid
+    default_mask = VideoLossMask(geo, canvas_key=None)
+    assert default_mask.window_frames == frames and default_mask.batch_keys == ("image_is_pad",)
+    raw_full = torch.zeros(2, geo.latent_channels, frames, h, w)
+    assert default_mask.valid({}, raw_full, stream="video_flow", temporal_stride=geo.vae_temporal_stride) is None
+    sub_mask = VideoLossMask(geo, frame_range=(1, None), canvas_key=None)
+    assert sub_mask.valid({}, raw_full[:, :, 1:], stream="video_flow", temporal_stride=geo.vae_temporal_stride) is None
+    pad_all = torch.zeros(2, 1 + geo.vae_temporal_stride * (frames - 1), dtype=torch.bool)
+    sub_valid = sub_mask.valid(
+        {"image_is_pad": pad_all}, raw_full[:, :, 1:], stream="video_flow", temporal_stride=geo.vae_temporal_stride,
+    )
+    assert sub_valid.shape == raw_full[:, :, 1:].shape and sub_valid.all()
+
+    patch_mask = VideoLossMask(geo, window_frames=frames, frame_range=(-1, None), output="patch")
+    pixel = torch.ones(2, h * 2, w * 2, dtype=torch.bool)
+    pixel[0, h:, :] = False
+    raw_patch = torch.zeros(2, geo.tokens_per_frame, 4)
+    out = patch_mask.valid(
+        {"video_spatial_valid_mask": pixel}, raw_patch,
+        stream="semantic_future", temporal_stride=geo.vae_temporal_stride,
+    )
+    assert out.shape == (2, geo.tokens_per_frame)
+    assert out[1].all() and not out[0].all()
+    assert patch_mask.valid({}, torch.zeros(2, geo.tokens_per_frame), stream="s") is None
+
+    with pytest.raises(ValueError, match="distinct"):
+        VideoLossMask(geo, frame_pad_key="same", canvas_key="same")
+    with pytest.raises(ValueError, match="frame_range"):
+        VideoLossMask(geo, frame_range=(1,))
+    with pytest.raises(ValueError, match="selects no frames"):
+        VideoLossMask(geo, window_frames=2, frame_range=(2, 2))
+    with pytest.raises(ValueError, match="latent loss mask expects"):
+        default_mask.valid({}, torch.zeros(2, geo.latent_channels, frames + 1, h, w), stream="video_flow")
+    with pytest.raises(ValueError, match="patch loss mask expects"):
+        patch_mask.valid({}, torch.zeros(2, geo.tokens_per_frame + 1, 4), stream="semantic_future")
+
+
+def test_reducer_context_forwards_per_step_batch_and_group():
+    """``WorldModel`` passes a typed ``ReducerContext`` with each step's batch and DP group."""
+    seen: list[ReducerContext] = []
+
+    def recording_reducer(error, *, weight=None, valid=None, active=None, layout=None, context=None):
+        del weight, valid, active, layout
+        assert isinstance(context, ReducerContext)
+        seen.append(context)
+        return error.mean()
+
+    base = tiny_spec("vpp2")
+    losses = (
+        LossSpec(name="video_flow", head="video_flow", enabled=False),
+        LossSpec(name="action_flow", head="action_flow", reducer=recording_reducer),
+    )
+    model = world(replace(base, losses=losses))
+    sentinel_group = object()
+    model.loss_process_group = sentinel_group
+    batch_a = {**fake_batch(model.spec), "marker": "step_a"}
+    batch_b = {**fake_batch(model.spec), "marker": "step_b"}
+    model(batch_a)
+    model(batch_b)
+    assert len(seen) == 2
+    assert seen[0].group is sentinel_group and seen[1].group is sentinel_group
+    assert seen[0].batch is batch_a and seen[1].batch is batch_b
+    assert seen[0].batch is not seen[1].batch
+
+
+def test_window_value_mask_evaluates_once_and_updates_runtime_noise():
+    """Window-shaped ``value_mask`` caches once and masks clean_streams, noise, and targets."""
+    from loongforge.embodied.model.arch.diffusion.spec import StreamNoisingSpec
+    from loongforge.embodied.model.arch.visibility.mask import AttentionMasks
+
+    calls = 0
+    seen_target_clean: list[torch.Tensor] = []
+    seen_attn_clean: list[torch.Tensor] = []
+
+    def window_mask(batch, raw):
+        nonlocal calls
+        del batch
+        calls += 1
+        mask = torch.ones((raw.shape[0], 1, raw.shape[2] - 1, 1, 1), dtype=torch.bool, device=raw.device)
+        mask[:, :, 0] = False
+        return mask
+
+    def record_target(_batch, clean_streams, _spec):
+        seen_target_clean.append(clean_streams["video"].clone())
+        return clean_streams["video"]
+
+    def record_attn(_batch, _spec, _layout, clean_streams):
+        seen_attn_clean.append(clean_streams["video"].clone())
+        return AttentionMasks()
+
+    base = tiny_spec("fastwam")
+    spec = replace(
+        base,
+        diffusion=replace(
+            base.diffusion,
+            stream_noising={"video": StreamNoisingSpec(frame_start=1, value_mask=window_mask)},
+        ),
+        losses=(replace(base.losses[0], target_fn=record_target), *base.losses[1:]),
+        attention_masks=record_attn,
+    )
+    model = world(spec)
+    batch = fake_batch(spec)
+    batch["video"] = torch.ones_like(batch["video"]) * 2.0
+    draw = model.draw(batch)
+    assert calls == 1
+    runtime = model.add_noise(batch, draw)
+    assert calls == 1
+    assert torch.equal(runtime.noised["video"][:, :, :1], batch["video"][:, :, :1])
+    assert not runtime.noise["video"][:, :, 1].any()
+    assert not runtime.targets["video"][:, :, 1].any()
+    assert not seen_target_clean[0][:, :, 1].any()
+    assert torch.equal(seen_target_clean[0][:, :, :1], batch["video"][:, :, :1])
+    assert not seen_attn_clean[0][:, :, 1].any()
+
+
+def test_stream_loss_masks_use_valid_and_masked_mean_broadcasts_same_rank():
+    """Stream cell/dim mask works end-to-end with a reducer and fails fast with TokenMSE."""
+    from loongforge.embodied.model.arch.diffusion.loss import MaskedMean
+
+    base = tiny_spec("vpp2")
+    mask = LossMaskSpec("action_is_pad", dim_pad_key="action_dim_is_pad")
+    with pytest.raises(ValueError, match="TokenMeanSquaredError"):
+        replace(base, loss_masks={"action": mask})
+
+    # Latent VideoLossMask (5-D element mask) + TokenMeanSquaredError without reducer fails fast.
+    with pytest.raises(ValueError, match="TokenMeanSquaredError"):
+        replace(
+            base,
+            losses=(
+                LossSpec(
+                    name="video_flow",
+                    head="video_flow",
+                    objective=TokenMeanSquaredError(axis=2),
+                    loss_mask=VideoLossMask(base.geometry),
+                ),
+                *base.losses[1:],
+            ),
+        )
+
+    # Diffusion stream target_key auxiliary loss does NOT inherit stream loss_masks,
+    # so pairing it with TokenMeanSquaredError remains legal.
+    aux_losses = (
+        base.losses[0],
+        replace(base.losses[1], objective=MeanSquaredError(), reducer=MaskedMean()),
+        LossSpec(
+            name="action_aux",
+            head="action_flow",
+            objective=TokenMeanSquaredError(),
+            target_key="aux_action_target",
+        ),
+    )
+    aux_spec = replace(base, losses=aux_losses, loss_masks={"action": mask})
+    assert aux_spec.effective_loss_mask(aux_spec.losses[2]) is None
+
+    losses = tuple(
+        replace(loss, objective=MeanSquaredError(), reducer=MaskedMean())
+        if loss.name == "action_flow" else loss
+        for loss in base.losses
+    )
+    spec = replace(base, losses=losses, loss_masks={"action": mask})
+    model = world(spec)
+    batch = fake_batch(spec)
+    dim_pad = torch.zeros((batch["action"].shape[0], batch["action"].shape[-1]), dtype=torch.bool)
+    dim_pad[:, -1] = True
+    batch["action_dim_is_pad"] = dim_pad
+    runtime = model.add_noise(batch, model.draw(batch))
+    assert runtime.loss_valid["action"].shape == batch["action"].shape
+    assert not runtime.loss_valid["action"][:, :, -1].any()
+    loss, _ = model(batch)
+    assert torch.isfinite(loss)
+
+    error = torch.tensor([[[[1.0, 2.0]], [[3.0, 4.0]]]])
+    valid = torch.tensor([[[[1, 0]]]], dtype=torch.uint8)
+    reduced = MaskedMean()(error, valid=valid, active=torch.tensor([True]))
+    torch.testing.assert_close(reduced, torch.tensor(2.0))

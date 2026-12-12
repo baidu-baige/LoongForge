@@ -527,6 +527,10 @@ class _LearningRateArgs:
                     "its peak."
         },
     )
+    lr_warmup_start_factor: Optional[float] = field(
+        default=None,
+        metadata={"help": "Initial peak-LR fraction for linear_warmup_cosine_annealing; defaults to 1 / warmup steps."},
+    )
     lr_decay_iters: Optional[int] = field(
         default=None,
         metadata={

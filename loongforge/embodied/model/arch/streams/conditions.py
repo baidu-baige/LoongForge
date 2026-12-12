@@ -276,6 +276,7 @@ class ConditionSpec:
     source_width: int | None = None
     append_to: str | None = None
     mask_key: str | None = None
+    require_mask: bool = False
     enabled: bool = True
     dropout_prob: float = 0.0
 
@@ -342,6 +343,10 @@ class ConditionSpec:
             raise ValueError(
                 f"ConditionSpec({self.name!r}).mask_key must be non-empty or None"
             )
+        if self.require_mask and self.mask_key is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}): require_mask=True requires mask_key"
+            )
 
     def materialize(self, value: Tensor,
                     key_valid: Tensor | None = None) -> Condition:
@@ -358,6 +363,10 @@ class ConditionSpec:
         Returns:
             A ``Condition`` carrying this spec's name, kind and targets.
         """
+        if self.require_mask and key_valid is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}) sets require_mask=True and requires a non-None key_valid mask"
+            )
         return Condition(name=self.name, kind=self.kind, value=value,
                          targets=frozenset(self.targets),
                          key_valid=key_valid)

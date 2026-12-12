@@ -4,9 +4,13 @@
 """Per-module LR groups + scheduler factory."""
 
 import logging
+import numbers
 import math
 from collections.abc import Iterable
-from typing import Dict, List
+from typing import TYPE_CHECKING, Dict, List, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from loongforge.embodied.train.training_args import TrainingArgs
 
 import torch.nn as nn
 
@@ -298,9 +302,49 @@ def build_param_groups(model: nn.Module, training_args) -> List[Dict]:
     return groups
 
 
+@runtime_checkable
+class _HasWarmupStartFactor(Protocol):
+    lr_warmup_start_factor: object
+
+
+def validate_lr_warmup_start_factor(
+    training_args: "TrainingArgs",
+    *,
+    scheduler_steps: int | None = None,
+) -> float | None:
+    """Validate ``lr_warmup_start_factor`` when set, without requiring step fields otherwise."""
+    start_factor = (
+        training_args.lr_warmup_start_factor
+        if isinstance(training_args, _HasWarmupStartFactor)
+        else None
+    )
+    if start_factor is None:
+        return None
+    if (
+        training_args.lr_decay_style != "linear_warmup_cosine_annealing"
+        or isinstance(start_factor, bool)
+        or not isinstance(start_factor, numbers.Real)
+        or not 0 < float(start_factor) <= 1
+    ):
+        raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing and a value in (0, 1]")
+    raw_steps = (
+        scheduler_steps if scheduler_steps is not None
+        else (training_args.lr_decay_iters or training_args.train_iters)
+    )
+    total_steps = max(int(raw_steps), 1)
+    warmup_steps = min(max(int(training_args.lr_warmup_iters), 0), total_steps - 1)
+    if warmup_steps <= 0:
+        raise ValueError(
+            "--lr-warmup-start-factor requires positive effective warmup steps "
+            f"(got lr_warmup_iters={training_args.lr_warmup_iters}, scheduler_steps={total_steps})"
+        )
+    return float(start_factor)
+
+
 def build_scheduler(optimizer, training_args):
     """Build LR scheduler from CLI training_args."""
     style = training_args.lr_decay_style
+    start_factor = validate_lr_warmup_start_factor(training_args)
 
     if style == "lambda_linear":
 
@@ -333,7 +377,7 @@ def build_scheduler(optimizer, training_args):
             return main_scheduler
         warmup_scheduler = LinearLR(
             optimizer,
-            start_factor=1.0 / warmup_steps,
+            start_factor=1.0 / warmup_steps if start_factor is None else start_factor,
             end_factor=1.0,
             total_iters=warmup_steps,
         )

@@ -11,6 +11,11 @@ from loongforge.embodied.data.datasets.transforms.registry import (
     TransformBuilderContext,
     register_transform_builder,
 )
+from loongforge.embodied.data.datasets.transforms.utils.normalizer import compute_linear_norm_params
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
+    format_robot_prompt,
+)
 
 
 class FastWAMKeyMappingTransform(BaseTransform):
@@ -22,7 +27,7 @@ class FastWAMKeyMappingTransform(BaseTransform):
     Single-frame inputs fall back to the images list for the collator to handle.
     """
 
-    DEFAULT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
+    DEFAULT_PROMPT = DEFAULT_ROBOT_PROMPT
 
     def __init__(self, image_size: int = 224, training: bool = True):
         super().__init__(apply_to=[], training=training)
@@ -31,7 +36,7 @@ class FastWAMKeyMappingTransform(BaseTransform):
     def _build_prompt(self, data: Dict[str, Any]) -> str:
         """Build the text prompt string from sample data."""
         task = str(data.get("prompt", data.get("task", "")))
-        return task if task.startswith("A video recorded") else self.DEFAULT_PROMPT.format(task=task)
+        return format_robot_prompt(task, self.DEFAULT_PROMPT)
 
     def apply(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Apply key mapping and preprocessing to a single sample."""
@@ -81,23 +86,8 @@ class FastWAMKeyMappingTransform(BaseTransform):
 
 def _fastwam_linear_params(stats: Dict[str, Any], mode: str):
     """Scale/offset of FastWAM's ``SingleFieldLinearNormalizer`` from ``global_*`` stats."""
-    stats = {k.removeprefix("global_"): torch.tensor(v, dtype=torch.float64).to(torch.float32)
-             for k, v in stats.items() if k.startswith("global_")}
-    if mode == "z-score":
-        return 1.0 / (stats["std"] + 1e-8), -stats["mean"] / (stats["std"] + 1e-8)
-    if mode == "min/max":
-        input_min, input_max = stats["min"], stats["max"]
-    elif mode == "q01/q99":
-        input_min, input_max = stats["q01"], stats["q99"]
-    else:
-        raise ValueError(f"Unsupported fastwam_norm_mode: {mode!r} (min/max | q01/q99 | z-score)")
-    input_range = input_max - input_min
-    ignore_dim = input_range < 1e-4
-    input_range[ignore_dim] = 2.0
-    scale = 2.0 / input_range
-    offset = -1.0 - scale * input_min
-    offset[ignore_dim] = -input_min[ignore_dim]
-    return scale, offset
+    global_stats = {k: v for k, v in stats.items() if k.startswith("global_")}
+    return compute_linear_norm_params(global_stats, mode=mode, allow_aliases=False)
 
 
 class FastWAMLinearNormalizeTransform(BaseTransform):

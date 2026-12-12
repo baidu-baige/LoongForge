@@ -16,11 +16,14 @@ shuffling (map-style) or natural iteration (iterable-style).
 from __future__ import annotations
 
 import importlib
+import operator
 import pkgutil
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+import numpy as np
 import torch
 from torch.utils.data import IterableDataset, Sampler
 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
@@ -42,6 +45,73 @@ SamplerBuilder = Callable[[SamplerBuilderContext], Optional[Sampler]]
 
 _SAMPLER_BUILDER_REGISTRY: Dict[str, SamplerBuilder] = {}
 _DISCOVERED_SAMPLER_BUILDERS = False
+
+
+def even_rank_batch_len(
+    dataset_len: int,
+    *,
+    batch_size: int,
+    num_replicas: int,
+    drop_last: bool,
+    pad_single_rank: bool = True,
+) -> int:
+    """Return per-rank sample count for whole-batch sharding across ``num_replicas``.
+
+    When ``pad_single_rank=False`` and ``num_replicas == 1`` with ``drop_last=False``,
+    the partial trailing batch is kept unpadded (matching Accelerate's single-rank
+    DataLoader behavior used by VPP2).
+    """
+    if not pad_single_rank and num_replicas == 1 and not drop_last:
+        return dataset_len
+    global_batch = batch_size * num_replicas
+    batches, remainder = divmod(dataset_len, global_batch)
+    if remainder and not drop_last:
+        batches += 1
+    return batches * batch_size
+
+
+def rank_batch_positions(
+    *,
+    dataset_len: int,
+    local_len: int,
+    batch_size: int,
+    num_replicas: int,
+    rank: int,
+    start_offset: int = 0,
+) -> Iterator[int]:
+    """Yield wrapped global positions belonging to ``rank`` in contiguous batch blocks."""
+    if dataset_len <= 0:
+        return
+    for local in range(start_offset, local_len):
+        batch, offset = divmod(local, batch_size)
+        yield ((batch * num_replicas + rank) * batch_size + offset) % dataset_len
+
+
+def validate_resume_cursor(
+    state_dict: Mapping[str, Any],
+    *,
+    max_len: int | None = None,
+    require_yielded: bool = True,
+    missing_message: str | None = None,
+    bounds_message: str | None = None,
+) -> int:
+    """Validate and parse the in-epoch ``yielded`` resume cursor from sampler state."""
+    if require_yielded and "yielded" not in state_dict:
+        raise ValueError(missing_message or "Sampler checkpoint is missing 'yielded' resume cursor.")
+    raw_cursor = state_dict.get("yielded", 0)
+    if (
+        isinstance(raw_cursor, (bool, np.bool_))
+        or (isinstance(raw_cursor, np.ndarray) and (raw_cursor.ndim != 0 or raw_cursor.dtype == np.bool_))
+        or (isinstance(raw_cursor, torch.Tensor) and (raw_cursor.ndim != 0 or raw_cursor.dtype is torch.bool))
+    ):
+        raise ValueError(f"Sampler resume cursor 'yielded' must be an integer, got {raw_cursor!r}")
+    try:
+        cursor = operator.index(raw_cursor)
+    except TypeError as exc:
+        raise ValueError(f"Sampler resume cursor 'yielded' must be an integer, got {raw_cursor!r}") from exc
+    if cursor < 0 or (max_len is not None and cursor > max_len):
+        raise ValueError(bounds_message or "Sampler resume cursor exceeds the local epoch length")
+    return cursor
 
 
 class _BlockShardSampler(Sampler[int]):

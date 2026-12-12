@@ -23,6 +23,7 @@ __all__ = ["fastwam_to_arch"]
 
 
 def fastwam_to_arch(payload: Mapping[str, Any], *,
+                    target_spec: Any = None,
                     drop: Iterable[str] = ()) -> dict[str, Any]:
     """Map a fastwam checkpoint onto ``WorldModel.state_dict()`` keys.
 
@@ -65,6 +66,7 @@ def fastwam_to_arch(payload: Mapping[str, Any], *,
     Returns:
         A dict keyed by the new architecture's parameter names.
     """
+    del target_spec
     tree = payload["mot"] if "mot" in payload else payload
     out = remap_state_dict(tree, DUAL_STREAM_WAN_RENAME_RULES, drop=drop)
     attach_proprio(out, payload)
