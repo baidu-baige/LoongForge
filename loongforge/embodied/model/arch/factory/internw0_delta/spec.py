@@ -36,7 +36,7 @@ from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
 from ...spec.world import WorldModelSpec
-from ..families.dual_stream_wan_stream_specs import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
+from ..families.dual_stream import STREAM_SCALAR_KEYS, _dual_stream_wan_streams
 
 
 # ---- the track_align head impl, used by this provider only ----

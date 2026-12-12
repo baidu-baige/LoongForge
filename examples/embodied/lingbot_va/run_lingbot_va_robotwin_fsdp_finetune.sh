@@ -3,15 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ═══════════════════════════════════════════════════════════════
-# run_lingbot_va_robotwin_fsdp_finetune.sh - LingBot-VA RobotWin post-training
-# with baseline-aligned data semantics.
-#
-# Set all data and checkpoint paths to existing local files; this script runs offline.
+# run_lingbot_va_robotwin_fsdp_finetune.sh - LingBot-VA RoboTwin on arch
+# (single_stream family), generic FSDP2 (whole-model sharding), baseline-aligned
+# data semantics.
 #
 # Usage:
 #   bash run_lingbot_va_robotwin_fsdp_finetune.sh
-#   TRAIN_ITERS=50 bash run_lingbot_va_robotwin_fsdp_finetune.sh   # override via env
-#   bash run_lingbot_va_robotwin_fsdp_finetune.sh --train-iters 50 # override a training param (flag form)
+#   TRAIN_ITERS=100 bash run_lingbot_va_robotwin_fsdp_finetune.sh
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -19,10 +17,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
-export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/path/to/vla_artifacts"}
+export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
 
 # ── Distributed ───────────────────────────────────────────────
-# Cluster schedulers commonly export WORLD_SIZE (node count) and RANK (node rank).
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 MASTER_ADDR=${MASTER_ADDR:-"localhost"}
 MASTER_PORT=${MASTER_PORT:-"29500"}
@@ -38,7 +35,7 @@ DISTRIBUTED_ARGS=(
 )
 
 # ── Paths ─────────────────────────────────────────────────────
-CHECKPOINT_PATH=${CHECKPOINT_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/lingbot_va/models/lingbot-va-base"}
+CHECKPOINT_PATH=${CHECKPOINT_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/lingbot_va/models/lingbot-va-posttrain-robotwin"}
 DATA_PATH=${DATA_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/lingbot_va/datasets/robotwin-clean-and-aug-lerobot"}
 EMPTY_EMB_PATH=${EMPTY_EMB_PATH:-"$DATA_PATH/empty_emb.pt"}
 OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/lingbot_va_robotwin"}
@@ -51,11 +48,10 @@ export WANDB_MODE=${WANDB_MODE:-disabled}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 
 # User-selectable LingBot features.
-export LINGBOT_BALANCED_SAMPLER=${LINGBOT_BALANCED_SAMPLER:-1}           # Balance variable-shape samples across ranks.
-export LINGBOT_FSDP_RESHARD=${LINGBOT_FSDP_RESHARD:-0}                   # 1 restores the framework-default FSDP reshard.
-export LINGBOT_FSDP_BF16_REDUCE=${LINGBOT_FSDP_BF16_REDUCE:-0}           # 1 reduces gradients in BF16 instead of FP32.
-export LINGBOT_VA_FIXED_MICROBATCH_RNG=${LINGBOT_VA_FIXED_MICROBATCH_RNG:-0}  # 1 shares timesteps/noise across microbatches.
-# Export the per-rank sample loading order for reproducibility checks.
+export LINGBOT_BALANCED_SAMPLER=${LINGBOT_BALANCED_SAMPLER:-1}
+export LINGBOT_FSDP_RESHARD=${LINGBOT_FSDP_RESHARD:-0}
+export LINGBOT_FSDP_BF16_REDUCE=${LINGBOT_FSDP_BF16_REDUCE:-0}
+export LINGBOT_VA_FIXED_MICROBATCH_RNG=${LINGBOT_VA_FIXED_MICROBATCH_RNG:-0}
 export LINGBOT_SAMPLE_ORDER_EXPORT_DIR=${LINGBOT_SAMPLE_ORDER_EXPORT_DIR:-}
 
 # ── Model config ──────────────────────────────────────────────
@@ -76,19 +72,18 @@ DATA_ARGS=(
 )
 
 # ── Training params ───────────────────────────────────────────
-TRAIN_ITERS=${TRAIN_ITERS:-50000}
+TRAIN_ITERS=${TRAIN_ITERS:-100}
 PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-1}
-GRADIENT_ACCUMULATION_STEPS=${GRADIENT_ACCUMULATION_STEPS:-8}  # 8 GPUs x 1 x 8 = global batch 64
+GRADIENT_ACCUMULATION_STEPS=${GRADIENT_ACCUMULATION_STEPS:-8}
 SAVE_INTERVAL=${SAVE_INTERVAL:-0}
 SEED=${SEED:-42}
 
 TRAINING_ARGS=(
-    --trainer-type LingBotFinetuneTrainer
+    --trainer-type FinetuneTrainer
     --train-iters "$TRAIN_ITERS"
     --per-device-batch-size "$PER_DEVICE_BATCH_SIZE"
     --gradient-accumulation-steps "$GRADIENT_ACCUMULATION_STEPS"
     --seed "$SEED"
-    # Per-rank seeds so each rank draws its own timesteps/noise (see LINGBOT_VA_FIXED_MICROBATCH_RNG).
     --set-seed-by-rank
     --output-dir "$OUTPUT_DIR"
     # Learning rate
@@ -115,11 +110,17 @@ TRAINING_ARGS=(
 DISTRIBUTED_TRAINING_ARGS=(
     --distributed-strategy fsdp
     --dtype bfloat16
-    --fsdp-wrap-modules WanTransformerBlock
-    --fsdp-min-param-num 1000000000000000
-    --fsdp-reshard-default none
-    --fsdp-reduce-dtype fp32
+    # Whole-model FSDP2 (single unit). WanDiTBlock's split-forward
+    # (combine_modulation/attention_io/post_attention are called directly, not
+    # via block.__call__) bypasses FSDP2's per-block unshard hook, so a per-block
+    # unit would expose DTensor params and fail. Keeping the whole model as one
+    # unit lets the root unshard fire once before the direct sub-method calls.
+    --fsdp-no-wrap-modules WanDiTBlock
+    # fp32 master weights + bf16 unshard compute + fp32 gradient reduce
+    # (legacy FSDP parity).
+    --fsdp-original-param-dtype fp32
     --fsdp-unshard-param-dtype bfloat16
+    --fsdp-reduce-dtype fp32
     # Keep FSDP unit inputs in their incoming dtype; the model casts what it needs itself.
     --no-fsdp-cast-forward-inputs
 )
@@ -128,7 +129,6 @@ DISTRIBUTED_TRAINING_ARGS=(
 LOGGING_ARGS=(
     --log-interval 1
     --detail-log-interval 20
-    # "=" form: the flag takes a list and would otherwise swallow the dotlist overrides.
     --loss-log-rank=-1
 )
 
@@ -138,14 +138,12 @@ MODEL_DATA_OVERRIDES=(
     "data.empty_emb_path=$EMPTY_EMB_PATH"
     model.num_layers=30
     model.recompute_granularity=full
-    model.recompute_method=block
-    model.recompute_num_layers=30
-    model.lingbot_va_use_flex_attention=true
+    model.attention_backend=sdpa
 )
 
 # ── Launch ────────────────────────────────────────────────────
 echo "════════════════════════════════════════════════════════════"
-echo "  LoongForge LingBot-VA RobotWin Post-Training (FSDP)"
+echo "  LoongForge LingBot-VA RoboTwin on arch (single_stream, FSDP2)"
 echo "  GPUs:       $GPUS_PER_NODE x $NNODES node(s)"
 echo "  Model:      $MODEL_NAME"
 echo "  Checkpoint: $CHECKPOINT_PATH"

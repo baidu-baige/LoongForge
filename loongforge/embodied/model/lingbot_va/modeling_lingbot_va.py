@@ -105,7 +105,7 @@ def _build_scheduler(cfg, shift_key: str, default_shift: float):
     return scheduler
 
 
-@register_model("lingbot_va")
+@register_model("legacy_lingbot_va")
 class LingBotVAEmbodiedModel(nn.Module):
     """Prepare LingBot training inputs and compute baseline-style losses."""
 

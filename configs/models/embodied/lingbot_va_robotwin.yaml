@@ -3,7 +3,7 @@
 
 # LingBot-VA embodied trainer config.
 model:
-  model_type: lingbot_va
+  model_type: legacy_lingbot_va
   num_layers: 30
   hidden_size: 3072
   ffn_hidden_size: 14336

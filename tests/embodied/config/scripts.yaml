@@ -26,8 +26,8 @@ fastwam_ddp:                       fastwam/run_legacy_fastwam_sft_ddp_finetune.s
 fastwam_ddp_zero1:                 fastwam/run_legacy_fastwam_sft_ddp_zero1_finetune.sh
 
 # --- lingbot_va ---
-lingbot_va_libero_fsdp:            lingbot_va/run_lingbot_va_libero_fsdp_finetune.sh
-lingbot_va_robotwin_fsdp:          lingbot_va/run_lingbot_va_robotwin_fsdp_finetune.sh
+lingbot_va_libero_fsdp:            lingbot_va/run_legacy_lingbot_va_libero_fsdp_finetune.sh
+lingbot_va_robotwin_fsdp:          lingbot_va/run_legacy_lingbot_va_robotwin_fsdp_finetune.sh
 
 # --- xvla ---
 xvla_ddp:                          xvla/run_xvla_ddp_finetune.sh

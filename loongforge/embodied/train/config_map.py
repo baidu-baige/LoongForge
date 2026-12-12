@@ -56,6 +56,7 @@ from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 i
 from loongforge.embodied.model.arch.factory import (
     FastwamConfig,
     InternW0DeltaConfig,
+    LingbotVaConfig,
     Vpp2Config,
 )
 
@@ -75,10 +76,10 @@ class ModelSchema:
 
 
 MODEL_SCHEMA = {
-    "lingbot_va_robotwin": ModelSchema(
+    "legacy_lingbot_va_robotwin": ModelSchema(
         "lingbot_va_robotwin.yaml", LingBotVAModelConfig, LingBotVADataConfig
     ),
-    "lingbot_va_libero": ModelSchema(
+    "legacy_lingbot_va_libero": ModelSchema(
         "lingbot_va_libero.yaml", LingBotVAModelConfig, LingBotVADataConfig
     ),
     "lingbot_vla_v2": ModelSchema(
@@ -132,6 +133,14 @@ MODEL_SCHEMA = {
     ),
     "internw0_delta": ModelSchema(
         "arch/internw0_delta.yaml", InternW0DeltaConfig, FastWAMDataConfig
+    ),
+    # LingBot-VA on the single-stream arch stack owns the ``lingbot_va_*`` keys;
+    # the legacy implementation answers to ``legacy_lingbot_va_*`` above.
+    "lingbot_va_libero": ModelSchema(
+        "arch/lingbot_va_libero.yaml", LingbotVaConfig, LingBotVADataConfig
+    ),
+    "lingbot_va_robotwin": ModelSchema(
+        "arch/lingbot_va_robotwin.yaml", LingbotVaConfig, LingBotVADataConfig
     ),
 }
 
