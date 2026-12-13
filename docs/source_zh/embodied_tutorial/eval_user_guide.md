@@ -360,7 +360,7 @@ RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找�
 
 全量对齐（54 配置 × seed 0，2100 episode，与官方同布局运行对比，括号为差值的 95% CI）：Spatial_Forcing 9.29% vs 9.38%（−0.10 pp ±1.76）、pi0.5 8.43% vs 9.19%（−0.76 pp ±1.71）、X-VLA 7.05% vs 6.95%、FastWAM 1.43% vs 1.33%（+0.10 pp ±0.71）、GR00T-N1.7 0.76% vs 1.00%（−0.24 pp ±0.57）、LingBot-VA 0/2100 vs 1/2100（逐 episode 成功标记 2099/2100 一致）。GR00T-N1.6 与 DreamZero 没有官方 RoboDojo 策略可比（既无权重也无插件），只做冒烟与对官方同族源码的逐项单测。更多细节见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
-**性能优化开关**：每个优化都是 `benchmark` 下的配置字段，默认值保持官方调用顺序与判定语义。与硬件无关、语义等价的 `sim_patches`（`joint_state_nocopy`、`usd_ui_listeners_off`、`usd_extra_listeners_off`）默认开启，`sim_patches: []` 可关闭；`chunk_start_obs_only` 在 `eval_batch: true` 时默认开启（`chunk_obs_render_stride: 1` 每步同步渲染，episode 视频变为每 chunk 一帧，可显式关）；`eval_batch`/`num_envs`、`kit_group_units`、`batch_parallel` 依赖显存与模型，保持显式配置。
+**性能优化开关**：补丁和并发设置不改变官方成功判据。`sim_patches` 默认开启 `joint_state_nocopy`、`usd_ui_listeners_off`、`usd_extra_listeners_off`；显式列表替换默认值，`sim_patches: []` 可关闭这三项。`chunk_start_obs_only` 在 `eval_batch: true` 时默认开启，可显式关闭；`eval_batch`/`num_envs`、`kit_group_units`、`batch_parallel` 依赖显存与模型，保持显式配置。
 
 | 开关 | 默认 | 作用 | 人类可观测性影响 |
 |---|---|---|---|
@@ -369,11 +369,12 @@ RoboDojo 按 `--policy_name` 到自己的 `XPolicyLab/policy/<名字>/` 下找�
 | `benchmark.sim_patches` | 三件套 | 关节状态去拷贝、静音非必要 USD 监听 | GUI 调试时属性面板/视口不刷新；无头评测无感 |
 | `benchmark.chunk_start_obs_only` | `eval_batch` 时开 | 中间步不取观测，仅同步渲染 | 视频从每步一帧变为每 chunk 一帧 |
 | `benchmark.batch_parallel` | `false` | 各环境 chunk 请求并发发送 | 无 |
+| `benchmark.sim_patches` 中的 `unpaced_render` | 关闭，按需开启 | 取消手动渲染的墙钟限速 | 现场步进不再等固定帧率；不改变视频取帧规则 |
 | `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | 无步进进展的冷启 unit 自动强杀重派 | 无 |
 
-**调参方法**（单卡实验，再上全量）：固定 `num_envs=10`、从 `k=2` 起扫每卡 Kit 数，取峰值显存不超过卡容量 ~95% 且 ep/h 不再上升的最大 `k`（ARX X5 每 Kit 约 10 GB + 每环境 1–2 GB，重型任务单 Kit 可达 17–19 GB）；再在最优 `k` 附近比较 `num_envs=5/10`；用 `coordinator.launch_stagger_sec: 35..40` 错峰启动避免冷缓存/图捕获峰值；8 卡主机设 `OMP_NUM_THREADS=6`；用最重任务（`make_toast*`、`imitate_sorting_sequence`）验证显存余量。
+**调参方法**（单卡实验，再上全量）：固定 `num_envs=10`、从 `k=2` 起扫每卡 Kit 数，取峰值显存不超过卡容量 ~95% 且 ep/h 不再上升的最大 `k`（ARX X5 每 Kit 约 10 GB + 每环境 1–2 GB，重型任务单 Kit 可达 17–19 GB）；再在最优 `k` 附近比较 `num_envs=5/10`；用 `coordinator.launch_stagger_sec: 35..40` 错峰启动避免冷缓存/图捕获峰值；8 卡配方中 `k4e10` 用 `OMP_NUM_THREADS=6`，FastWAM `k3e10` 用 8；用最重任务（`make_toast*`、`imitate_sorting_sequence`）验证显存余量。
 
-**人类调试模式**：需要 GUI 或逐帧视频时，置 `benchmark.eval_batch: false`、`chunk_start_obs_only: false`、`sim_patches: []`；只损失吞吐，评测逻辑与成功判定不变。完整开关表、推荐配方与加速比见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+**人类调试模式**：评测启动器使用无头模式，仍保存官方 episode 视频。`chunk_start_obs_only` 开启时只保留动作块起始帧；`chunk_obs_render_stride: 1` 仍在中间步刷新相机渲染，但不读回或写入视频。需要逐步观测和视频时关闭 `chunk_start_obs_only`；单环境调试可再关闭 `benchmark.eval_batch`。`sim_patches: []` 恢复 USD 监听但不会开启 GUI；现场观察请用官方 Isaac 客户端的 GUI 模式，保持 `unpaced_render` 关闭。完整开关表与配方见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
 
 ---
 
@@ -551,14 +552,23 @@ python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
 | LIBERO + FastWAM，2000 集 | 官方脚本 173.7 min（8 卡折合） | 16.3 min 端到端（979 s；其中 worker 阶段 13.2 min）/ N=24 即 192 槽位，chunk 4，`skip_intra_chunk_obs` 开 | **10.6×**（worker 口径 13.2×） |
 | RoboTwin + pi05，`adjust_bottle` 50 集 | 1040 s（评测阶段 699 s） | 513 s（199 s） | 2.0× / 3.5× |
 | RoboTwin + pi05，`open_microwave` 50 集 | 4984 s（4701 s） | 756 s（453 s） | 6.6× / 10.4× |
-| RoboDojo + FastWAM，54 任务 / 2100 集 | 官方 `FastWAM_EvalBatch` `k2e10`（13053.5 s / 3.63 h） | 6623.07 s 端到端（1.84 h / `k3e10`，`stride=1` 刷帧） | **1.97×** |
-| RoboDojo + pi0.5，54 任务 / 2100 集 | 官方 `Pi_05` `k2e10`（12157.17 s / 3.38 h） | 6328.07 s 端到端（1.76 h / `k4e10`，`batch_parallel` `max_bs=16`） | **1.92×** |
-| RoboDojo + X-VLA，54 任务 / 2100 集 | 官方 `X_VLA` `k4e10`（12971.73 s / 3.60 h） | 7131.49 s 端到端（1.98 h / `k4e10`，冷启看门狗自动强杀重派 2 个卡死 unit） | **1.82×** |
-| RoboDojo + GR00T-N1.7，54 任务 / 2100 集 | 官方 `GR00T_N17_EvalBatch` `k4e10`（11553.39 s / 3.21 h） | 6366.50 s 端到端（1.77 h / `k4e10`，`OMP_NUM_THREADS=6`） | **1.81×** |
+| RoboDojo + FastWAM，54 配置 / 2,100 有效集 | 官方 `FastWAM_EvalBatch` `k2e10`（13,053.52 s / 3.63 h） | 6,391.21 s 外层墙钟（1.78 h / `k3e10`，`batch_parallel` `max_bs=16`，`OMP_NUM_THREADS=8`） | **2.04×**（观测墙钟比） |
+| RoboDojo + pi0.5，54 配置 / 2,100 有效集 | 官方 `Pi_05` `k2e10`（12,157.17 s / 3.38 h） | 6,261.56 s 外层墙钟（1.74 h / `k4e10`，`batch_parallel` `max_bs=16`） | **1.94×**（观测墙钟比） |
+| RoboDojo + X-VLA，54 配置 / 2,100 有效集 | 官方 `X_VLA` `k4e10`（12,971.73 s / 3.60 h） | 7,036.16 s 外层墙钟（1.95 h / `k4e10`，`OMP_NUM_THREADS=6`） | **1.84×**（观测墙钟比） |
+| RoboDojo + GR00T-N1.7，54 配置 / 2,100 有效集 | 官方 `GR00T_N17_EvalBatch` `k4e10`（11,553.39 s / 3.21 h，仅供参考） | 6,367.64 s 外层墙钟（1.77 h / `k4e10`，`OMP_NUM_THREADS=6`） | **1.81×**（观测墙钟比，仅供参考） |
 
 端到端 = coordinator 启动（含 8 个服务加载与健康检查）→ 最后一集落盘。固定开销约 190 s，在 LIBERO 这轮 16 min 里占约 19%，在 RoboTwin 约 1.8 h 的全量里只占约 6%：**小批量任务（集数少、总时长与启动同量级）的端到端倍数会被 IO 和进程启动明显压低，全量任务影响很小**。跨 benchmark 比较时统一用端到端口径，但不要据此认为小任务的加速能力更差。关闭 `skip_intra_chunk_obs`、`N=48` 时同一 2,000 集需 36.0 min（2,161 s，约 4.8×）；注意这次对照同时改了 `N`，两者的贡献尚未拆开。RoboTwin 的第二个数去掉了模型加载与服务启动（8 个服务约 5 min），仿真 worker 的进程启动仍计入。
 
-表中 RoboDojo 四行是 LoongForge 启用候补补齐前的历史观测。每轮计划 2,100 集，但实际进入成功率分母的集数分别为 2,092、2,085、2,089、2,087，含跳过的覆盖数不能当成足额有效评测，表中倍率也不代表同一布局集合上的足额加速。两端在 8×96 GB GPU 上分别调到最优稳定并发，官方支持批量的模型启用 `eval_batch=true`；LoongForge 使用常驻 Kit、`chunk_start_obs_only`（`stride=1`，中间步仅刷新 RTX 渲染而不回传观测）、默认仿真补丁、`lpt_long` 调度和 600 s 冷启看门狗。`unpaced_render` 当前为可选项；在 X-VLA 的 8 卡满载测量中，单次渲染约 183 ms，已超过 40 ms 锁帧预算，未测出收益。各轮真实分母、置信区间与参数见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+以上四行 RoboDojo 结果均采用同一冻结代码与候补补齐统一口径在 8×96 GB GPU 上测得（外层墙钟含启动与收尾），四模型均完成 54 配置 / `2,100/2,100` 个真实有效 episode 且收尾分片均无崩溃重试长尾：
+
+- **FastWAM**（补齐 8 集）：全样本成功率 `33/2,100`（1.57%）vs 官方最快 `28/2,100`（1.33%）；实际布局交集 `2,089` 个、两侧各独有 `11` 个，共同布局配对差 `+0.24 ± 0.49` 个百分点（95% 置信区间内）。宿主审计未观测到外部 GPU 进程（`confirmed_contention=false`），仅因设备显存与进程显存之和存在持续未归属差额未通过严格覆盖签核（`coverage_ok=false`）。
+- **pi0.5**（补齐 15 集）：全样本成功率 `183/2,100`（8.71%）vs 官方最快 `163/2,100`（7.76%）；实际布局交集 `2,081` 个、各独有 `19` 个，共同布局配对差 `+0.96 ± 1.14` 个百分点（95% 置信区间内）；对照独立历史官方精度参照（`193/2,100`，9.19%），交集 `2,081` 个（各独有 `19` 个），配对差 `−0.53 ± 1.20` 个百分点。宿主审计在开局观测到其他作业的短时外部 GPU 进程（`confirmed_contention=true`），另有 2 次 PID 身份不一致与显存未归属差额（`coverage_ok=false`）。
+- **X-VLA**（补齐 10 集）：全样本成功率 `144/2,100`（6.86%）vs 官方最快 `153/2,100`（7.29%）；实际布局交集 `2,084` 个、各独有 `16` 个，共同布局配对差 `−0.38 ± 0.82` 个百分点（95% 置信区间内）；对照独立历史官方精度参照（`146/2,100`，6.95%），交集 `2,082` 个（各独有 `18` 个），配对差 `−0.10 ± 0.89` 个百分点。宿主审计未观测到外部 GPU 进程（`confirmed_contention=false`），仅因 1 次 PID 身份不一致与显存未归属差额未通过严格覆盖签核（`coverage_ok=false`）。
+- **GR00T-N1.7**（补齐 8 集）：对照官方最快批处理轮（`11,553.39 s`、`12/2,100` / 0.57%），全样本成功率 `14/2,100`（0.67%），实际布局交集 `2,085` 个、各独有 `15` 个，共同布局配对差 `+0.10 ± 0.44` 个百分点（95% 置信区间内）；因该官方最快轮的资源审计仅覆盖全程的 `22.8%`（`2,629 s`），其墙钟与 `1.81×` 观测墙钟比仅供参考。单列独立历史精度参照：官方 `21/2,100`（1.00%）vs LoongForge `14/2,100`（0.67%），实际布局交集 `2,088` 个、各独有 `12` 个，共同布局配对差 `−0.34 ± 0.51` 个百分点（95% 置信区间内）。本轮 LoongForge 宿主审计未观测到外部 GPU 进程（`confirmed_contention=false`），仅因 1 次 PID 身份不一致与显存未归属差额未通过严格覆盖签核（`coverage_ok=false`）。
+
+两端在 8×96 GB GPU 上分别调到最优稳定并发，官方支持批量的模型启用 `eval_batch=true`；LoongForge 使用常驻 Kit、`chunk_start_obs_only`（`stride=1`，中间步仅刷新 RTX 渲染而不回传观测）、默认仿真补丁、`lpt_long` 调度（将易触发 PhysX 重置的 `store_laptop_and_headphones*` 任务估时覆写为 `79` s，使其在非长任务队首提前派发，避免收尾长尾）和 600 s 冷启看门狗。`unpaced_render` 为可选项且默认关闭；在 X-VLA 的 8 卡满载测量中，单次渲染约 183 ms，已超过 40 ms 锁帧预算，未测出收益。各轮参数见 [RoboDojo 基准页](https://github.com/baidu-baige/LoongForge/blob/master/docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md)。
+
+补齐后，RoboDojo 成功率的分母只包括实际完成的策略成功和策略失败；失稳、PhysX 放弃及基础设施故障不计入。即使两端都得到 2,100 个有效结果，也要分别报告实际布局交集及各自独有布局；设备显存未归属差额不等同于存在外部进程，`confirmed_contention` 与 `coverage_ok` 分别表述。只有实际布局集合相同、两端都足额且计时通过争用审计，才可报告同布局端到端加速比。
 
 > **可复现性说明**：该链路上不是逐位可复现的——同一配置连续跑两次（固定 `model.noise_seed`、`max_batch_size: 1`），同一 seed 的步数仍会差 1–3 步。因此逐集回归不能作为等价性判据，只能比较聚合成功率（n≥50 时二项噪声约 ±7pt @1σ、±14pt @95%）。这也是 RoboTwin 的动作块开关默认关闭的原因：其逐集影响无法与噪声底分开。
 
