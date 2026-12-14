@@ -58,10 +58,19 @@ class HierBimanualToolset(BimanualPoseToolset):
             "`chunk_budget` (ran without stalling) and the fresh frames show the robot moving toward the "
             "right target or advancing the task, call `vla_act` again to continue rather than abandoning "
             "the VLA for `move_eef`.\n"
-            "- **When to use `move_eef`**: Switch to `move_eef` when (1) the task requires explicit "
-            "reasoning, memory, or open-vocabulary object selection and `vla_act` moves toward the wrong "
-            "object, (2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you "
-            "need a brief arm retraction / clearance adjustment before resuming `vla_act`."
+            "- **When to skip `vla_act` and start directly with `move_eef`**: Do NOT burn an initial "
+            "`vla_act` chunk when the task requires (a) tool-mediated pushing or alignment under fragile "
+            "constraints (e.g. pushing objects without lifting them), (b) explicit memory, occlusion "
+            "tracking, spatial swaps, or symbolic/math target selection, or (c) millimeter-level "
+            "insertion or strict grasp orientation where a rough VLA grasp can tip or misalign the "
+            "object. Start directly with `move_eef`.\n"
+            "- **When to switch to `move_eef`**: Switch immediately to `move_eef` when (1) a `vla_act` "
+            "chunk moves toward the wrong object, makes no clear task progress, or leaves the object "
+            "poorly grasped—do not chain repeated large `vla_act` chunks that exhaust the step budget, "
+            "(2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you need "
+            "a brief arm retraction / clearance adjustment before resuming `vla_act`. If `move_eef` "
+            "returns `partial_arrival` or `refused`, lift to a safe clearance height and adjust wrist "
+            "orientation in smaller increments rather than commanding a large single-turn wrist flip."
         )
 
         if self.segmenter is not None:
@@ -73,8 +82,8 @@ class HierBimanualToolset(BimanualPoseToolset):
                 "As long as `vla_act` is progressing on standard grasping, stacking, folding, "
                 "pouring, sorting, or throwing, keep calling `vla_act` without `locate`.\n"
                 "- **Bounded `locate` before `move_eef`**: Only call `locate` once you have decided "
-                "to execute a direct `move_eef` (for explicit language, memory, or math target "
-                "selection that `vla_act` gets wrong, or recovery after `vla_act` stalls). Query a "
+                "to execute a direct `move_eef` (when skipping `vla_act`, for explicit language, "
+                "memory, or math target selection, or recovery after `vla_act` stalls). Query a "
                 'short 1-3 word noun (e.g. "shovel", "blue block"), retry at most once if `found` '
                 "is empty, and immediately execute your action—never chain 3+ `locate` calls in a row."
             )

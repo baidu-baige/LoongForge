@@ -182,3 +182,46 @@ def test_chat_reasoning_replays_across_tool_turns(tmp_path) -> None:
 def test_chat_omits_empty_reasoning_content(fields) -> None:
     message = {"role": "assistant", "content": "answer", **fields}
     assert to_openai([message]) == [{"role": "assistant", "content": "answer"}]
+
+
+def test_responses_passes_optional_reasoning_summary_env(monkeypatch):
+    monkeypatch.setenv("LOONGFORGE_REASONING_SUMMARY", "detailed")
+    captured = {}
+
+    class _FakeResp:
+        model = "gpt-6.3-astra"
+        output = []
+        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+
+    client = LLMClient(LLMConfig(model="gpt-6.3-astra", api_style="responses", reasoning_effort="medium", api_key="test"))
+    monkeypatch.setattr(client._client.responses, "create", lambda **kw: (captured.update(kw), _FakeResp())[1])
+    client.chat([{"role": "user", "content": "hi"}])
+    assert captured["reasoning"] == {"effort": "medium", "summary": "detailed"}
+
+
+def test_image_limit_and_413_auto_trim(monkeypatch):
+    from loongforge.embodied.agent.planners.llm import image_limit_in, is_payload_too_large
+
+    assert image_limit_in("Too many images in request: 51, maximum allowed: 50.") == 50
+    assert is_payload_too_large("Error code: 413 - request body exceeds 10 MiB")
+
+    calls = []
+    class _FakeResp:
+        model = "gpt-6.3-astra"
+        output = []
+        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+
+    client = LLMClient(LLMConfig(model="gpt-6.3-astra", api_style="responses", api_key="test"))
+    def _fake_create(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise RuntimeError("Error code: 413 - request body exceeds 10 MiB")
+        return _FakeResp()
+
+    monkeypatch.setattr(client._client.responses, "create", _fake_create)
+    import numpy as np
+    img = {"type": "image", "image": np.zeros((4, 4, 3), dtype=np.uint8)}
+    msgs = [{"role": "user", "content": [img] * 20}]
+    client.chat(msgs)
+    assert len(calls) == 2
+    assert client.max_images == 10

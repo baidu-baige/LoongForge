@@ -484,3 +484,14 @@ def test_run_sam3_configuration_reaches_planner(monkeypatch, tmp_path, mode, end
         assert toolset.segmenter is segmenter
         policy.close.assert_called_once()
     robot.close.assert_called_once()
+
+
+def test_hier_prompt_guides_skipping_vla_and_ik_recovery():
+    robot = JointRobot()
+    obs = robot.reset(SPEC)
+    policy = VLAPolicyClient(infer=Mock(return_value={"actions": chunk()}))
+    tools = HierBimanualToolset(robot, obs, vla_policies=policy)
+    prompt = tools.system_prompt()
+    assert "skip `vla_act` and start directly with `move_eef`" in prompt
+    assert "do not chain repeated large `vla_act` chunks" in prompt
+    assert "`partial_arrival` or `refused`" in prompt

@@ -61,8 +61,29 @@ def _image_data_url(rgb: np.ndarray) -> str:
 
 def image_limit_in(error: str) -> int:
     """The per-request image limit an endpoint states when it refuses a request for carrying too many, else 0."""
-    found = re.search(r"maximum number of images \((\d+)\)", error)
-    return int(found.group(1)) if found else 0
+    found = re.search(r"maximum number of images \((\d+)\)|maximum allowed:\s*(\d+)", error, re.I)
+    if not found:
+        return 0
+    return int(found.group(1) or found.group(2))
+
+
+def is_payload_too_large(error: str) -> bool:
+    """Whether an error indicates the request body or image count exceeded gateway limits without a number."""
+    return bool(re.search(
+        r"\b413\b|request body exceeds|payload too large|request entity too large|amount of images you provided exceeds",
+        error,
+        re.I,
+    ))
+
+
+def _count_images(messages: List[Dict[str, Any]]) -> int:
+    return sum(
+        1
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "image"
+    )
 
 
 def to_openai(
@@ -301,13 +322,17 @@ class LLMClient:
         try:
             return send(messages, tools)
         except LLMError as exc:
-            # Some models take only so many images per request and say how many when they refuse one.
-            # Long conversations (three camera views per move) get there; the oldest views are then
-            # replaced by a placeholder, here and in the later calls of this client.
-            limit = image_limit_in(str(exc))
+            # Some models/gateways refuse requests that carry too many images or exceed a body size cap.
+            # Trim older images to a placeholder and retry, keeping the cap for subsequent turns.
+            err_text = str(exc)
+            limit = image_limit_in(err_text)
+            if not limit and is_payload_too_large(err_text):
+                current = self.max_images or _count_images(messages)
+                if current > 6:
+                    limit = max(6, current // 2)
             if not limit or limit == self.max_images:
                 raise
-            logger.warning("the endpoint takes at most %d images per request; older images are left out", limit)
+            logger.warning("endpoint image/payload limit hit; capping to %d images per request", limit)
             self.max_images = limit
             return send(messages, tools)
 
@@ -338,7 +363,7 @@ class LLMClient:
                 time.sleep(self.config.substitution_poll_s)
                 waited += self.config.substitution_poll_s
             except Exception as exc:  # network, 5xx, rate limits: retry with backoff
-                if image_limit_in(str(exc)):  # the same request would be refused again; chat() trims it
+                if image_limit_in(str(exc)) or is_payload_too_large(str(exc)):  # the same request would be refused again; chat() trims it
                     raise LLMError(str(exc)) from exc
                 last = exc
                 logger.warning("LLM call failed (attempt %d): %s", attempt + 1, exc)
@@ -437,7 +462,11 @@ class LLMClient:
             request["max_output_tokens"] = self.config.max_tokens
         effort = self.config.reasoning_effort or self.config.extra_body.get("reasoning_effort")
         if effort:
-            request["reasoning"] = {"effort": effort}
+            reasoning_cfg = {"effort": effort}
+            summary_mode = os.environ.get("LOONGFORGE_REASONING_SUMMARY")
+            if summary_mode:
+                reasoning_cfg["summary"] = summary_mode
+            request["reasoning"] = reasoning_cfg
         extra_body = {k: v for k, v in self.config.extra_body.items() if k != "reasoning_effort"}
         if extra_body:
             request["extra_body"] = extra_body
