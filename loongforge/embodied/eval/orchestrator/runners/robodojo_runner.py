@@ -51,7 +51,7 @@ from typing import Any, Dict, List, Optional
 import yaml
 
 from loongforge.embodied.eval.metrics.results import write_suite_summary_csv, write_summary_csv
-from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver
+from loongforge.embodied.eval.orchestrator.runners.robodojo import kit_driver as robodojo_kit_driver
 from loongforge.embodied.eval.orchestrator.runners.robodojo import layout_refill
 
 PLUGIN_NAME = "LoongForge"

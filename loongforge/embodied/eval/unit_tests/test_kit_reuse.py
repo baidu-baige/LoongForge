@@ -16,7 +16,7 @@ import pytest
 
 from loongforge.embodied.eval.orchestrator import planning
 from loongforge.embodied.eval.orchestrator.runners import robodojo_runner
-from loongforge.embodied.eval.orchestrator.runners import robodojo_kit_driver
+from loongforge.embodied.eval.orchestrator.runners.robodojo import kit_driver as robodojo_kit_driver
 from loongforge.embodied.eval.orchestrator.runners.robodojo.planning import kit_group_units, plan_robodojo
 
 _ROBODOJO_ROOT = pathlib.Path(os.environ.get("ROBODOJO_ROOT", "/nonexistent"))

@@ -25,6 +25,7 @@ import yaml
 Shard = Dict[str, Any]
 Planner = Callable[[Dict[str, Any], int], List[Shard]]
 
+
 def benchmark_family(config: Dict[str, Any]) -> str:
     """Normalise ``benchmark.name`` to the family that owns this config."""
     benchmark = config.get("benchmark") or {}
@@ -455,7 +456,14 @@ PLANNERS: Dict[str, Planner] = {
     "molmospaces": plan_episode_indexed,
 }
 
+
 def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> None:
+    """Reject a plan that spreads one task over several processes in ``per_task`` mode.
+
+    The planner already keeps one task per shard here; this is the backstop for a
+    hand-built or future planner, where the split would silently change scenes.
+    A configured snapshot directory makes the split safe, so it is allowed.
+    """
     if _scene_snapshot_dir(config):
         return
     seen = set()
