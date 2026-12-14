@@ -163,7 +163,7 @@ def test_sparse_mla_sm80_matches_reference(chunk_offset):
     finite = torch.isfinite(ref_p)
     assert torch.equal(finite, torch.isfinite(got_p)), "p_out mask mismatch"
     # p_out is the unscaled qk and is computed in fp32, so it should be near exact;
-    # out is looser because P is rounded to bf16 before the PV GEMM, as on SM100.
+    # out is looser because P is rounded to bf16 before the PV GEMM, as on FP8 paths.
     assert _rel(got_p[finite], ref_p[finite]) < 1e-5
     assert _rel(got_out, ref_out) < 2e-2
 
@@ -198,10 +198,10 @@ def test_sparse_mla_sm80_backward_matches_reference():
 @pytest.mark.parametrize(
     "num_heads, backend, expected",
     [(32, "sm80", 32), (40, "sm80", 48), (64, "sm80", 64), (8, "sm80", 16), (128, "sm80", 128),
-     (32, "sm100", 128), (64, "torch_ref", 128), (160, "sm100", 160)],
+     (64, "torch_ref", 128)],
 )
 def test_sparse_mla_padded_heads(num_heads, backend, expected):
-    """SM80 pads to a multiple of 16; FlashMLA backends keep the 128-head minimum."""
+    """SM80 pads to a multiple of 16; the reference backend keeps 128 heads."""
     from loongforge.models.common.experimental_attention_variant.dsa_fused import (
         sparse_mla_padded_heads,
     )

@@ -1,8 +1,8 @@
 # FP8 Training
 
-DeepSeek-V3 models adopt **Blockwise FP8** training:  
-* Finer-grained scaling (tile-wise for activations, block-wise for weights) replaces per-tensor quantisation, cutting quantisation noise.  
-* Up-to-date amax statistics reduce distribution-shift error that plagues delayed updates.  
+DeepSeek-V3 models adopt **Blockwise FP8** training:
+* Finer-grained scaling (tile-wise for activations, block-wise for weights) replaces per-tensor quantisation, cutting quantisation noise.
+* Up-to-date amax statistics reduce distribution-shift error that plagues delayed updates.
 
 This section lists the feature flags / environment variables required to turn the scheme on in LoongForge, gives a proven recipe, and collects troubleshooting hints.
 
@@ -35,7 +35,7 @@ This section lists the feature flags / environment variables required to turn th
 | `FP8_QUANT_FWD_INP_AMAX_EPS` | Epsilon clamp for **forward activation** amax (avoid div-by-zero → NaN). **Default 0, recommended 1e-12** |
 | `FP8_QUANT_FWD_WEIGHT_AMAX_EPS` | Same for **forward weight** amax. |
 | `FP8_QUANT_BWD_GRAD_AMAX_EPS` | Same for **backward gradient** amax. If NaN appears in back-prop, check this first. |
-| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | Store scaling factors in **FP32** instead of E8M0 when set to `1`. Do **not** enable on Blackwell. |
+| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | Store scaling factors in **FP32** instead of E8M0 when set to `1`. Do **not** enable on unsupported GPUs. |
 | `NVTE_FP8_BLOCK_SCALING_FWD_INP_POWER2` | Force **E8M0** scales for forward activations when set to `1`. |
 | `NVTE_FP8_BLOCK_SCALING_FWD_WEIGHT_POWER2` | Force **E8M0** scales for forward weights when set to `1`. |
 | `NVTE_FP8_BLOCK_SCALING_BWD_GRAD_POWER2` | Force **E8M0** scales for backward grads when set to `1`. |

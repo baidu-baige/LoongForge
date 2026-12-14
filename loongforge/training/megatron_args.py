@@ -1721,7 +1721,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
     # disable async_tensor_model_parallel_allreduce when
     # model parallel memory optimization is enabled
     if args.tensor_model_parallel_size > 1 or args.context_parallel_size > 1 and get_device_arch_version() < 10:
-        # CUDA_DEVICE_MAX_CONNECTIONS requirement no longer exists since the Blackwell architecture
+        # CUDA_DEVICE_MAX_CONNECTIONS requirement no longer exists since newer architectures
         if args.use_torch_fsdp2 or getattr(args, "use_custom_fsdp", False):
             fsdp_impl = "Torch-FSDP2" if args.use_torch_fsdp2 else "Custom-FSDP"
             warnings.warn(
@@ -1734,7 +1734,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         print("Skipping CUDA_DEVICE_MAX_CONNECTIONS checks because use megatron preprocess data")
     else:
         if os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') != "1" and get_device_arch_version() < 10:
-            # CUDA_DEVICE_MAX_CONNECTIONS requirement no longer exists since the Blackwell architecture
+            # CUDA_DEVICE_MAX_CONNECTIONS requirement no longer exists since newer architectures
             if args.sequence_parallel:
                 warnings.warn(
 		    "Using sequence parallelism requires setting the environment variable "

@@ -10,9 +10,8 @@
 // triton_attn_dist applies sm_scale itself).  lse is natural log, +inf for query
 // tokens with no valid key.
 //
-// This replaces flash_mla_fwd.flash_mla_sparse_fwd on Ampere, which is SM100-only:
-// the SM100 kernel keeps its accumulators in TMEM and issues 2-SM cluster
-// UMMA, neither of which exists here.  Structure is a standard online-softmax
+// This replaces flash_mla_fwd.flash_mla_sparse_fwd on Ampere, whose accelerator
+// path is unavailable here. Structure is a standard online-softmax
 // flash-attention loop built on mma.sync.m16n8k16.
 
 #include <torch/extension.h>

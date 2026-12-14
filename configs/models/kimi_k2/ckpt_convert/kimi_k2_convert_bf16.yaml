@@ -5,7 +5,7 @@
 # linears. With those removed, mcore_base.common_to_mcore sees mcore_dtype=None,
 # so it does NOT trigger QUANT_HF_BF16_AND_MCORE_FP8 — i.e. bridge online HF-load
 # stops at the INT4->bf16 dequant and does NOT requantize bf16 weights back to
-# FP8. That requant path crashes on Blackwell (pow_2_scale assertion) when FP8
+# FP8. That requant path crashes on newer GPUs (pow_2_scale assertion) when FP8
 # training is off and --force_pow_2_scales is therefore unset.
 #
 # `extra: true` is kept (same as the bf16 qwen3_moe convert config): it selects

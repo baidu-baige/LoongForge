@@ -1369,7 +1369,7 @@ class CSAIndexerKernelFunction(torch.autograd.Function):
         k = index_k.squeeze(1).contiguous()  # [sk, d]
         w = weights.squeeze(1).contiguous()  # [sq, h]
 
-        # Pad k rows to %128: lightning_indexer_bwd (SM100) hard-requires
+        # Pad k rows to %128: lightning_indexer_bwd (FP8) hard-requires
         # seq_len_kv % 128 (attention_bwd.hpp:83) and packed compressed-kv
         # length is arbitrary. Forward accepts %4 and never reads pad rows.
         sk_orig = k.shape[0]
@@ -1446,7 +1446,7 @@ class CSAIndexerKernelFunction(torch.autograd.Function):
             # sentinel for invalid slots. The caller applies causal filtering and
             # adds the kv_full segment offset itself, so we must NOT add k_start here.
             topk_valid = topk_indices < (k_end - k_start).unsqueeze(1)
-            topk_indices = torch.where( 
+            topk_indices = torch.where(
                 topk_valid,
                 topk_indices,
                 torch.full_like(topk_indices, -1),
@@ -1980,7 +1980,7 @@ class CompressedSparseAttention(MegatronModule):
         self.pg_collection = pg_collection
 
         self.layer_number = layer_number
-        
+
         self.compress_ratio = compress_ratio
         self.window_size = config.csa_window_size
         self.v_head_dim = config.v_head_dim
@@ -3163,7 +3163,7 @@ class CompressedSparseAttention(MegatronModule):
                 if chunk_sq > compress_valid.size(0):
                     compress_valid = F.pad(
                         compress_valid, (0, 0, 0, chunk_sq - compress_valid.size(0)), value=False
-                    )   
+                    )
                 index_scores_topk = torch.where(
                     compress_valid, index_scores_topk, torch.finfo(index_scores_topk.dtype).min
                 )

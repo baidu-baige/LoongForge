@@ -71,7 +71,7 @@ from .dsa_fused_kernels import (
 )
 from .dsa_kernel_backend import BACKEND_SM80, resolve_backend_name
 
-# FlashMLA (SM90/SM100) sparse attention requires at least this many query heads.
+# FlashMLA FP8 sparse attention requires at least this many query heads.
 _DSA_MIN_HEAD_DIM = 128
 # The SM80 sparse MLA kernels tile heads in blocks of this size (h_q % 16 == 0).
 _SM80_HEAD_BLOCK = 16

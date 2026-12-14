@@ -270,7 +270,7 @@ torchrun --nproc_per_node=8 pretrain_gpt.py \
 将输出层的线性投影（`hidden @ weight.T`）与交叉熵损失融合为单一操作，并结合沿词表维度的分块计算，消除完整 logits 张量带来的峰值显存尖峰。对于典型配置（num_tokens=16384, vocab_size=129280），可节省高达 **~40 GB** 的 logits 相关显存。
 
 框架根据 GPU 架构自动选择实现方式：
-* **非 Blackwell GPU**：带缓冲区复用和在线 Softmax 的纯 PyTorch 实现——在超过原生 Torch 实现性能的同时显著降低峰值显存
+* **其他 GPU**：带缓冲区复用和在线 Softmax 的纯 PyTorch 实现——在超过原生 Torch 实现性能的同时显著降低峰值显存
 
 ```bash
 --cross-entropy-loss-fusion \

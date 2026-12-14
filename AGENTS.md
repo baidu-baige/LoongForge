@@ -19,7 +19,7 @@ Clone the repository with its `third_party/Loong-Megatron` submodule:
 git clone --recurse-submodules https://github.com/baidu-baige/LoongForge.git
 ```
 
-Build the GPU Docker image from the checkout's parent directory (`COMPILE_ENV` accepts `ampere`, `hopper`, or `blackwell`):
+Build the GPU Docker image from the checkout's parent directory (`COMPILE_ENV` accepts `ampere`, `hopper`, or an optional profile defined in the Dockerfile):
 
 ```bash
 docker build --build-arg COMPILE_ENV=hopper --build-arg ENABLE_LEROBOT=false \

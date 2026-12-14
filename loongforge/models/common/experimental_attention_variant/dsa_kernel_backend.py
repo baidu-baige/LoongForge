@@ -3,39 +3,12 @@
 
 """Backend selection for the fused-DSA kernels.
 
-The fused DSA path binds five kernel entry points.  Only three of them have an
-implementation for every supported GPU:
+The fused DSA path resolves its kernel entry points lazily.  In-tree SM80
+(Ampere) kernels are selected when available; ``torch_ref`` is the permanent
+fallback and the only backend that runs without any custom kernel installed.
 
-===================  =========================  =========================
-entry point          SM90/SM100                 SM80 (Ampere)
-===================  =========================  =========================
-indexer forward      ``deep_gemm.fp8_mqa_logits``   ``lightning_indexer_sm80``
-indexer backward     ``lightning_indexer_bwd``      ``lightning_indexer_sm80``
-top-k                ``flashinfer.top_k``           ``flashinfer.top_k``
-sparse MLA forward   ``flash_mla_fwd``              ``flash_mla_sm80`` / reference
-sparse MLA backward  ``flash_mla_bwd``              ``flash_mla_sm80`` / TileLang
-===================  =========================  =========================
-
-``flash_mla_bwd`` is SM100-only (it keeps its accumulators in TMEM and issues
-2-SM cluster UMMA), so on SM90 the sm100 backend falls back to the TileLang
-sparse-MLA backward -- matching the original ``major != 10`` behaviour.  The
-FlashMLA *forward* does run on SM90, so only the backward differs there.
-
-Before this module the kernels were bound by top-level ``import`` in
-``dsa_fused_kernels`` with a single ``if major == 10`` branch selecting between two
-backward implementations, so importing ``dsa_fused`` failed outright on any machine
-without the SM90/SM100 wheels -- including the ``COMPILE_ENV=ampere`` image, which
-deliberately skips FlashMLA.  Everything is therefore resolved lazily here.
-
-The indexer differs semantically between backends: SM90/SM100 quantise q/k to FP8
-e4m3 (TransformerEngine ``Float8BlockQuantizer``, which needs SM89+), while SM80
-runs BF16 because Ampere has no FP8 tensor cores.  Callers must branch on
-:attr:`DSAKernelBackend.indexer_is_fp8` rather than assuming FP8.
-
-Selection order: explicit ``--dsa-kernel-backend`` > ``LOONGFORGE_DSA_KERNEL_BACKEND``
-env var > compute capability.  ``torch_ref`` is intentionally kept as a permanent
-option: it is the numerical ground truth used to validate the CUDA kernels, and it
-is the only backend that runs without any custom kernel installed.
+Selection order: explicit ``--dsa-kernel-backend`` >
+``LOONGFORGE_DSA_KERNEL_BACKEND`` env var > compute capability.
 """
 
 import sys
@@ -70,13 +43,12 @@ def _ensure_sm80_ops_on_path() -> None:
                 sys.path.append(entry)
 
 
-BACKEND_SM100 = "sm100"
 BACKEND_SM80 = "sm80"
 BACKEND_TORCH_REF = "torch_ref"
 BACKEND_TILELANG = "tilelang"
 BACKEND_AUTO = "auto"
 
-VALID_BACKENDS = (BACKEND_AUTO, BACKEND_SM100, BACKEND_SM80, BACKEND_TORCH_REF, BACKEND_TILELANG)
+VALID_BACKENDS = (BACKEND_AUTO, BACKEND_SM80, BACKEND_TORCH_REF, BACKEND_TILELANG)
 
 # Head count lightning_indexer_sm80 is compiled for (src/common.cuh kNumHeads).
 _SM80_INDEXER_HEADS = 32
@@ -95,14 +67,10 @@ def _auto_backend() -> str:
     if not torch.cuda.is_available():
         return BACKEND_TORCH_REF
     major, minor = torch.cuda.get_device_capability()
-    if major == 10:
-        return BACKEND_SM100
     if (major, minor) == (8, 0) or (major == 8 and minor < 9):
         return BACKEND_SM80
-    # SM89 / SM90 keep the FP8 path: they have FP8 tensor cores and the shipped
-    # DeepGEMM kernel covers SM90.  FlashMLA is SM100-only, so sparse MLA still
-    # needs the TileLang fallback there, which is what the old code did.
-    return BACKEND_SM100
+    # No in-tree kernel path is configured for the other capabilities.
+    return BACKEND_TORCH_REF
 
 
 def _requested_backend(args=None) -> str:
@@ -141,11 +109,11 @@ class DSAKernelBackend:
     @property
     def indexer_is_fp8(self) -> bool:
         """Whether the indexer expects FP8 e4m3 q/k plus per-token dequant scales."""
-        return self.name in (BACKEND_SM100,)
+        return False
 
     @property
     def has_sparse_mla_fwd_kernel(self) -> bool:
-        return self.name in (BACKEND_SM100, BACKEND_SM80)
+        return self.name == BACKEND_SM80
 
     def _get(self, key, loader):
         if key not in self._cache:
@@ -313,13 +281,6 @@ class DSAKernelBackend:
         """
         if self.has_sparse_mla_fwd_kernel:
             def _load():
-                if self.name == BACKEND_SM100:
-                    try:
-                        from flash_mla_fwd import flash_mla_sparse_fwd
-
-                        return flash_mla_sparse_fwd
-                    except ImportError as exc:
-                        raise self._missing("flash_mla_fwd") from exc
                 try:
                     from flash_mla_sm80 import flash_mla_sparse_fwd_sm80
 
@@ -347,30 +308,6 @@ class DSAKernelBackend:
                        q_start_index_s=0, topk_length=None, fast_mode=False,
                        attn_sink=None):
         """Sparse MLA backward, returning ``(grad_q, grad_kv)``."""
-        if self.name == BACKEND_SM100:
-            # ``flash_mla_sparse_bwd`` is SM100-only: it keeps its accumulators
-            # in TMEM and issues 2-SM cluster UMMA, neither of which exists
-            # before Blackwell.  The sm100 backend also serves SM89/SM90, where
-            # the FlashMLA *forward* runs but this backward does not, so fall
-            # back to the TileLang backward there -- exactly what the
-            # pre-refactor ``major != 10`` branch did.
-            if torch.cuda.get_device_capability()[0] == 10:
-                def _load():
-                    try:
-                        from flash_mla_bwd import flash_mla_sparse_bwd
-
-                        return flash_mla_sparse_bwd
-                    except ImportError as exc:
-                        raise self._missing("flash_mla_bwd") from exc
-
-                return self._get("sparse_mla_bwd", _load)(
-                    q, kv, out, grad_out, indices, lse, sm_scale=sm_scale,
-                    q_start_index_s=q_start_index_s, topk_length=topk_length,
-                    fast_mode=fast_mode, attn_sink=attn_sink,
-                )
-            return _tilelang_sparse_mla_bwd(q, kv, out, grad_out, indices, lse,
-                                            sm_scale, q_start_index_s)
-
         if self.name in (BACKEND_SM80, BACKEND_TILELANG):
             if self.name == BACKEND_SM80:
                 try:

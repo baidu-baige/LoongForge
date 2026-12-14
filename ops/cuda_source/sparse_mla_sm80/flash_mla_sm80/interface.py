@@ -49,7 +49,7 @@ def flash_mla_sparse_fwd_sm80(
 
     Returns:
         ``(out, max_logits, lse[, p_out])``.  ``lse`` is **natural log** with ``+inf``
-        for query tokens that have no valid key.  Note the SM100 docstring claims
+        for query tokens that have no valid key.  Note the FP8 docstring claims
         base-2; that kernel also returns natural log (``logf(li) + mi * ln2``).
 
     Not implemented (unused by the GLM-5 fused-DSA path, which hardcodes
@@ -90,7 +90,7 @@ def flash_mla_sparse_bwd_sm80(
     query tokens that have no valid key.  P is recomputed from q, kv and lse rather
     than stashed, so the only extra state the forward has to keep is ``lse``.
 
-    ``fast_mode`` is accepted and ignored: on SM100 it selects a lower-precision
+    ``fast_mode`` is accepted and ignored: on FP8-capable GPUs it selects a lower-precision
     variant, and there is only one variant here.
     """
     if topk_length is not None:

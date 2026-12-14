@@ -109,7 +109,7 @@ TRAINING_ARGS=(
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
   # Omni's fused DSA path (indexer via deep_gemm.fp8_mqa_logits + FlashMLA sparse
-  # attention) needs SM90a/SM100 hardware. Drop this flag to fall back to the
+  # attention) needs FP8 attention hardware. Drop this flag to fall back to the
   # portable mcore DSA implementation, which also runs on Ampere.
   --use-dsa-fused
 )

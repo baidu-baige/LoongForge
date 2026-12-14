@@ -3,7 +3,7 @@
 
 """Accuracy and performance tests for the SM80 BF16 lightning-indexer backward.
 
-Thresholds follow the SM100 kernel's own test suite: dq/dk < 1e-2, dw < 1e-3.
+Thresholds follow the FP8 kernel's own test suite: dq/dk < 1e-2, dw < 1e-3.
 ChunkPipe cases (chunk_offset > 0, s_kv > s_q) are covered explicitly.
 """
 

@@ -3,7 +3,7 @@
 
 """SM80 BF16 lightning indexer: python interface + numerical reference.
 
-Replaces `deep_gemm.fp8_mqa_logits` on Ampere, which has SM90/SM100 kernels only.
+Replaces `deep_gemm.fp8_mqa_logits` on Ampere, which has FP8 kernels only.
 Operands are BF16 because SM80 has no FP8 tensor cores; the caller therefore
 folds only `softmax_scale` into `weights` (no per-token dequant scale).
 """
