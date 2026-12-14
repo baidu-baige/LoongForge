@@ -60,20 +60,20 @@ Run from the LoongForge environment; the runner starts the sim client itself.
 
 ```bash
 cd /path/to/LoongForge
-examples/embodied/lingbot_va/eval/run_robodojo_eval.sh    # CONFIG=... to pick a config
+examples/lingbot_va/eval/run_robodojo_eval.sh    # CONFIG=... to pick a config
 ```
 
 Example configs (fill the `/path/to/...` placeholders first):
 
 | Model | Config |
 |---|---|
-| LingBot-VA | `examples/embodied/lingbot_va/eval/configs/robodojo/stack_bowls_smoke.yaml`, `robodojo_all_tasks.yaml` |
-| pi0.5 | `examples/embodied/pi05/eval/configs/robodojo/stack_bowls.yaml` |
-| Spatial_Forcing | `examples/embodied/pi05/eval/configs/robodojo/stack_bowls_spatial_forcing.yaml` |
-| X-VLA | `examples/embodied/xvla/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
-| FastWAM | `examples/embodied/fastwam/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
-| GR00T-N1.7 / N1.6 | `examples/embodied/gr00t_n1_7/eval/configs/robodojo/put_bottles_into_dustbin.yaml`, `gr00t_n1_6/...` |
-| DreamZero | `examples/embodied/dreamzero/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
+| LingBot-VA | `examples/lingbot_va/eval/configs/robodojo/stack_bowls_smoke.yaml`, `robodojo_all_tasks.yaml` |
+| pi0.5 | `examples/pi05/eval/configs/robodojo/stack_bowls.yaml` |
+| Spatial_Forcing | `examples/pi05/eval/configs/robodojo/stack_bowls_spatial_forcing.yaml` |
+| X-VLA | `examples/xvla/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
+| FastWAM | `examples/fastwam/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
+| GR00T-N1.7 / N1.6 | `examples/gr00t_n1_7/eval/configs/robodojo/put_bottles_into_dustbin.yaml`, `gr00t_n1_6/...` |
+| DreamZero | `examples/dreamzero/eval/configs/robodojo/put_bottles_into_dustbin.yaml` |
 
 Key config fields:
 

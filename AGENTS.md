@@ -1,124 +1,52 @@
 # AGENTS.md
 
-This file provides guidance to coding agents when working with code in this repository.
+LoongForge is a large-scale transformer training framework built on Loong-Megatron and TransformerEngine. The Megatron engine supports LLMs, VLMs, and diffusion models across NVIDIA GPUs and Kunlun XPUs. The Torch engine supports embodied models such as VLAs and WAMs. Supported training phases are `pretrain` and `sft` (supervised fine-tuning).
 
-## Project Overview
+## Core workflow & principles
 
-LoongForge is large-scale transformer training framework built on top of Megatron-LM (as a patched fork: Loong-Megatron) and TransformerEngine. It supports LLMs, VLMs (Vision-Language Models), VLAs (Vision-Language-Action Models), and Diffusion Models across both NVIDIA GPUs and Kunlun XPUs. Training phases supported: pretrain and SFT (supervised fine-tuning).
+Before modifying any module, read its implementation, direct callers, tests, configuration, and relevant docs (`CONTRIBUTING.md`, `README.md`, or design notes). Write code comments in concise English, and match the language and style of the target file when editing documentation.
 
-## Build & Setup
+- **Minimal diff:** Make the smallest change that completely solves the task. Preserve existing interfaces, error behavior, validation rules, and dependency choices unless the task explicitly requires changing them.
+- **Single ownership:** Give each concept, parameter, and type one clear owner. Reuse existing factories, registries, and runners; add configuration, abstractions, or helpers only for a concrete need.
+- **Boundary validation:** Validate and normalize unknown input once at its owning boundary. Keep temporary experiments and test-only controls out of production code.
+- **Explicit git actions:** Commit, push, merge, rebase, or publish only when explicitly requested by the user.
 
-### Quick Start (Docker — recommended)
+## Build & setup
+
+Clone the repository with its `third_party/Loong-Megatron` submodule:
+
 ```bash
 git clone --recurse-submodules https://github.com/baidu-baige/LoongForge.git
-# COMPILE_ENV: ampere | hopper | blackwell
+```
+
+Build the GPU Docker image from the checkout's parent directory (`COMPILE_ENV` accepts `ampere`, `hopper`, or `blackwell`):
+
+```bash
 docker build --build-arg COMPILE_ENV=hopper --build-arg ENABLE_LEROBOT=false \
   -t loongforge:latest -f ./LoongForge/docker/Dockerfile .
 ```
 
-### Source Install
+For a source GPU install, use `uv` with Python `>=3.10`:
+
 ```bash
-# 1. Clone with Megatron submodule
-git clone --recurse-submodules https://github.com/baidu-baige/LoongForge.git
 cd LoongForge
-
-# 2. Install LoongForge + dependencies
-uv pip install -e ".[gpu]"    # NVIDIA GPU
-uv pip install -e ".[xpu]"    # Kunlun XPU
-
-# 3. Setup TransformerEngine (clone, patch, build)
+uv venv .venv
+source .venv/bin/activate
+uv pip install -e ".[gpu]"
 python tools/setup_env.py --te-tag v2.9
 ```
 
-Note: `tools/setup_env.py` only handles TransformerEngine. Megatron-LM (Loong-Megatron) is a git submodule at `third_party/Loong-Megatron`, initialized via `--recurse-submodules`.
+`tools/setup_env.py` clones, patches, and installs TransformerEngine. For Kunlun XPU setups, install with `uv pip install -e ".[xpu]"` or build from `docker/Dockerfile.xpu`.
 
-### Build Package
+Build distribution packages using the repository's hatchling backend:
+
 ```bash
 python -m build --sdist --wheel --outdir dist/
 ```
 
-## Running Tests
+## Architecture & model integration
 
-E2E tests use a custom YAML-driven framework (`tests/llm_vlm/main.py`), not pytest.
-
-The entry script does NOT download artifacts. Provision the datasets, HuggingFace base
-models, and pre-converted checkpoints referenced by the selected configs first, then run:
-
-```bash
-# Run the default CI suite (all models in tests/llm_vlm/configs/)
-bash tests/llm_vlm/main_start.sh
-```
-
-### Running a Single Model Test
-
-Edit variables in `tests/llm_vlm/main_start.sh`:
-```bash
-# Run one model from tests/llm_vlm/configs/
-model_names="qwen3_14b"
-
-# Run one model from tests/llm_vlm/optional_configs/
-model_names="deepseek_v2/deepseek_v2_lite"
-include_optional=true
-
-# Run an entire model series from optional_configs/
-model_names="NONE"
-optional_subdir="internvl2.5"
-include_optional=true
-```
-
-Test configs: `tests/llm_vlm/configs/` (CI suite) and `tests/llm_vlm/optional_configs/` (regression, organized by model family). Each YAML defines model params and multi-step `scenarios` (checkpoint conversion + training).
-
-### Embodied/VLA Regression Tests
-
-`tests/embodied/` is the end-to-end regression suite for training scripts under
-`loongforge/embodied/` and `examples/embodied/`. Its entry point is
-`tests/embodied/run.sh`; execution, metric parsing, and baseline comparison are owned by
-`tests/embodied/cli.py`. Regression targets are registered in
-`tests/embodied/config/scripts.yaml` and run serially in manifest order.
-
-```bash
-# List available embodied regression targets
-bash tests/embodied/run.sh --list_models
-
-# Run the full regression suite on a chip
-bash tests/embodied/run.sh --chip a
-
-# Run selected targets
-bash tests/embodied/run.sh --chip a --models fastwam_ddp fastwam_ddp_zero1
-
-# Collect baselines for the current chip
-bash tests/embodied/run.sh --chip a --auto_collect_baseline
-
-# Artifacts are provisioned by the CI workflow/self-hosted runner before this step.
-
-# Validate commands/configuration without training
-bash tests/embodied/run.sh --chip a --dry_run
-```
-
-Embodied test conventions:
-
-- `tests/embodied/config/env.sh` centralizes `EMBODIED_CI_ROOT`,
-  `LOCAL_VLA_ARTIFACTS_ROOT`, log, and baseline paths. Prefer environment
-  overrides or this file when moving the suite to another machine.
-- Add every new training script to `tests/embodied/config/scripts.yaml`; the manifest
-  path is relative to `examples/embodied/`. Add a baseline under
-  `tests/embodied/baseline/<chip>/<name>.json` for each supported chip.
-- The executor injects `OUTPUT_DIR`, `TENSORBOARD_DIR`, and model-specific environment
-  variables. Training scripts should expose environment overrides for data, checkpoints,
-  caches, and output paths instead of relying on the executor to rewrite training args.
-- Loss and `grad_norm` are hard-checked by default. Missing baselines, non-zero training
-  exits, insufficient metrics, NaN/Inf, or skipped iterations fail the regression.
-  Performance regressions warn by default; clear performance improvements may update the
-  baseline.
-- `--auto_collect_baseline` collects results without comparison. Baselines are chip-specific
-  and must not be reused across different hardware without validation.
-- For changes to video/action preprocessing, text-embedding caches, or distributed strategy,
-  run the affected target's `--dry_run` first and then the real regression when artifacts
-  and hardware are available.
-
-## Training Launch Pattern
-
-Training scripts use `torchrun` for distributed execution. The PYTHONPATH must include both Megatron-LM and LoongForge:
+Training runs use `torchrun` for distributed execution. Megatron launch scripts prepend both Loong-Megatron and LoongForge to `PYTHONPATH`:
 
 ```bash
 PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
@@ -129,110 +57,110 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
     ...
 ```
 
-Key arguments: `--model-name` (maps to config via `config_map.py`) or `--config-file` (direct YAML path), `--training-phase` (pretrain/sft).
+### Engine dispatch & training runtime
 
-## Architecture
+- **Entrypoint & catalog:** `loongforge/train.py` resolves the target engine via `models/catalog.py:get_model_spec()` and runs `build_model_trainer(engine).train()`. `loongforge/models/catalog.py` maintains `MODEL_CONFIG_REGISTRY` and model-family constants, grouping YAML paths by engine, model family, and model name.
+- **Argument parsing:** `loongforge/engines/megatron/parser.py` merges Megatron CLI flags with Hydra YAML configs, while `loongforge/training/megatron_args.py` handles LoongForge flags and validation (with task-specific flags under `training/llm/`, `training/vlm/`, and `training/diffusion/`). Hydra overrides edit their target YAML node. Component settings take precedence over shared training settings, which take precedence over ordinary CLI flags. Two spellings of the same option in one node must agree. For Torch, `loongforge/training/torch_args.py` loads family config classes and merges CLI and YAML inputs into `TrainingArgs` (runtime), `ModelConfig` (architecture), and `DataConfig` (preprocessing).
+- **Config selection flags:** `--model-name` selects the engine and default YAML. Megatron also allows passing `--config-file` standalone without `--model-name`, whereas Torch requires `--model-name` to resolve config classes and uses `--config-file` strictly as an override.
+- **Trainer registration:** `loongforge/training/trainer_builder.py` loads the active engine's parser and recipes. `register_model_trainer(model_family, training_phase, engine=...)` registers recipes or trainer classes in `TRAINERS_BY_ENGINE`, dispatched by `(engine, model_family, training_phase)`.
+- **Recipes & execution loops:** `loongforge/engines/megatron/` and `loongforge/engines/torch/` implement distributed execution, precision, optimizers, training loops, and checkpointing.
+  - *Megatron:* `training/llm/`, `training/vlm/`, and `training/diffusion/` provide recipes whose providers and forward-step callbacks are bound to the pretrain loop by `engines/megatron/runner.py:MegatronTrainer`.
+  - *Torch:* `engines/torch/base_trainer.py:BaseTrainer` defines the training lifecycle. `training/embodied/sft.py:FinetuneTrainer` implements Torch SFT, with model-specific trainers under `training/embodied/custom/`. Passing `--use-tensor-wise-optimizer` enables tensor-wise updates under DDP.
 
-### Core Package: `loongforge/`
+### Models, data, evaluation & repository layout
 
-- **`train.py`** — Entry point. Calls `parse_train_args()` then `build_model_trainer(args).train()`.
-- **`train/parser.py`** — Argument parsing: merges Megatron CLI args with Hydra YAML configs (OmegaConf). Supports `--model-name` (looked up in `config_map.py`) or `--config-file`.
-- **`train/trainer_builder.py`** — Registry-based trainer dispatch. `register_model_trainer(model_family, training_phase)` decorator registers training functions per model family and phase.
-- **`train/megatron_trainer.py`** — `MegatronTrainer` wraps model_provider, dataset_provider, and forward_step into Megatron's `pretrain()` loop.
-- **`train/training_utils.py`** — Extended Megatron pretrain loop (heavily customized).
-- **`train/arguments.py`** — LoongForge-specific extra CLI arguments added on top of Megatron's.
-- **`train/validators.py`** — Validation logic for Megatron and LoongForge args.
-- **`train/pretrain/`** — Pretrain implementations for LLM and VLM.
-- **`train/sft/`** — SFT implementations for LLM, VLM, InternVL, ERNIE.
-- **`train/custom/`** — Custom model trainers (e.g., WAN diffusion, Pi0.5 VLA).
-- **`embodied/`** — Embodied/VLA training framework, including robot datasets, model
-  implementations, preprocessing, and DDP/FSDP/ZeRO launch integrations.
+- **Model registries:** Implementations live under `loongforge/models/foundation/`, `models/encoder/`, `models/omni_models/`, `models/diffusion/`, and `models/embodied/`, with shared layers in `models/common/` and hardware abstraction (`MultiAccModules`) in `models/dispatch.py`.
+  - *Megatron:* `loongforge/models/factory.py` registers configs (`register_model_config(family, arch)`) and providers (`register_model_provider(family)`), exposed via `get_model_config()`, `get_model_provider()`, and `get_model_family()`.
+  - *Torch:* `loongforge/models/embodied/registry.py` registers model classes with `register_model(model_type)` and instantiates them via `build_model(model_cfg)`.
+- **Data & evaluation:** `loongforge/data/llm/`, `data/vlm/`, `data/diffusion/`, `data/embodied/`, and `data/chat_templates/` implement datasets, preprocessing, collators, samplers, and chat templates; `data/dp_balance/` handles data-parallel load balancing for packed sequences. Embodied evaluation adapters, servers, and metrics live in `loongforge/evaluation/embodied/`.
+- **Configs, scripts & tooling:**
+  - `configs/models/<family>/<model>.yaml` & `configs/data/`: Hydra/OmegaConf model architecture configs and data templates.
+  - `examples/<model>/` & `examples_xpu/`: GPU and Kunlun XPU launch scripts setting environment defaults and CLI flags.
+  - `cookbook/`, `ops/`, & `docs/`: End-to-end project recipes, custom kernels, and bilingual (English/Chinese) documentation.
+- **Checkpoint conversion:** Offline conversion uses `tools/mcore_checkpoint_convert/module_convertor/model.py` (VLM conversion processes the language model, vision encoder, and projector separately before merging via `tools/mcore_checkpoint_convert/mcore/merge_megatron.py`), with examples under `examples/<model>/checkpoint_convert/`. `tools/mcore_bridge/` handles online Hugging Face/Megatron checkpoint loading and saving.
 
-### Model System: `loongforge/models/`
+### Onboarding a new model or Torch family
 
-- **`factory.py`** — Model registry. `register_model_config(family, arch)` registers model configs; `register_model_provider(family)` registers model provider functions (accepts a single family string or list of families). Lookups: `get_model_config()`, `get_model_provider()`, `get_model_family()`.
-- **`dispatch.py`** — Hardware-abstraction layer (`MultiAccModules`). Provides unified access to TransformerEngine or local linear/attention/norm implementations.
-- **`foundation/`** — LLM backbone implementations: LLaMA, Qwen (all versions through Qwen3-Next), DeepSeek, InternLM, MiniMax, MIMO, GLM. Each defines a transformer spec and config dataclass.
-- **`encoder/`** — Vision encoder implementations: base ViT, Qwen2-VL/3-VL, InternVL, LLaVA-OV, ERNIE-VL.
-- **`omni_models/`** — Multi-modal model composition: `OmniCombinationModel` assembles encoder + projector + decoder into a unified pipeline, with `model_chunk_schedule_plan.py` for pipeline parallelism scheduling.
-- **`common/`** — Shared layers (local norms, projectors, etc.).
-- **`custom/`** — Non-standard models (WAN diffusion, Pi0.5).
-- **`peft/`** — Parameter-efficient fine-tuning (LoRA) support.
+1. **Identify owners:** Map out the model, data, training, configuration, and example owners, reusing an existing provider, recipe, or trainer whenever it fits.
+2. **Register & bind:** Add the required config/provider or Torch model registration, model YAML, catalog binding, and launch scripts. Keep the catalog family, YAML `model_type`, and trainer registration aligned.
+3. **Torch family conventions:** Register only the YAML path under the Torch family in `MODEL_CONFIG_REGISTRY`. The first directory in that path names the Python package under both `models/embodied/` and `data/embodied/`. Define the model dataclass in `model_configuration_<package>.py` (also supports `modeling_configuration_<package>.py`), with a `model_type` default matching the catalog family. Define one data dataclass in `data_configuration_<package>.py` at the data package root or under `transforms/`. All variants of a family share these classes.
+4. **Register embodied regression (if applicable):** Add every new embodied training script to `tests/embodied/config/scripts.yaml` and commit chip-specific baselines under `tests/embodied/baseline/<chip>/<name>.json`.
 
-### Configuration System: `configs/`
+## Coding style & security
 
-- **`configs/models/<family>/<model>.yaml`** — Hydra/OmegaConf YAML configs defining model architecture params. The `_target_` field maps to a Python config dataclass (e.g., `loongforge.models.foundation.LLaMAConfig`).
-- **`configs/data/`** — Data configuration templates.
-- **`loongforge/utils/config_map.py`** — `MODEL_CONFIG_REGISTRY` maps `--model-name` strings to `{"config_path": ..., "config_name": ...}` dicts. Contains 80+ model entries.
+### Formatting, naming & typing
 
-### Data Pipeline: `loongforge/data/`
+- Follow PEP 8 and surrounding module conventions: 4 spaces (no tabs), imports grouped into standard library, third-party, and local blocks, and no wildcard imports unless required by an existing package export.
+- Use `snake_case` for functions, methods, variables, and modules; `PascalCase` for classes; and `UPPER_SNAKE_CASE` for constants. Keep model names, model families, model types, and trainer names distinct.
+- Add parameter and return type annotations to new public functions and non-trivial internal interfaces. Prefer concrete types and typed dataclasses or schemas at configuration boundaries; avoid `Any` unless a boundary is genuinely untyped.
+- Use Python 3.10+ built-in generics and union syntax (`|`) in new code when consistent with the file, without rewriting untouched legacy annotations purely for style.
 
-- SFT datasets with sharegpt/alpaca format support, multimodal data handling, data packing, DP load balancing.
-- `mm_plugin.py` — Multi-modal data plugin for processing images/video.
-- `dp_balance/` — Data-parallel load balancing for packed sequences.
+### Structure, state & error handling
 
-### Checkpoint Conversion: `tools/mcore_checkpoint_convert/`
+- Keep functions focused and interfaces small. Remove redundant variables, pass-through parameters, and unnecessary wrappers. Extract a helper only when it isolates an independent boundary or clarifies a complex call.
+- Never use mutable default arguments. Make mutable state ownership explicit, and avoid hidden module-level state unless required by a registry or runtime contract.
+- Keep engine-specific or optional dependencies (such as Megatron, TransformerEngine, or LeRobot) scoped to their owning packages or lazy-imported at runtime so unrelated entrypoints and checks still load.
+- Do not duplicate input checks already guaranteed by an owning schema, constructor, or type contract.
+- Raise specific exceptions with actionable context for invalid input. Never silently coerce unsupported values, catch `Exception` without recovery, or discard original exception causes (`raise ... from err`).
+- Use `try`/`except` only to recover, enrich context, or translate exceptions. Use context managers for files, locks, temporary resources, and closable handles.
 
-Primary entry point: `tools/mcore_checkpoint_convert/module_convertor/model.py`.
+### Runtime, distributed & security
 
-For LLM models (single step):
+- Use the module logger for library and training diagnostics rather than `print`. Gate rank-0-only logs, directory creation, and file writes in distributed paths so worker ranks do not race or spam output.
+- Keep device, dtype, RNG state, and distributed behavior explicit in Torch code. Avoid hardcoding `.cuda()` or NVIDIA-only APIs in shared paths; route accelerator-specific logic through `models/dispatch.py:MultiAccModules` or explicit device variables. Preserve collective call ordering and avoid adding synchronization or memory allocations inside hot loops without profiling evidence.
+- Pass subprocess arguments as a list, avoid `shell=True` on user-controlled values, set timeouts, and clean up child processes that could block.
+- Parse YAML with `yaml.safe_load` (never raw `yaml.load`, matching Ruff `S506`) and avoid unsafe deserialization (`eval`, `exec`, or untrusted `pickle`) on external inputs.
+- Keep secrets, credentials, private URLs, private filesystem paths, full environment dumps, and sensitive dataset metadata out of code, tests, logs, and documentation.
+
+### Comments, config & licensing
+
+- Keep comments and docstrings brief and accurate, explaining non-obvious constraints or compatibility requirements rather than restating code or recording edit history. Document meaningful arguments, returns, and raised exceptions on public APIs.
+- Add user-facing configuration only when users must choose between multiple valid behaviors; determine single-choice values in code.
+- Preserve SPDX, copyright, license, and external attribution headers, and record provenance when copying external code.
+
+## Testing, verification & review
+
+### Static & style checks
+
+Run focused checks on changed files before completing a task:
+
 ```bash
-python tools/mcore_checkpoint_convert/module_convertor/model.py \
-    --load_platform=huggingface --save_platform=mcore \
-    --config_file=<yaml> --convert_file=<json> \
-    --tensor_model_parallel_size=N --pipeline_model_parallel_size=M \
-    --load_ckpt_path=<hf_path> --save_ckpt_path=<mcore_path>
+uv run ruff check <changed-python-files>
+uv run python -m py_compile <changed-python-file.py>
+git diff --check
+pre-commit run --files <changed-files>
+python3 .github/scripts/sensitive_scan.py --paths <changed-files>
 ```
 
-For VLM models (multi-step pipeline): convert language model, vision encoder, adapter/projector separately, then merge via `tools/mcore_checkpoint_convert/mcore/merge_megatron.py`.
+`pyproject.toml` configures Ruff for Python 3.10 with a 120-character line limit, `E4`, `E7`, `E9`, `F`, and `S506` rules, and `third_party` excluded. Follow the repository's configured ignores and formatting conventions.
 
-Additional tools: `merge_megatron_expert.py` (MoE expert merging), FP8 conversion support (bf16↔fp8). Example scripts in `examples/<model>/checkpoint_convert/`.
+### Integration & regression suites
 
-### Custom Ops: `ops/`
+Check existing tests for the affected entry points and consumers first. If an existing test would catch the regression, run it and skip adding another. When coverage is missing, extend the closest existing test or add a case at the smallest layer that exercises the behavior. Runtime, distributed, GPU, simulator, checkpoint, and numerical changes require corresponding runtime execution evidence.
 
-Custom CUDA kernels: `sparse_mla_fwd/`, `sparse_mla_bwd/` (sparse MLA attention), `lightning_indexer_bwd/`.
+- **LLM/VLM E2E (`tests/llm_vlm/`):** Driven by the YAML framework in `tests/llm_vlm/main.py`. Provision required datasets, Hugging Face base models, and converted checkpoints first (see `tests/llm_vlm/README.md`), then run:
+  ```bash
+  bash tests/llm_vlm/main_start.sh
+  ```
+  CI configs live in `tests/llm_vlm/configs/` and optional regressions in `tests/llm_vlm/optional_configs/`. Filter targets via `model_names` in `tests/llm_vlm/main_start.sh` (set `include_optional=true` for optional suites, or `model_names="NONE"` with `optional_subdir` to run an entire model series).
+- **Embodied regression (`tests/embodied/`):** `tests/embodied/run.sh` invokes `tests/embodied/cli.py` to execute registered targets serially from `tests/embodied/config/scripts.yaml` (paths relative to `examples/`), parse metrics, and compare against baselines (see `tests/embodied/README.md`):
+  ```bash
+  bash tests/embodied/run.sh --list_models
+  bash tests/embodied/run.sh --chip a
+  bash tests/embodied/run.sh --chip a --models fastwam_ddp fastwam_ddp_zero1
+  bash tests/embodied/run.sh --chip a --auto_collect_baseline
+  bash tests/embodied/run.sh --chip a --dry_run
+  ```
+  - `tests/embodied/config/env.sh` centralizes `EMBODIED_CI_ROOT`, `LOCAL_VLA_ARTIFACTS_ROOT`, log, and baseline paths; prefer environment overrides or this file when relocating the suite.
+  - The executor injects `OUTPUT_DIR`, `TENSORBOARD_DIR`, and model-specific environment variables. Training scripts should expose overrides for data, checkpoints, caches, and output paths.
+  - Loss and `grad_norm` regressions, missing baselines, non-zero exits, insufficient metrics, NaN/Inf values, and skipped iterations fail the run by default. Performance regressions emit warnings by default, and verified speedups may update the baseline.
+  - `--auto_collect_baseline` records metrics without comparison; baselines are chip-specific and must be validated on target hardware.
+  - For video/action preprocessing, text-embedding caches, or distributed-strategy changes, run `--dry_run` on affected targets first, then run full regressions once artifacts and hardware are available.
+- **Mcore-Bridge roundtrip:** Online checkpoint conversion roundtrip tests live under `tests/mcore_bridge_roundtrip/`.
 
-### Examples: `examples/`
+When reporting verification results, state the exact commands run, any failures and their scope, and relevant untested boundaries.
 
-Shell scripts for each supported model family with pretrain/SFT/checkpoint-conversion configs. Pattern: `examples/<model>/{pretrain,sft,checkpoint_convert}/`.
+### Code & PR review
 
-### XPU Support: `examples_xpu/`
-
-Kunlun XPU training scripts, mirroring `examples/` structure.
-
-## Key Patterns
-
-### Adding a New Model
-
-1. Create a config dataclass in `loongforge/models/foundation/` (or `encoder/` for vision), decorated with `@register_model_config(family, arch)`.
-2. Create a model provider function decorated with `@register_model_provider(family)`.
-3. Register a trainer function with `@register_model_trainer(family, training_phase)`.
-4. Add YAML config under `configs/models/<family>/`.
-5. Add entry in `loongforge/utils/config_map.py` `MODEL_CONFIG_REGISTRY`.
-6. Add example launch scripts under `examples/<model>/`.
-
-### Configuration Flow
-
-CLI args + Hydra YAML config -> `parse_train_args()` -> merged `args` namespace -> `build_model_trainer(args)` dispatches to registered trainer (looks up model_family from Hydra config's `model_type`) -> `MegatronTrainer.train()` runs the Megatron pretrain loop.
-
-### Model Family Constants
-
-Defined in `loongforge/utils/constants.py`. These classes (inheriting `_BaseFamilies`) drive dispatch logic throughout the codebase:
-- **`LanguageModelFamilies`**: llama, llama2, llama3, llama3.1, qwen, qwen1.5, qwen2, qwen2.5, qwen3, qwen3_next, deepseek, internlm2.5, minimax, mimo, glm
-- **`VisionLanguageModelFamilies`**: qwen2_vl, qwen2_5_vl, qwen3_vl, llava_ov_1_5, vlm, intern_vl, ernie4_5_vl, qwen3_5, kimi_k2_5
-- **`CustomModelFamilies`**: wan2_2_i2v
-- **`VisionLanguageActionModelFamilies`**: pi05, gr00t_n1_6
-
-### Dependency Management
-
-Megatron-LM is managed as a git submodule (`third_party/Loong-Megatron` → `baidu-baige/Loong-Megatron`). TransformerEngine is cloned and patched by `tools/setup_env.py`. LoongForge itself is a Python package (`pyproject.toml`, hatchling build backend).
-
-## Patches
-
-`third_party/patches/TransformerEngine_v2.9/` contains patch files applied to upstream TransformerEngine during setup. These implement LoongForge-specific optimizations and fixes.
-
-## Code Review
-
-When asked to review a pull request or a diff (e.g. via `@claude review this PR`), follow `skills/code-review/SKILL.md` exactly: its checklist, severity tags (🔴 Critical / 🟠 Major / 🟡 Minor / 🟢 Nit), and output format are the authoritative contract for review output.
-
-**Posting findings — prefer inline comments.** For every finding tied to specific code, call the `mcp__github_inline_comment__create_inline_comment` tool to post it on the exact `file:line` (or `startLine`–`line` range) instead of listing it in the summary. Use the top-level summary comment ONLY for: the overall `Verdict`, the 2–4 sentence `Summary`, the `Tests` line, and the `Checklist` table. Each inline comment body should follow the same severity-tag format as the SKILL spec (`🔴 Critical: ...`, `🟠 Major: ...`, etc.). Set `confirmed: true` only on real review findings — never on probes or self-tests.
+- Read the full diff, affected files, direct callers, tests, configs, and public interfaces. Follow `skills/code-review/SKILL.md` exactly for checklist items, severity tags, and output structure, citing exact file and line numbers, severity, impact, and a concrete fix for every finding.
+- For GitHub PR reviews, post code-specific findings as inline comments on the exact file and line via `mcp__github_inline_comment__create_inline_comment` (setting `confirmed: true` only for verified findings). Keep the top-level summary concise with `Verdict`, a 2–4 sentence `Summary`, the `Tests` line, and the `Checklist` table, stating the behavior, reason, and checks actually run.

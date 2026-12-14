@@ -18,7 +18,7 @@ The evaluator picks the path from the config:
 | `servers` and `pools` | coordinated | One inference service per GPU, `n_sims_per_server` sim workers per GPU, global FIFO queue |
 
 Both paths use the same runners and the same output schema, so an existing
-`examples/embodied/*/eval/configs/*.yaml` keeps working unchanged.
+`examples/*/eval/configs/*.yaml` keeps working unchanged.
 
 ## 2. Configuration reference
 
@@ -139,12 +139,12 @@ A trial run measures throughput at several `N` values before committing to a ful
 evaluation. Use the calibration entry point:
 
 ```bash
-python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
     --config run.yaml --n 6,8,10,12 --gpus 0,1,2,3,4,5,6,7
 ```
 
 A fill-in template with every field annotated is
-[`examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml);
+[`examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml);
 `--n` overrides its `calibrate.n`, `--gpus` the serving GPU set.
 
 Read the curve with two metrics:
@@ -173,10 +173,10 @@ and that cost disappears:
 # once, in the policy environment -- one service per serving GPU
 LOONGFORGE_EVAL_TIMING=1 LOONGFORGE_EVAL_TIMING_PATH=/tmp/resident_timing.json \
 LOONGFORGE_EVAL_TIMING_FLUSH_EVERY=1 \
-python -m loongforge.embodied.eval.servers.loongforge_server --config resident.yaml
+python -m loongforge.evaluation.embodied.servers.loongforge_server --config resident.yaml
 
 # then, in the benchmark environment
-python -m loongforge.embodied.eval.orchestrator.calibration.calibrate \
+python -m loongforge.evaluation.embodied.orchestrator.calibration.calibrate \
     --config calib.yaml --n 6,8,10 --out /tmp/calib
 ```
 
@@ -192,7 +192,7 @@ calibrate:
 Rules and caveats:
 
 The reference run behind §5's numbers is checked in as
-[`examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/embodied/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml)
+[`examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml`](../../../../examples/fastwam/eval/configs/robotwin/robotwin_fastwam_calib.yaml)
 -- 8 resident services, a 5-task `demo_clean` mix at 100 episodes each, and
 `idle_exit` retiring the pool after both sweep points. Paths there are placeholders.
 
@@ -293,7 +293,7 @@ To stay as close to vanilla as possible, disable the corresponding switches:
 
 ## 9. Compatibility
 
-- Existing `examples/embodied/*/eval/*.sh` scripts and configs are unchanged.
+- Existing `examples/*/eval/*.sh` scripts and configs are unchanged.
 - Defaults are unchanged except LIBERO's `return_action_chunk`, which defaults to `true`
   on this branch (it was validated against the legacy cache path over 80 episodes: no
   success flips, 79/80 identical step counts, ~9.8× fewer requests).

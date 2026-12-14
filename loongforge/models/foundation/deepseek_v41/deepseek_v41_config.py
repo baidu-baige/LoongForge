@@ -9,7 +9,7 @@ from typing import List, Optional, Union
 import torch.nn.functional as F
 
 from loongforge.models.common.base_model_config import BaseModelMLAConfig
-from loongforge.utils.constants import VisionLanguageModelFamilies
+from loongforge.models.catalog import VisionLanguageModelFamilies
 
 
 @dataclass

@@ -14,7 +14,7 @@ import torch
 pytest.importorskip("triton")
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="COATAdamW needs a CUDA GPU")
 
-from loongforge.embodied.optimizer.coat_adamw import FP8_MAX, QGROUP, CoatAdamW  # noqa: E402
+from loongforge.engines.torch.optimizer.coat_adamw import FP8_MAX, QGROUP, CoatAdamW  # noqa: E402
 
 LR, BETAS, EPS, WD = 2.5e-5, (0.9, 0.95), 1e-8, 0.01
 EXPAND_MIN = 16
