@@ -90,8 +90,7 @@ def flash_mla_sparse_bwd_sm80(
     query tokens that have no valid key.  P is recomputed from q, kv and lse rather
     than stashed, so the only extra state the forward has to keep is ``lse``.
 
-    ``fast_mode`` is accepted and ignored: on FP8-capable GPUs it selects a lower-precision
-    variant, and there is only one variant here.
+    The SM80 kernel ignores ``fast_mode``. The argument is kept for API compatibility.
     """
     if topk_length is not None:
         raise NotImplementedError("sm80 sparse MLA does not support topk_length")

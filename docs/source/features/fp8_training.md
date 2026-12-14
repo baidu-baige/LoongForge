@@ -35,7 +35,7 @@ This section lists the feature flags / environment variables required to turn th
 | `FP8_QUANT_FWD_INP_AMAX_EPS` | Epsilon clamp for **forward activation** amax (avoid div-by-zero → NaN). **Default 0, recommended 1e-12** |
 | `FP8_QUANT_FWD_WEIGHT_AMAX_EPS` | Same for **forward weight** amax. |
 | `FP8_QUANT_BWD_GRAD_AMAX_EPS` | Same for **backward gradient** amax. If NaN appears in back-prop, check this first. |
-| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | Store scaling factors in **FP32** instead of E8M0 when set to `1`. Do **not** enable on unsupported GPUs. |
+| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | Set to `1` to use **FP32** scaling factors. Leave it unset or set it to `0` when the kernel requires E8M0 scales. |
 | `NVTE_FP8_BLOCK_SCALING_FWD_INP_POWER2` | Force **E8M0** scales for forward activations when set to `1`. |
 | `NVTE_FP8_BLOCK_SCALING_FWD_WEIGHT_POWER2` | Force **E8M0** scales for forward weights when set to `1`. |
 | `NVTE_FP8_BLOCK_SCALING_BWD_GRAD_POWER2` | Force **E8M0** scales for backward grads when set to `1`. |
