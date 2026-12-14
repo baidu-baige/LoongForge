@@ -172,7 +172,7 @@ def test_sparse_mla_sm80_matches_reference(chunk_offset):
 def test_sparse_mla_sm80_backward_matches_reference():
     """The sm80 sparse MLA backward must agree with the reference through LoongForge.
 
-    The pre-existing TileLang `major != 10` fallback is not on this path: on A100 it
+    The TileLang backward is not on this path: on A100 it
     requests 216 KB of dynamic shared memory against a 164 KB limit and cannot run.
     """
     q, kv, idx, s_q, topk, h_q, d_v = _mla_inputs(64)

@@ -108,9 +108,9 @@ TRAINING_ARGS=(
   --distributed-timeout-minutes 60
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
-  # Omni's fused DSA path (indexer via deep_gemm.fp8_mqa_logits + FlashMLA sparse
-  # attention) needs FP8 attention hardware. Drop this flag to fall back to the
-  # portable mcore DSA implementation, which also runs on Ampere.
+  # Fused DSA uses a BF16 indexer on SM80. The FP8 path uses DeepGEMM
+  # for indexer logits, FlashMLA for the forward pass and TileLang for backward.
+  # Drop this flag to select portable mcore DSA.
   --use-dsa-fused
 )
 

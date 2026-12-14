@@ -3,9 +3,10 @@
 
 """Backend selection for the fused-DSA kernels.
 
-The fused DSA path resolves its kernel entry points lazily.  In-tree SM80
-(Ampere) kernels are selected when available; ``torch_ref`` is the permanent
-fallback and the only backend that runs without any custom kernel installed.
+The fused DSA path resolves its kernel entry points lazily.  The SM80 path
+uses in-tree BF16 kernels.  The FP8 path uses FlashMLA forward and TileLang
+backward.  All backends, including ``torch_ref``, require FlashInfer or
+``radix_topk`` for top-k selection.
 
 Selection order: explicit ``--dsa-kernel-backend`` >
 ``LOONGFORGE_DSA_KERNEL_BACKEND`` env var > compute capability.
@@ -48,6 +49,8 @@ BACKEND_TORCH_REF = "torch_ref"
 BACKEND_TILELANG = "tilelang"
 BACKEND_AUTO = "auto"
 
+# Only selected by auto, never requested through the CLI or environment.
+_BACKEND_FP8 = "fp8"
 VALID_BACKENDS = (BACKEND_AUTO, BACKEND_SM80, BACKEND_TORCH_REF, BACKEND_TILELANG)
 
 # Head count lightning_indexer_sm80 is compiled for (src/common.cuh kNumHeads).
@@ -58,8 +61,9 @@ _SM80_INDEXER_BLOCK_ELEMS = 1 << 29
 
 _MISSING_HINT = (
     "fused DSA backend {backend!r} needs {what}. "
-    "Install the matching kernel package, or fall back with "
-    "--dsa-kernel-backend torch_ref (correct but slow)."
+    "Install the matching package. For indexer logits and sparse MLA, "
+    "--dsa-kernel-backend torch_ref provides a slow reference implementation. "
+    "Top-k still requires flashinfer or radix_topk."
 )
 
 
@@ -69,8 +73,7 @@ def _auto_backend() -> str:
     major, minor = torch.cuda.get_device_capability()
     if (major, minor) == (8, 0) or (major == 8 and minor < 9):
         return BACKEND_SM80
-    # No in-tree kernel path is configured for the other capabilities.
-    return BACKEND_TORCH_REF
+    return _BACKEND_FP8
 
 
 def _requested_backend(args=None) -> str:
@@ -109,11 +112,11 @@ class DSAKernelBackend:
     @property
     def indexer_is_fp8(self) -> bool:
         """Whether the indexer expects FP8 e4m3 q/k plus per-token dequant scales."""
-        return False
+        return self.name == _BACKEND_FP8
 
     @property
     def has_sparse_mla_fwd_kernel(self) -> bool:
-        return self.name == BACKEND_SM80
+        return self.name in (_BACKEND_FP8, BACKEND_SM80)
 
     def _get(self, key, loader):
         if key not in self._cache:
@@ -281,6 +284,13 @@ class DSAKernelBackend:
         """
         if self.has_sparse_mla_fwd_kernel:
             def _load():
+                if self.name == _BACKEND_FP8:
+                    try:
+                        from flash_mla_fwd import flash_mla_sparse_fwd
+
+                        return flash_mla_sparse_fwd
+                    except ImportError as exc:
+                        raise self._missing("flash_mla_fwd") from exc
                 try:
                     from flash_mla_sm80 import flash_mla_sparse_fwd_sm80
 
@@ -308,14 +318,13 @@ class DSAKernelBackend:
                        q_start_index_s=0, topk_length=None, fast_mode=False,
                        attn_sink=None):
         """Sparse MLA backward, returning ``(grad_q, grad_kv)``."""
-        if self.name in (BACKEND_SM80, BACKEND_TILELANG):
+        if self.name in (BACKEND_SM80, BACKEND_TILELANG, _BACKEND_FP8):
             if self.name == BACKEND_SM80:
                 try:
                     from flash_mla_sm80 import flash_mla_sparse_bwd_sm80
                 except ImportError:
-                    # Deliberately *not* falling back to TileLang here.  The
-                    # pre-existing `major != 10` TileLang path does not run on
-                    # A100/A800: with h_q=128 it splits the heads in two and then
+                    # TileLang does not run on A100/A800: with h_q=128 it
+                    # splits the heads in two and then
                     # asks for 216 KB of dynamic shared memory (Q, dO and the dkv
                     # accumulators for 64 heads x 512), against a 164 KB limit, and
                     # fails with "Failed to set the allowed dynamic shared memory
@@ -343,9 +352,8 @@ class DSAKernelBackend:
 
 
 # ---------------------------------------------------------------------------
-# PyTorch references.  These are the numerical ground truth for the CUDA
-# kernels and the only path that needs no custom kernel at all.  They are
-# memory hungry by construction, so keep sequence lengths small when using them.
+# PyTorch references for indexer logits and sparse MLA.  Keep sequence
+# lengths small because these implementations materialise large tensors.
 # ---------------------------------------------------------------------------
 
 _WARNED = set()
@@ -506,7 +514,7 @@ def _ref_sparse_mla_bwd(q, kv, out, grad_out, indices, lse, sm_scale, q_start_in
 
 def _tilelang_sparse_mla_bwd(q, kv, out, grad_out, indices, lse, sm_scale,
                              q_start_index_s):
-    """TileLang sparse MLA backward, the pre-existing ``major != 10`` fallback.
+    """TileLang sparse MLA backward.
 
     The TileLang kernel wants natural-log ``lse``; the CUDA forward already
     returns natural log, so no conversion is applied here.  The historical

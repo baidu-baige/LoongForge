@@ -80,7 +80,7 @@ SFT_ARGS=(
   # --chat-template-kwargs '{"reasoning_effort": "high"}'
   --sft-num-preprocess-workers 16
   --no-check-for-nan-in-loss-and-grad
-  # FP8 attention fallback:
+  # To switch to portable mcore DSA:
   #   1. Drop --packing-sft-data because portable DSA cannot currently consume packed THD input.
   #   2. Drop --use-dsa-fused to select portable mcore DSA.
   #   3. On GPUs without FP8 Tensor Cores, drop --fp8-format,
@@ -128,9 +128,9 @@ TRAINING_ARGS=(
   --distributed-timeout-minutes 60
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
-  # Omni's fused DSA path (indexer via deep_gemm.fp8_mqa_logits + FlashMLA sparse
-  # attention) only supports FP8 attention. On other GPU architectures, drop this
-  # flag to select the portable mcore DSA implementation.
+  # Fused DSA uses a BF16 indexer on SM80. The FP8 path uses DeepGEMM
+  # for indexer logits, FlashMLA for the forward pass and TileLang for backward.
+  # To disable fused DSA, also disable packing as described above.
   --use-dsa-fused
 )
 

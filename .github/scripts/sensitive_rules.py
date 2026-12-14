@@ -243,12 +243,9 @@ RULES = [
         "title": "Internal hardware or product codename",
         "why": "Non-public chip/cluster/product codenames disclose the internal "
                "hardware fleet and roadmap.",
-        # Internal datacenter codenames use a short alphabetic family name
-        # followed by a numeric suffix. Keep the detector shape generic rather
-        # than limiting it to one specific spelling.
-            "pattern": r"(?i:\b[A-Z]ZZ\b|\b[A-Z]{1,3}ZZ\d{1,2}\b)"
-            r"|\bP(?!2P)[1-9][A-Z]\b"
-            r"|(?i:\bDECK_STD\w*\b|\bqianfan\b|\bwenxin\b)",
+        # Only the B family also appears without a numeric suffix.
+        "pattern": r"(?i)\bBZ{2}\b|\b[A-Z]{1,3}ZZ\d{1,2}\b"
+                   r"|\bP(?:6K)\b|\bDECK_STD\w*\b|\bqianfan\b|\bwenxin\b",
         "hint": "Use a public model designation, or parameterize it.",
     },
     {

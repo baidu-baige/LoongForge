@@ -37,11 +37,11 @@ def add_llm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default="auto",
         choices=["auto", "sm80", "torch_ref", "tilelang"],
         help="Kernel backend for the fused DSA path. 'auto' selects sm80 "
-             "(BF16 indexer, Ampere has no FP8 tensor cores) on A100/A800; "
-             "other capabilities use 'torch_ref'. "
-             "'torch_ref' runs the PyTorch reference implementations -- correct "
-             "but slow and memory hungry, intended for numerical validation and "
-             "for machines with no DSA kernels installed. 'tilelang' forces the "
+             "on SM80-SM88, the FP8 indexer with FlashMLA forward and TileLang "
+             "backward on other CUDA devices, and 'torch_ref' without CUDA. "
+             "'torch_ref' uses PyTorch for indexer logits and sparse MLA on short "
+             "validation sequences. All backends require FlashInfer or radix_topk "
+             "for top-k selection. 'tilelang' forces the "
              "TileLang sparse-MLA backward. Default: auto"
     )
     group.add_argument(
