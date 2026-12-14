@@ -128,7 +128,7 @@ def get_config_from_file(config_file: str):
 
 
 def get_device_arch_version():
-    """Returns GPU arch version (8: Ampere, 9: Hopper, 10: newer architecture, ...)"""
+    """Return the major compute capability of the GPU."""
     return torch.cuda.get_device_properties(torch.device("cuda:0")).major
 
 
