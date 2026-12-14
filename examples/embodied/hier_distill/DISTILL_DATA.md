@@ -66,3 +66,27 @@ bash examples/embodied/hier_distill/run_qwen_sys2_smoke.sh . \
 脚本选取 `insert_tubes/init0` 的第二次决策，保留六张图和真实工具调用。沿用 Qwen2.5-VL 图像插件，使用支持工具调用的渲染器。`DISTILL_NATIVE_BATCH` 来自原生训练器的 batch，检查只有第二次调用受监督。该脚本只尝试一步，不保存 checkpoint。
 
 冒烟环境可用 `DISTILL_VISION_SDPA=1`：仅当 Transformer Engine 对无掩码的 `thd` 自注意力拒绝选择后端时，按原 `cu_seqlens` 分段，改用 PyTorch SDPA。它不改变数据或标签，不作为正式训练的默认后端。若只看到 `DISTILL_NATIVE_BATCH`、没有训练迭代日志，表示数据已接通，但优化器步骤尚未验证。
+
+## LoongForge π0.5 Sys1 多局 SFT
+
+在 LoongForge 训练环境中，从仓库根目录执行。`batch_export/index.json` 是上面 `--batch` 导出的索引，manifest 可以放在同一目录，不会复制图片或动作。
+
+```bash
+PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+  python examples/embodied/hier_distill/prepare_pi05_replay_manifest.py \
+  batch_export/index.json batch_export/pi05_manifest.json --val-fraction 0.2 --seed 42
+
+DATA_PATH="$PWD/batch_export/pi05_manifest.json" \
+CHECKPOINT_PATH=/path/to/pi05_base_pytorch \
+TOKENIZER_PATH=/path/to/paligemma-3b-pt-224 \
+OUTPUT_DIR="$PWD/outputs/pi05_robodojo" \
+  bash examples/embodied/hier_distill/run_pi05_robodojo_sft.sh
+```
+
+入口是 `torchrun` → 原生 `FinetuneTrainer` → `lerobot_datasets / robodojo_replay`。默认只训练 action expert 及动作投影，使用 PyTorch 基座，不直接加载老师的 Orbax/JAX 权重。用 `GPUS_PER_NODE`、`TRAIN_ITERS`、`PER_DEVICE_BATCH_SIZE` 等环境变量设置训练规模；快速验证可用 `TRAIN_ITERS=3 SAVE_INTERVAL=0 LOG_INTERVAL=1`，不保存 checkpoint。
+
+每个样本取一次 Sys1 RPC 起点的三路图（头部、左腕、右腕）、实际指令和 14 维动作前状态；监督目标是这次 RPC 实际发出的 10×14 绝对关节/夹爪命令。原生预处理把状态归一化、离散化后拼入指令，把动作按训练集的 q01/q99 归一化并补至模型的 32 维输入宽度。动作 loss 只覆盖前 14 维。当前 π0.5 loss 不支持时间掩码，`executed < 10` 的段不会进此 loader，也不会用于拟合统计。
+
+manifest 只选成功导出，其中一局只属于一个 split。训练和验证使用同一套由 train 拟合的统计量；保留 manifest 以便复现拆分和归一化。`split=val` 可供独立评估代码读取，启动脚本只训练 `train`，不会自动跑验证 loss。若另一训练入口需要相同拆分，可按 manifest 的 `episode` 字段选取同局的另一侧数据。
+
+一次真实数据验收：10 局共 361 个 RPC 段，训练 8 局 / 297 个完整段，验证 2 局 / 58 个完整段，排除 6 个短段。两侧均通过原生 DataLoader 取 batch；单卡以 batch size 2 跑完 3 步训练，无跳步或 NaN，未保存 checkpoint。这个结果只验证训练接通，不代表完整训练或验证集指标。
