@@ -1,8 +1,8 @@
 # FP8 Training
 
-DeepSeek-V3 models adopt **Blockwise FP8** training:
-* Finer-grained scaling (tile-wise for activations, block-wise for weights) replaces per-tensor quantisation, cutting quantisation noise.
-* Up-to-date amax statistics reduce distribution-shift error that plagues delayed updates.
+DeepSeek-V3 models adopt **Blockwise FP8** training:  
+* Finer-grained scaling (tile-wise for activations, block-wise for weights) replaces per-tensor quantisation, cutting quantisation noise.  
+* Up-to-date amax statistics reduce distribution-shift error that plagues delayed updates.  
 
 This section lists the feature flags / environment variables required to turn the scheme on in LoongForge, gives a proven recipe, and collects troubleshooting hints.
 

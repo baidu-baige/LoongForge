@@ -11,7 +11,8 @@
 // tokens with no valid key.
 //
 // This replaces flash_mla_fwd.flash_mla_sparse_fwd on Ampere, whose accelerator
-// path is unavailable here. Structure is a standard online-softmax
+// path keeps its accumulators in TMEM and issues 2-SM cluster UMMA; neither
+// exists here.  Structure is a standard online-softmax
 // flash-attention loop built on mma.sync.m16n8k16.
 
 #include <torch/extension.h>
