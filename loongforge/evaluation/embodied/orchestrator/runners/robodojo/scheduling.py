@@ -240,7 +240,7 @@ def run_resident_batch(
                     rc = rc or 1
                 returncodes[index] = rc
                 event("finish", index, slot, returncode=rc, error=summary.get("error") or "")
-                if rc and attempts[index] < max_attempts:
+                if rc and rc != coordinator.GAVE_UP_RETURNCODE and attempts[index] < max_attempts:
                     pending.appendleft(index)
                     event("retry", index, slot, attempt=attempts[index])
     finally:
@@ -269,12 +269,18 @@ def run_shards(
         (Path(worker) / "robodojo_summary.json").unlink(missing_ok=True)
         return shard_config(config, shard, url, worker, **placement)
 
-    _, failed = dispatch(shards, indices, build_config=launch_config, completion=unit_completed)
+    returncodes, failed = dispatch(shards, indices, build_config=launch_config, completion=unit_completed)
+    gave_up = [i for i in failed if returncodes.get(i) == coordinator.GAVE_UP_RETURNCODE]
+    retryable = [i for i in failed if returncodes.get(i) != coordinator.GAVE_UP_RETURNCODE]
     repairs = 0
-    while failed and repairs < max_repair_rounds:
+    while retryable and repairs < max_repair_rounds:
         retry_plan = list(shards)
-        for index in failed:
+        for index in retryable:
             retry_plan[index] = retry_shard(shards[index])
-        _, failed = dispatch(retry_plan, failed, build_config=launch_config, completion=unit_completed)
+        returncodes, next_failed = dispatch(
+            retry_plan, retryable, build_config=launch_config, completion=unit_completed
+        )
+        gave_up.extend(i for i in next_failed if returncodes.get(i) == coordinator.GAVE_UP_RETURNCODE)
+        retryable = [i for i in next_failed if returncodes.get(i) != coordinator.GAVE_UP_RETURNCODE]
         repairs += 1
-    return failed, repairs
+    return sorted(set(gave_up) | set(retryable)), repairs

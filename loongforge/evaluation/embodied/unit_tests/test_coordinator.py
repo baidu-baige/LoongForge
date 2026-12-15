@@ -1150,3 +1150,91 @@ def test_public_non_robodojo_completion_and_statistics_follow_master(tmp_path, m
     assert result["validation"]["ok"] and "completion_failed_shards" not in result["validation"]
     assert result["failed_units"] == [] and result["repair_rounds"] == 0
     assert result["summary"] == {"n_episodes": 2, "successes": 1, "success_rate": 0.5}
+
+
+def test_run_batch_does_not_retry_gave_up_with_custom_completion(monkeypatch: Any, tmp_path: Any) -> None:
+    """Deterministic rc=3 must fail fast even when a custom completion hook is installed."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    launches: dict[int, int] = {}
+
+    def fake_launch(config: Any, shard: Any, index: int, url: str, output_dir: Any, tmp: Any, **kwargs: Any) -> _FakeProc:
+        launches[index] = launches.get(index, 0) + 1
+        return _FakeProc(coord.GAVE_UP_RETURNCODE)
+
+    monkeypatch.setattr(coord, "_launch_unit", fake_launch)
+    shards = [{"id": "s0", "overrides": {"benchmark": {}}, "expected": 1}]
+    returncodes, failures = coord._run_batch(
+        {"benchmark": {"name": "robodojo"}},
+        shards,
+        [0],
+        [("ws://127.0.0.1:6000", 0)],
+        tmp_path,
+        tmp_path,
+        60.0,
+        completion=lambda out, idx, shard: False,
+    )
+    assert launches == {0: 1}
+    assert returncodes == {0: coord.GAVE_UP_RETURNCODE}
+    assert failures == [0]
+
+
+def test_run_forwards_stagger_and_retry_first_for_non_robodojo(monkeypatch: Any, tmp_path: Any) -> None:
+    """Generic coordinator.launch_stagger_sec and retry_first must apply to non-RoboDojo families too."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    captured: list[dict[str, Any]] = []
+    real_run_batch = coord._run_batch
+
+    def spy_run_batch(*args: Any, **kwargs: Any) -> Any:
+        captured.append({"stagger_sec": kwargs.get("stagger_sec"), "retry_first": kwargs.get("retry_first")})
+        return {0: 0, 1: 0}, []
+
+    monkeypatch.setattr(coord, "_run_batch", spy_run_batch)
+    monkeypatch.setattr(coord, "start_server", lambda args, env=None: _FakeProc(0))
+    monkeypatch.setattr(coord, "wait_healthz", lambda *args, **kwargs: None)
+    monkeypatch.setattr(coord, "_aggregate", lambda *args, **kwargs: {})
+    monkeypatch.setattr(coord, "short_shards", lambda *args, **kwargs: [])
+
+    config = {
+        "benchmark": {"name": "libero", "suite": "libero_10", "task_ids": [0], "episodes_per_task": 2},
+        "servers": [{"gpus": [0]}],
+        "pools": {"cpu_sim": {"n_sims_per_server": 1}},
+        "coordinator": {"launch_stagger_sec": 1.5, "retry_first": True},
+        "run": {"output_dir": str(tmp_path)},
+    }
+    coord.run(config, "")
+    assert captured == [{"stagger_sec": 1.5, "retry_first": True}]
+
+    # Verify retry_first=True actually places a failed unit ahead of remaining queued units.
+    order: list[int] = []
+    seen: dict[int, int] = {}
+
+    def fake_launch(cfg: Any, shard: Any, index: int, url: str, output_dir: Any, tmp: Any, **kwargs: Any) -> _FakeProc:
+        order.append(index)
+        seen[index] = seen.get(index, 0) + 1
+        if index == 0 and seen[index] == 1:
+            return _FakeProc(1)
+        worker = output_dir / f"worker_{index}"
+        worker.mkdir(exist_ok=True)
+        (worker / "results.jsonl").write_text('{"episode_id": "e0", "success": true}\n')
+        return _FakeProc(0)
+
+    monkeypatch.setattr(coord, "_launch_unit", fake_launch)
+    shards = [
+        {"id": "s0", "overrides": {"benchmark": {}}, "expected": 1},
+        {"id": "s1", "overrides": {"benchmark": {}}, "expected": 1},
+    ]
+    _, failures = real_run_batch(
+        {"benchmark": {"name": "libero"}},
+        shards,
+        [0, 1],
+        [("ws://127.0.0.1:6000", 0)],
+        tmp_path,
+        tmp_path,
+        60.0,
+        stagger_sec=0.0,
+        retry_first=True,
+    )
+    assert order == [0, 0, 1]
+    assert failures == []

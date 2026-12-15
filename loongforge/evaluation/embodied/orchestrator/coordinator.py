@@ -874,7 +874,7 @@ def _run_batch(
                 on_launch(proc)
             pool[proc] = (slot, index)
         if pending and free_slots:  # only the stagger window is holding a launch back
-            wait = min(last_launch.get(slots[s][1], 0.0) + stagger_sec for s in free_slots) - time.time()
+            wait = min(last_launch.get(slots[s][1], float("-inf")) + stagger_sec for s in free_slots) - time.time()
             if not pool:
                 time.sleep(max(0.0, wait))
                 continue
@@ -893,7 +893,7 @@ def _run_batch(
         if rejected:
             returncodes[index] = finished.returncode or 1
         if (finished.returncode != 0 or timed_out or rejected) and not completed:
-            if completion is None and finished.returncode == GAVE_UP_RETURNCODE:
+            if finished.returncode == GAVE_UP_RETURNCODE:
                 failures.append(index)
                 continue
             attempts[index] = attempts.get(index, 0) + 1
@@ -1020,8 +1020,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     watchdog_started = False
     # ``launch_stagger_sec``: seconds between two unit launches on the same sim GPU.
     # ``retry_first``: a re-queued unit goes to the head of the queue instead of the tail.
-    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0) if family_scheduler else 0.0
-    retry_first = bool(coordinator_cfg.get("retry_first", False)) if family_scheduler else False
+    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0)
+    retry_first = bool(coordinator_cfg.get("retry_first", False))
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
     previous_sigterm = _install_sigterm_cleanup()
@@ -1065,6 +1065,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, failed_units = _run_batch(
                     config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
                     pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
+                    stagger_sec=stagger_sec, retry_first=retry_first,
                 )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
@@ -1086,7 +1087,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
-                    launch_attempts=launch_attempts,
+                    launch_attempts=launch_attempts, stagger_sec=stagger_sec, retry_first=retry_first,
                 )
                 failed_units.extend(extra_failed)
                 repair_rounds += 1

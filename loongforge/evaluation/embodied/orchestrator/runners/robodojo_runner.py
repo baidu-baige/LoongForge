@@ -46,6 +46,7 @@ import sys
 import time
 import threading
 import uuid
+import warnings
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -56,9 +57,11 @@ from loongforge.evaluation.embodied.orchestrator.runners.robodojo import layout_
 
 PLUGIN_NAME = "LoongForge"
 BATCH_PLUGIN_NAME = "LoongForgeBatch"  # eval_batch: true (several envs per Isaac Sim process)
-# Read by the generated plugin's deploy.py in the sim process (benchmark.chunk_start_obs_only):
-# it then takes an observation only at chunk start.
+# Read by the generated plugin's deploy.py in the sim process (benchmark.skip_intra_chunk_obs,
+# deprecated alias benchmark.chunk_start_obs_only): it takes an observation only at chunk start.
 CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
+# Internal-only render-sync stride env var; deploy.py defaults internally to 1 and
+# this runner does not expose it as a user YAML option.
 CHUNK_OBS_RENDER_STRIDE_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE"
 # benchmark.sim_patches: patches applied inside the RoboDojo sim process.
 # The hardware-independent set is on by default: it changes no call order and no episode
@@ -122,10 +125,13 @@ def build_argparser() -> argparse.ArgumentParser:
                         help="index of this unit's first episode within the task")
     parser.add_argument("--batch-parallel", action="store_true",
                         help="with --eval-batch: send the envs' chunk requests concurrently")
-    parser.add_argument("--chunk-start-obs-only", action=argparse.BooleanOptionalAction,
+    parser.add_argument("--skip-intra-chunk-obs", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="with --eval-batch: observe only at chunk start (default: on with "
-                             "--eval-batch; --no-chunk-start-obs-only restores per-step observations)")
+                             "--eval-batch; --no-skip-intra-chunk-obs restores per-step observations)")
+    parser.add_argument("--chunk-start-obs-only", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="deprecated alias for --skip-intra-chunk-obs")
     parser.add_argument("--sim-patches", type=json.loads, default=None,
                         help="patch names applied inside the RoboDojo sim process; "
                              f"default: {list(DEFAULT_SIM_PATCHES)}, [] disables")
@@ -157,8 +163,6 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "eval_batch", "eval_batch"),
         (benchmark, "num_envs", "num_envs"),
         (benchmark, "batch_parallel", "batch_parallel"),
-        (benchmark, "chunk_start_obs_only", "chunk_start_obs_only"),
-        (benchmark, "chunk_obs_render_stride", "chunk_obs_render_stride"),
         (benchmark, "sim_patches", "sim_patches"),
         (benchmark, "layout_ids", "layout_ids"),
         (benchmark, "fallback_layout_ids", "layout_fallback_ids"),
@@ -203,13 +207,39 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         args.device_id = int(str(run["cuda_visible_devices"]).split(",")[0])
     if not args.policy_python:
         args.policy_python = getattr(args, "server_python", "") or sys.executable
-    if getattr(args, "chunk_start_obs_only", None) is None:
+    yaml_skip = benchmark.get("skip_intra_chunk_obs")
+    yaml_legacy = benchmark.get("chunk_start_obs_only")
+    cli_skip = getattr(args, "skip_intra_chunk_obs", None)
+    cli_legacy = getattr(args, "chunk_start_obs_only", None)
+    skip_val = yaml_skip if yaml_skip is not None else cli_skip
+    legacy_val = yaml_legacy if yaml_legacy is not None else cli_legacy
+    if legacy_val is not None:
+        warnings.warn(
+            "benchmark.chunk_start_obs_only is deprecated; use benchmark.skip_intra_chunk_obs instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if skip_val is not None and bool(skip_val) != bool(legacy_val):
+            raise ValueError(
+                "Conflicting values for benchmark.skip_intra_chunk_obs and deprecated alias "
+                "benchmark.chunk_start_obs_only"
+            )
+        if skip_val is None:
+            skip_val = bool(legacy_val)
+    if skip_val is None:
         # Only the batched loop has in-chunk observations to drop; follow eval_batch unless
-        # the config says otherwise.
-        args.chunk_start_obs_only = bool(getattr(args, "eval_batch", False))
-    if getattr(args, "chunk_start_obs_only", False) and not getattr(args, "eval_batch", False):
+        # configured otherwise.
+        skip_val = bool(getattr(args, "eval_batch", False))
+    else:
+        skip_val = bool(skip_val)
+    args.skip_intra_chunk_obs = skip_val
+    args.chunk_start_obs_only = skip_val
+    if args.skip_intra_chunk_obs and not getattr(args, "eval_batch", False):
         # Only the batched loop has in-chunk observations to drop.
-        raise ValueError("benchmark.chunk_start_obs_only needs benchmark.eval_batch")
+        raise ValueError(
+            "benchmark.skip_intra_chunk_obs (deprecated alias: benchmark.chunk_start_obs_only) "
+            "needs benchmark.eval_batch"
+        )
     return args
 
 
@@ -504,13 +534,13 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
     env["ROBODOJO_RUN_ID"] = args.run_id
     if args.eval_num:
         env["EVAL_NUM"] = str(int(args.eval_num))
-    if getattr(args, "chunk_start_obs_only", False):
+    skip_obs = getattr(args, "skip_intra_chunk_obs", None)
+    if skip_obs is None:
+        skip_obs = getattr(args, "chunk_start_obs_only", False)
+    if skip_obs:
         # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
         # has no access to the deploy config.
         env[CHUNK_START_OBS_ONLY_ENV] = "1"
-        stride = getattr(args, "chunk_obs_render_stride", None)
-        if stride is not None:
-            env[CHUNK_OBS_RENDER_STRIDE_ENV] = str(int(stride))
     patches = (list(DEFAULT_SIM_PATCHES) if getattr(args, "sim_patches", None) is None
                else [str(name) for name in args.sim_patches])
     refill = bool(getattr(args, "layout_fallback_ids", None))

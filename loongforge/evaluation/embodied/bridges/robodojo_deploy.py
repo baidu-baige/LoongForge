@@ -25,13 +25,14 @@ that matches the plugin's ``eval_batch``:
   ``is_episode_end`` after every step and a batched observation between steps for the envs
   still running. The bridge returns, per env, the rest of its current chunk.
 
-``LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY=1`` (runner: ``benchmark.chunk_start_obs_only``)
+``LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY=1`` (runner: ``benchmark.skip_intra_chunk_obs``)
 skips the in-chunk ``get_obs_batch`` (GPU->CPU readback, video streaming, deep copy) and
 ``update_obs_batch`` IPC between actions of one chunk in the batched loop. The policy reads
 only the chunk-start observation. To keep Isaac Sim's RTX temporal accumulation (DLAA / GI /
 reflections) synchronized and prevent stale-frame ghosting at the next chunk start,
-intermediate steps still invoke ``obs_manager.render_for_capture()`` every step
-(``LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE``, default ``1``). Episode end is still checked
+intermediate steps still invoke ``obs_manager.render_for_capture()`` every step internally
+(internal invariant ``LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE``, default ``1``, not a
+user-facing tuning option). Episode end is still checked
 after every action. The episode videos keep one frame per chunk instead of one per step --
 that is the one media-visible effect of this switch; turn it off when per-step videos are
 needed.
@@ -40,6 +41,7 @@ needed.
 import os
 
 _CHUNK_START_OBS_ONLY = os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY", "") == "1"
+# Internal RTX temporal-buffer synchronization invariant (fixed default 1; not a user tuning option).
 _CHUNK_OBS_RENDER_STRIDE = max(0, int(os.environ.get("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", "1") or "0"))
 
 
@@ -75,7 +77,7 @@ def eval_one_episode_batch(TASK_ENV, model_client):
             render_fn = getattr(getattr(TASK_ENV, "obs_manager", None), "render_for_capture", None)
             if render_fn is None:
                 raise RuntimeError(
-                    "benchmark.chunk_start_obs_only needs env.obs_manager.render_for_capture; "
+                    "benchmark.skip_intra_chunk_obs needs env.obs_manager.render_for_capture; "
                     "this RoboDojo version does not expose it, so the intermediate steps cannot "
                     "keep RTX temporal accumulation in sync. Disable the switch."
                 )

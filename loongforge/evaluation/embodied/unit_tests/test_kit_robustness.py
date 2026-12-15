@@ -919,3 +919,82 @@ def test_retry_resets_stale_unstable_nums_before_retrying_pending(checkout, tmp_
     with runner.ResidentKitSession(tmp_path / "session1") as session:
         result = runner.run_resident_unit(args, session)
     assert result["completed"] and result["returncode"] == 0
+
+
+def test_resident_batch_does_not_retry_gave_up(monkeypatch, tmp_path):
+    """Deterministic rc=3 (e.g. sitecustomize bootstrap abort) must not burn resident retries."""
+    from types import SimpleNamespace
+
+    class Session:
+        def __init__(self, directory, cancel):
+            pass
+
+        def close(self):
+            pass
+
+    launched = []
+    monkeypatch.setattr(runner, "ResidentKitSession", Session)
+    monkeypatch.setattr(scheduling, "shard_config", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "_apply_config", lambda *a: SimpleNamespace(timeout_sec=0))
+
+    def run(args, session):
+        launched.append(0)
+        return {"returncode": coordinator.GAVE_UP_RETURNCODE, "completed": False}
+
+    monkeypatch.setattr(runner, "run_resident_unit", run)
+    rc, failed = scheduling.run_resident_batch(
+        {}, [{"id": "partial/eps=4-5"}], [0], [("server0", 0)], tmp_path / "round",
+    )
+    assert launched == [0]
+    assert rc == {0: coordinator.GAVE_UP_RETURNCODE}
+    assert failed == [0]
+
+
+def test_non_resident_run_shards_skips_repair_for_gave_up(tmp_path):
+    """Non-resident run_shards must exclude rc=3 units from repair rounds while keeping them failed."""
+    calls = []
+
+    def fake_dispatch(shards, indices, **hooks):
+        calls.append(list(indices))
+        if len(calls) == 1:
+            return {0: coordinator.GAVE_UP_RETURNCODE, 1: 1}, [0, 1]
+        return {1: 0}, []
+
+    shards = [
+        {"id": "s0", "overrides": {"benchmark": {"task_name": "t0", "seed": 0, "layout_ids": [0]}}},
+        {"id": "s1", "overrides": {"benchmark": {"task_name": "t1", "seed": 0, "layout_ids": [1]}}},
+    ]
+    failed, repairs = scheduling.run_shards(
+        {"benchmark": {"kit_group_units": 1}},
+        shards,
+        [("ws://127.0.0.1:6000", 0)],
+        tmp_path,
+        fake_dispatch,
+        timeout_sec=60.0,
+        stagger_sec=0.0,
+        max_repair_rounds=3,
+    )
+    assert calls == [[0, 1], [1]]
+    assert failed == [0]
+    assert repairs == 1
+
+    # When only rc=3 fails, zero repair rounds are run.
+    calls_only = []
+
+    def fake_dispatch_only(shards, indices, **hooks):
+        calls_only.append(list(indices))
+        return {0: coordinator.GAVE_UP_RETURNCODE}, [0]
+
+    failed_only, repairs_only = scheduling.run_shards(
+        {"benchmark": {"kit_group_units": 1}},
+        shards[:1],
+        [("ws://127.0.0.1:6000", 0)],
+        tmp_path,
+        fake_dispatch_only,
+        timeout_sec=60.0,
+        stagger_sec=0.0,
+        max_repair_rounds=3,
+    )
+    assert calls_only == [[0]]
+    assert failed_only == [0]
+    assert repairs_only == 0

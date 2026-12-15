@@ -1322,28 +1322,93 @@ def test_normal_robodojo_retry_keeps_original_worker_config(tmp_path):
     assert coordinator._resolve_placement(config)[4] is True  # a GPU-sim family: sims pinned
 
 
-def test_runner_chunk_start_obs_only_switch(tmp_path):
+def test_runner_skip_intra_chunk_obs_switch(tmp_path):
     args = _runner_args(tmp_path)
-    args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, False
+    args.run_id, args.eval_batch, args.skip_intra_chunk_obs = "rid", True, False
     assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
-    args.chunk_start_obs_only = True
+    args.skip_intra_chunk_obs = True
     assert robodojo_runner.sim_client_env(args)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
     config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls",
-                            "chunk_start_obs_only": True, "eval_batch": False}}
-    with pytest.raises(ValueError, match="chunk_start_obs_only"):
+                            "skip_intra_chunk_obs": True, "eval_batch": False}}
+    with pytest.raises(ValueError, match="skip_intra_chunk_obs"):
         robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
 
 
-def test_runner_chunk_start_obs_only_follows_eval_batch_by_default():
+def test_runner_skip_intra_chunk_obs_follows_eval_batch_by_default():
     def parse(benchmark):
         config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls", **benchmark}}
         args = robodojo_runner._apply_config(
             robodojo_runner.build_argparser().parse_args([]), config)
-        return args.chunk_start_obs_only
+        return args.skip_intra_chunk_obs
 
     assert parse({"eval_batch": True}) is True          # on with the batched loop
     assert parse({"eval_batch": False}) is False        # no in-chunk observations to drop
-    assert parse({"eval_batch": True, "chunk_start_obs_only": False}) is False  # explicit off
+    assert parse({"eval_batch": True, "skip_intra_chunk_obs": False}) is False  # explicit off
+
+
+def test_skip_intra_chunk_obs_unified_across_benchmarks(tmp_path):
+    from loongforge.evaluation.embodied.orchestrator.config import apply_config
+    from loongforge.evaluation.embodied.orchestrator.runners import libero_runner, robotwin_runner
+
+    libero_args = apply_config(
+        libero_runner.build_argparser().parse_args([]),
+        {"benchmark": {"name": "libero", "skip_intra_chunk_obs": True}},
+    )
+    assert libero_args.skip_intra_chunk_obs is True
+
+    robotwin_args = robotwin_runner._apply_config(
+        robotwin_runner.build_argparser().parse_args([]),
+        {"benchmark": {"name": "robotwin", "task_name": "beat_block_hammer", "skip_intra_chunk_obs": True}},
+    )
+    assert robotwin_args.skip_intra_chunk_obs is True
+
+    robodojo_args = _runner_args(tmp_path)
+    robodojo_args = robodojo_runner._apply_config(
+        robodojo_runner.build_argparser().parse_args([]),
+        {
+            "benchmark": {"name": "robodojo", "task_name": "stack_bowls",
+                          "eval_batch": True, "skip_intra_chunk_obs": True},
+            "run": {"output_dir": str(tmp_path / "out"), "run_id": "rid"},
+        },
+    )
+    assert robodojo_args.skip_intra_chunk_obs is True
+    assert robodojo_runner.sim_client_env(robodojo_args)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
+
+
+def test_runner_chunk_start_obs_only_deprecated_alias_and_conflict(tmp_path):
+    def apply_bm(benchmark, cli=None):
+        config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls", **benchmark},
+                  "run": {"output_dir": str(tmp_path / "out"), "run_id": "rid"}}
+        return robodojo_runner._apply_config(
+            robodojo_runner.build_argparser().parse_args(cli or []), config)
+
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"):
+        args_on = apply_bm({"eval_batch": True, "chunk_start_obs_only": True})
+    assert args_on.skip_intra_chunk_obs is True
+    assert robodojo_runner.sim_client_env(args_on)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
+
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"):
+        args_off = apply_bm({"eval_batch": True, "chunk_start_obs_only": False})
+    assert args_off.skip_intra_chunk_obs is False
+    assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args_off)
+
+    # Both set to the same boolean succeeds with a deprecation warning.
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"):
+        args_same = apply_bm({"eval_batch": True, "skip_intra_chunk_obs": False,
+                              "chunk_start_obs_only": False})
+    assert args_same.skip_intra_chunk_obs is False
+
+    # Conflicting booleans raise ValueError instead of silently overriding.
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"), pytest.raises(
+        ValueError, match="Conflicting"
+    ):
+        apply_bm({"eval_batch": True, "skip_intra_chunk_obs": True, "chunk_start_obs_only": False})
+
+    # Deprecated alias with eval_batch=False still fails loudly.
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"), pytest.raises(
+        ValueError, match="skip_intra_chunk_obs"
+    ):
+        apply_bm({"eval_batch": False, "chunk_start_obs_only": True})
 
 
 def test_runner_sim_patches_default_and_disable(tmp_path):
@@ -1387,11 +1452,21 @@ def test_batch_plugin_chunk_start_obs_only_render_sync(monkeypatch, tmp_path):
     deploy_custom.eval_one_episode_batch(env2, _BatchChunkClient(4))
     assert env2.obs_manager.renders == 0
 
-    args = _runner_args(tmp_path)
-    args.run_id, args.eval_batch, args.chunk_start_obs_only = "rid", True, True
-    args.chunk_obs_render_stride = 1
+    # chunk_obs_render_stride is an internal invariant (fixed default 1), not a user YAML option.
+    monkeypatch.delenv("LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE", raising=False)
+    args = robodojo_runner._apply_config(
+        robodojo_runner.build_argparser().parse_args([]),
+        {
+            "benchmark": {"name": "robodojo", "task_name": "stack_bowls",
+                          "eval_batch": True, "skip_intra_chunk_obs": True,
+                          "chunk_obs_render_stride": 4},
+            "run": {"output_dir": str(tmp_path / "out"), "run_id": "rid"},
+        },
+    )
+    assert not hasattr(args, "chunk_obs_render_stride")
     sim_env = robodojo_runner.sim_client_env(args)
-    assert sim_env[robodojo_runner.CHUNK_OBS_RENDER_STRIDE_ENV] == "1"
+    assert sim_env[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
+    assert robodojo_runner.CHUNK_OBS_RENDER_STRIDE_ENV not in sim_env
 
 
 def test_batch_plugin_chunk_start_obs_only_requires_render_for_capture(monkeypatch):

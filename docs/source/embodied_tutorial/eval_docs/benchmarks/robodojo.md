@@ -170,7 +170,7 @@ client also exits 0 when it fails while building the environment.
 
 ## Performance Optimization & 8-GPU Benchmarks
 
-When running the full 54-configuration (2,100-episode) sweep on 8×96 GB GPUs, LoongForge combines resident Kit process reuse (`kit_group_units`), `chunk_start_obs_only` with `stride=1` intermediate render-sync flush (`ObsManager.render_for_capture()` without GPU-to-CPU readback or intermediate `ffmpeg`/`deepcopy`/`update_obs_batch` RPC), non-essential USD listener muting (`usd_extra_listeners_off`), `joint_state_nocopy`, and LPT task scheduling (`plan_order: lpt_long`). The three sim patches are on by default (see the switch table below). A 600 s cold-start watchdog kills and re-dispatches units that make no step progress, removing deadlock tails. `unpaced_render` is available but opt-in: at 8-GPU saturation a single `k4e10` `flush_render` already costs ~183 ms, far above the 40 ms pacing budget, so the limiter has no sleep to remove; it can help at low concurrency where a render finishes under 40 ms.
+When running the full 54-configuration (2,100-episode) sweep on 8×96 GB GPUs, LoongForge combines resident Kit process reuse (`kit_group_units`), `skip_intra_chunk_obs` with per-step intermediate render-sync flush (`ObsManager.render_for_capture()` without GPU-to-CPU readback or intermediate `ffmpeg`/`deepcopy`/`update_obs_batch` RPC), non-essential USD listener muting (`usd_extra_listeners_off`), `joint_state_nocopy`, and LPT task scheduling (`plan_order: lpt_long`). The three sim patches are on by default (see the switch table below). A 600 s cold-start watchdog kills and re-dispatches units that make no step progress, removing deadlock tails. `unpaced_render` is available but opt-in: at 8-GPU saturation a single `k4e10` `flush_render` already costs ~183 ms, far above the 40 ms pacing budget, so the limiter has no sleep to remove; it can help at low concurrency where a render finishes under 40 ms.
 
 ### Optimization switches
 
@@ -184,7 +184,7 @@ media granularity, never how success is judged.
 | `benchmark.kit_group_units` | `1` (off) | One Kit process runs consecutive units | ~7% (removes per-unit Kit restarts) | None |
 | `benchmark.plan_order: lpt_long` | `task` (use `lpt_long` for full sweeps) | Longest units start first; needs `task_est_sec` for large sweeps | Less tail idle on a shared queue | None |
 | `benchmark.sim_patches` | `[joint_state_nocopy, usd_ui_listeners_off, usd_extra_listeners_off]` | In-process patches: joint-state views instead of copies, non-essential USD listeners muted | `take_action` −8.5% / −9.7% / −3.1% | UI panels and viewport do not refresh in GUI debugging; headless runs are unaffected |
-| `benchmark.chunk_start_obs_only` | on when `eval_batch: true` | Observe only at chunk start; intermediate steps still call `render_for_capture()` every step (`chunk_obs_render_stride: 1`) so RTX temporal buffers stay clean | Removes 59–69% of the per-step observation cost | Episode videos keep one frame per chunk instead of one per step |
+| `benchmark.skip_intra_chunk_obs` | on when `eval_batch: true` | Observe only at chunk start (`benchmark.chunk_start_obs_only` is a deprecated alias); intermediate steps still call `render_for_capture()` every step internally so RTX temporal buffers stay clean | Removes 59–69% of the per-step observation cost | Episode videos keep one frame per chunk instead of one per step |
 | `benchmark.batch_parallel` | `false` | Send each env's chunk request on its own connection; the server batches what arrives together (its ceiling comes from the model's server config) | pi0.5 +17% at the same `k` | None |
 | `sim_patches: [unpaced_render]` | off (opt-in) | Disable Kit wall-clock rate limiting inside `BaseEnv.render()` | Neutral at 8-GPU saturation (a render already costs ~183 ms vs the 40 ms pacing budget); may help at low concurrency | None |
 | `LOONGFORGE_ROBODOJO_STARTUP_HANG_SEC` | `600` | A unit with no `step:` progress for 600 s is killed and re-dispatched | Removes cold-start deadlock tails (one X-VLA sweep: −2,004 s wall) | None |
@@ -192,7 +192,7 @@ media granularity, never how success is judged.
 
 The three default sim patches are hardware-independent, leave the call order unchanged, and
 refuse to load when the RoboDojo source no longer matches their fingerprints. `sim_patches: []`
-turns them off without disabling seed refill. `chunk_start_obs_only: false` restores per-step observations and per-step
+turns them off without disabling seed refill. `skip_intra_chunk_obs: false` restores per-step observations and per-step
 videos. Everything else (`eval_batch`, `num_envs`, `kit_group_units`, `batch_parallel`) depends
 on the GPU: keep them explicit so a small card fails with a clear OOM instead of silently
 running slower.
@@ -205,7 +205,7 @@ media-visible switches off:
 ```yaml
 benchmark:
   eval_batch: false        # one env per process
-  chunk_start_obs_only: false
+  skip_intra_chunk_obs: false
   sim_patches: []          # restore USD listeners / joint-state copies
 ```
 
@@ -241,11 +241,11 @@ the heavy models and `k3e10` for FastWAM, and re-run step 1.
 
 | Model | Official Optimal (`eval_batch`) | LoongForge Optimal (`k×e`) | LoongForge recipe (`OMP_NUM_THREADS=6` unless noted) |
 |---|---|---|---|
-| **FastWAM** | `k2e10` (`FastWAM_EvalBatch`, `eval_batch=true`) | `k3e10` (`launch_stagger_sec: 40`) | `OMP_NUM_THREADS=8`, `eval_batch: true`, `num_envs: 10`, `kit_group_units: 2`, `batch_parallel: true` (`server.batching.max_batch_size: 16`), default `sim_patches`, `chunk_start_obs_only` (auto), `plan_order: lpt_long` |
-| **pi0.5** | `k2e10` (native `eval_batch=true`, `XLA_MEM=0.3`) | `k4e10` (`launch_stagger_sec: 35`) | `eval_batch: true`, `num_envs: 10`, `kit_group_units: 2`, `batch_parallel: true` (`server.batching.max_batch_size: 16`), default `sim_patches`, `chunk_start_obs_only` (auto), `plan_order: lpt_long`; heavy 54-task scenes (`~17–19 GB/Kit`) make `k5e10` OOM |
+| **FastWAM** | `k2e10` (`FastWAM_EvalBatch`, `eval_batch=true`) | `k3e10` (`launch_stagger_sec: 40`) | `OMP_NUM_THREADS=8`, `eval_batch: true`, `num_envs: 10`, `kit_group_units: 2`, `batch_parallel: true` (`server.batching.max_batch_size: 16`), default `sim_patches`, `skip_intra_chunk_obs` (auto), `plan_order: lpt_long` |
+| **pi0.5** | `k2e10` (native `eval_batch=true`, `XLA_MEM=0.3`) | `k4e10` (`launch_stagger_sec: 35`) | `eval_batch: true`, `num_envs: 10`, `kit_group_units: 2`, `batch_parallel: true` (`server.batching.max_batch_size: 16`), default `sim_patches`, `skip_intra_chunk_obs` (auto), `plan_order: lpt_long`; heavy 54-task scenes (`~17–19 GB/Kit`) make `k5e10` OOM |
 | **X-VLA** | `k4e10` (native `eval_batch=true`) | `k4e10` (`launch_stagger_sec: 35`) | Same as pi0.5 with `batch_parallel: false` (`k5e10` similarly hits heavy-scene VRAM limit) |
 | **GR00T-N1.7** | `k4e10` (`GR00T_N17_EvalBatch`, `eval_batch=true`) | `k4e10` (`launch_stagger_sec: 35`) | Same as X-VLA |
-| **LingBot-VA** | `k2e1` (`eval_batch=false` required) | `k2e1` | `eval_batch: false`, `chunk_start_obs_only: false`, `kit_group_units: 2`, default `sim_patches`, `plan_order: lpt_long` |
+| **LingBot-VA** | `k2e1` (`eval_batch=false` required) | `k2e1` | `eval_batch: false`, `skip_intra_chunk_obs: false`, `kit_group_units: 2`, default `sim_patches`, `plan_order: lpt_long` |
 
 **Early dispatch of crash-prone tasks:** Under `plan_order: lpt_long` (`long_task_est_sec: 80`), tasks prone to occasional Isaac Sim / PhysX `rc=99` resets (`store_laptop_and_headphones` and `store_laptop_and_headphones_random`) can otherwise be dispatched late and turn a single retry into a sweep-ending tail. Overriding their per-episode estimate to `79` s (just below `80` s) dispatches them at the front of the non-long queue without altering the 8-GPU long-task shard rotation. `sim_patches.unpaced_render` remains opt-in and disabled by default: on saturated 8-GPU X-VLA runs, single-step render time (~183 ms) already exceeds the 40 ms pacing budget and showed no net speedup.
 
