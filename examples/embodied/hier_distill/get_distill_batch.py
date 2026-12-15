@@ -48,12 +48,14 @@ def collate_decisions(examples, processor):
     target = processor.tokenizer.encode(answer + end, add_special_tokens=False)
     start = prefix_ids.shape[1]
     stop = start + len(target)
-    assert torch.equal(batch.input_ids[:, :start], prefix_ids)
-    assert batch.input_ids[0, start:stop].tolist() == target
-    assert batch.input_ids[0, stop:].tolist() == processor.tokenizer.encode(tail, add_special_tokens=False)
+    if (not torch.equal(batch.input_ids[:, :start], prefix_ids)
+            or batch.input_ids[0, start:stop].tolist() != target
+            or batch.input_ids[0, stop:].tolist() != processor.tokenizer.encode(tail, add_special_tokens=False)):
+        raise ValueError(f"Tokenized assistant supervision does not match the final answer: {row['id']}")
     batch['labels'] = torch.full_like(batch.input_ids, -100)
     batch.labels[:, start:stop] = batch.input_ids[:, start:stop]
-    assert len(batch.image_grid_thw) == len(images)
+    if len(batch.get('image_grid_thw', ())) != len(images):
+        raise ValueError(f"Processed image count does not match the decision: {row['id']}")
     return batch
 
 
