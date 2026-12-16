@@ -3,6 +3,8 @@
 
 """DeepSeek-V4 model backed by the native MCore HybridModel."""
 
+from dataclasses import replace
+from functools import partial
 from typing import Optional
 
 import torch
@@ -14,14 +16,25 @@ from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_dsv4_stack_spe
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.spec_utils import get_submodules
 
+from loongforge.models.common.clamped_swiglu import clamped_shared_expert_spec
 from loongforge.models.utils import import_module
 from .deepseek_v4_config import DeepseekV4Config
 
 
 def get_deepseek_v4_hybrid_stack_spec(config=None, vp_stage=None):
     """Return MCore's native DeepSeek-V4 HybridStack specification."""
-    return hybrid_dsv4_stack_spec
+    if config is None or config.bias_activation_fusion or config.activation_func_clamp_value is None:
+        return hybrid_dsv4_stack_spec
+    # The native stack is shared across models. Only specialize this model's unfused shared expert.
+    stack = hybrid_dsv4_stack_spec.submodules
+    layer = stack.moe_layer
+    mlp = layer.submodules.mlp
+    moe = get_submodules(mlp)
+    moe = replace(moe, shared_experts=clamped_shared_expert_spec(moe.shared_experts))
+    layer = replace(layer, submodules=replace(layer.submodules, mlp=partial(mlp, submodules=moe)))
+    return replace(hybrid_dsv4_stack_spec, submodules=replace(stack, moe_layer=layer))
 
 
 def _load_state_dict_hook_ignore_extra_state(module, incompatible_keys):

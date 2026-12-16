@@ -9,7 +9,7 @@
 import torch
 import torch.nn.functional as F
 from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.transformer.moe.moe_layer import MoELayer, get_default_pg_collection
+from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.router import TopKRouter
 
 
@@ -34,8 +34,8 @@ class Ernie55Router(TopKRouter):
             value = value.float()
             return F.linear(value, self.weight).sigmoid() + F.linear(value, self.weight_1).sigmoid()
 
-    def routing(self, logits, input_ids=None):
-        scores = self.apply_z_loss(logits.reshape(-1, self.config.num_moe_experts))
+    def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
+        scores = self.apply_z_loss(logits.reshape(-1, self.config.num_moe_experts), padding_mask)
         indices = torch.topk(scores + self.expert_bias, self.topk, dim=-1).indices
         probabilities = scores.gather(-1, indices)
         if self.config.norm_topk_prob and self.topk > 1:
@@ -58,26 +58,12 @@ class Ernie55LatentProjection(torch.nn.Module):
                 init_method(self.weight)
 
     def forward(self, value):
-        return F.linear(value, self.weight.to(value.dtype))
+        return F.linear(value, self.weight.to(value.dtype)), None
 
 
 class Ernie55MoELayer(MoELayer):
-    def __init__(self, config, submodules, layer_number=None, pg_collection=None, is_mtp_layer=False):
-        if pg_collection is None:
-            pg_collection = get_default_pg_collection()
-        super().__init__(
-            config,
-            submodules,
-            layer_number=layer_number,
-            pg_collection=pg_collection,
-            is_mtp_layer=is_mtp_layer,
-        )
-        self.router = Ernie55Router(
-            config,
-            pg_collection=pg_collection,
-            layer_number=layer_number,
-            is_mtp_layer=is_mtp_layer,
-        )
+    def __init__(self, config, submodules, **kwargs):
+        super().__init__(config, submodules, **kwargs)
         self.fc1_latent_proj = None
         self.fc2_latent_proj = None
         self.fc2_norm = None
@@ -102,24 +88,3 @@ class Ernie55MoELayer(MoELayer):
                 ordered[name] = self._modules[name]
         ordered.update((name, module) for name, module in self._modules.items() if name not in ordered)
         self._modules = ordered
-
-    def forward(self, hidden_states, input_ids=None):
-        # BF16 input gradients depend on the shared/router/latent branch order.
-        shared = self.shared_experts_compute(hidden_states)
-        probabilities, routing_map = self.router(hidden_states, input_ids=input_ids)
-        latent = self.fc1_latent_proj(hidden_states) if self.fc1_latent_proj is not None else hidden_states
-        metadata = self.token_dispatcher.preprocess(routing_map)
-        tokens, probabilities = self.token_dispatcher.dispatch_preprocess(latent, probabilities, metadata)
-        tokens, probabilities = self.dispatch(tokens, probabilities, metadata)
-        tokens, counts, probabilities = self.pre_routed_experts_compute(tokens, probabilities, metadata)
-        output, bias = self.routed_experts_compute(tokens, counts, probabilities)
-        output = self.post_routed_experts_compute(output, metadata)
-        output = self.combine(output, metadata)
-        output = self.post_combine(output, metadata, None)
-        if self.fc2_norm is not None:
-            output = self.fc2_norm(output)
-        if self.fc2_latent_proj is not None:
-            output = self.fc2_latent_proj(output)
-        if shared is not None:
-            output = output + shared
-        return output, bias

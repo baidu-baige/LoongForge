@@ -9,8 +9,14 @@ import torch.nn.functional as F
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from torch import nn
+
+
+def clamped_shared_expert_spec(builder) -> ModuleSpec:
+    """Preserve the native backend's projections while applying the LF rounding rule."""
+    return ModuleSpec(module=ClampedSwiGLUSharedExpertMLP, submodules=get_submodules(builder))
 
 
 class ClampedSwiGLUSharedExpertMLP(SharedExpertMLP):
@@ -20,8 +26,9 @@ class ClampedSwiGLUSharedExpertMLP(SharedExpertMLP):
         self,
         config: TransformerConfig,
         submodules: MLPSubmodules,
-        gate: bool,
+        gate: bool = False,
         pg_collection: ProcessGroupCollection | None = None,
+        name: str | None = None,
     ):
         if (
             not config.bias_activation_fusion
@@ -32,7 +39,7 @@ class ClampedSwiGLUSharedExpertMLP(SharedExpertMLP):
             config = copy(config)
             config.use_te_activation_func = True
             submodules = replace(submodules, activation_func=_ClampedSwiGLU)
-        super().__init__(config=config, submodules=submodules, gate=gate, pg_collection=pg_collection)
+        super().__init__(config=config, submodules=submodules, gate=gate, pg_collection=pg_collection, name=name)
 
 
 class _ClampedSwiGLU(nn.Module):

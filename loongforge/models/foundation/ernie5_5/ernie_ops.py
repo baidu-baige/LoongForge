@@ -116,7 +116,7 @@ class Ernie55ResidualSplit(torch.autograd.Function):
 
 @jit_fuser
 def add_residual_grads(mapping_grad, aggregate_grad, residual_grad):
-    return mapping_grad + aggregate_grad + residual_grad
+    return (mapping_grad.float() + aggregate_grad.float() + residual_grad.float()).to(residual_grad.dtype)
 
 
 def ernie55_h_post_bda(residual_map, residual, post, value, bias):
