@@ -24,7 +24,7 @@ importing a spec module must not pull a VAE implementation into the process.
 from __future__ import annotations
 
 import logging
-import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
@@ -67,37 +67,45 @@ def _optional_file(root: str, filename: str) -> Optional[str]:
     """
     if not root:
         return None
-    if os.path.isfile(root):
-        return root
-    candidate = os.path.join(root, filename)
-    return candidate if os.path.isfile(candidate) else None
+    path = Path(root).expanduser()
+    if path.is_file():
+        return str(path)
+    candidates = (path / filename, path / Path(filename).with_suffix(".safetensors"))
+    return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
 
 
-def _load_into(module: nn.Module, weights: Optional[str], what: str) -> None:
+def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
+               strict: bool = False) -> None:
     """Load a plain state dict into a frozen tower, logging the key counts.
 
-    ``strict=False`` on purpose: the published Wan files carry the trunk only,
-    while the wrappers add buffers of their own. Counting the leftovers and
-    logging them is more informative than a hard failure, because a genuine
-    mismatch shows up as "nearly every key missing".
+    Non-strict loading remains the default for the existing Wan family.
+    Recipes requiring a complete trunk checkpoint explicitly request strict
+    loading. The log records the actual file and key counts.
 
     Args:
         module: Destination module (the wrapper's inner trunk).
-        weights: Path to a ``torch.save``d state dict, or ``None`` to skip.
+        weights: State dict path (.pth or .safetensors), or ``None`` to skip.
         what: Component name used in the log line.
+        strict: Require every trunk key to match.
     """
     if weights is None:
         return
-    state = torch.load(weights, map_location="cpu")
+    if Path(weights).suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        state = load_file(weights, device="cpu")
+    else:
+        state = torch.load(weights, map_location="cpu", weights_only=True)
     for key in ("state_dict", "model_state"):
         if isinstance(state, dict) and key in state:
             state = state[key]
-    missing, unexpected = module.load_state_dict(state, strict=False)
-    logger.info("[arch] %s loaded from %s; missing=%d unexpected=%d",
-                what, weights, len(missing), len(unexpected))
+    missing, unexpected = module.load_state_dict(state, strict=strict)
+    logger.info("[arch] %s loaded from %s; strict=%s tensors=%d missing=%d unexpected=%d",
+                what, weights, strict, len(state), len(missing), len(unexpected))
 
 
-def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
+def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
+                  strict: bool = False, scale_dtype: torch.dtype | None = None) -> nn.Module:
     """Build the frozen video VAE matching the spec's latent geometry.
 
     Args:
@@ -105,6 +113,9 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
             channel count and the spatial stride the VAE must have.
         path: Directory (or file) holding the Wan encoder weights. Empty
             leaves the tower randomly initialised.
+        require_weights: Reject missing weights before constructing the tower.
+        strict: Require all trunk keys to match.
+        scale_dtype: Cast mean and std before taking the reciprocal of std.
 
     Returns:
         A frozen, eval-mode VAE module.
@@ -116,12 +127,18 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     from loongforge.embodied.model.dreamzero.modules.wan_video_vae import (
         WanVideoVAE, WanVideoVAE38)
 
+    from .streams.blocks.wan_vae import WanVaeEncoder
+
     channels = spec.geometry.latent_channels
     if channels not in _VAE_PRESETS:
         raise ValueError(
             f"geometry.latent_channels={channels} matches no Wan VAE; "
             f"known generations produce {sorted(_VAE_PRESETS)} channels")
     filename, stride = _VAE_PRESETS[channels]
+    if spec.geometry.vae_temporal_stride != 4:
+        raise ValueError(
+            f"geometry.vae_temporal_stride={spec.geometry.vae_temporal_stride}, "
+            f"but {Path(filename).stem} requires temporal stride 4.")
     if spec.geometry.vae_spatial_stride != stride:
         raise ValueError(
             f"geometry says vae_spatial_stride="
@@ -131,13 +148,18 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
             "axis, which shows up as a token-count mismatch, not as a "
             "shape error")
     weights = _optional_file(path, filename)
+    if weights is None and require_weights:
+        raise FileNotFoundError(f"Required Wan VAE weights {filename} were not found under {path!r}")
     factory = WanVideoVAE if channels == 16 else WanVideoVAE38
     vae = factory(z_dim=channels, vae_pretrained_path=weights)
-    _load_into(getattr(vae, "model", vae), weights, "VAE")
-    return vae.eval().requires_grad_(False)
+    trunk = vae.model
+    _load_into(trunk, weights, "VAE", strict=strict)
+    return WanVaeEncoder(trunk, mean=vae.mean, std=vae.std, stride=stride,
+                         channels=channels, scale_dtype=scale_dtype)
 
 
-def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
+def build_wan_clip(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
+                   strict: bool = False) -> nn.Module:
     """Build the frozen CLIP image encoder feeding the ``clip_image`` slot.
 
     The tower comes out with the Wan encoding contract already applied
@@ -151,6 +173,8 @@ def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
 
     Args:
         spec: Unused.
+        require_weights: Reject missing weights before constructing the tower.
+        strict: Require all trunk keys to match.
         path: Directory (or file) holding the Wan encoder weights. Empty
             leaves the tower randomly initialised.
 
@@ -163,8 +187,8 @@ def build_wan_clip(*, spec: WorldModelSpec, path: str = "") -> nn.Module:
     from .streams.blocks.wan_clip import WanClipEncoderComponent
 
     weights = _optional_file(path, _CLIP_FILENAME)
+    if weights is None and require_weights:
+        raise FileNotFoundError(f"Required Wan CLIP weights {_CLIP_FILENAME} were not found under {path!r}")
     encoder = WanImageEncoder(image_encoder_pretrained_path=weights)
-    _load_into(encoder.model, weights, "CLIP")
-    component = WanClipEncoderComponent(
-        encoder.model, encoder.transforms.transforms[-1], fp32_norm=LayerNorm)
-    return component.eval().requires_grad_(False)
+    _load_into(encoder.model, weights, "CLIP", strict=strict)
+    return WanClipEncoderComponent(encoder.model, encoder.transforms.transforms[-1], fp32_norm=LayerNorm)

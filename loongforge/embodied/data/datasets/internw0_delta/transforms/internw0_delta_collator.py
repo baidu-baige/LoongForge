@@ -14,6 +14,7 @@ from loongforge.embodied.input_masks import fold_causal_frame_padding
 from loongforge.embodied.data.datasets.transforms.collator import (
     BasePreprocessor,
     PreparedBatch,
+    register_preprocessor,
 )
 
 from ..precomputed_cache import RAW_VIDEO_KEYS, VAE_LATENT_KEYS
@@ -259,6 +260,7 @@ def _stack_vlm_cache(
     return result
 
 
+@register_preprocessor("internw0_delta")
 class InternW0DeltaPreprocessor(BasePreprocessor):
     """Stack transformed InternW0 samples while preserving cache optionality."""
 
@@ -272,7 +274,7 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
         dataset=None,
     ) -> "InternW0DeltaPreprocessor":
         del training_args, dataset_stats, dataset
-        stride = model_cfg.build_spec().geometry.vae_temporal_stride if model_cfg is not None else None
+        stride = model_cfg.input_geometry.vae_temporal_stride if model_cfg is not None else None
         return cls(model_cfg, data_cfg, temporal_stride=stride)
 
     def __init__(self, model_cfg: Any, data_cfg: Any, *, temporal_stride: int | None = None) -> None:

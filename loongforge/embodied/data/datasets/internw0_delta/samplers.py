@@ -10,6 +10,7 @@ from loongforge.embodied.data.datasets.sampler_builder import (
     default_sampler_builder,
     even_rank_batch_len,
     rank_batch_positions,
+    register_sampler_builder,
     validate_resume_cursor,
 )
 
@@ -94,6 +95,7 @@ class InternW0RankBatchSampler(Sampler[int | tuple[int, int]]):
         self.next_yielded = cursor
 
 
+@register_sampler_builder("internw0_delta")
 def build_internw0_sampler(context):
     dataset = context.dataset
     capabilities = get_internw0_capabilities(dataset)

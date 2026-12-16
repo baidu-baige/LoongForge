@@ -577,7 +577,7 @@ class InternW0PretrainTransform(InternW0KeyMappingTransform):
         super().__init__(model_cfg, data_cfg, defer_vlm_online_encoding=True)
         self.fields = fields
         self.source = source
-        encoder = model_cfg.action_vlm_encoder
+        encoder = model_cfg.resolved_action_vlm_encoder
         self.vlm_canvas = math.isqrt(encoder.max_pixels if encoder is not None else 65536)
 
     def _action(self, data):

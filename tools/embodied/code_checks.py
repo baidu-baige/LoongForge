@@ -279,8 +279,6 @@ REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
         _POST_INIT_LOOP,
     ("factory/base.py", "ArchModelBase.__init__", "setattr"):
         "towers become nn.Module children named by the declared tower_sources",
-    ("factory/base.py", "ArchModelBase.__init__", "getattr"):
-        "reads back a tower registered by the setattr above",
     ("factory/base.py", "ArchModelBase.train", "getattr"):
         "reads back a tower registered in __init__",
     ("factory/base.py", "ArchModelBase.build_towers", "getattr"):
@@ -295,8 +293,6 @@ REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
         "error-message label for an arbitrary callable, lambdas included",
     ("spec/overrides.py", "resolve_diffusion", "getattr"):
         "walks dataclasses.fields() of the provider's diffusion defaults",
-    ("towers.py", "build_wan_vae", "getattr"):
-        "WanVideoVAE wraps the module in .model, WanVideoVAE38 does not",
 }
 
 

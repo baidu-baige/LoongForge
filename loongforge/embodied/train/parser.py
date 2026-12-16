@@ -92,6 +92,8 @@ def parse_train_args():
     training_args = OmegaConf.to_object(training_dc)
     model_cfg = OmegaConf.to_object(model_dc)
     data_cfg = OmegaConf.to_object(data_dc)
+    if schema.resolve_model_config is not None:
+        model_cfg = schema.resolve_model_config(training_args, model_cfg, data_cfg)
 
     # ── 7. Store globally + return ──
     set_training_args(training_args)

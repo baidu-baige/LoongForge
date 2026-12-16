@@ -16,6 +16,7 @@ in one file would make them reference each other.
 
 from __future__ import annotations
 
+from .qwen_vl_encoder import QwenVLEncoder, QwenVLEncoderConfig
 from .wan_dit import (
     FP32LayerNorm,
     RMSNorm,
@@ -30,8 +31,10 @@ from .wan_dit import (
     sinusoidal_embedding,
 )
 from .wan_clip import WanClipEncoderComponent
+from .wan_vae import WanVaeEncoder
 from .wan_streams import (
     ActionStream,
+    WanDeltaVideoStream,
     WanDiTStream,
     WanVideoStream,
     build_context_projector,
@@ -39,10 +42,10 @@ from .wan_streams import (
 )
 
 __all__ = [
-    "ActionStream", "FP32LayerNorm", "RMSNorm", "SelfAttentionIO",
-    "SlottedCrossAttention", "WanClipEncoderComponent", "WanDiTBlock",
-    "WanDiTStream", "WanVideoStream", "assemble_freqs_3d",
-    "build_context_projector", "modulate",
-    "pack_cross_kv", "rope_apply", "rope_freqs_1d", "rope_freqs_3d",
-    "sinusoidal_embedding",
+    "ActionStream", "FP32LayerNorm", "QwenVLEncoder", "QwenVLEncoderConfig",
+    "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention", "WanClipEncoderComponent",
+    "WanDeltaVideoStream", "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
+    "WanVideoStream", "assemble_freqs_3d", "build_context_projector",
+    "modulate", "pack_cross_kv", "rope_apply", "rope_freqs_1d",
+    "rope_freqs_3d", "sinusoidal_embedding",
 ]

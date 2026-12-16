@@ -895,37 +895,6 @@ def test_masks_and_gates_cannot_overwrite_encoded_batch_keys(key):
         replace(base, conditions=conditions)
 
 
-def test_shell_collects_mask_gate_and_target_keys():
-    """``ArchModelBase._mask_keys`` and ``_target_keys`` pick up ``loss_masks``,
-    ``LossSpec.loss_mask``, ``LossSpec.gate.batch_keys`` and ``LossSpec.target_key``."""
-    from loongforge.embodied.model.arch.factory.base import ArchModelBase
-
-    base = tiny_spec("vpp2")
-    spec = replace(
-        base,
-        losses=(
-            LossSpec(name="video_flow", head="video_flow", enabled=False),
-            LossSpec(
-                name="action_flow",
-                head="action_flow",
-                target_key="teacher_action",
-                loss_mask=LossMaskSpec("aux_is_pad"),
-                gate=BatchGate("has_real_action"),
-            ),
-        ),
-    )
-
-    class _ProbeShell:
-        def __init__(self, s):
-            self.spec = s
-
-    probe = _ProbeShell(spec)
-    mask_keys = ArchModelBase._mask_keys(probe)
-    target_keys = ArchModelBase._target_keys(probe)
-    assert mask_keys == ("action_is_pad", "action_terminal_mask", "aux_is_pad", "has_real_action", "context_mask")
-    assert target_keys == ("teacher_action",)
-
-
 def test_loss_spec_and_gate_validation_errors():
     """Invalid ``target_key``, ``target_fn``, ``loss_mask`` or gate arguments fail."""
     with pytest.raises(ValueError, match="requires a reducer"):
@@ -1031,6 +1000,22 @@ def test_undeclared_derived_target_cannot_override_flow_or_head_targets():
     override = replace(stale, targets={**stale.targets, "action_flow": flow + 3})
     total, _ = model.compute_losses(override, outputs, step=0, batch=batch)
     torch.testing.assert_close(total, flow.new_tensor(9.0))
+
+
+def test_derived_target_can_declare_a_batch_input_on_the_wan_shell():
+    from test_arch_gate import make_shell, pixel_batch
+
+    base = tiny_spec("vpp2")
+    target = BatchInputHook(
+        lambda batch, clean, spec: clean["action"] * batch["scale"],
+        (("scale", torch.float32),),
+    )
+    loss = LossSpec(name="action_scaled", head="action_flow", target_fn=target)
+    shell = make_shell(replace(base, losses=(loss,)))
+    encoded = shell.encode_batch({**pixel_batch(shell), "scale": torch.tensor(2, dtype=torch.int32)})
+    runtime = shell.core.add_noise(encoded, shell.core.draw(encoded))
+    assert encoded["scale"].dtype == torch.float32
+    assert torch.equal(runtime.derived_targets["action_scaled"], encoded["action"] * 2)
 
 
 def test_frame_delta_target_orders_patches_and_checks_window():

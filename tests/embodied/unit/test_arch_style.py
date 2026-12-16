@@ -155,12 +155,13 @@ def test_reflection_fires_inside_the_arch_package_only(tmp_path):
            "def f(x):\n"
            "    object.__setattr__(x, 'a', 1)\n"
            "    return getattr(x, 'a')\n\n\n"
-           "def build_wan_vae(vae):\n"
-           "    return getattr(vae, 'model', vae)\n")
-    inside = tmp_path / code_checks.REFLECTION_SCOPE / "towers.py"
+           "class GeometrySpec:\n"
+           "    def __post_init__(self):\n"
+           "        return getattr(self, 'field')\n")
+    inside = tmp_path / code_checks.REFLECTION_SCOPE / "geometry.py"
     inside.parent.mkdir(parents=True)
     inside.write_text(src)
-    outside = tmp_path / "tools" / "towers.py"
+    outside = tmp_path / "tools" / "geometry.py"
     outside.parent.mkdir()
     outside.write_text(src)
     found = code_checks.reflection(str(inside), src)

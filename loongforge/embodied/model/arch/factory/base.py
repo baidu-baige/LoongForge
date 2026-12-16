@@ -63,6 +63,8 @@ from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
 import torch
 from torch import Tensor, nn
 
+from loongforge.embodied.distributed.context import DistributedContext, bound_rank_device
+
 from ..builder import WorldModel
 from ..spec.core import Spec, build
 from ..spec.world import WorldModelSpec, build_world_model_spec
@@ -246,32 +248,39 @@ literally).
 """
 
 
-def attach_proprio(out: Dict[str, Any], payload: Mapping[str, Any]) -> None:
-    """Move the sibling ``proprio_encoder`` into ``condition_encoders.proprio``.
+def attach_proprio(
+    out: Dict[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    payload_key: str = PROPRIO_PAYLOAD_KEY,
+    condition: str = "proprio",
+    fold_type_embedding: bool = True,
+) -> None:
+    """Move a sibling proprio encoder payload into ``condition_encoders.<condition>``.
 
-    ``TokenEncoder`` subclasses ``nn.Linear``, so ``weight`` and ``bias`` match
-    literally. InternW0-Delta's encoder carries a third parameter,
-    ``type_embedding``, which its forward simply **adds to the output**
-    (``proprio_encoder.py:16-17``: ``super().forward(input) + type_embedding``)
-    with nothing non-linear in between, so it is a second bias and is folded
-    into the first. Folding is exact, and it is preferable to giving the new
-    architecture a parameter whose only job is to be added to another one.
+    FastWAM and VPP2 use a plain linear encoder and fold any source
+    ``type_embedding`` into ``bias`` (``fold_type_embedding=True``). Recipes
+    using ``TypedTokenEncoder`` pass ``fold_type_embedding=False`` to keep
+    ``bias`` and ``type_embedding`` separate.
 
     Args:
         out: Remapped state dict, modified in place.
         payload: The full checkpoint; a bare ``mot`` subtree carries no
             proprio encoder and leaves ``out`` untouched.
+        payload_key: Top-level payload key holding the encoder state dict.
+        condition: Target condition name under ``condition_encoders``.
+        fold_type_embedding: Fold ``type_embedding`` into ``bias`` when present.
     """
-    encoder = payload.get(PROPRIO_PAYLOAD_KEY)
+    encoder = payload.get(payload_key)
     if encoder is None:
         return
-    extra = encoder.get("type_embedding")
+    extra = encoder.get("type_embedding") if fold_type_embedding else None
     for name, value in encoder.items():
-        if name == "type_embedding":
+        if fold_type_embedding and name == "type_embedding":
             continue
-        if name == "bias" and extra is not None:
+        if fold_type_embedding and name == "bias" and extra is not None:
             value = value + extra
-        out[f"condition_encoders.proprio.{name}"] = value
+        out[f"condition_encoders.{condition}.{name}"] = value
 
 # ---- the shared ``model:`` section ----
 #
@@ -408,6 +417,17 @@ def resolve_dtype(name: str) -> torch.dtype:
             f"{sorted(_DTYPES)}") from None
 
 
+class TransferFn(Protocol):
+    """Checkpoint rename table mapping upstream payloads into ``WorldModel.state_dict``."""
+
+    def __call__(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        target_spec: Optional[WorldModelSpec] = None,
+    ) -> Dict[str, Any]: ...
+
+
 class ArchCore(Protocol):
     """What the shell needs from its core, and nothing more.
 
@@ -436,16 +456,23 @@ class TowerSource:
 
     Exactly one of ``stream`` / ``condition`` names the spec entry whose
     ``source_encoder`` builds the tower; ``path_field`` names the config field
-    holding its weights. A non-``required`` tower is ``None`` when the entry
-    is absent, disabled, or declares no ``source_encoder``.
+    holding its weights, or is ``None`` when the model supplies its own
+    options. A non-``required`` tower is ``None`` when the entry
+    is absent, disabled, or declares no ``source_encoder``. A rank-local
+    encoder belongs to preprocessing and stays outside the sharded parameter
+    tree and checkpoints. It receives the rank's device and model dtype at
+    construction. All enabled towers are built before the first batch.
     """
 
     stream: Optional[str] = None
     condition: Optional[str] = None
     required: bool = True
-    path_field: str = "model_id"
+    path_field: Optional[str] = "model_id"
+    rank_local: bool = False
 
     def __post_init__(self) -> None:
+        if self.rank_local and self.path_field is not None:
+            raise ValueError("rank_local towers must declare path_field=None and supply their own options")
         if (self.stream is None) == (self.condition is None):
             raise ValueError(
                 "TowerSource names exactly one of stream= or condition=")
@@ -491,8 +518,8 @@ class ArchModelBase(nn.Module, ABC):
             engine *is* the topology. The backend **kernel** stays a YAML knob
             (``attention_backend``), because that one does not change what is
             computed.
-        tower_sources: ``tower name -> TowerSource``. Each tower becomes an
-            attribute of that name; ``build_towers`` builds them from the spec.
+        tower_sources: ``tower name -> TowerSource``. ``build_towers`` builds the
+            frozen encoders declared by the spec.
         config_cls: The ``ArchModelConfig`` subclass this model is built from.
             ``from_pretrained`` rejects anything else, so a YAML row bound to
             the wrong schema fails at construction instead of at the first
@@ -518,14 +545,15 @@ class ArchModelBase(nn.Module, ABC):
     looks right. Pinned towers are also frozen and kept in ``eval``.
     """
     config_cls: type = ArchModelConfig
-    transfer: Optional[Callable[..., Dict[str, Any]]] = None
+    transfer: Optional[TransferFn] = None
+    """Checkpoint rename table ``fn(payload, *, target_spec=None, drop=()) -> state_dict``."""
     frozen_streams: Optional[Sequence[str]] = None
     active_streams: Optional[Sequence[str]] = None
 
     # Opt-in declarations. Each defaults to "nothing", so a model that needs
     # none of them states nothing.
     spec_checks: Tuple[Callable[[WorldModelSpec], None], ...] = ()
-    """Model invariants on the built spec, run in ``__init__``."""
+    """Validate the spec before core allocation or when accepting an injected core."""
     batch_checks: Tuple[Callable[[Mapping[str, Any]], Any], ...] = ()
     """Checks on the encoded batch, run at the end of ``encode_batch``."""
     metric_aliases: Mapping[str, str] = {}
@@ -534,25 +562,22 @@ class ArchModelBase(nn.Module, ABC):
     """Metric names published as a scalar zero, for dashboards that expect
     a term this training stage does not compute."""
 
-    def __init__(self, config: ArchModelConfig, core: ArchCore,
+    def __init__(self, config: ArchModelConfig, core: ArchCore | None = None,
                  **towers: Optional[nn.Module]) -> None:
-        """Wire a built core and its frozen towers into one module.
-
-        Each ``tower_sources`` name becomes an attribute (``None`` when not
-        given); towers in ``tower_dtypes`` are cast, frozen and put in eval.
-        Then runs the opt-in ``spec_checks`` and freezes what the core reports
-        (see ``freeze_modules``).
-
-        Args:
-            config: Typed config instance for this model.
-            core: Assembled core.
-            **towers: Frozen towers keyed by their ``tower_sources`` name.
-
-        Raises:
-            TypeError: A tower name is not in ``tower_sources``.
-        """
+        """Build from config or accept an already assembled core and its towers."""
         super().__init__()
-        unknown = sorted(set(towers) - set(self.tower_sources))
+        if core is None:
+            if towers:
+                raise TypeError("Injecting towers requires an explicit core")
+            spec = config.build_spec()
+            core = self.build_core(spec, config=config)
+            towers = self.build_towers(config, spec)
+        else:
+            # An injected core may have bypassed build_core. Check it before loading any missing tower.
+            for check in self.spec_checks:
+                check(core.spec)
+        self.tower_sources = self._tower_sources_for(core.spec)
+        unknown = sorted(set(towers) - self.tower_sources.keys())
         if unknown:
             raise TypeError(
                 f"{type(self).__name__} got towers {unknown} that are not in "
@@ -560,15 +585,30 @@ class ArchModelBase(nn.Module, ABC):
         self.config = config
         self.core = core
         self._dtype = resolve_dtype(config.dtype)
-        for tower_name in self.tower_sources:
-            setattr(self, tower_name, towers.get(tower_name))
+        # Direct callers may inject only the pixel towers. An explicit None is an override.
+        missing = {name: source for name, source in self.tower_sources.items()
+                   if source.rank_local and name not in towers}
+        towers.update(self._instantiate_towers(config, core.spec, missing, paths={}))
+        self._rank_local_towers: Dict[str, nn.Module] = {}
+        for name, source in self.tower_sources.items():
+            tower = towers.get(name)
+            if source.rank_local:
+                if tower is not None:
+                    self._rank_local_towers[name] = tower.eval().requires_grad_(False)
+            else:
+                setattr(self, name, tower)
         for tower_name, tower_dtype in (self.tower_dtypes or {}).items():
-            tower = getattr(self, tower_name, None)
+            tower = self._rank_local_towers.get(tower_name, self._modules.get(tower_name))
             if tower is not None:
                 tower.to(dtype=tower_dtype).requires_grad_(False).eval()
-        for check in self.spec_checks:
-            check(self.spec)
         self.freeze_modules()
+
+    def on_train_begin(self, *, ctx: DistributedContext) -> None:
+        """Place rank-local encoders and bind the trainer's group unless explicitly overridden."""
+        for tower in self._rank_local_towers.values():
+            tower.to(device=ctx.device)
+        if isinstance(self.core, WorldModel) and self.core.loss_process_group is None:
+            self.core.loss_process_group = ctx.data_parallel_group
 
     def freeze_modules(self) -> None:
         """Freeze the submodules the core reports in ``frozen_module_paths``.
@@ -583,35 +623,55 @@ class ArchModelBase(nn.Module, ABC):
 
     def _apply(self, fn, recurse=True):
         """Cast the core, moving pinned towers without changing their dtype."""
-        if self.tower_dtypes is None:
-            return super()._apply(fn, recurse=recurse)
+        if not recurse:
+            return super()._apply(fn, recurse=False)
+        self._apply_registered(fn)
+        for name, tower in self._rank_local_towers.items():
+            if name not in (self.tower_dtypes or {}):
+                tower._apply(fn)
+        # Device-only moves must preserve the compute dtype under FP32 storage.
+        self._dtype = fn(torch.empty(0, dtype=self._dtype)).dtype
+        return self
+
+    def cast_for_fsdp(self, *, storage_dtype: torch.dtype, compute_dtype: torch.dtype) -> None:
+        """Cast registered storage and keep unsharded encoders on the training dtype."""
+        self._apply_registered(lambda t: t.to(dtype=storage_dtype) if t.is_floating_point() else t)
+        for name, tower in self._rank_local_towers.items():
+            if name not in (self.tower_dtypes or {}):
+                tower.to(dtype=compute_dtype)
+        self._dtype = compute_dtype
+
+    def set_fsdp_input_dtype(self, dtype: torch.dtype) -> None:
+        """Use the final unshard precision for internally encoded inputs."""
+        self._dtype = dtype
+
+    def _apply_registered(self, fn) -> None:
+        pinned_dtypes = self.tower_dtypes or {}
         pinned_towers = {
             tower_name: self._modules.pop(tower_name)
-            for tower_name in self.tower_dtypes if tower_name in self._modules
+            for tower_name in pinned_dtypes if tower_name in self._modules
         }
         try:
-            super()._apply(fn, recurse=recurse)
-            self._dtype = next(self.core.parameters()).dtype
-            for tower_name, tower in pinned_towers.items():
+            super()._apply(fn)
+            for tower_name, tower_dtype in pinned_dtypes.items():
+                tower = pinned_towers.get(tower_name, self._rank_local_towers.get(tower_name))
                 if tower is None:
                     continue
-                tower_dtype = self.tower_dtypes[tower_name]
 
                 def move(tensor, dtype=tower_dtype):
                     target_device = fn(tensor.new_empty(0)).device
                     return tensor.to(device=target_device, dtype=(
                         dtype if tensor.is_floating_point() else tensor.dtype))
 
-                tower._apply(move, recurse=recurse)
+                tower._apply(move)
         finally:
             self._modules.update(pinned_towers)
-        return self
 
     def train(self, mode: bool = True) -> "ArchModelBase":
-        """Keep pinned towers in ``eval`` through the trainer's ``train()``."""
+        """Keep all declared frozen towers in ``eval`` through ``train()``."""
         super().train(mode)
-        for tower_name in self.tower_dtypes or {}:
-            tower = getattr(self, tower_name, None)
+        for name, source in self.tower_sources.items():
+            tower = self._rank_local_towers.get(name) if source.rank_local else getattr(self, name)
             if tower is not None:
                 tower.eval()
         return self
@@ -646,15 +706,27 @@ class ArchModelBase(nn.Module, ABC):
         return self.core.spec
 
     @classmethod
-    def build_core(cls, spec: WorldModelSpec) -> ArchCore:
+    def tower_options_for(cls, name: str, config: ArchModelConfig, *, encoder: Spec) -> Optional[Dict[str, Any]]:
+        """Return constructor options, or None to omit an optional tower."""
+        return {}
+
+    @classmethod
+    def core_options_for(cls, config: Optional[ArchModelConfig]) -> Dict[str, Any]:
+        """Return ``core_cls.from_spec`` options, optionally specialized by ``config``."""
+        return dict(cls.core_options)
+
+    @classmethod
+    def build_core(cls, spec: WorldModelSpec, *, config: Optional[ArchModelConfig] = None) -> ArchCore:
         """Assemble the core for one built spec via ``core_cls.from_spec``.
 
-        ``core_options`` (declared by the family) and the model's
-        ``frozen_streams`` / ``active_streams`` (when set) are its options.
-        Any check of the spec against what the core can run happens inside
-        ``from_spec``, before a single parameter is allocated.
+        Runs ``spec_checks`` first, then forwards ``core_options_for(config)``
+        and the model's ``frozen_streams`` / ``active_streams`` (when set) to
+        ``from_spec`` so invalid specs fail before a single parameter is
+        allocated.
         """
-        options: Dict[str, Any] = dict(cls.core_options)
+        for check in cls.spec_checks:
+            check(spec)
+        options: Dict[str, Any] = dict(cls.core_options_for(config))
         if cls.frozen_streams is not None:
             options["frozen_streams"] = cls.frozen_streams
         if cls.active_streams is not None:
@@ -662,43 +734,86 @@ class ArchModelBase(nn.Module, ABC):
         return cls.core_cls.from_spec(spec, **options)
 
     @classmethod
-    def build_towers(cls, cfg: Any, spec: WorldModelSpec) -> Dict[str, Any]:
-        """Build the frozen towers ``tower_sources`` declares.
+    def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
+        """Resolve the family's tower bindings for this model instance."""
+        return cls.tower_sources
 
-        Each tower is ``build(source_encoder, spec=spec, path=...)``: the spec
-        says *which* tower, the config field ``path_field`` says *where
-        from*. A family with no frozen tower -- the VLM-as-a-stream shape,
-        where the VLM is a core stream -- declares none and gets ``{}``.
-
-        Towers are built here rather than inside ``__init__`` so that tests
-        and any caller without CUDA can construct the model with stubs:
-        ``WanVideoVAE.__init__`` allocates its normalisation statistics
-        straight onto ``cuda``.
-
-        Args:
-            cfg: The typed config; it carries the weight paths.
-            spec: The built spec; it declares which towers exist, through
-                ``StreamSpec.source_encoder`` and
-                ``ConditionSpec.source_encoder``.
-
-        Returns:
-            Keyword arguments for ``cls(cfg, core, **kwargs)``.
-
-        Raises:
-            ValueError: A ``required`` tower's spec entry declares no
-                ``source_encoder``.
-        """
-        towers: Dict[str, Any] = {}
-        for name, source in cls.tower_sources.items():
-            encoder = source.declared_in(spec)
-            if encoder is None and source.required:
+    @classmethod
+    def build_towers(cls, cfg: ArchModelConfig, spec: WorldModelSpec) -> Dict[str, Optional[nn.Module]]:
+        """Build each declared frozen encoder once, allowing explicit module injection in tests."""
+        sources = cls._tower_sources_for(spec)
+        # Validate the whole binding before any constructor loads weights.
+        bindings = set()
+        for source in sources.values():
+            key = (source.stream, source.condition)
+            if key in bindings:
+                raise ValueError(f"Duplicate TowerSource for {source.where}")
+            bindings.add(key)
+        for stream in spec.streams:
+            if stream.source_encoder is not None and (stream.name, None) not in bindings:
+                raise ValueError(f"No TowerSource for stream {stream.name!r} with source_encoder")
+        for cond in spec.conditions:
+            if cond.enabled and cond.source_encoder is not None and (None, cond.name) not in bindings:
+                raise ValueError(f"No TowerSource for condition {cond.name!r} with source_encoder")
+        paths = {}
+        for name, source in sources.items():
+            field_name = source.path_field
+            if field_name is None:
+                continue
+            try:
+                path = getattr(cfg, field_name)
+            except AttributeError as error:
                 raise ValueError(
-                    f"model {spec.model_type!r}: {cls.__name__} needs tower "
-                    f"{name!r} from {source.where}, which declares no "
-                    "source_encoder")
-            towers[name] = None if encoder is None else build(
-                encoder, spec=spec, path=getattr(cfg, source.path_field))
+                    f"TowerSource {name!r} references config field {field_name!r}, missing from {type(cfg).__name__}"
+                ) from error
+            if path is not None and not isinstance(path, str):
+                raise ValueError(f"TowerSource {name!r} requires config field {field_name!r} to be a string")
+            paths[name] = path or ""
+        return cls._instantiate_towers(cfg, spec, sources, paths=paths)
+
+    @classmethod
+    def _instantiate_towers(cls, cfg: ArchModelConfig, spec: WorldModelSpec,
+                            sources: Mapping[str, TowerSource], *,
+                            paths: Mapping[str, str]) -> Dict[str, Optional[nn.Module]]:
+        """Resolve all constructor arguments before loading any of the requested towers."""
+        plans = {name: cls._plan_tower(name, source, cfg, spec, paths.get(name))
+                 for name, source in sources.items()}
+        towers: Dict[str, Optional[nn.Module]] = {}
+        for name, plan in plans.items():
+            if plan is None:
+                towers[name] = None
+                continue
+            encoder, kwargs = plan
+            if sources[name].rank_local:
+                device = kwargs["device"]
+                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                    towers[name] = build(encoder, **kwargs)
+            else:
+                towers[name] = build(encoder, **kwargs)
         return towers
+
+    @classmethod
+    def _plan_tower(cls, name: str, source: TowerSource, cfg: ArchModelConfig,
+                    spec: WorldModelSpec, path: Optional[str]) -> Optional[Tuple[Spec, Dict[str, Any]]]:
+        encoder = source.declared_in(spec)
+        if encoder is None and source.required:
+            raise ValueError(
+                f"model {spec.model_type!r}: {cls.__name__} needs tower "
+                f"{name!r} from {source.where}, which declares no source_encoder")
+        if encoder is None:
+            return None
+        options = cls.tower_options_for(name, cfg, encoder=encoder)
+        if options is None:
+            if source.required:
+                raise ValueError(f"Cannot omit required tower {name!r}")
+            return None
+        kwargs: Dict[str, Any] = {"spec": spec}
+        if path is not None:
+            kwargs["path"] = path
+        kwargs.update(options)
+        if source.rank_local:
+            kwargs = dict(device=bound_rank_device() or torch.device("cpu"), dtype=resolve_dtype(cfg.dtype), **kwargs)
+        return encoder, kwargs
 
     @classmethod
     def from_pretrained(cls, cfg: Any) -> "ArchModelBase":
@@ -722,10 +837,7 @@ class ArchModelBase(nn.Module, ABC):
                 f"{cls.__name__}.from_pretrained expects a "
                 f"{cls.config_cls.__name__} instance; got "
                 f"{type(cfg).__name__}")
-        spec = cfg.build_spec()
-        core = cls.build_core(spec)
-        model = cls(cfg, core, **cls.build_towers(cfg, spec))
-        return model.to(dtype=resolve_dtype(cfg.dtype))
+        return cls(cfg).to(dtype=resolve_dtype(cfg.dtype))
 
     @abstractmethod
     def encode_batch(self, sample: Mapping[str, Any]) -> Dict[str, Any]:
@@ -798,26 +910,6 @@ class ArchModelBase(nn.Module, ABC):
             sample = {**sample, "global_step": int(iteration)}
         return sample
 
-    def _mask_keys(self) -> tuple[str, ...]:
-        """Batch keys of the boolean masks the spec reads, in declaration order."""
-        keys: list[str] = []
-        for _, mask_spec in self.spec.loss_masks:
-            keys.extend(mask_spec.batch_keys)
-        for loss in self.spec.losses:
-            if loss.loss_mask is not None:
-                keys.extend(loss.loss_mask.batch_keys)
-            if loss.gate is not None:
-                keys.extend(loss.gate.batch_keys)
-        for cond in self.spec.conditions:
-            if cond.enabled and cond.mask_key is not None:
-                keys.append(cond.mask_key)
-        return tuple(dict.fromkeys(keys))
-
-    def _target_keys(self) -> tuple[str, ...]:
-        """Batch keys of explicit ``LossSpec.target_key`` targets."""
-        return tuple(dict.fromkeys(
-            loss.target_key for loss in self.spec.losses if loss.target_key is not None))
-
     @staticmethod
     def _require(sample: Mapping[str, Any], key: str) -> Tensor:
         """Fetch a required tensor, naming the available keys when it is absent.
@@ -870,7 +962,8 @@ class ArchModelBase(nn.Module, ABC):
                 f"factory/<model_name>/transfer.py and point the subclass's "
                 f"'transfer' attribute at it")
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        self.core.load_state_dict(self.transfer(payload), strict=True)
+        mapped = self.transfer(payload, target_spec=self.spec)
+        self.core.load_state_dict(mapped, strict=True)
         logger.info("[arch] core weights loaded from %s", path)
         if device is not None:
             self.to(device)

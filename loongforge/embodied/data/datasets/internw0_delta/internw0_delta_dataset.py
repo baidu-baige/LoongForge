@@ -111,7 +111,7 @@ def build_internw0_delta_dataset(model_cfg, data_cfg, training_args):
     if not roots:
         raise ValueError("internw0_delta requires at least one dataset root")
 
-    geometry = model_cfg.build_spec().geometry
+    geometry = model_cfg.input_geometry
     ratio = geometry.action_video_freq_ratio
     window_offsets = tuple(range(0, data_cfg.num_video_frames * ratio, ratio))
     offsets = [data_cfg.memory_anchor_offset, data_cfg.memory_recent_offset, *window_offsets]

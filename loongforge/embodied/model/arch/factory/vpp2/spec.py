@@ -30,7 +30,7 @@ from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import i2v_channel_block, linear_token_encoder
 from ...streams.engine import AttentionGroup
-from ...towers import build_wan_clip, build_wan_vae
+from ...towers import build_wan_clip
 from ...visibility.combine import Visibility
 from ...visibility.phases import CONDITION, Phase, phase_labels
 from ...visibility.rules import label_edge, same_stream
@@ -451,7 +451,7 @@ def _vpp2(config: Any = None, *,
         # length rather than being an independent input, so it is not a second
         # condition but part of the channel count this one contributes.
         # The batch key holds only the conditioning-frame latents
-        # ``[B, 16, f_cond, h, w]``: the frozen VAE (``source_encoder``, run
+        # ``[B, 16, f_cond, h, w]``: the video stream's frozen VAE (run
         # by the shell) produces them, and the parameter-free trainable-side
         # ``i2v_channel_block`` (``encoder``, run by core step 2) pads them to
         # the latent frame count and prepends the 4 mask channels.
@@ -459,7 +459,7 @@ def _vpp2(config: Any = None, *,
                       kind=InjectionKind.CHANNEL_CONCAT,
                       targets=("video",), width=20,
                       encoder=Spec(i2v_channel_block),
-                      source_encoder=Spec(build_wan_vae),
+                      source_encoder_stream=video.name,
                       source_key="condition_latents"),
         # Proprioception is not a fifth KV slot but one token **appended to
         # the tail of the text slot**: ``_append_proprio_to_context``

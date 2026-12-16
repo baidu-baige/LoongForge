@@ -22,6 +22,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..encoders import FrozenEncoder
 from .wan_dit import FP32LayerNorm
 
 __all__ = ["WanClipEncoderComponent"]
@@ -38,7 +39,7 @@ def _fp32_sharing(norm: nn.LayerNorm) -> FP32LayerNorm:
     return out
 
 
-class WanClipEncoderComponent(nn.Module):
+class WanClipEncoderComponent(FrozenEncoder):
     """The Wan CLIP trunk with the upstream ``encode_image`` contract.
 
     Args:
@@ -59,9 +60,14 @@ class WanClipEncoderComponent(nn.Module):
         for name, module in list(model.visual.named_modules()):
             if type(module) is fp32_norm:
                 model.visual.set_submodule(name, _fp32_sharing(module))
+        self._freeze()
+
+    def encode_image(self, videos):
+        """Call through the module so PyTorch hooks run for legacy callers too."""
+        return self(videos)
 
     @torch.no_grad()
-    def encode_image(self, videos):
+    def forward(self, videos):
         """Encode ``[B, 1, 3, H, W]`` frames into the tower's feature tokens."""
         size = (self.model.image_size,) * 2
         pixels = torch.cat([

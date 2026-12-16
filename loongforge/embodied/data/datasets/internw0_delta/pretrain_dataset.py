@@ -257,7 +257,7 @@ def build_internw0_pretrain_dataset(model_cfg, data_cfg, training_args):
     if training_args.streaming:
         raise ValueError("InternW0 native pretraining requires episode-aware map-style readers")
     manifest, sources = load_pretrain_manifest(training_args.dataset_path)
-    geometry = model_cfg.build_spec().geometry
+    geometry = model_cfg.input_geometry
     horizon = geometry.action_horizon
     datasets = []
     for source in sources:
