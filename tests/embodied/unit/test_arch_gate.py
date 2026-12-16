@@ -1806,6 +1806,34 @@ def test_internw0_build_towers_uses_the_encoder_declared_on_the_vlm_condition():
     assert calls == [(spec, cfg.action_vlm_encoder, torch.device("cpu"), torch.float32)]
 
 
+def test_internw0_cache_only_recipe_omits_vae_and_accepts_legacy_state(monkeypatch, wan_vae_factory):
+    from test_arch_internw0_delta_training import _latent_shell_sample
+
+    _, cfg, data = _parse_internw0_libero_recipe(
+        monkeypatch, "data.require_vae_cache=true", "data.libero_augmentation=false",
+        "model.action_vlm_context_width=null", "model.dtype=float32",
+    )
+    assert data.require_vae_cache and cfg.cached_video_only and cfg.require_vae_weights
+    assert cfg.build_spec().stream("video").source_encoder is None
+    tiny = tiny_spec("internw0_delta", cached_video_only=True)
+    monkeypatch.setattr(InternW0DeltaConfig, "build_spec", lambda _: tiny)
+    shell = InternW0DeltaArchModel.from_pretrained(cfg)
+    assert shell.vae is None and not wan_vae_factory
+    sample = _latent_shell_sample(shell, masked=False)
+    encoded = shell.encode_batch(sample)
+    assert encoded["video"].shape[2] == tiny.geometry.latent_grid[0]
+    raw = dict(video=torch.ones(6, 3, 9, 64, 64), memory_video_anchor=torch.ones(6, 3, 64, 64),
+               memory_video_recent=torch.ones(6, 3, 64, 64))
+    with pytest.raises(ValueError, match="require_vae_cache"):
+        shell.encode_batch(raw)
+    legacy = dict(shell.state_dict())
+    legacy["vae.model.weight"] = torch.ones(2, 2)
+    shell.load_state_dict(legacy, strict=True)
+    assert "vae.model.weight" in legacy
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        shell.load_state_dict({**legacy, "core.invalid": torch.ones(1)}, strict=True)
+
+
 @pytest.mark.parametrize("cached", (False, True))
 def test_tower_path_field_must_exist_even_when_omitted(monkeypatch, cached):
     model = InternW0DeltaArchModel
