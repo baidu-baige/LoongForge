@@ -146,6 +146,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.append("--depth")
     if args.no_random:
         argv.append("--no-random")
+    if args.record_sys1:
+        argv.append("--record-sys1")
     if getattr(args, "allow_model_substitution", False):
         argv.append("--allow-model-substitution")
 
@@ -233,6 +235,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--reasoning-effort", default=None)
     p_run.add_argument("--depth", action="store_true", help="enable metric depth + pixel_to_world")
     p_run.add_argument("--no-random", action="store_true", help="exclude *_random Generalization variants")
+    p_run.add_argument(
+        "--record-sys1",
+        action="store_true",
+        help="record 25 Hz native Sys1 step trajectories (steps.parquet + camera MP4s) under sys1/",
+    )
     p_run.add_argument(
         "--allow-model-substitution",
         action="store_true",
