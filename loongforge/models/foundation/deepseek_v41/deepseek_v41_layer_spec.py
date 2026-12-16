@@ -7,12 +7,12 @@ from __future__ import annotations
 
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
 from megatron.core.transformer.moe.experts import SequentialMLP
-from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
+from loongforge.models.common.clamped_swiglu import clamped_shared_expert_spec
 
-from .deepseek_v41_layers import DeepseekV41MoELayer, DeepseekV41SequentialMLP
+from .deepseek_v41_layers import DeepseekV41MoELayer, DeepseekV41Router, DeepseekV41SequentialMLP
 
 
 def get_deepseek_v41_moe_spec(config: TransformerConfig, backend) -> ModuleSpec:
@@ -21,11 +21,11 @@ def get_deepseek_v41_moe_spec(config: TransformerConfig, backend) -> ModuleSpec:
         backend=backend,
         num_experts=config.num_moe_experts,
         moe_grouped_gemm=config.moe_grouped_gemm,
-        moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
         use_te_activation_func=config.use_te_activation_func,
     )
-    spec.module = DeepseekV41MoELayer
-    spec.submodules.shared_experts.module = ClampedSwiGLUSharedExpertMLP
-    if spec.submodules.experts.module is SequentialMLP:
-        spec.submodules.experts.module = DeepseekV41SequentialMLP
-    return spec
+    moe = get_submodules(spec)
+    moe.router = DeepseekV41Router
+    moe.shared_experts = clamped_shared_expert_spec(moe.shared_experts)
+    if moe.experts.func is SequentialMLP:
+        moe.experts = ModuleSpec(module=DeepseekV41SequentialMLP, submodules=get_submodules(moe.experts))
+    return ModuleSpec(module=DeepseekV41MoELayer, submodules=moe)

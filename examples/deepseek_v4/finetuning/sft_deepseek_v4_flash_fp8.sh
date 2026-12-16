@@ -13,7 +13,7 @@ DATA_PATH=${DATA_PATH:-"/mnt/cluster/LoongForge/deepseek_v4/sft_data"}
 
 TOKENIZER_PATH=${TOKENIZER_PATH:-"/mnt/cluster/huggingface.co/deepseek-ai/DeepSeek-V4"}
 
-CHECKPOINT_PATH=${CHECKPOINT_PATH:-"/mnt/cluster/LoongForge/deepseek_v4/DeepSeek-V4-bf16-tp8pp8ep32etp1"}
+CHECKPOINT_PATH=${CHECKPOINT_PATH-"/mnt/cluster/LoongForge/deepseek_v4/DeepSeek-V4-bf16-tp8pp8ep32etp1"}
 CHECKPOINT_PATH_SAVE=${CHECKPOINT_PATH_SAVE:-"/mnt/cluster/LoongForge/deepseek_v4/save/DeepSeek-V4-tp8pp8ep32etp1"}
 
 TENSORBOARD_PATH=${TENSORBOARD_PATH:-"/mnt/cluster/LoongForge/tensorboard-log/deepseek-v4-sft"}
@@ -37,6 +37,16 @@ MASTER_ADDR=${MASTER_ADDR:-"localhost"}
 MASTER_PORT=${MASTER_PORT:-"6000"}
 NNODES=${WORLD_SIZE:-"1"}
 NODE_RANK=${RANK:-"0"}
+GLOBAL_BATCH_SIZE=128
+# WORLD_SIZE is the node count here. TP1, PP4, EP8 and one sample per microbatch.
+if [[ ! $NNODES =~ ^[1-9][0-9]*$ ]] || (( NNODES * GPUS_PER_NODE % 32 != 0 )); then
+  echo "DeepSeek-V4 requires a multiple of 32 ranks. Set WORLD_SIZE to a multiple of 4 nodes." >&2
+  exit 2
+fi
+if (( GLOBAL_BATCH_SIZE % (NNODES * GPUS_PER_NODE / 4) != 0 )); then
+  echo "Global batch size must be divisible by the data parallel size." >&2
+  exit 2
+fi
 
 DISTRIBUTED_ARGS=(
   --nproc_per_node $GPUS_PER_NODE
@@ -80,7 +90,7 @@ TRAINING_ARGS=(
   --init-method-std 0.02
   --no-masked-softmax-fusion
   --micro-batch-size 1
-  --global-batch-size 128
+  --global-batch-size "$GLOBAL_BATCH_SIZE"
   --lr 1e-06
   --train-iters 100
   --lr-decay-iters 5000
@@ -90,16 +100,14 @@ TRAINING_ARGS=(
   --lr-warmup-fraction 0.002
   --clip-grad 1.0
   --bf16
-  --load $CHECKPOINT_PATH
-  --save $CHECKPOINT_PATH_SAVE
+  ${CHECKPOINT_PATH:+--load "$CHECKPOINT_PATH"}
+  --save "$CHECKPOINT_PATH_SAVE"
   --save-interval 100
   --eval-interval 30     # eval 执行频率，可调整
   --eval-iters 10        # eval 执行步长，可调整
   --no-load-optim
   --no-load-rng
-  --recompute-granularity full
-  --recompute-method block
-  --recompute-num-layers 43
+  --recompute-granularity selective
   --custom-pipeline-layers 11,11,11,10
   --fp8-format e4m3
   --fp8-recipe blockwise
@@ -136,7 +144,6 @@ MODEL_PARALLEL_ARGS=(
   --pipeline-model-parallel-size 4
   --expert-model-parallel-size 8
   --expert-tensor-parallel-size 1
-  --sequence-parallel  
   --moe-token-dispatcher-type flex
   --moe-enable-deepep
   --use-precision-aware-optimizer
@@ -145,7 +152,6 @@ MODEL_PARALLEL_ARGS=(
   --use-distributed-optimizer
   --moe-permute-fusion
   --overlap-grad-reduce
-  --overlap-param-gather
 )
 
 MTP_ARGS=(
@@ -167,7 +173,7 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
   $LOONGFORGE_PATH/loongforge/train.py \
   ${MODEL_ARGS[@]} \
   ${DATA_ARGS[@]} \
-  ${TRAINING_ARGS[@]} \
+  "${TRAINING_ARGS[@]}" \
   ${SFT_ARGS[@]} \
   ${MOE_ARGS[@]} \
   ${MODEL_PARALLEL_ARGS[@]} \

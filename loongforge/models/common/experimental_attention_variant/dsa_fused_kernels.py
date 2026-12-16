@@ -41,6 +41,25 @@ except ImportError as exc:
     raise ImportError(_DSA_FUSED_DEPS_HINT) from exc
 
 
+def _unscale_indexer_grad(grad, scale_inv):
+    """Dequantize an indexer grad by its per-row FP8 scale (grad / scale_inv).
+
+    Rows with amax 0 sit on the quantizer's epsilon floor (scale_inv = 2^-48
+    vs ~1.56e-2 for real rows); dividing amplifies kernel residue by ~2.8e14
+    into finite-but-huge values that overflow the fp32 grad-norm sum of
+    squares. Zero rows are routine (k %128 padding, empty packed segments,
+    padded q positions) and their true gradient is 0 — emit that.
+    """
+    epsilon_scale_floor = 2.0 ** -48 * 1.5  # 1.5x margin over the 2^-48 floor
+    scale_inv = scale_inv.unsqueeze(-1)
+    usable = (
+        torch.isfinite(scale_inv)
+        & (scale_inv > epsilon_scale_floor)
+    )
+    safe_scale_inv = torch.where(usable, scale_inv, torch.ones_like(scale_inv))
+    return (grad / safe_scale_inv).masked_fill(~usable.expand_as(grad), 0.0)
+
+
 def _get_fp8_block_quantizer():
     """FP8 blockwise quantizer for the indexer, imported on demand.
 
@@ -2438,12 +2457,6 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
 
         if ctx.indexer_is_fp8:
             d_weights = d_weights * q_scale * ctx.softmax_scale
-            # Same kernel + same blockwise FP8 dequant as the CSA indexer, hence
-            # the same eps-floor hazard; reuse its unscale helper.
-            from loongforge.models.foundation.deepseek_v4.deepseek_v4_csa import (
-                _unscale_indexer_grad,
-            )
-
             d_q = _unscale_indexer_grad(d_q, q_scale)
             d_k = _unscale_indexer_grad(d_k, k_scale)
         else:

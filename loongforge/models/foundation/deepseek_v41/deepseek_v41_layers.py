@@ -51,12 +51,12 @@ class DeepseekV41SwiGLU(nn.Module):
 class DeepseekV41SequentialMLP(SequentialMLP):
     """Keep the V4.1 clamp in MCore's sequential expert path."""
 
-    def __init__(self, num_local_experts, config, submodules, pg_collection=None):
+    def __init__(self, num_local_experts, config, submodules, pg_collection=None, name=None):
         # MCore's sequential weighted activation does not pass the clamp value.
         expert_config = copy(config)
         expert_config.use_te_activation_func = True
         submodules.activation_func = DeepseekV41SwiGLU
-        super().__init__(num_local_experts, expert_config, submodules, pg_collection)
+        super().__init__(num_local_experts, expert_config, submodules, pg_collection, name=name)
 
 
 class DeepseekV41RMSNorm(nn.Module):
@@ -159,11 +159,11 @@ class DeepseekV41Router(TopKRouter):
     def set_vision_mask(self, vision_mask: torch.Tensor | None) -> None:
         self._vision_mask = vision_mask
 
-    def routing(self, logits: torch.Tensor, input_ids: torch.Tensor | None = None):
+    def routing(self, logits: torch.Tensor, padding_mask=None, input_ids=None, packed_seq_params=None):
         del input_ids
         self._set_bias_vl()
         sequence_length, batch_size = logits.shape[:2]
-        flat_logits = self.apply_z_loss(logits).reshape(-1, self.config.num_moe_experts)
+        flat_logits = self.apply_z_loss(logits, padding_mask).reshape(-1, self.config.num_moe_experts)
         if self.score_function != "sqrtsoftplus":
             raise ValueError(f"DeepSeek-V4.1 requires sqrtsoftplus routing, got {self.score_function!r}")
         # Keep the released FP32 score and top-k weight path through dispatch.
@@ -209,12 +209,6 @@ class DeepseekV41MoELayer(MoELayer):
         pg_collection = kwargs.get("pg_collection")
         super().__init__(*args, **kwargs)
         self.pg_collection = pg_collection
-        self.router = DeepseekV41Router(
-            config=self.config,
-            pg_collection=pg_collection,
-            layer_number=self.layer_number,
-            is_mtp_layer=self.is_mtp_layer,
-        )
 
     def set_v41_vision_mask(self, vision_mask: torch.Tensor | None) -> None:
         self.router.set_vision_mask(vision_mask)

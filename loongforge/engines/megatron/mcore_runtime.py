@@ -9,6 +9,7 @@ from functools import partial
 
 from loongforge._hf_bridge import ensure_bridge_path, is_hf_checkpoint, resolve_convert_pp_layout
 from loongforge.engines.megatron.parser import parse_args_from_config
+from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.training.megatron_args import sft_uses_variable_seq_lengths
 from loongforge.training import TrainingPhase
 from loongforge.engines.megatron.utils.global_vars import (
@@ -222,6 +223,16 @@ def pretrain_with_mcore(
             "on_data_init_start",
             partial(_load_hf_weights, args=train_args, model_config=model_config),
         )
+
+    if getattr(model_config, "model_type", None) == LanguageModelFamilies.DEEPSEEK_V4:
+        # Logging uses physical HybridStack indices. HF conversion keeps the logical args.
+        if runtime_args is train_args:
+            runtime_args = copy(train_args)
+        runtime_args.num_layers = model_config.num_layers
+        runtime_args.hybrid_layer_pattern = model_config.hybrid_layer_pattern
+        runtime_args.moe_num_hash_layers = model_config.moe_num_hash_layers
+        runtime_args.mtp_num_layers = model_config.mtp_num_layers
+        runtime_args.csa_compress_ratios = model_config.csa_compress_ratios
 
     runtime_args.model_type = model_type
     cfg = pretrain_cfg_container_from_args(runtime_args, None)

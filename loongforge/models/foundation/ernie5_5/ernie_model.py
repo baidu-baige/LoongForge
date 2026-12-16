@@ -3,8 +3,14 @@
 
 """ERNIE 5.5 model for the native LoongForge training path."""
 
+from contextlib import nullcontext
+
 import torch
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
+from megatron.core.transformer.transformer_block import TransformerBlock
 
 from loongforge.models.foundation.base import BaseGPTModel
 from .ernie_config import Ernie55Config
@@ -26,15 +32,103 @@ def _prepare_state_dict(module, state, prefix, metadata, strict, missing, unexpe
         raise ValueError("Shared MTP parameters require load_state_dict(assign=False).")
     # BF16 HF checkpoints have no Transformer Engine quantization state.
     for name, value in module.state_dict().items():
-        if name.endswith("._extra_state") and (
-            value is None or isinstance(value, torch.Tensor) and value.numel() == 0
-        ):
+        if name.endswith("._extra_state") and (value is None or isinstance(value, torch.Tensor) and value.numel() == 0):
             state.setdefault(prefix + name, value)
     for alias, source in module.mtp_aliases.items():
         if prefix + source in state:
             if prefix + alias in state and not torch.equal(state[prefix + alias], state[prefix + source]):
                 errors.append(f"Shared MTP values differ: {alias} and {source}.")
             state[prefix + alias] = state[prefix + source]
+
+
+def _init_head(module, config):
+    n = config.mhc_num_residual_streams
+    module.hc_head_fn = torch.nn.Parameter(torch.empty(n, n * config.hidden_size, dtype=torch.float32))
+    module.hc_head_base = torch.nn.Parameter(torch.zeros(n, dtype=torch.float32))
+    module.hc_head_scale = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
+    torch.nn.init.xavier_uniform_(module.hc_head_fn)
+    for param in (module.hc_head_fn, module.hc_head_base, module.hc_head_scale):
+        param.keep_in_fp32 = True
+
+
+class Ernie55Decoder(TransformerBlock):
+    """Keep ERNIE's learned output contraction and the uncontracted MTP input."""
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, **kwargs)
+        if self.final_layernorm is not None:
+            # Disable the block's fixed contraction. Run the learned head before
+            # the existing norm's BF16 cast, keeping both checkpoint prefixes.
+            self.post_layer_norm = False
+            self.head_hyper_connection = torch.nn.Module()
+            _init_head(self.head_hyper_connection, config)
+            self.final_layernorm.register_forward_pre_hook(self._contract, prepend=True)
+
+    def _contract(self, module, args):
+        head = self.head_hyper_connection
+        return learned_output_contract(
+            args[0],
+            head.hc_head_fn,
+            head.hc_head_base,
+            head.hc_head_scale,
+            self.config.mhc_num_residual_streams,
+            self.config.layernorm_epsilon,
+        )
+
+    def forward(self, *args, **kwargs):
+        if self.final_layernorm is None or not self.config.mtp_num_layers:
+            return super().forward(*args, **kwargs)
+        output, (streams,) = super().forward(*args, extract_layer_indices={self.config.num_layers - 1}, **kwargs)
+        return output, streams
+
+
+class Ernie55MTP(MultiTokenPredictionLayer):
+    """MCore's multi-stream MTP execution with one ERNIE D layer instead of a HybridStack."""
+
+    def __init__(self, config, submodules, layer_number, vp_stage, pg_collection, name=None, mtp_layer_pattern=None):
+        # The native initializer requires a HybridStack for mHC. ERNIE shares the last D layer.
+        MegatronModule.__init__(self, config=config)
+        self.submodules = submodules
+        self.sequence_parallel = config.sequence_parallel
+        self.layer_number = layer_number
+        self.vp_stage = vp_stage
+        self.cp_group = pg_collection.cp
+        self.tp_group = pg_collection.tp
+        self.mtp_layer_pattern = None
+        self.mhc_enabled = True
+        self.offload_context = nullcontext()
+        self.enorm = Ernie55Norm(config, config.hidden_size, eps=config.layernorm_epsilon)
+        self.hnorm = Ernie55Norm(config, config.hidden_size, eps=config.layernorm_epsilon)
+        self.eh_proj = None
+        for key in ("e_proj", "h_proj"):
+            projection = submodules.eh_proj(
+                config.hidden_size,
+                config.hidden_size,
+                config=config,
+                init_method=config.init_method,
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_group=self.tp_group,
+                pg_collection=pg_collection,
+                tp_comm_buffer_name="mtp_" + key,
+            )
+            setattr(self, key, projection)
+        self.transformer_layer = submodules.mtp_model_layer(
+            config=config,
+            layer_number=layer_number,
+            vp_stage=vp_stage,
+            pg_collection=pg_collection,
+        )
+        self.transformer_layer.self_attention.core_attention.layer_number = config.num_layers + layer_number
+        self.final_layernorm = Ernie55Norm(config, config.hidden_size, eps=config.layernorm_epsilon)
+        _init_head(self, config)
+
+    @property
+    def mtp_model_layer(self):
+        # Keep the original transformer_layer state-dict prefix.
+        return self.transformer_layer
 
 
 class Ernie55Model(BaseGPTModel):
@@ -55,12 +149,11 @@ class Ernie55Model(BaseGPTModel):
         layer_spec, mtp_spec = get_ernie55_layer_spec(config, vp_stage=vp_stage)
         if mtp_spec is not None:
             for spec in mtp_spec.layer_specs:
-                spec.submodules.enorm = Ernie55Norm
-                spec.submodules.hnorm = Ernie55Norm
-                spec.submodules.layer_norm = Ernie55Norm
+                spec.module = Ernie55MTP
         super().__init__(
             config=config,
             transformer_layer_spec=layer_spec,
+            decoder_cls=Ernie55Decoder,
             mtp_block_spec=mtp_spec,
             vocab_size=config.padded_vocab_size,
             max_sequence_length=config.max_position_embeddings,
@@ -79,8 +172,6 @@ class Ernie55Model(BaseGPTModel):
                 "head_hyper_connection": self.decoder.head_hyper_connection,
                 **self.decoder._modules,
             }
-            for parameter in self.decoder.head_hyper_connection.parameters():
-                parameter.keep_in_fp32 = True
         for layer in self.decoder.layers:
             modules = {}
             for name, module in layer._modules.items():
@@ -102,8 +193,6 @@ class Ernie55Model(BaseGPTModel):
             source_prefix = f"decoder.layers.{len(self.decoder.layers) - 1}."
             source_params = dict(self.decoder.layers[-1].named_parameters())
             for index, layer in enumerate(self.mtp.layers):
-                for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
-                    getattr(layer, name).keep_in_fp32 = True
                 body = layer.transformer_layer
                 target_params = dict(body.named_parameters())
                 if source_params.keys() != target_params.keys():

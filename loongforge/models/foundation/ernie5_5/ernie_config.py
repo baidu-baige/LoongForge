@@ -80,7 +80,7 @@ class Ernie55Config(BaseModelMLAConfig):
             raise ValueError("ERNIE 5.5 requires BF16 parameters and activations.")
         if self.hidden_dropout or self.attention_dropout:
             raise ValueError("ERNIE 5.5 requires zero dropout.")
-        if self.recompute_hyper_connections:
+        if self.recompute_granularity == "selective" and "mhc" in (self.recompute_modules or ()):
             raise ValueError("ERNIE 5.5 does not support selective hyper-connection recompute.")
         if self.mtp_num_layers not in (None, 0, 1):
             raise ValueError("ERNIE 5.5 supports one shared MTP layer.")
@@ -91,10 +91,14 @@ class Ernie55Config(BaseModelMLAConfig):
         self.gated_linear_unit = True
         self.use_te_activation_func = self.activation_situ_beta is not None
         self.bias_activation_fusion = False
-        self.enable_hyper_connections = True
-        self.num_residual_streams = self.hc_mult
+        self.enable_mhc_connections = True
+        self.mhc_num_residual_streams = self.hc_mult
         self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
         self.use_fused_mhc = False
+        self.output_projection_groups = self.o_groups
+        self.output_projection_lora_rank = self.o_lora_rank
+        if self.force_unfused_dsa:
+            self.dsa_kernel_backend = "none"
         # compress_ratios is the checkpoint/ERNIE view (-2 marks a D layer);
         # Megatron-Core's inherited csa_compress_ratios is derived from it (0 marks D).
         self.csa_compress_ratios = [128 if ratio == 128 else 0 for ratio in self.compress_ratios]
