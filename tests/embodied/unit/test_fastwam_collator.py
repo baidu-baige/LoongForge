@@ -13,8 +13,10 @@ it only cost a backward pass nobody reads.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass, fields
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import torch
 
@@ -104,6 +106,46 @@ def test_wan_cache_preserves_vpp2_and_fastwam_mask_precedence(tmp_path):
     })
     assert torch.equal(fastwam.context[0], context.masked_fill(valid[:, None], 0))
     assert torch.equal(vpp2["context"], context.masked_fill(~valid[:, None], 0))
+
+
+def test_prepared_batch_cpu_only_fields_skipped_in_to_and_pin_memory(monkeypatch):
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator import (
+        VLM_MISS_FIELDS,
+        InternW0PreparedBatch,
+    )
+    from loongforge.embodied.data.datasets.transforms.collator import PreparedBatch
+
+    assert InternW0PreparedBatch.cpu_only_fields == VLM_MISS_FIELDS
+    assert "cpu_only_fields" not in {f.name for f in fields(PreparedBatch)}
+    assert "cpu_only_fields" not in {f.name for f in fields(InternW0PreparedBatch)}
+
+    @dataclass
+    class _DemoBatch(PreparedBatch):
+        cpu_only_fields: ClassVar[frozenset[str]] = frozenset({"staged"})
+        tensor: torch.Tensor
+        staged: list[torch.Tensor]
+
+    moved: list[int] = []
+    pinned: list[int] = []
+
+    def fake_move(value, _device):
+        moved.append(id(value))
+        return value
+
+    def fake_pin(value):
+        pinned.append(id(value))
+        return value
+
+    monkeypatch.setattr("loongforge.embodied.data.datasets.transforms.collator._move_to_device", fake_move)
+    monkeypatch.setattr("loongforge.embodied.data.datasets.transforms.collator._pin_memory", fake_pin)
+
+    tensor = torch.zeros(2)
+    staged = [torch.ones(2)]
+    batch = _DemoBatch(tensor=tensor, staged=staged)
+    batch.to(torch.device("cpu"))
+    batch.pin_memory()
+    assert moved == [id(tensor)]
+    assert pinned == [id(tensor)]
 
 
 def test_wan_text_cache_formats_prompt_and_extracts_payload():
