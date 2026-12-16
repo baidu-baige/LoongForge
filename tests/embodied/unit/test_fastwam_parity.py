@@ -87,7 +87,7 @@ def _lr_trace(warmup, total, lr=1e-4, min_lr=1e-6):
 
     opt = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=lr)
     args = SimpleNamespace(lr_decay_style="linear_warmup_cosine_annealing", lr_decay_iters=None,
-                           train_iters=total, lr_warmup_iters=warmup, lr_warmup_start_factor=None, min_lr=min_lr)
+                           train_iters=total, lr_warmup_iters=warmup, min_lr=min_lr)
     sched = build_scheduler(opt, args)
     trace = []
     for _ in range(total):

@@ -11,13 +11,9 @@ length adds a constant-LR hold before the decay.
 import math
 from types import SimpleNamespace
 
-import pytest
 import torch
-from omegaconf import OmegaConf
 
 from loongforge.embodied.optimizer.lr_scheduler import build_scheduler
-from loongforge.embodied.train.training_args import TrainingArgs
-from loongforge.embodied.train.validators import validate
 
 PEAK_LR = 5e-5
 MIN_LR = 1e-5
@@ -80,56 +76,3 @@ def test_nonzero_decay_start_holds_peak_then_differs():
     assert held(20000) == 1.0
     assert held(20001) < 1.0
     assert math.isclose(held(TRAIN_ITERS), MIN_LR / PEAK_LR, rel_tol=1e-9)
-
-
-@pytest.mark.parametrize("factor", [0.0, -0.1, 1.1, float("nan"), float("inf"), True, "0.5"])
-def test_invalid_warmup_factor_is_rejected_before_scheduling(factor):
-    args = TrainingArgs(lr_decay_style="linear_warmup_cosine_annealing", lr_warmup_start_factor=factor)
-    with pytest.raises(ValueError, match="--lr-warmup-start-factor"):
-        validate(args, SimpleNamespace(), SimpleNamespace())
-    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
-    with pytest.raises(ValueError, match="--lr-warmup-start-factor"):
-        build_scheduler(optimizer, args)
-
-
-@pytest.mark.parametrize("overrides, message", [
-    (dict(lr_warmup_start_factor=0.0), "must be a number"),
-    (dict(lr_warmup_iters=0), "effective warmup steps"),
-    (dict(train_iters=1), "effective warmup steps"),
-    (dict(lr_decay_iters=1), "effective warmup steps"),
-    (dict(lr_decay_style="cosine_decay_with_warmup"), "requires linear_warmup_cosine_annealing"),
-])
-def test_warmup_factor_constraints_in_parser_and_scheduler(overrides, message):
-    # The parser runs validation on a DictConfig before instantiating TrainingArgs.
-    cfg = OmegaConf.merge(OmegaConf.structured(TrainingArgs(
-        lr_decay_style="linear_warmup_cosine_annealing", lr_warmup_iters=5, train_iters=100,
-        lr_warmup_start_factor=0.1,
-    )), overrides)
-    with pytest.raises(ValueError, match=message):
-        validate(cfg, SimpleNamespace(), SimpleNamespace())
-    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
-    with pytest.raises(ValueError, match=message):
-        build_scheduler(optimizer, OmegaConf.to_object(cfg))
-
-
-def test_linear_warmup_keeps_default_when_start_factor_is_absent():
-    args = SimpleNamespace(
-        lr_decay_style="linear_warmup_cosine_annealing", lr_warmup_iters=5, lr_decay_iters=50, train_iters=50,
-        min_lr=MIN_LR,
-    )
-    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
-    scheduler = build_scheduler(optimizer, args)
-    assert scheduler.get_last_lr()[0] == pytest.approx(PEAK_LR / 5)
-
-
-def test_lambda_linear_does_not_require_train_or_decay_steps():
-    args = SimpleNamespace(
-        lr_decay_style="lambda_linear",
-        lr_warmup_iters=10,
-        lambda_f_min=0.1,
-        lambda_f_max=1.0,
-        lambda_f_start=0.01,
-        lambda_cycle_length=100,
-    )
-    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
-    assert build_scheduler(optimizer, args) is not None

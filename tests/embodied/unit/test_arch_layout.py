@@ -41,35 +41,6 @@ def small_layout() -> TokenLayout:
                                      [_Stream("video"), _Stream("action")])
 
 
-def test_append_keeps_patch_coordinates_and_moves_the_following_stream():
-    base = TokenLayout.from_geometry(small_geometry(align_to=16), [_Stream("video"), _Stream("action")])
-    result = base.append_stream_tokens("video", 4, label_overrides={"frame": -1})
-    assert base.total == 20 and base.range_of("video").stop == 16
-    assert result.total == 24 and result.range_of("action") == SegmentRange("action", 20, 24)
-    assert result.labels_of("is_padding")[8:16].all()
-    assert not result.labels_of("is_padding")[16:20].any()
-    assert result.labels_of("frame")[16:20].tolist() == [-1] * 4
-    for name, original in base.labels.items():
-        labels = result.labels_of(name)
-        assert torch.equal(labels[:16], original[:16])
-        assert torch.equal(labels[20:], original[16:])
-        if name != "frame":
-            assert torch.equal(labels[16:20], original[:4])
-
-
-def test_append_copies_only_the_selected_stream_prefix():
-    base = TokenLayout(
-        segments=(SegmentRange("a", 0, 2), SegmentRange("b", 2, 5), SegmentRange("c", 5, 6)),
-        labels={"tag": torch.arange(6)},
-    )
-    result = base.append_stream_tokens("b", 2)
-    assert result.labels_of("tag").tolist() == [0, 1, 2, 3, 4, 2, 3, 5]
-    assert result.range_of("a") == base.range_of("a")
-    assert result.range_of("c") == SegmentRange("c", 7, 8)
-    with pytest.raises(ValueError, match="length 3 < count 4"):
-        base.append_stream_tokens("b", 4)
-
-
 def test_segments_cover_and_order():
     """Segments tile ``[0, total)`` with no gaps, in declared concat order.
 

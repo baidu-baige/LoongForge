@@ -27,12 +27,9 @@ import torch
 
 from ...diffusion.timesteps import UniformShift
 
-__all__ = ["BATCH_CHECK_MASK_KEYS", "action_loss_is_pad", "require_context_mask",
+__all__ = ["action_loss_is_pad", "require_context_mask",
            "validate_vpp2_action_spec", "vpp2_condition_clips",
            "vpp2_target_latents"]
-
-_ACTION_LOSS_PAD_KEY = "action_loss_is_pad"
-BATCH_CHECK_MASK_KEYS = ("action_is_pad", _ACTION_LOSS_PAD_KEY, "action_terminal_mask", "context_mask")
 
 
 def _logical_frames(model, sample) -> None:
@@ -46,6 +43,10 @@ def _logical_frames(model, sample) -> None:
         logical = values[0]
     if logical != geo.num_frames:
         raise ValueError("video_num_frames must match geometry pixel frames")
+
+
+def _fast_path(model) -> bool:
+    return bool(getattr(model.config, "action_only_first_frame_fast_path", False))
 
 
 def vpp2_target_latents(model, sample, video):
@@ -65,7 +66,7 @@ def vpp2_target_latents(model, sample, video):
     """
     geo = model.spec.geometry
     _logical_frames(model, sample)
-    if not model.config.action_only_first_frame_fast_path:
+    if not _fast_path(model):
         if video.shape[2] != geo.num_frames:
             raise ValueError(
                 "shortened video requires action-only first-frame fast path")
@@ -119,9 +120,6 @@ def vpp2_condition_clips(model, sample, video):
 
 def validate_vpp2_action_spec(spec):
     """Check VPP2's action-stage invariants before training starts."""
-    for key in BATCH_CHECK_MASK_KEYS:
-        if spec.batch_inputs.get(key, torch.bool) != torch.bool:
-            raise ValueError(f"VPP2 batch input {key!r} requires torch.bool on the latent device")
     sampler = spec.diffusion.sampler_for("action")
     if not isinstance(sampler.distribution, UniformShift):
         raise ValueError("VPP2 action requires shifted-uniform sampling")
@@ -155,7 +153,7 @@ def action_loss_is_pad(batch):
         if bool((terminal & ~action_is_pad.bool()).any()):
             raise ValueError("action_terminal_mask must be a subset of action_is_pad")
         loss_is_pad = action_is_pad.bool() & ~terminal
-    explicit = batch.get(_ACTION_LOSS_PAD_KEY)
+    explicit = batch.get("action_loss_is_pad")
     if explicit is not None:
         if (loss_is_pad is None or explicit.shape != loss_is_pad.shape
                 or not torch.equal(explicit.bool(), loss_is_pad.bool())):

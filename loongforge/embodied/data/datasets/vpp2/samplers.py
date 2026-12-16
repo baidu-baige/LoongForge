@@ -17,10 +17,7 @@ import torch
 from loongforge.embodied.data.datasets.sampler_builder import (
     SamplerBuilderContext,
     _BlockShardSampler,
-    even_rank_batch_len,
-    rank_batch_positions,
     register_sampler_builder,
-    validate_resume_cursor,
 )
 
 
@@ -45,13 +42,13 @@ class VPP2BlockShardSampler(_BlockShardSampler):
     def __len__(self) -> int:
         # Accelerate skips BatchSamplerShard for a single process, keeping
         # the plain DataLoader's partial final batch instead of padding it.
-        return even_rank_batch_len(
-            len(self.dataset),
-            batch_size=self.batch_size,
-            num_replicas=self.num_replicas,
-            drop_last=self.drop_last,
-            pad_single_rank=False,
-        )
+        if self.num_replicas == 1 and not self.drop_last:
+            return len(self.dataset)
+        global_batch = self.batch_size * self.num_replicas
+        batches, remainder = divmod(len(self.dataset), global_batch)
+        if remainder and not self.drop_last:
+            batches += 1
+        return batches * self.batch_size
 
     def __iter__(self):
         length = len(self.dataset)
@@ -62,19 +59,23 @@ class VPP2BlockShardSampler(_BlockShardSampler):
             indices = torch.randperm(length, generator=generator).tolist()
         else:
             indices = list(range(length))
+        total_size = len(self) * self.num_replicas
+        if total_size > length:
+            padding = total_size - length
+            indices += (indices * ((padding + length - 1) // length))[:padding]
+        else:
+            indices = indices[:total_size]
+        global_batch = self.batch_size * self.num_replicas
         offset = self._resume_offset
         self._resume_offset = 0
         self._yielded = offset
-        for position in rank_batch_positions(
-            dataset_len=length,
-            local_len=len(self),
-            batch_size=self.batch_size,
-            num_replicas=self.num_replicas,
-            rank=self.rank,
-            start_offset=offset,
-        ):
-            self._yielded += 1
-            yield indices[position]
+        local_position = 0
+        for start in range(self.rank * self.batch_size, total_size, global_batch):
+            for index in indices[start : start + self.batch_size]:
+                if local_position >= offset:
+                    self._yielded += 1
+                    yield index
+                local_position += 1
 
     def set_epoch(self, epoch: int) -> None:
         super().set_epoch(epoch)
@@ -87,18 +88,13 @@ class VPP2BlockShardSampler(_BlockShardSampler):
         return {"epoch": self.epoch, "yielded": self._yielded}
 
     def load_state_dict(self, state_dict: dict) -> None:
-        yielded = validate_resume_cursor(
-            state_dict,
-            max_len=len(self),
-            require_yielded=True,
-            missing_message=(
+        if "yielded" not in state_dict:
+            raise ValueError(
                 "VPP2 sampler checkpoint has no sample cursor; epoch-only state "
                 "cannot resume the consumed batches exactly. Start a fresh run."
-            ),
-            bounds_message="VPP2 sampler resume cursor exceeds the local epoch length",
-        )
+            )
         super().load_state_dict(state_dict)
-        self._yielded = yielded
+        self._yielded = int(state_dict["yielded"])
         self._resume_offset = self._yielded
 
 

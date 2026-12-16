@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from .combine import ALWAYS_VISIBLE, Predicate, Visibility, from_predicate
 from .mask import (
-    AttentionMaskBuilder, AttentionPlan, Capability,
-    CompiledMask, LayerAttentionOverride, Scenario,
+    AttentionPlan, Capability, CompiledMask, LayerAttentionOverride, Scenario,
 )
 from .presets import PRESETS, get_preset, preset
 from .phases import (
@@ -26,8 +25,8 @@ __all__ = [
     "same_stream", "stream_edge", "label_edge", "chunk_causal", "frame_causal",
     "prefix_only", "noise_gate", "same_sample", "history", "block_coupling",
     # mask
-    "AttentionMaskBuilder", "AttentionPlan", "Capability",
-    "Scenario", "CompiledMask", "LayerAttentionOverride",
+    "AttentionPlan", "Capability", "Scenario", "CompiledMask",
+    "LayerAttentionOverride",
     # presets
     "PRESETS", "preset", "get_preset",
     # phases
