@@ -163,19 +163,30 @@ def _build_argparser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_plan(output_dir: Path, plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an output directory against a persisted coordinator ``plan.json``."""
+    shards = plan["shards"]
+    launched = plan["launched"]
+    if plan.get("family") == "robodojo":
+        from loongforge.evaluation.embodied.orchestrator.runners.robodojo import scheduling
+
+        shard_ids = [shard["id"] for shard in shards]
+        if list(launched) != shard_ids:
+            raise ValueError(
+                "RoboDojo plan.json 'launched' must match 'shards' in order "
+                f"(worker_i maps 1:1 to shards[i]): launched={launched!r}, shards={shard_ids!r}"
+            )
+        report, _ = scheduling.report(output_dir, shards)
+        return report
+    expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in shards}
+    return validate(expected_by_shard, launched, read_records_by_unit(output_dir, len(launched)))
+
+
 def main() -> None:
     """Run main."""
     args = _build_argparser().parse_args()
     plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-    output_dir = Path(args.output_dir)
-    if plan.get("family") == "robodojo":
-        from loongforge.evaluation.embodied.orchestrator.runners.robodojo import scheduling
-
-        report, _ = scheduling.report(output_dir, plan["shards"])
-    else:
-        expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan["shards"]}
-        launched = plan["launched"]
-        report = validate(expected_by_shard, launched, read_records_by_unit(output_dir, len(launched)))
+    report = validate_plan(Path(args.output_dir), plan)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if args.strict and not report["ok"]:
         raise SystemExit(1)

@@ -1238,3 +1238,34 @@ def test_run_forwards_stagger_and_retry_first_for_non_robodojo(monkeypatch: Any,
     )
     assert order == [0, 0, 1]
     assert failures == []
+
+
+def test_launch_unit_respects_monkeypatched_shard_config(monkeypatch: Any, tmp_path: Any) -> None:
+    """Omitting build_config looks up _shard_config dynamically instead of import-time binding."""
+    import json
+
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    called: list[str] = []
+
+    def fake_shard_config(config: Any, shard: Any, external_url: str, output_dir: str, **kwargs: Any) -> dict:
+        called.append("monkeypatched")
+        return {"patched": True, "output_dir": output_dir}
+
+    def explicit_builder(config: Any, shard: Any, external_url: str, output_dir: str, **kwargs: Any) -> dict:
+        called.append("explicit")
+        return {"explicit": True, "output_dir": output_dir}
+
+    monkeypatch.setattr(coord, "_shard_config", fake_shard_config)
+    monkeypatch.setattr(coord.subprocess, "Popen", lambda *args, **kwargs: _FakeProc(0))
+
+    shard = {"id": "s0", "overrides": {"benchmark": {}}, "expected": 1}
+    coord._launch_unit({}, shard, 0, "ws://127.0.0.1:6000", tmp_path, tmp_path)
+    assert called == ["monkeypatched"]
+    assert json.loads((tmp_path / "unit_0.json").read_text(encoding="utf-8"))["patched"] is True
+
+    coord._launch_unit(
+        {}, shard, 1, "ws://127.0.0.1:6000", tmp_path, tmp_path, build_config=explicit_builder
+    )
+    assert called == ["monkeypatched", "explicit"]
+    assert json.loads((tmp_path / "unit_1.json").read_text(encoding="utf-8"))["explicit"] is True

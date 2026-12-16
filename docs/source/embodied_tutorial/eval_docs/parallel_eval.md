@@ -247,7 +247,7 @@ The coordinated path writes `coordinator_result.json` next to the per-unit outpu
 
 | Field | Meaning |
 |---|---|
-| `n_units`, `n_units_launched` | Planned units and units actually dispatched (repairs included) |
+| `n_units`, `n_units_launched` | Planned units and distinct `worker_i` unit directories dispatched (repairs included); in-place resident retries (RoboDojo `kit_group_units > 1`) reuse `worker_i` and are additionally reported via `resident_unit_attempts` and `resident_retries` |
 | `elapsed_sec` | Worker phase; model loading is excluded |
 | `repair_rounds`, `failed_units` | Coverage repairs (up to 3 rounds) and units still failing |
 | `validation.ok` | `true` only when every planned episode has exactly one record |
