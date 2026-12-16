@@ -31,8 +31,20 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
     from ..spec.world import WorldModelSpec
 
-__all__ = ["I2VChannelBlock", "TokenEncoder", "i2v_channel_block",
-           "linear_token_encoder"]
+__all__ = ["FrozenEncoder", "I2VChannelBlock", "TokenEncoder", "TypedTokenEncoder",
+           "i2v_channel_block", "linear_token_encoder"]
+
+
+class FrozenEncoder(nn.Module):
+    """Base class for frozen shell-level modality encoders outside ``WorldModel``."""
+
+    def _freeze(self) -> None:
+        self.eval().requires_grad_(False)
+
+    def train(self, mode: bool = True) -> "FrozenEncoder":
+        """Keep frozen encoders permanently in ``eval`` mode."""
+        del mode
+        return super().train(False)
 
 
 class TokenEncoder(nn.Linear):
@@ -79,8 +91,25 @@ class TokenEncoder(nn.Linear):
         return super().forward(x)
 
 
+class TypedTokenEncoder(TokenEncoder):
+    """Add a trainable token type embedding after the Linear projection.
+
+    The Linear bias and type embedding remain separate parameters, including
+    their optimizer state and their addition order in reduced precision.
+    """
+
+    def __init__(self, in_features: int, out_features: int, *,
+                 bias: bool = True, device=None, dtype=None) -> None:
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
+        self.type_embedding = nn.Parameter(self.weight.new_zeros(out_features))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return super().forward(x) + self.type_embedding
+
+
 def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
-                         world: WorldModelSpec) -> nn.Module:
+                         world: WorldModelSpec,
+                         encoder_cls: type[TokenEncoder] = TokenEncoder) -> nn.Module:
     """Build a Linear from ``source_width`` to the host slot's ``width``.
 
     The output width is not configurable: it must equal the input width of
@@ -95,6 +124,7 @@ def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
         geometry: Unused; the parameter exists so that encoder builders have
             the same signature as stream and head builders.
         world: World model spec, used to read the host slot's width.
+        encoder_cls: Linear token encoder implementation selected by the spec.
 
     Returns:
         A ``TokenEncoder`` of shape ``source_width -> host.width``.
@@ -127,7 +157,7 @@ def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
             "but that condition declares no width; the encoder's output "
             "width has nowhere to come from"
         )
-    return TokenEncoder(spec.source_width, host.width)
+    return encoder_cls(spec.source_width, host.width)
 
 
 class I2VChannelBlock(nn.Module):

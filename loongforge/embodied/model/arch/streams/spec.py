@@ -291,6 +291,8 @@ class StreamSpec:
             when migrating an existing checkpoint this must be set to the
             prefix that checkpoint already uses.
         lr_scale: [YAML] Learning-rate scale for this stream's parameters.
+        raw_ndim: Rank of the raw stream tensor including the batch axis,
+            when known by the provider. Used to validate frame-based policies.
     """
 
     # ---- identity ----
@@ -324,8 +326,11 @@ class StreamSpec:
     # ---- parameter governance ----
     param_prefix: str = ""
     lr_scale: float = 1.0
+    raw_ndim: int | None = None
 
     def __post_init__(self) -> None:
+        if self.raw_ndim is not None and (type(self.raw_ndim) is not int or self.raw_ndim < 1):
+            raise ValueError(f"StreamSpec({self.name!r}).raw_ndim must be a positive integer")
         for field_name in ("residual_width", "num_heads", "head_dim", "num_layers"):
             value = getattr(self, field_name)
             if value <= 0:

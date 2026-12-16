@@ -249,6 +249,8 @@ class ConditionSpec:
             injecting the weight path its own config carries. The two
             encoders compose when both are present:
             ``value = encoder(source_encoder(raw))``.
+        source_encoder_stream: Reuse this stream's frozen encoder for the
+            condition's pixels. Mutually exclusive with ``source_encoder``.
         source_key: Batch key holding the raw input. It always names the raw
             source regardless of ``encoder``: when ``encoder`` is not None,
             ``value = encoder(batch[source_key])``.
@@ -264,6 +266,7 @@ class ConditionSpec:
             mask for cross-attention keys. Omitted when absent from the batch.
         enabled: [YAML] Set False to switch this condition off.
         dropout_prob: [YAML] Condition dropout probability used for CFG.
+        require_mask: Require the declared cross-attention key mask in each batch.
     """
 
     name: str
@@ -278,8 +281,14 @@ class ConditionSpec:
     mask_key: str | None = None
     enabled: bool = True
     dropout_prob: float = 0.0
+    require_mask: bool = False
+    source_encoder_stream: str | None = None
 
     def __post_init__(self) -> None:
+        if self.source_encoder_stream is not None and self.source_encoder is not None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}): source_encoder_stream and source_encoder are mutually exclusive"
+            )
         if not self.targets:
             raise ValueError(
                 f"ConditionSpec({self.name!r}).targets must not be empty"
@@ -342,6 +351,10 @@ class ConditionSpec:
             raise ValueError(
                 f"ConditionSpec({self.name!r}).mask_key must be non-empty or None"
             )
+        if self.require_mask and self.mask_key is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}): require_mask=True requires mask_key"
+            )
 
     def materialize(self, value: Tensor,
                     key_valid: Tensor | None = None) -> Condition:
@@ -358,6 +371,10 @@ class ConditionSpec:
         Returns:
             A ``Condition`` carrying this spec's name, kind and targets.
         """
+        if self.require_mask and key_valid is None:
+            raise ValueError(
+                f"ConditionSpec({self.name!r}) sets require_mask=True and requires a non-None key_valid mask"
+            )
         return Condition(name=self.name, kind=self.kind, value=value,
                          targets=frozenset(self.targets),
                          key_valid=key_valid)

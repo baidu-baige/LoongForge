@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 from torch import Tensor
@@ -24,9 +24,13 @@ from torch import Tensor
 from ..layout import SegmentRange, TokenLayout
 from .combine import Visibility
 
+if TYPE_CHECKING:
+    from ..spec.world import WorldModelSpec
+
 __all__ = [
-    "AttentionPlan", "Capability", "Scenario", "CompiledMask",
-    "LayerAttentionOverride", "KNOWN_BACKENDS",
+    "AttentionMaskBuilder", "AttentionPlan", "Capability",
+    "Scenario", "CompiledMask", "LayerAttentionOverride", "KNOWN_BACKENDS",
+    "pack_key_masks", "validate_attention_masks",
 ]
 
 KNOWN_BACKENDS = ("dense", "sdpa", "flex", "varlen")
@@ -502,3 +506,64 @@ class LayerAttentionOverride(Protocol):
             each tensor's token count must be unchanged.
         """
         ...
+
+
+class AttentionMaskBuilder(Protocol):
+    """Return per-batch key and query validity before attention group slicing.
+
+    The first result is a bool [B, total] mask in layout order or None for
+    all visible keys. The second maps stream names to bool [B, L_stream]
+    query masks. Omit a stream to leave its residual rows unchanged.
+    """
+
+    def __call__(
+        self,
+        batch: Mapping[str, Any],
+        spec: WorldModelSpec,
+        layout: TokenLayout,
+        clean_streams: Mapping[str, Tensor],
+    ) -> tuple[Tensor | None, Mapping[str, Tensor]]:
+        ...
+
+
+def _check_valid_mask(mask: Tensor, name: str, length: int, batch_size: int | None) -> int:
+    if not isinstance(mask, Tensor) or mask.dtype != torch.bool:
+        raise ValueError(f"{name} must be bool")
+    if mask.ndim != 2 or mask.shape[1] != length:
+        raise ValueError(f"{name} must have shape [B,{length}], got {tuple(mask.shape)}")
+    if batch_size is not None and mask.shape[0] != batch_size:
+        raise ValueError(f"{name} batch size mismatch: expected {batch_size}, got {mask.shape[0]}")
+    return mask.shape[0]
+
+
+def pack_key_masks(layout: TokenLayout, masks: Mapping[str, Tensor]) -> Tensor:
+    """Join one bool [B, L_stream] key mask per stream in layout order."""
+    unknown = sorted(set(masks) - set(layout.stream_names))
+    if unknown:
+        raise ValueError(f"key_valid has unknown streams {unknown}")
+    ordered = []
+    batch_size = None
+    for segment in layout.segments:
+        name = segment.stream
+        if name not in masks:
+            raise KeyError(f"key_valid missing stream {name!r}")
+        mask = masks[name]
+        batch_size = _check_valid_mask(mask, f"stream {name!r} key_valid", segment.length, batch_size)
+        ordered.append(mask)
+    return torch.cat(ordered, dim=1)
+
+
+def validate_attention_masks(
+    layout: TokenLayout,
+    key_valid: Tensor | None,
+    query_valid: Mapping[str, Tensor],
+    *,
+    batch_size: int,
+) -> None:
+    """Check a hook's full result against the batch before slicing by group."""
+    if key_valid is not None:
+        _check_valid_mask(key_valid, "key_valid", layout.total, batch_size)
+    if not isinstance(query_valid, Mapping):
+        raise TypeError("attention_masks must return a mapping for query_valid")
+    for name, mask in query_valid.items():
+        _check_valid_mask(mask, f"stream {name!r} query_valid", layout.range_of(name).length, batch_size)

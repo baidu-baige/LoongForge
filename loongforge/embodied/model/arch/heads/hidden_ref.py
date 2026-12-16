@@ -43,16 +43,33 @@ class HiddenStateRef:
     Attributes:
         stream: Name of the stream to read.
         layer: Joint layer index, or None for the stream's final output.
+        token_range: Optional ``(start, stop)`` slice along axis 1 of the
+            resolved tensor.
+        detach: When True, detach the resolved tensor from autograd (for
+            online self-distillation teacher targets).
     """
 
     stream: str
     layer: int | None = None
+    token_range: tuple[int, int] | None = None
+    detach: bool = False
 
     def __post_init__(self) -> None:
-        if self.layer is not None and self.layer < 0:
+        if self.layer is not None and (type(self.layer) is not int or self.layer < 0):
             raise ValueError(
-                f"HiddenStateRef({self.stream!r}).layer must be non-negative "
-                f"or None, got {self.layer}"
+                f"HiddenStateRef({self.stream!r}).layer must be a non-negative integer "
+                f"or None, got {self.layer!r}"
+            )
+        if not isinstance(self.detach, bool):
+            raise TypeError(f"HiddenStateRef({self.stream!r}).detach must be bool, got {self.detach!r}")
+        if self.token_range is not None and (
+            not isinstance(self.token_range, tuple) or len(self.token_range) != 2
+            or any(type(index) is not int for index in self.token_range)
+            or not 0 <= self.token_range[0] < self.token_range[1]
+        ):
+            raise ValueError(
+                f"HiddenStateRef({self.stream!r}).token_range must be a tuple "
+                f"(start, stop) with 0 <= start < stop, got {self.token_range!r}"
             )
 
     @property
@@ -91,21 +108,28 @@ class HiddenStateRef:
         Raises:
             KeyError: If the stream or the requested capture is missing.
         """
-        if self.layer is None:
-            return output.require(self.stream).hidden
-        return output.require_capture(self.stream, self.layer)
+        tensor = (output.require(self.stream).hidden if self.layer is None
+                  else output.require_capture(self.stream, self.layer))
+        if self.token_range is not None:
+            start, stop = self.token_range
+            if tensor.ndim < 2 or tensor.shape[1] < stop:
+                raise ValueError(
+                    f"HiddenStateRef({self.stream!r}, layer={self.layer}).token_range="
+                    f"{self.token_range} exceeds tensor shape {tuple(tensor.shape)}"
+                )
+            tensor = tensor[:, start:stop]
+        return tensor.detach() if self.detach else tensor
 
 
 def captures_from_refs(
         refs: tuple[HiddenStateRef, ...]) -> dict[str, tuple[int, ...]]:
     """Turn a set of refs into the engine's ``captures`` request (request side of I3).
 
-    Step 4 of ``WorldModel.__init__`` calls this: the head table declares which
-    hidden states it wants, and the engine's capture request is **derived from
-    that declaration** instead of being written out a second time.
+    Heads and loss targets can read different slices of the same capture.
+    Each reference resolves its own slice and gradient policy.
 
     Args:
-        refs: The hidden-state references collected from the head table.
+        refs: Hidden-state references collected from heads and loss targets.
 
     Returns:
         Mapping from stream name to the sorted, deduplicated joint layer

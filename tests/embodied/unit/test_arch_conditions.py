@@ -32,11 +32,11 @@ import torch
 
 from loongforge.embodied.model.arch.spec.core import Spec, build, get_provider
 from loongforge.embodied.model.arch.streams.blocks.wan_dit import (
-    SlottedCrossAttention)
+    SlottedCrossAttention, WanDiTBlock)
 from loongforge.embodied.model.arch.streams.conditions import (
     Condition, ConditionSpec, InjectionKind)
 from loongforge.embodied.model.arch.streams.encoders import (
-    TokenEncoder, linear_token_encoder)
+    TokenEncoder, TypedTokenEncoder, linear_token_encoder)
 
 import loongforge.embodied.model.arch.factory  # noqa: F401  registers on import
 
@@ -123,6 +123,27 @@ def test_encoder_widths_come_from_the_declaration_and_the_host_slot():
     # The existing weights are keyed exactly {weight, bias}, so TokenEncoder
     # subclasses Linear instead of wrapping one
     assert set(encoder.state_dict()) == {"weight", "bias"}
+
+
+@pytest.mark.parametrize("shape", [(2, 3), (2, 4, 3)])
+def test_typed_encoder_preserves_separate_bias_and_type_embedding(shape):
+    """Type embeddings follow the projection and retain their own parameters."""
+    cond = appendee(source_width=3, width=4)
+    world = SimpleNamespace(condition=lambda _: SimpleNamespace(width=4))
+    encoder = build(Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}),
+                    spec=cond, geometry=None, world=world).to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        encoder.bias.fill_(0.375)
+        encoder.type_embedding.fill_(0.125)
+    value = torch.randn(shape, dtype=torch.bfloat16)
+    output = encoder(value)
+    tokens = value.unsqueeze(1) if value.ndim == 2 else value
+    expected = torch.nn.functional.linear(tokens, encoder.weight, encoder.bias) + encoder.type_embedding
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    output.float().square().mean().backward()
+    assert set(encoder.state_dict()) == {"weight", "bias", "type_embedding"}
+    assert encoder.bias is not encoder.type_embedding
+    assert encoder.bias.grad is not None and encoder.type_embedding.grad is not None
 
 
 def test_encoder_for_a_non_appended_condition_raises():
@@ -224,6 +245,30 @@ def cross_attention() -> SlottedCrossAttention:
                                  slots=("text",)).eval()
 
 
+def test_cross_attention_slots_use_their_declared_input_widths():
+    attn = SlottedCrossAttention(residual_width=8, num_heads=2, head_dim=4,
+                                 slots=("text", "vlm"), context_widths={"vlm": 12})
+    assert attn.kv["text"].k.in_features == attn.kv["text"].v.in_features == 8
+    assert attn.kv["vlm"].k.in_features == attn.kv["vlm"].v.in_features == 12
+    query = torch.randn(BATCH, 3, 8)
+    context = {"text": torch.randn(BATCH, 4, 8), "vlm": torch.randn(BATCH, 5, 12)}
+    assert attn(query, context).shape == query.shape
+
+
+@pytest.mark.parametrize("width", [True, 1.5, 0, -1])
+def test_cross_attention_rejects_invalid_input_widths(width):
+    with pytest.raises(ValueError, match="positive integers"):
+        SlottedCrossAttention(residual_width=8, num_heads=2, head_dim=4,
+                              slots=("text",), context_widths={"text": width})
+
+
+@pytest.mark.parametrize("slots", [(), ("text",)])
+def test_width_overrides_require_a_declared_slot(slots):
+    with pytest.raises(ValueError, match="slot"):
+        WanDiTBlock(residual_width=8, num_heads=2, head_dim=4, ffn_width=16,
+                    num_modulation_slots=6, cross_kv_slots=slots, cross_kv_widths={"vlm": 12})
+
+
 def test_masking_the_padded_tail_equals_passing_a_shorter_context():
     """The invariant that makes the mask worth having.
 
@@ -257,7 +302,17 @@ def test_a_slot_left_out_of_key_valid_stays_maskless():
         assert torch.equal(attn(x, ctx, key_valid={}), attn(x, ctx))
 
 
-def test_a_mask_for_an_undeclared_slot_and_a_wrong_length_both_raise():
+def test_each_query_uses_its_own_key_mask():
+    attn = cross_attention()
+    x = torch.randn(BATCH, 2, 8)
+    ctx = torch.randn(BATCH, 2, 8)
+    valid = torch.eye(2, dtype=torch.bool).expand(BATCH, -1, -1)
+    got = attn(x, {"text": ctx}, key_valid={"text": valid})
+    expected = torch.cat([attn(x[:, i:i + 1], {"text": ctx[:, i:i + 1]}) for i in range(2)], dim=1)
+    torch.testing.assert_close(got, expected)
+
+
+def test_cross_attention_rejects_invalid_slot_masks():
     attn = cross_attention()
     x = torch.randn(BATCH, 3, 8)
     ctx = {"text": torch.randn(BATCH, 4, 8)}
@@ -267,6 +322,10 @@ def test_a_mask_for_an_undeclared_slot_and_a_wrong_length_both_raise():
     with pytest.raises(ValueError, match="expected the context's"):
         attn(x, ctx, key_valid={"text": torch.ones(BATCH, 3,
                                                    dtype=torch.bool)})
+    with pytest.raises(ValueError, match="expected the context's"):
+        attn(x, ctx, key_valid={"text": good[:, None, :]})
+    with pytest.raises(ValueError, match="must be bool"):
+        attn(x, ctx, key_valid={"text": good.float()})
 
 
 def prepared_video_state(bus):
