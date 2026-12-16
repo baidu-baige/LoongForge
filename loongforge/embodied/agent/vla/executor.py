@@ -3,6 +3,7 @@
 
 """Execute fresh VLA chunks within the skill and environment step budgets."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -76,6 +77,7 @@ class VLASkillExecutor:
         policy: str | None = None,
         monitor: Sys1Monitor | None = None,
         depth: bool = False,
+        on_chunk: Callable[[int, str], None] | None = None,
     ) -> tuple[VLAResult, Obs]:
         """Return the skill result and latest observation, with depth when requested."""
         if max_steps < 1:
@@ -88,6 +90,8 @@ class VLASkillExecutor:
         outcome = monitor.budget_outcome(obs, 0, max_steps)
         try:
             while outcome is None:
+                if on_chunk is not None:
+                    on_chunk(rpc_calls, instruction)
                 rpc_calls += 1
                 chunk = client.predict(obs, instruction, episode_id)
                 monitor.begin_chunk(obs)

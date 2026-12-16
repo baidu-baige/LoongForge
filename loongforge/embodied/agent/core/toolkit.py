@@ -46,7 +46,7 @@ class Toolkit:
         """All tool schemas in OpenAI chat-completions form."""
         return [item.openai_schema() for item in self._tools.values()]
 
-    def execute(self, name: str, arguments: Dict[str, Any]) -> ToolResult:
+    def execute(self, name: str, arguments: Dict[str, Any], *, record: bool = True) -> ToolResult:
         """Validate and run one call."""
         self.calls += 1
         started = time.perf_counter()
@@ -55,7 +55,7 @@ class Toolkit:
             result = ToolResult({"error": f"unknown tool: {name}", "tools": sorted(self._tools)})
         else:
             result = self._run(item, arguments)
-        if self._recorder is not None:
+        if record and self._recorder is not None:
             self._recorder.trace(
                 {
                     "tool": name,

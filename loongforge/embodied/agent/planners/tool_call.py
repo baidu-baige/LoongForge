@@ -105,86 +105,175 @@ class ToolCallPlanner:
             toolset = PoseToolset(embodiment, initial_obs)
         toolkit = Toolkit(toolset.tools(), recorder)
         advancing = {item.name for item in toolkit.list_tools() if item.advances}
+        recorder.meta(
+            {
+                "suite": spec.suite,
+                "task": spec.task,
+                "init_idx": spec.init_idx,
+                "step_limit": initial_obs.step_limit,
+                "instruction": initial_obs.instruction,
+                "mode": self.mode,
+                "model": self.llm.config.model,
+                "record_sys1": recorder.record_sys1,
+                "tools": toolkit.openai_tools(),
+            }
+        )
+        init_msg = self._frames_message(toolset, toolset.obs, recorder, "Initial observation.")
+        latest_frames = self._extract_frame_paths(init_msg)
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": toolset.system_prompt()},
-            self._frames_message(toolset, toolset.obs, recorder, "Initial observation."),
+            init_msg,
         ]
         for message in messages:
             recorder.transcript(for_transcript(message))
         end_reason, error = "max_turns", None
-        total_turns = motion_turns = 0
+        total_turns = motion_turns = tool_turn_idx = 0
+        max_score = float(toolset.obs.score)
+        max_score_turn = -1
 
-        while motion_turns < self.max_turns and total_turns < self.max_turns * 2:
-            total_turns += 1
-            try:
-                reply = self.llm.chat(messages, toolkit.openai_tools())
-            except LLMError as exc:
-                end_reason, error = "llm_error", str(exc)
-                break
-            raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
-            assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
-            if reply.get("reasoning_content"):
-                assistant["reasoning_content"] = reply["reasoning_content"]
-            if raw_calls:
-                assistant["tool_calls"] = [
-                    {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
-                    for c in raw_calls
-                ]
-            messages.append(assistant)
-            recorder.transcript({**assistant, "reasoning": reply["reasoning"]})
+        has_step_cb = recorder.record_sys1 and hasattr(embodiment, "set_step_callback")
+        has_chunk_cb = hasattr(toolset, "set_chunk_callback")
+        if has_step_cb:
+            embodiment.set_step_callback(recorder.record_sys1_step)
+        if has_chunk_cb:
+            toolset.set_chunk_callback(recorder.update_chunk_context)
 
-            if not raw_calls:
-                messages.append({"role": "user", "content": NO_TOOL_REMINDER})
-                recorder.transcript(messages[-1])
-                continue
-            moved = False
-            vla_feedback = False
-            controller_budget = False
-            for call in raw_calls:
+        try:
+            while motion_turns < self.max_turns and total_turns < self.max_turns * 2:
+                total_turns += 1
                 try:
-                    arguments = json.loads(call["arguments"] or "{}")
-                except json.JSONDecodeError as exc:
-                    result_data = {"error": f"arguments are not JSON: {exc}"}
-                else:
-                    result_data = toolkit.execute(call["name"], arguments if isinstance(arguments, dict) else {}).data
-                    if call["name"] in advancing:
-                        outcome = result_data.get("outcome")
-                        controller_budget = outcome in ("budget", "env_done")
-                        if "error" not in result_data and outcome != "refused":
-                            if call["name"] == "vla_act":
-                                vla_feedback = True
-                                moved |= result_data.get("executed_steps", 0) > 0
-                            else:
-                                moved = True
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result_data)})
-                recorder.transcript(messages[-1])
-                if (
-                    controller_budget
-                    or toolset.finished is not None
-                    or toolset.obs.success
-                    or toolset.obs.remaining_steps <= 0
-                ):
+                    reply = self.llm.chat(messages, toolkit.openai_tools())
+                except LLMError as exc:
+                    end_reason, error = "llm_error", str(exc)
                     break
-            if moved:
-                motion_turns += 1
-            if vla_feedback:
-                messages.append(self._frames_message(toolset, toolset.obs, recorder, "Frames after the motion."))
-                recorder.transcript(for_transcript(messages[-1]))
-            if toolset.obs.success:
-                end_reason = "success"
-                break
-            if controller_budget:
-                end_reason = "budget"
-                break
-            if toolset.finished is not None:
-                end_reason = "finish"
-                break
-            if toolset.obs.remaining_steps <= 0:
-                end_reason = "budget"
-                break
-            if moved and not vla_feedback:
-                messages.append(self._frames_message(toolset, toolset.obs, recorder, "Frames after the motion."))
-                recorder.transcript(for_transcript(messages[-1]))
+                raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
+                assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
+                if reply.get("reasoning_content"):
+                    assistant["reasoning_content"] = reply["reasoning_content"]
+                if raw_calls:
+                    assistant["tool_calls"] = [
+                        {
+                            "id": c["id"],
+                            "type": "function",
+                            "function": {"name": c["name"], "arguments": c["arguments"]},
+                        }
+                        for c in raw_calls
+                    ]
+                messages.append(assistant)
+                recorder.transcript({**assistant, "reasoning": reply["reasoning"]})
+
+                if not raw_calls:
+                    messages.append({"role": "user", "content": NO_TOOL_REMINDER})
+                    recorder.transcript(messages[-1])
+                    continue
+                moved = False
+                vla_feedback = False
+                controller_budget = False
+                pending_traces: List[Dict[str, Any]] = []
+                for call in raw_calls:
+                    score_before = float(toolset.obs.score)
+                    steps_before = int(toolset.obs.steps)
+                    frames_before = list(latest_frames)
+                    call_started = time.perf_counter()
+                    try:
+                        arguments = json.loads(call["arguments"] or "{}")
+                    except json.JSONDecodeError as exc:
+                        parsed_args: Dict[str, Any] = {}
+                        result_data: Dict[str, Any] = {"error": f"arguments are not JSON: {exc}"}
+                    else:
+                        parsed_args = arguments if isinstance(arguments, dict) else {}
+                        step_instr = str(
+                            parsed_args.get("instruction")
+                            or parsed_args.get("note")
+                            or toolset.obs.instruction
+                            or ""
+                        )
+                        recorder.set_step_context(
+                            turn_idx=tool_turn_idx,
+                            source=call["name"],
+                            instruction=step_instr,
+                            rpc_chunk_id=-1,
+                        )
+                        result_data = toolkit.execute(call["name"], parsed_args, record=False).data
+                        if call["name"] in advancing:
+                            outcome = result_data.get("outcome")
+                            controller_budget = outcome in ("budget", "env_done")
+                            if "error" not in result_data and outcome != "refused":
+                                if call["name"] == "vla_act":
+                                    vla_feedback = True
+                                    moved |= result_data.get("executed_steps", 0) > 0
+                                else:
+                                    moved = True
+                    score_after = float(toolset.obs.score)
+                    steps_after = int(toolset.obs.steps)
+                    if score_after > max_score:
+                        max_score = score_after
+                        max_score_turn = tool_turn_idx
+                    pending_traces.append(
+                        {
+                            "turn_idx": tool_turn_idx,
+                            "tool": call["name"],
+                            "arguments": parsed_args,
+                            "score_before": round(score_before, 6),
+                            "score_after": round(score_after, 6),
+                            "delta_score": round(score_after - score_before, 6),
+                            "steps_before": steps_before,
+                            "steps_after": steps_after,
+                            "sys1_span": [steps_before, steps_after],
+                            "frame_paths_before": frames_before,
+                            "frame_paths_after": frames_before,
+                            "result": result_data,
+                            "images": [],
+                            "seconds": round(time.perf_counter() - call_started, 3),
+                        }
+                    )
+                    tool_turn_idx += 1
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result_data)})
+                    recorder.transcript(messages[-1])
+                    if (
+                        controller_budget
+                        or toolset.finished is not None
+                        or toolset.obs.success
+                        or toolset.obs.remaining_steps <= 0
+                    ):
+                        break
+                if moved:
+                    motion_turns += 1
+                capture_after = vla_feedback or (
+                    moved
+                    and not toolset.obs.success
+                    and not controller_budget
+                    and toolset.finished is None
+                    and toolset.obs.remaining_steps > 0
+                )
+                if capture_after:
+                    after_msg = self._frames_message(toolset, toolset.obs, recorder, "Frames after the motion.")
+                    latest_frames = self._extract_frame_paths(after_msg)
+                    messages.append(after_msg)
+                    recorder.transcript(for_transcript(after_msg))
+                    if pending_traces:
+                        pending_traces[-1]["frame_paths_after"] = list(latest_frames)
+                        pending_traces[-1]["images"] = list(latest_frames)
+                for trace_rec in pending_traces:
+                    recorder.trace(trace_rec)
+                if toolset.obs.success:
+                    end_reason = "success"
+                    break
+                if controller_budget:
+                    end_reason = "budget"
+                    break
+                if toolset.finished is not None:
+                    end_reason = "finish"
+                    break
+                if toolset.obs.remaining_steps <= 0:
+                    end_reason = "budget"
+                    break
+        finally:
+            if has_step_cb:
+                embodiment.set_step_callback(None)
+            if has_chunk_cb:
+                toolset.set_chunk_callback(None)
+            recorder.close()
 
         obs = toolset.obs
         score = obs.score if is_bimanual or obs.score > 0.0 else None
@@ -204,8 +293,18 @@ class ToolCallPlanner:
                 "model": self.llm.config.model,
                 "tool_calls": toolkit.calls,
                 "summary": toolset.finished,
+                "max_score": round(max_score, 6),
+                "max_score_turn": max_score_turn,
             },
         )
+
+    @staticmethod
+    def _extract_frame_paths(message: Dict[str, Any]) -> List[str]:
+        logged = for_transcript(message)
+        content = logged.get("content")
+        if not isinstance(content, list):
+            return []
+        return [str(part["frame"]) for part in content if isinstance(part, dict) and part.get("type") == "image"]
 
     @staticmethod
     def _frames_message(toolset: Any, obs: Obs, recorder: Recorder, header: str) -> Dict[str, Any]:

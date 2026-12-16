@@ -26,7 +26,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -164,6 +164,23 @@ class RoboDojoTaskEnvAdapter:
         self._controller = controller or RoboDojoController(control_hz=control_hz)
         self._raw: Optional[Dict[str, Any]] = None
         self._gripper_goals: Dict[str, float] = {}
+        self._step_callback: Optional[Callable[..., None]] = None
+
+    def set_step_callback(self, callback: Optional[Callable[..., None]]) -> None:
+        """Register an optional hook called after every native ``take_action`` step."""
+        self._step_callback = callback
+
+    @staticmethod
+    def _command_to_q14(command: Mapping[str, Any]) -> List[float]:
+        out: List[float] = []
+        for arm in ARMS:
+            joints = list(command.get(f"{arm}_arm_joint_state", [0.0] * 6))[:6]
+            if len(joints) < 6:
+                joints.extend([0.0] * (6 - len(joints)))
+            grip = list(command.get(f"{arm}_ee_joint_state", [0.0]))
+            out.extend(float(x) for x in joints)
+            out.append(float(grip[0]) if grip else 0.0)
+        return out
 
     def reset(self, spec: EpisodeSpec) -> Obs:
         """Read the initial observation of an already-reset ``TASK_ENV``."""
@@ -192,7 +209,15 @@ class RoboDojoTaskEnvAdapter:
         for arm in self.arms:
             self._gripper_goals[arm] = command[f"{arm}_ee_joint_state"][0]
         self._raw = self._task_env.get_obs()
-        return self._build_obs(self._raw, include_depth=False)
+        obs_after = self._build_obs(self._raw, include_depth=False)
+        if self._step_callback is not None:
+            self._step_callback(
+                step_idx=obs.steps,
+                obs_before=obs,
+                action_q14=self._command_to_q14(command),
+                obs_after=obs_after,
+            )
+        return obs_after
 
     def move_arms(self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None) -> MoveResult:
         """Plan and execute a synchronized motion for one or both arms."""
@@ -213,6 +238,22 @@ class RoboDojoTaskEnvAdapter:
         }
         current_grippers = {arm: float(obs.arms[arm].gripper_open or 0.0) for arm in self.arms}
         held_grippers = {arm: self._gripper_goals.get(arm, current_grippers[arm]) for arm in self.arms}
+        step_obs_holder = [obs]
+
+        def _on_move_step(action: Dict[str, Any]) -> None:
+            if self._step_callback is None:
+                return
+            prev_obs = step_obs_holder[0]
+            self._raw = self._task_env.get_obs()
+            next_obs = self._build_obs(self._raw, include_depth=False)
+            self._step_callback(
+                step_idx=prev_obs.steps,
+                obs_before=prev_obs,
+                action_q14=self._command_to_q14(action),
+                obs_after=next_obs,
+            )
+            step_obs_holder[0] = next_obs
+
         result = self._controller.plan_and_execute(
             self._task_env,
             targets,
@@ -222,6 +263,7 @@ class RoboDojoTaskEnvAdapter:
             budget,
             env_idx=self._env_idx,
             held_grippers=held_grippers,
+            on_step=_on_move_step if self._step_callback is not None else None,
         )
         self._gripper_goals.update(result.gripper_commands)
         if result.executed > 0:
@@ -323,6 +365,13 @@ class RoboDojoEmbodiment:
         self._task_name: Optional[str] = None
         self._task_env: Any = None
         self._adapter: Optional[RoboDojoTaskEnvAdapter] = None
+        self._step_callback: Optional[Callable[..., None]] = None
+
+    def set_step_callback(self, callback: Optional[Callable[..., None]]) -> None:
+        """Register an optional hook called after every native ``take_action`` step."""
+        self._step_callback = callback
+        if self._adapter is not None:
+            self._adapter.set_step_callback(callback)
 
     def reset(self, spec: EpisodeSpec) -> Obs:
         """Open ``spec.task`` if needed, load official layout ``spec.init_idx`` and settle."""
@@ -335,6 +384,7 @@ class RoboDojoEmbodiment:
         if getattr(env, "interact", False) and hasattr(env, "query_support_arm_traj"):
             env.query_support_arm_traj(env_idx=0)
         assert self._adapter is not None
+        self._adapter.set_step_callback(self._step_callback)
         return self._adapter.reset(spec)
 
     def observe(self, *, depth: bool = False) -> Obs:

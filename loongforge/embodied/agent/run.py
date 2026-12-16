@@ -203,6 +203,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-id", type=int, default=0, help="GPU device id for RoboDojo Isaac Sim")
     parser.add_argument("--depth", action="store_true", help="enable metric depth & pixel_to_world on RoboDojo")
     parser.add_argument("--no-random", action="store_true", help="exclude *_random variants when expanding RoboDojo suites")
+    parser.add_argument(
+        "--record-sys1",
+        action="store_true",
+        help="record 25 Hz native Sys1 step trajectories (steps.parquet + camera MP4s) under sys1/",
+    )
     return parser
 
 
@@ -254,7 +259,7 @@ def main(argv=None) -> None:
             if _already_done(episode_dir):
                 logger.info("skip %s (done)", spec.tag)
                 continue
-            recorder = Recorder(episode_dir)
+            recorder = Recorder(episode_dir, record_sys1=args.record_sys1)
             llm = None if program_planner else LLMClient(llm_cfg)
             planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns, **planner_options)
             try:
