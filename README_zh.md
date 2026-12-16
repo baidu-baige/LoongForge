@@ -87,6 +87,7 @@
 
 ## 🔥 最新动态
 
+- **[2026/12]** 🤝 **与 [PhyAI](https://github.com/mingti-org/phyai) 合作打通训推链路** —— LoongForge 训练的 **pi05**、**DreamZero** 和 **VPP2** 策略可导出为 PhyAI bundle，由 PhyAI 直接加载进行高效推理与服务化部署，导出时自带自检，确保交接无误。[[快速上手](./docs/source_zh/advance/phyai_quickstart.md)]
 - **[2026/12]** 🎉 **LoongForge 两篇论文获 AAAI 2027 接收** —— **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** 学习视觉变化的紧凑表征，用于指导机器人操作，**[TAOT](https://arxiv.org/abs/2608.03676)** 则优化大规模 MoE 训练中的专家负载均衡。
 - **[2026/11]** ✨ 新增 **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)** 训练支持。
 - **[2026/11]** 📄 发布 **[LoongForge-Embodied](https://arxiv.org/abs/2611.25460v1)** 技术报告 —— 面向异构具身模型的统一训练框架。

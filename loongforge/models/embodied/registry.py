@@ -39,7 +39,7 @@ def _auto_import_model_modules():
 
     model_dir = os.path.dirname(_model_pkg.__file__)
     for _, pkg_name, is_pkg in pkgutil.iter_modules([model_dir]):
-        if is_pkg and pkg_name not in ("compose", "modules", "__pycache__"):
+        if is_pkg and pkg_name not in ("compose", "export", "modules", "__pycache__"):
             try:
                 # import modeling_<pkg_name>.py to trigger registration
                 modeling_mod = f"loongforge.models.embodied.{pkg_name}.modeling_{pkg_name}"
