@@ -76,15 +76,3 @@ def test_packed_context_preserves_values_order_and_shared_storage():
     image, text = views["image"], views["text"]
     assert image.untyped_storage().data_ptr() == text.untyped_storage().data_ptr()
     assert text.storage_offset() == image.numel() // image.shape[0]
-
-
-@pytest.mark.parametrize("width,dtype,device", [
-    (6, torch.float32, "cpu"),
-    (4, torch.bfloat16, "cpu"),
-    (4, torch.float32, "meta"),
-])
-def test_incompatible_context_slots_keep_their_original_tensors(width, dtype, device):
-    slots = {"image": torch.zeros(2, 3, 4),
-             "text": torch.zeros(2, 5, width, dtype=dtype, device=device)}
-    state = StreamState("video", torch.zeros(2, 8, 4), extras={"cross_kv": slots})
-    assert pack_cross_kv(state) is state

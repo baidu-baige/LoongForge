@@ -27,7 +27,6 @@ from typing import Any, Protocol
 import torch
 from torch import Tensor
 from torch.nn import functional as F  # noqa: N812
-from torch.utils.checkpoint import checkpoint
 
 from ..layout import SegmentRange, TokenLayout
 from ..visibility.mask import AttentionPlan, LayerAttentionOverride
@@ -256,8 +255,7 @@ class StreamEngine(Protocol):
             timesteps: Mapping[str, Tensor | None],
             captures: Mapping[str, Sequence[int]] | None = None,
             override: LayerAttentionOverride | None = None,
-            frozen_streams: Collection[str] = (),
-            query_valid: Mapping[str, Tensor] | None = None) -> EngineOutput:
+            frozen_streams: Collection[str] = ()) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         Args:
@@ -278,8 +276,6 @@ class StreamEngine(Protocol):
                 ineligible for CUDA graph capture.
             frozen_streams: Streams executed without autograd whose attention
                 queries are isolated from trainable streams.
-            query_valid: Optional per-stream bool [B, L] masks. False rows are zeroed
-                after prepare, each residual update and finalize.
 
         Returns:
             An ``EngineOutput`` with the final states and the captures.
@@ -408,32 +404,18 @@ def restrict_to_streams(layout: TokenLayout, plan: AttentionPlan,
     key_valid = plan.key_valid
     if key_valid is not None:
         key_valid = key_valid.index_select(1, index.to(key_valid.device))
-    return sub_layout, AttentionPlan(structural=structural, key_valid=key_valid, layout=sub_layout)
+    return sub_layout, AttentionPlan(structural=structural,
+                                     key_valid=key_valid, layout=sub_layout)
 
 
-_COMPILED_FLEX_ATTENTION: Callable[..., Tensor] | None = None
-
-
-def _get_compiled_flex_attention() -> Callable[..., Tensor]:
-    """Lazily build and reuse one module-level compiled ``flex_attention`` kernel."""
-    global _COMPILED_FLEX_ATTENTION
-    if _COMPILED_FLEX_ATTENTION is None:
-        from torch.nn.attention.flex_attention import flex_attention
-
-        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True, fullgraph=True)
-    return _COMPILED_FLEX_ATTENTION
-
-
-def _joint_attention(packed: QKV, mask: Any, *, backend: str,
-                     flex_kernel: Callable[..., Tensor] | None = None) -> Tensor:
+def _joint_attention(packed: QKV, mask: Any, *, backend: str) -> Tensor:
     """Run one joint attention call.
 
     Args:
         packed: Concatenated Q/K/V, each ``[B, L, num_heads, head_dim]``.
-        mask: Backend-specific mask: a ``BlockMask`` for flex, a boolean
-            tensor for dense, or a floating-point bias for sdpa.
+        mask: Backend-specific mask: a ``BlockMask`` for flex, a dense
+            boolean tensor for dense/sdpa.
         backend: One of ``"flex"``, ``"dense"``, ``"sdpa"``.
-        flex_kernel: Optional override for the FlexAttention call.
 
     Returns:
         ``[B, L, num_heads, head_dim]``. ``QKV`` stores heads and head_dim
@@ -451,11 +433,8 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str,
     k = packed.k.transpose(1, 2)
     v = packed.v.transpose(1, 2)
     if backend == "flex":
-        if flex_kernel is None:
-            from torch.nn.attention.flex_attention import flex_attention
-
-            flex_kernel = flex_attention
-        out = flex_kernel(q, k, v, block_mask=mask)
+        from torch.nn.attention.flex_attention import flex_attention
+        out = flex_attention(q, k, v, block_mask=mask)
     elif backend in ("dense", "sdpa"):
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     else:
@@ -608,9 +587,6 @@ class FrozenStreamExecution:
         return SplitStreamAttention(self.streams)
 
 
-_MaskCache = dict[tuple[tuple[str, ...], torch.device, torch.dtype | None], tuple[TokenLayout, str, Any]]
-
-
 class JointAttentionEngine:
     """``StreamEngine`` implementation: concat, one joint attention, split.
 
@@ -619,9 +595,13 @@ class JointAttentionEngine:
     ``if len(streams) == 1`` (convention 2): a single stream takes the same
     path, with one-item concat/split and ``plan.structural`` set to None.
 
-    Each run caches masks by active streams and device. SDPA biases also
-    depend on query dtype. Keeping the cache local prevents padding from one
-    batch affecting the next.
+    Masks are materialized once per ``run`` call and cached in a dict local
+    to ``run``, keyed by the set of streams active at that layer. They are
+    not cached across runs because ``plan.key_valid`` is per batch, so reuse
+    would carry the previous batch's padding over, and that kind of defect
+    is invisible in the loss. With the flex backend this means
+    ``create_block_mask`` runs once per forward; hoisting it to construction
+    time requires settling who owns key_valid first (master plan §10-5).
 
     Attributes:
         SUPPORTED_BACKENDS: The backend names this engine implements. Read by
@@ -636,22 +616,14 @@ class JointAttentionEngine:
     SUPPORTED_BACKENDS: tuple[str, ...] = ("dense", "sdpa", "flex")
 
     def __init__(self, *, backend: str = "dense",
-                 block_size: int | None = None,
-                 compiled_flex: bool = False,
-                 flex_dense_fallback: bool = False,
-                 checkpoint_mixed_attn: bool = False) -> None:
-        """Configure the attention backend and optional execution policies.
+                 block_size: int | None = None) -> None:
+        """Configure the attention backend.
 
         Args:
             backend: ``"dense"``, ``"sdpa"`` or ``"flex"``.
             block_size: BlockMask block size. Required when
                 ``backend == "flex"`` because it changes the BlockMask shape
                 and the BlockMask is captured by ``torch.compile``.
-            compiled_flex: Wrap ``flex_attention`` in ``torch.compile`` on CUDA.
-            flex_dense_fallback: Lower plans carrying per-sample key masks
-                to dense SDPA. Mask builders may omit all-valid masks.
-            checkpoint_mixed_attn: Apply non-reentrant activation checkpointing
-                to joint attention and per-stream ``post_attn``.
 
         Raises:
             ValueError: If the backend is unsupported, or if flex is chosen
@@ -671,14 +643,6 @@ class JointAttentionEngine:
             )
         self.backend = backend
         self.block_size = block_size
-        self.flex_dense_fallback = flex_dense_fallback
-        self._checkpoint_mixed_attn = bool(checkpoint_mixed_attn)
-        self._compiled_flex = _get_compiled_flex_attention() if (backend == "flex" and compiled_flex) else None
-
-    @property
-    def checkpoint_mixed_attn(self) -> bool:
-        """Whether joint attention and per-stream ``post_attn`` use activation checkpointing."""
-        return self._checkpoint_mixed_attn
 
     def run(self, group: AttentionGroup,
             inputs: Mapping[str, Tensor],
@@ -690,8 +654,7 @@ class JointAttentionEngine:
             timesteps: Mapping[str, Tensor | None],
             captures: Mapping[str, Sequence[int]] | None = None,
             override: LayerAttentionOverride | None = None,
-            frozen_streams: Collection[str] = (),
-            query_valid: Mapping[str, Tensor] | None = None) -> EngineOutput:
+            frozen_streams: Collection[str] = ()) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         See ``StreamEngine.run`` for the argument contract and the fixed
@@ -710,8 +673,6 @@ class JointAttentionEngine:
             override: Optional per-layer attention override.
             frozen_streams: Streams executed without autograd whose attention
                 queries are isolated from trainable streams.
-            query_valid: Optional per-stream bool [B, L] masks. False rows are zeroed
-                after prepare, each residual update and finalize.
 
         Returns:
             An ``EngineOutput`` with the finalized states and the captures.
@@ -764,17 +725,10 @@ class JointAttentionEngine:
                                             conditions=conditions)
                 for name in names}
         _assert_prepared_against_layout(live, layout)
-        if plan.key_valid is not None:
-            batch_size = live[names[0]].hidden.shape[0]
-            if plan.key_valid.dtype != torch.bool or plan.key_valid.shape != (batch_size, layout.total):
-                raise ValueError(f"key_valid must be bool with shape [{batch_size},{layout.total}]")
-        query_masks = _resolve_query_valid(query_valid, live)
-        for name, mask in query_masks.items():
-            live[name] = _mask_query_state(live[name], mask)
 
         # Step 2: per joint layer, pre_attn on all participating streams,
         # one joint attention, then post_attn on each stream.
-        masks: _MaskCache = {}
+        masks: dict[tuple[str, ...], tuple[TokenLayout, Any]] = {}
         captured: dict[tuple[str, int], Tensor] = {}
         for layer_id in range(group.num_layers):
             active = tuple(name for name in names
@@ -803,56 +757,24 @@ class JointAttentionEngine:
                 outs = self._attend(active, qkvs, plan, layout, masks)
             before = dict(live)
             for name in active:
-                updated = self._post_attn(
-                    modules[name], live[name], outs[name],
+                live[name] = modules[name].post_attn(
+                    live[name], outs[name],
                     local_layer_id=index_maps[name][layer_id])
-                live[name] = _mask_query_state(updated, query_masks.get(name))
             assert_shape_signature(before, live)
             for name in active:
                 if layer_id in wanted.get(name, ()):
                     captured[(name, layer_id)] = live[name].hidden
 
         # Step 3: finalize every stream
-        final = {
-            name: _mask_query_state(modules[name].finalize(live[name]), query_masks.get(name))
-            for name in names
-        }
+        final = {name: modules[name].finalize(live[name]) for name in names}
         assert_shape_signature(live, final)
         return EngineOutput(states=final, captured=captured)
-
-    def _materialize_attention_mask(
-        self, plan: AttentionPlan, *, query_dtype: torch.dtype,
-    ) -> tuple[str, Any]:
-        """Lower a scoped attention plan and return ``(effective_backend, mask)``."""
-        if self.backend == "flex" and self.flex_dense_fallback and plan.key_valid is not None:
-            return "dense", plan.dense_bool()
-        mask = plan.materialize(self.backend, block_size=self.block_size)
-        if self.backend == "sdpa" and mask is not None:
-            # Fused SDPA may require matching dtypes outside autocast.
-            mask = mask.to(dtype=query_dtype)
-        return self.backend, mask
-
-    def _execute_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
-        if backend == "flex" and self._compiled_flex is not None and packed.q.device.type == "cuda":
-            return _joint_attention(packed, mask, backend=backend, flex_kernel=self._compiled_flex)
-        return _joint_attention(packed, mask, backend=backend)
-
-    def _joint_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
-        if self._checkpoint_mixed_attn and torch.is_grad_enabled():
-            return checkpoint(self._execute_attention, packed, mask, backend, use_reentrant=False)
-        return self._execute_attention(packed, mask, backend)
-
-    def _post_attn(self, module, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
-        if (self._checkpoint_mixed_attn and torch.is_grad_enabled()
-                and not isinstance(module, FrozenStreamAdapter)):
-            return checkpoint(module.post_attn, state, attention, local_layer_id=local_layer_id, use_reentrant=False)
-        return module.post_attn(state, attention, local_layer_id=local_layer_id)
 
     def _attend(self, active: tuple[str, ...],
                 qkvs: Mapping[str, QKV],
                 plan: AttentionPlan,
                 layout: TokenLayout,
-                masks: _MaskCache
+                masks: dict[tuple[str, ...], tuple[TokenLayout, Any]]
                 ) -> dict[str, Tensor]:
         """Concat QKV, run one masked attention, split back per stream.
 
@@ -862,7 +784,8 @@ class JointAttentionEngine:
             qkvs: Per-stream ``QKV`` from ``pre_attn``.
             plan: Full visibility plan.
             layout: Full joint token layout.
-            masks: Per-run cache of restricted layouts, effective backends and masks.
+            masks: Cache local to one ``run`` call, keyed by ``active``,
+                holding the restricted layout and the materialized mask.
 
         Returns:
             Stream name to its slice of the attention output,
@@ -886,19 +809,20 @@ class JointAttentionEngine:
         q = torch.cat([qkvs[name].q for name in active], dim=1)
         k = torch.cat([qkvs[name].k for name in active], dim=1)
         v = torch.cat([qkvs[name].v for name in active], dim=1)
-        key = (active, q.device, q.dtype if self.backend == "sdpa" else None)
-        if key not in masks:
+        if active not in masks:
             sub_layout, sub_plan = restrict_to_streams(layout, plan, active)
-            updates: dict[str, Any] = {}
-            if sub_plan.structural is not None and sub_plan.structural.device != q.device:
-                updates["structural"] = sub_plan.structural.to(q.device)
-            if sub_plan.key_valid is not None and sub_plan.key_valid.device != q.device:
-                updates["key_valid"] = sub_plan.key_valid.to(q.device)
-            if updates:
-                sub_plan = replace(sub_plan, **updates)
-            effective_backend, mask = self._materialize_attention_mask(sub_plan, query_dtype=q.dtype)
-            masks[key] = (sub_layout, effective_backend, mask)
-        sub_layout, effective_backend, mask = masks[key]
+            if sub_plan.structural is not None \
+                    and sub_plan.structural.device != q.device:
+                sub_plan = AttentionPlan(
+                    structural=sub_plan.structural.to(q.device),
+                    key_valid=None if sub_plan.key_valid is None
+                    else sub_plan.key_valid.to(q.device),
+                    layout=sub_layout)
+            masks[active] = (
+                sub_layout,
+                sub_plan.materialize(self.backend, block_size=self.block_size),
+            )
+        sub_layout, mask = masks[active]
         if q.shape[1] != sub_layout.total:
             raise ValueError(
                 f"token count after concat {q.shape[1]} != layout total "
@@ -906,39 +830,8 @@ class JointAttentionEngine:
                 f"streams {list(active)} are "
                 f"{[(s.stream, s.length) for s in sub_layout.segments]}"
             )
-        out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend)
+        out = _joint_attention(QKV(q=q, k=k, v=v), mask, backend=self.backend)
         return sub_layout.split(out, dim=1)
-
-
-def _mask_query_state(state: StreamState, mask: Tensor | None) -> StreamState:
-    """Zero invalid query rows on ``state.hidden`` when ``mask`` is present."""
-    if mask is None:
-        return state
-    return state.replace_hidden(state.hidden.masked_fill(~mask, 0.0))
-
-
-def _resolve_query_valid(
-    query_valid: Mapping[str, Tensor] | None,
-    live: Mapping[str, StreamState],
-) -> dict[str, Tensor]:
-    """Validate optional per-stream ``[B, L]`` residual-zeroing masks once at stream entry."""
-    if not query_valid:
-        return {}
-    resolved: dict[str, Tensor] = {}
-    for name, value in query_valid.items():
-        if name not in live:
-            raise ValueError(f"query_valid references unknown stream {name!r}")
-        hidden = live[name].hidden
-        batch_size, token_count = hidden.shape[:2]
-        if not isinstance(value, Tensor) or value.dtype != torch.bool:
-            raise ValueError(f"stream {name!r} query_valid must be bool")
-        if tuple(value.shape) != (batch_size, token_count):
-            raise ValueError(
-                f"stream {name!r} query_valid must have shape "
-                f"[B,{token_count}], got {tuple(value.shape)}"
-            )
-        resolved[name] = value.to(device=hidden.device, dtype=torch.bool).unsqueeze(-1)
-    return resolved
 
 
 def _resolve_captures(captures: Mapping[str, Sequence[int]] | None,

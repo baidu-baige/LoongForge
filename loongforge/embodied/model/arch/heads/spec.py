@@ -5,8 +5,8 @@
 
 The signature follows ``docs/design/mot_layer_interfaces.zh-CN.md`` §5.6, and
 which fields are configurable follows ``mot_spec_config.zh-CN.md`` §3.7:
-**only ``weight`` may be overridden from YAML**; the other fields describe
-topology and algorithm, which YAML does not get to touch (R5).
+**of the seven fields only ``weight`` may be overridden from YAML**; the rest
+describe topology and algorithm, which YAML does not get to touch (R5).
 """
 
 from __future__ import annotations
@@ -27,9 +27,6 @@ class HeadSpec:
     ``source`` is a ``HiddenStateRef`` rather than a stream-name string: a head
     may consume an intermediate layer (several auxiliary heads of InternW0-Δ do),
     and a stream name cannot express a layer index.
-
-    ``conditions`` names the enabled conditions this head reads from the bus.
-    The source stream's own condition slots do not grant the head access.
     """
 
     name: str                           # Head name; also the metrics/output key
@@ -43,14 +40,8 @@ class HeadSpec:
     # expressed by needs_timestep_embedding=False, not by handing over an empty table
     needs_timestep_embedding: bool = False        # Whether the head modulates on timestep
     weight: float = 1.0                 # must stay 1.0 (L4/V8); use LossSpec.weight
-    conditions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.conditions, tuple) or not all(
-                isinstance(name, str) and name for name in self.conditions):
-            raise TypeError(f"HeadSpec({self.name!r}).conditions must be a tuple of non-empty names")
-        if len(set(self.conditions)) != len(self.conditions):
-            raise ValueError(f"HeadSpec({self.name!r}).conditions has duplicates: {self.conditions}")
         if self.output_width <= 0:
             raise ValueError(
                 f"HeadSpec({self.name!r}).output_width must be positive, "

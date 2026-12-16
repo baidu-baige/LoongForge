@@ -6,13 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import Any, Mapping
 
 from ..base import (CATCH_ALL, HEAD_RULES, TEXT_RULES, RenameRules,
                     attach_proprio, remap_state_dict)
-
-if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
 
 __all__ = ["VPP2_PROJECTION_MODULE_PATHS", "VPP2_RENAME_RULES",
            "VPP2_VIDEO_TOKEN_PREFIXES", "vpp2_split_to_arch",
@@ -69,7 +66,6 @@ VPP2_PROJECTION_MODULE_PATHS = (
 
 
 def vpp2_to_arch(payload: Mapping[str, Any], *,
-                 target_spec: WorldModelSpec | None = None,
                  drop: Iterable[str] = ()) -> dict[str, Any]:
     """Map a VPP2 checkpoint onto ``WorldModel.state_dict()`` keys.
 
@@ -92,7 +88,6 @@ def vpp2_to_arch(payload: Mapping[str, Any], *,
     Returns:
         A dict keyed by the new architecture's parameter names.
     """
-    del target_spec
     tree = payload["mot"] if "mot" in payload else payload
     out = remap_state_dict(tree, VPP2_RENAME_RULES, drop=drop)
     attach_proprio(out, payload)

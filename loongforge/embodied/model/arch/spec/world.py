@@ -23,35 +23,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any
 
-import torch
 from torch import Tensor
 
-from ..batch_inputs import DeclaresBatchInputs, unwrap_batch_hook
-from ..diffusion.loss import LossSpec, WeightRamp
 from ..diffusion.spec import DiffusionSpec
 from ..geometry import GeometrySpec
-from ..heads.hidden_ref import HiddenStateRef, captures_from_refs
 from ..heads.spec import HeadSpec
 from ..layout import TokenLayout
-from ..loss_proto import LossMaskBuilder, SpecCheckable, _check_loss_mask
+from ..diffusion.loss import LossMaskSpec, LossSpec, UniformWeight, WeightRamp
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility
-from ..visibility.mask import AttentionMaskBuilder
 from .core import get_provider
 
-__all__ = ["WorldModelConfig", "WorldModelSpec", "build_world_model_spec"]
+__all__ = ["WorldModelSpec", "build_world_model_spec"]
 
 LabelProducer = Callable[[TokenLayout], Mapping[str, Tensor]]
 """Builds extra per-token labels from the geometry-derived layout."""
-
-LayoutTransform = Callable[[TokenLayout], TokenLayout]
-"""Optional post-processing transform applied to the built ``TokenLayout``."""
 
 
 @dataclass(frozen=True)
@@ -71,10 +62,8 @@ class WorldModelSpec:
         model_type: Provider registry key for this model.
         geometry: Token geometry shared by all streams.
         attention_groups: Attention groups; each group is one joint attention.
-        diffusion: Timestep samplers, schedule and stream noising policies.
+        diffusion: Timestep schedule and loss table.
         heads: Output head declarations.
-        losses: Supervision targets, objectives and reductions.
-        loss_masks: Ordered (stream name, mask builder) pairs. True units or cells count toward the loss.
         conditions: Condition declarations (channel concat, cross-attention,
             append-to-slot).
         visibility: Keyed by **stream name**, the visibility on that stream's
@@ -86,19 +75,10 @@ class WorldModelSpec:
             ``build_layout``. Labels a provider's visibility needs but
             ``GeometrySpec.build_labels`` does not produce (``phase``) live
             here, so the label and the rules that read it stay in one file.
-        layout_transform: Optional post-processing transform applied to the
-            built ``TokenLayout``.
-        attention_masks: Optional builder called by ``WorldModel.add_noise``.
-            True in ``key_valid`` [B, total] permits a key. True in per-stream
-            ``query_valid`` [B, L] keeps the query's residual.
         attention_backend: Concrete backend resolved from YAML; ``"auto"`` is
             rejected by the L1 check.
         attention_block_size: Only meaningful for ``backend="flex"``; it must
             equal the ``Scenario.block_size`` used during negotiation.
-        batch_inputs: Dtype policies for masks and extra hook inputs. The shell
-            forwards values unchanged when the declared dtype is None.
-        target_keys: Explicit loss targets, cast according to the shell's
-            model dtype for floating-point values.
     """
 
     model_type: str
@@ -111,94 +91,35 @@ class WorldModelSpec:
     visibility: Mapping[str, Visibility] = field(default_factory=dict)
     # Keyed by **stream name**; value is that stream's query-side visibility.
     # Missing key => fully bidirectional (structural=None).
-    loss_masks: tuple[tuple[str, LossMaskBuilder], ...] = ()
+    loss_masks: Mapping[str, LossMaskSpec] = field(default_factory=dict)
+    # Keyed by stream name; excludes dataset-padded steps/frames from loss
+    # reduction without changing static tensor shapes.
     token_labels: LabelProducer | None = None
     attention_backend: str = "dense"    # [YAML] resolved backend, not "auto"
     attention_block_size: int | None = None
     # Only meaningful for backend="flex"; must match Scenario.block_size.
-    layout_transform: LayoutTransform | None = None
-    attention_masks: AttentionMaskBuilder | None = None
-    batch_inputs: Mapping[str, torch.dtype | None] = field(init=False, repr=False, compare=False)
-    target_keys: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        for name, hook in (
-            ("token_labels", self.token_labels),
-            ("layout_transform", self.layout_transform),
-            ("attention_masks", self.attention_masks),
-        ):
-            if hook is not None and not callable(hook):
-                raise ValueError(f"WorldModelSpec.{name} must be callable, got {type(hook).__name__}")
         self._validate_stream_layer()
-        self._validate_head_layer()
         self._validate_diffusion_layer()
+        self._validate_head_layer()
+        self._validate_loss_layer()
         self._validate_visibility_layer()
+        known_streams = set(self.stream_names)
+        unknown_masks = sorted(set(self.loss_masks) - known_streams)
+        if unknown_masks:
+            raise ValueError(
+                f"loss_masks names unknown streams {unknown_masks}; "
+                f"streams are {sorted(known_streams)}")
+        for stream, mask_spec in self.loss_masks.items():
+            if not isinstance(mask_spec, LossMaskSpec):
+                raise TypeError(
+                    f"loss_masks[{stream!r}] must be a LossMaskSpec, "
+                    f"got {type(mask_spec).__name__}")
+        object.__setattr__(self, "loss_masks",
+                           MappingProxyType(dict(self.loss_masks)))
         object.__setattr__(self, "visibility",
                            MappingProxyType(dict(self.visibility)))
-        inputs, targets = self._resolve_batch_inputs()
-        object.__setattr__(self, "batch_inputs", inputs)
-        object.__setattr__(self, "target_keys", targets)
-
-    def _resolve_batch_inputs(self) -> tuple[Mapping[str, torch.dtype | None], tuple[str, ...]]:
-        """Resolve forwarding policies once, preserving declaration order within each group."""
-        reserved = {"global_step": "the trainer step"}
-        for stream in self.streams:
-            reserved.setdefault(stream.batch_key, f"stream {stream.name!r}")
-        for cond in self.conditions:
-            if cond.enabled:
-                reserved.setdefault(cond.source_key, f"condition {cond.name!r}")
-        targets = {loss.target_key: loss.name for loss in self.losses if loss.target_key is not None}
-        for key, name in targets.items():
-            if key in reserved:
-                raise ValueError(f"target_key {key!r} of loss {name!r} is reserved for {reserved[key]}")
-            reserved[key] = f"target_key of loss {name!r}"
-
-        # Keep the first declaration for diagnostics, including explicit passthrough (None).
-        declared: dict[str, tuple[torch.dtype | None, str]] = {}
-
-        def add(key: str, dtype: torch.dtype | None, source: str) -> None:
-            if not isinstance(key, str) or not key:
-                raise ValueError(f"{source} declares invalid batch input key {key!r}")
-            if key in reserved:
-                raise ValueError(f"batch input {key!r} declared by {source} is reserved for {reserved[key]}")
-            if dtype is not None and not isinstance(dtype, torch.dtype):
-                raise ValueError(f"{source} declares invalid dtype {dtype!r} for batch input {key!r}")
-            previous, owner = declared.setdefault(key, (dtype, source))
-            if previous != dtype:
-                raise ValueError(
-                    f"batch input {key!r} has conflicting dtype policies: "
-                    f"{owner} declares {previous}, {source} declares {dtype}"
-                )
-
-        def add_mask(keys: tuple[str, ...], source: str) -> None:
-            for key in keys:
-                # Legacy masks may read an explicit target, which keeps its target dtype.
-                if key not in targets:
-                    add(key, torch.bool, source)
-
-        def add_hook(hook: object, source: str) -> None:
-            if isinstance(hook, DeclaresBatchInputs):
-                for key, dtype in hook.batch_inputs:
-                    add(key, dtype, source)
-
-        for stream, mask in self.loss_masks:
-            add_mask(mask.batch_keys, f"loss_masks for stream {stream!r}")
-        for loss in self.losses:
-            source = f"loss {loss.name!r}"
-            if loss.loss_mask is not None:
-                add_mask(loss.loss_mask.batch_keys, f"{source}.loss_mask")
-            if loss.gate is not None:
-                add_mask(loss.gate.batch_keys, f"{source}.gate")
-            add_hook(loss.reducer, f"{source}.reducer")
-            add_hook(loss.target_fn, f"{source}.target_fn")
-        for cond in self.conditions:
-            if cond.enabled and cond.mask_key is not None:
-                add_mask((cond.mask_key,), f"condition {cond.name!r}.mask_key")
-        add_hook(self.attention_masks, "attention_masks")
-        if self.diffusion is not None:
-            for stream, policy in self.diffusion.stream_noising.items():
-                add_hook(policy.value_mask, f"stream_noising[{stream!r}].value_mask")
-        return MappingProxyType({key: dtype for key, (dtype, _) in declared.items()}), tuple(targets)
 
     # ---- queries ----
 
@@ -225,18 +146,21 @@ class WorldModelSpec:
             f"it has {list(self.stream_names)}"
         )
 
-    @cached_property
-    def _layout(self) -> TokenLayout:
-        """Materialize the shared static labels once, even during meta-device initialization."""
-        with torch.device("cpu"):
-            layout = TokenLayout.from_geometry(self.geometry, self.streams)
-            if self.token_labels is not None:
-                layout = layout.with_labels(**dict(self.token_labels(layout)))
-            return self.layout_transform(layout) if self.layout_transform is not None else layout
-
     def build_layout(self) -> TokenLayout:
-        """Return the provider-extended layout used by this spec's construction checks."""
-        return self._layout
+        """Build the token layout, including any provider-declared labels.
+
+        The single production site of the layout: ``WorldModel`` is handed the
+        result, and the parity harnesses and probes call this instead of
+        ``TokenLayout.from_geometry`` so a provider whose visibility reads
+        ``phase`` cannot be evaluated against a layout that lacks it.
+
+        Returns:
+            The layout for this spec's geometry and streams.
+        """
+        layout = TokenLayout.from_geometry(self.geometry, self.streams)
+        if self.token_labels is None:
+            return layout
+        return layout.with_labels(**dict(self.token_labels(layout)))
 
     def group_of(self, stream: str) -> AttentionGroup:
         """Find the attention group holding ``stream``.
@@ -309,13 +233,8 @@ class WorldModelSpec:
             f"it has {[c.name for c in self.conditions]}"
         )
 
-    def _hidden_refs(self) -> tuple[HiddenStateRef, ...]:
-        return tuple(head.source for head in self.heads) + tuple(
-            loss.target_ref for loss in self.losses if loss.target_ref is not None
-        )
-
     def captures(self) -> dict[str, tuple[int, ...]]:
-        """Derive the engine's capture requests from the head and self-distill tables.
+        """Derive the engine's capture requests from the head table.
 
         This is the request side of interface I3: declaration to request,
         derived in exactly one place.
@@ -323,7 +242,13 @@ class WorldModelSpec:
         Returns:
             ``{stream_name: (joint_layer_id, ...)}`` with layer ids sorted.
         """
-        return captures_from_refs(self._hidden_refs())
+        wanted: dict[str, set[int]] = {}
+        for spec in self.heads:
+            key = spec.capture_key
+            if key is not None:
+                wanted.setdefault(key[0], set()).add(key[1])
+        return {stream: tuple(sorted(layers))
+                for stream, layers in wanted.items()}
 
     def appended_to(self, slot: str, stream: str) -> tuple[str, ...]:
         """Condition names appended to slot ``slot`` for stream ``stream``.
@@ -431,11 +356,6 @@ class WorldModelSpec:
                 f"are {duplicates}. A stream name is at once a layout label "
                 "value, a capture key and an optimizer grouping key"
             )
-        if self.layout_transform is not None:
-            if not isinstance(self._layout, TokenLayout):
-                raise ValueError(f"layout_transform must return TokenLayout, got {type(self._layout).__name__}")
-            if self._layout.stream_names != tuple(names):
-                raise ValueError(f"layout_transform must preserve stream order {names} (L2/V1)")
 
     def _check_layer_mapping(self) -> None:
         """Every stream's layer mapping resolves under its group's depth.
@@ -542,12 +462,6 @@ class WorldModelSpec:
             name: set() for name in known
         }
         for cond in self.conditions:
-            if cond.enabled and cond.source_encoder_stream is not None:
-                source = cond.source_encoder_stream
-                if source not in known or self.stream(source).source_encoder is None:
-                    raise ValueError(
-                        f"ConditionSpec({cond.name!r}) needs a source_encoder on stream {source!r} (L2/V7)"
-                    )
             missing = sorted(set(cond.targets) - known)
             if missing:
                 raise ValueError(
@@ -639,78 +553,17 @@ class WorldModelSpec:
                 )
 
     def _validate_diffusion_layer(self) -> None:
-        """L3: validate timestep wiring (V5) and supervision (V6), including non-diffusion losses."""
+        """L3: timestep wiring matches ``StreamSpec.needs_timestep`` (V5)."""
         if self.diffusion is None:
             needs = sorted(spec.name for spec in self.streams if spec.needs_timestep)
             if needs:
                 raise ValueError(
                     f"streams {needs} declare needs_timestep=True, but "
                     "WorldModelSpec.diffusion is None (L3/V5)")
-        else:
-            self.diffusion.validate_against(self.streams, latent_frames=self.geometry.latent_grid[0])
-            for sampler in self.diffusion.timesteps.values():
-                sampler.broadcast.validate(self._layout)
-        self._check_losses()
-
-    def _check_hidden_ref(
-        self,
-        ref: HiddenStateRef,
-        *,
-        owner: str,
-        known_streams: set[str],
-        tag: str,
-    ) -> None:
-        """Check the source stream, final token range and participating joint layer."""
-        if ref.stream not in known_streams:
-            raise ValueError(
-                f"{owner} points at unknown stream {ref.stream!r}; "
-                f"streams are {sorted(known_streams)} ({tag})"
-            )
-        if ref.token_range is not None:
-            length = self._layout.range_of(ref.stream).length
-            if ref.token_range[1] > length:
-                raise ValueError(
-                    f"{owner} on stream {ref.stream!r} has token_range={ref.token_range} "
-                    f"that exceeds the stream's {length} tokens ({tag})"
-                )
-        if ref.layer is None:
             return
-        group = self.group_of(ref.stream)
-        index_map = group.layer_index_maps()[ref.stream]
-        if ref.layer not in index_map:
-            raise ValueError(
-                f"{owner} captures joint layer {ref.layer} of stream {ref.stream!r}, "
-                f"but that stream does not participate at that layer; "
-                f"capturable layers are {sorted(index_map)} ({tag})"
-            )
+        self.diffusion.validate_against(self.streams)
 
-    def loss_mask_of(self, stream: str) -> LossMaskBuilder | None:
-        """Return the mask declared on the stream, if any."""
-        return next((mask for name, mask in self.loss_masks if name == stream), None)
-
-    def effective_loss_mask(self, loss: LossSpec, *, is_stream_target: bool | None = None) -> LossMaskBuilder | None:
-        """Return the mask builder used to validate and compute ``loss``.
-
-        Resolution matches ``WorldModel._loss_value``:
-          1. Explicit per-term ``loss.loss_mask`` always wins.
-          2. Otherwise, stream-level ``self.loss_mask_of(stream)`` applies when
-             ``loss`` supervises the stream flow target (``is_stream_target``) or
-             an explicit ``target_key`` on a non-diffusion stream.
-        """
-        if loss.loss_mask is not None:
-            return loss.loss_mask
-        stream = (
-            loss.stream if loss.stream is not None
-            else self.head(str(loss.head)).source_stream
-        )
-        if is_stream_target is None:
-            is_stream_target = loss.uses_stream_target
-        timesteps = self.diffusion.timesteps if self.diffusion is not None else ()
-        if is_stream_target or (loss.target_key is not None and stream not in timesteps):
-            return self.loss_mask_of(stream)
-        return None
-
-    def _check_losses(self) -> None:
+    def _validate_loss_layer(self) -> None:
         """L3: loss terms are non-empty, unique, and bound to valid sources (V6)."""
         if not self.losses:
             raise ValueError(
@@ -720,25 +573,8 @@ class WorldModelSpec:
         names = [loss.name for loss in self.losses]
         if len(set(names)) != len(names):
             raise ValueError(f"WorldModelSpec.losses has duplicate names: {names} (L3/V6)")
-        known_streams = set(self.stream_names)
-        if not isinstance(self.loss_masks, tuple) or not all(
-            isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str) for pair in self.loss_masks
-        ):
-            raise ValueError("WorldModelSpec.loss_masks must be a tuple of (stream name, mask) pairs (L3/V6)")
-        mask_streams = {name for name, _ in self.loss_masks}
-        if len(mask_streams) != len(self.loss_masks):
-            raise ValueError("WorldModelSpec.loss_masks has duplicate stream names (L3/V6)")
-        unknown_masks = sorted(mask_streams - known_streams)
-        if unknown_masks:
-            raise ValueError(
-                f"loss_masks names unknown streams {unknown_masks}; "
-                f"streams are {sorted(known_streams)} (L3/V6)")
-        for stream, mask in self.loss_masks:
-            try:
-                _check_loss_mask(mask, f"loss_masks for stream {stream!r}")
-            except TypeError as exc:
-                raise ValueError(f"{exc} (L3/V6)") from exc
-
+        known_streams = {spec.name for spec in self.streams}
+        head_names = {spec.name for spec in self.heads}
         sources = {spec.name: spec.source_stream for spec in self.heads}
         timesteps = self.diffusion.timesteps if self.diffusion is not None else {}
         for loss in self.losses:
@@ -748,49 +584,26 @@ class WorldModelSpec:
                     f"stream of this model; this model's streams are "
                     f"{sorted(known_streams)} (L3/V6)"
                 )
-            if loss.head is not None and loss.head not in sources:
+            if loss.head is not None and loss.head not in head_names:
                 raise ValueError(
                     f"LossSpec({loss.name!r}).head={loss.head!r} is not a "
                     f"head of this model; its heads are "
-                    f"{sorted(sources)} (L3/V6)"
+                    f"{sorted(head_names)} (L3/V6)"
                 )
             stream = loss.stream if loss.stream is not None else sources[loss.head]
-            loss.broadcast.validate(self._layout)
-            if loss.weight_of is not None:
-                if self.diffusion is None or stream not in timesteps:
-                    raise ValueError(
-                        f"LossSpec({loss.name!r}).weight_of={type(loss.weight_of).__name__} "
-                        f"weights by the source stream's timestep, but stream {stream!r} "
-                        "draws none; leave weight_of as None (L3/V6)")
-                sampler = self.diffusion.sampler_for(stream)
-                loss.weight_of.check(sampler, loss=loss.name)
-                if loss.weight_of.preserves_timestep_axes and loss.broadcast.axes != sampler.broadcast.axes:
-                    raise ValueError(
-                        f"LossSpec({loss.name!r}).broadcast={loss.broadcast.axes} does not match "
-                        f"the timestep axes {sampler.broadcast.axes} used by {type(loss.weight_of).__name__} (L3/V6)"
-                    )
-            if loss.target_ref is not None:
-                self._check_hidden_ref(
-                    loss.target_ref,
-                    owner=f"LossSpec({loss.name!r}).target_ref",
-                    known_streams=known_streams,
-                    tag="L3/V6",
-                )
-            for hook in (unwrap_batch_hook(loss.target_fn), loss.gate):
-                if isinstance(hook, SpecCheckable) and callable(hook.check):
-                    hook.check(self, loss=loss.name)
-            mask = self.effective_loss_mask(loss)
-            loss.reducer.check_mask(loss, mask, stream=stream)
-            if mask is not None and loss.uses_stream_target:
-                raw_ndim = self.stream(stream).raw_ndim
-                if raw_ndim is not None:
-                    loss.reducer.check_raw_mask(loss, mask, raw_ndim=raw_ndim)
+            if stream in timesteps and self.diffusion is not None:
+                loss.weight_of.check(self.diffusion.sampler_for(stream), loss=loss.name)
+            elif not isinstance(loss.weight_of, UniformWeight):
+                raise ValueError(
+                    f"LossSpec({loss.name!r}).weight_of={type(loss.weight_of).__name__} "
+                    f"weights by the source stream's timestep, but stream {stream!r} "
+                    "draws none; use UniformWeight (L3/V6)")
 
     def _validate_head_layer(self) -> None:
         """L4: head names are unique and every head's source is reachable.
 
-        Check unique names, enabled conditions, ``HeadSpec.weight`` equal to 1.0
-        (the coefficient lives on ``LossSpec``), a known source stream, and when
+        Four checks: unique head names, ``HeadSpec.weight`` is 1.0 (the
+        coefficient lives on ``LossSpec``), the source stream exists, and when
         a head reads an intermediate layer, that joint layer id is one the
         stream actually participates in.
 
@@ -812,13 +625,7 @@ class WorldModelSpec:
                 f"duplicate output head names (L4/V8): {duplicates}"
             )
         known = set(self.stream_names)
-        enabled = {cond.name for cond in self.conditions if cond.enabled}
         for spec in self.heads:
-            missing = sorted(set(spec.conditions) - enabled)
-            if missing:
-                raise ValueError(
-                    f"HeadSpec({spec.name!r}).conditions references unknown or disabled "
-                    f"conditions {missing}, enabled: {sorted(enabled)} (L4/V8)")
             if spec.weight != 1.0:
                 raise ValueError(
                     f"HeadSpec({spec.name!r}).weight={spec.weight}: loss "
@@ -827,19 +634,26 @@ class WorldModelSpec:
                     "HeadSpec.weight must stay 1.0; a weight in two places "
                     "with only one taking effect is a silent reweighting (L4/V8)"
                 )
-            self._check_hidden_ref(
-                spec.source,
-                owner=f"HeadSpec({spec.name!r}).source",
-                known_streams=known,
-                tag="L4/V8",
-            )
-            if spec.needs_timestep_embedding and self.stream(spec.source_stream).token_timestep is not None:
-                region = spec.source.token_range
-                stop = self._layout.range_of(spec.source_stream).length if region is None else region[1]
-                if stop > self.geometry.padded_seq_len:
-                    raise ValueError(
-                        f"HeadSpec({spec.name!r}) requests timestep embeddings beyond the "
-                        f"{self.geometry.padded_seq_len} video positions covered by TokenTimestep (L4/V8)")
+            if spec.source_stream not in known:
+                raise ValueError(
+                    f"HeadSpec({spec.name!r}).source points at stream "
+                    f"{spec.source_stream!r}, which is not a stream of this "
+                    f"model; its streams are {sorted(known)} (L4/V8)"
+                )
+            key = spec.capture_key
+            if key is None:
+                continue
+            stream_name, layer_id = key
+            group = self.group_of(stream_name)
+            index_map = group.layer_index_maps()[stream_name]
+            if layer_id not in index_map:
+                raise ValueError(
+                    f"HeadSpec({spec.name!r}) captures joint layer "
+                    f"{layer_id} of stream {stream_name!r}, but that stream "
+                    f"does not take part in the joint attention at that "
+                    f"layer; capturable layers are {sorted(index_map)} "
+                    f"(L4/V8)"
+                )
 
     def _validate_visibility_layer(self) -> None:
         """L1: the backend is resolved, and ``flex`` carries a block size.
@@ -890,34 +704,16 @@ class WorldModelSpec:
             )
 
 
-class WorldModelConfig(Protocol):
-    """Read-only topology inputs shared by the factory configs."""
+_SECTION_KEYS: tuple[str, ...] = (
+    "geometry", "streams", "diffusion", "heads",
+    "attention_backend", "attention_block_size",
+)
+"""The config fields ``build_world_model_spec`` reads, besides ``model_type``.
 
-    @property
-    def model_type(self) -> str: ...
-
-    @property
-    def geometry(self) -> Mapping[str, Any]: ...
-
-    @property
-    def streams(self) -> Mapping[str, Any]: ...
-
-    @property
-    def diffusion(self) -> Mapping[str, Any]: ...
-
-    @property
-    def heads(self) -> Mapping[str, Any]: ...
-
-    @property
-    def attention_backend(self) -> str | None: ...
-
-    @property
-    def attention_block_size(self) -> int | None: ...
-
-    def provider_kwargs(self) -> dict[str, Any]:
-        """Additional topology arguments owned by this model."""
-        ...
-
+Every arch model shares these; nothing here names a model or a topology (rule
+R5). A per-model config subclass adds only *provider keyword arguments* on top,
+which is what ``provider_kwargs()`` returns.
+"""
 
 _HEAD_KNOBS: frozenset[str] = frozenset({"weight", "warmup_steps", "enabled"})
 """Keys a YAML ``heads.<name>:`` block may carry.
@@ -1121,7 +917,7 @@ def _apply_backend(spec: WorldModelSpec, backend: str | None,
                    attention_block_size=block_size)
 
 
-def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
+def build_world_model_spec(config: Any) -> WorldModelSpec:
     """Turn one model config into a ``WorldModelSpec``.
 
     The four steps are ordered and the order is load-bearing:
@@ -1147,7 +943,9 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
        derived from it (see ``_resolve_geometry``).
 
     Args:
-        config: Shared spec sections and the model's explicit provider arguments.
+        config: A model config instance. Required: ``model_type``. Optional:
+            the six names in ``_SECTION_KEYS`` plus a ``provider_kwargs()``
+            method returning the per-model extras (absent ⇒ no extras).
 
     Returns:
         A validated ``WorldModelSpec``. The four layer checks run inside
@@ -1160,7 +958,7 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
         TypeError: The provider returned something other than a
             ``WorldModelSpec``, or a section has the wrong Python type.
     """
-    model_type = config.model_type
+    model_type = getattr(config, "model_type", None)
     if not model_type:
         raise ValueError(
             "the config has no model_type; it is the provider registry key. "
@@ -1170,12 +968,15 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
     provider = get_provider(model_type)
 
     kwargs: dict[str, Any] = {}
-    geometry = _plain(config.geometry)
+    geometry = _plain(getattr(config, "geometry", None))
     if geometry:
         kwargs["geometry"] = geometry
-    _flatten_per_stream("streams", _plain(config.streams), kwargs)
-    kwargs.update(config.provider_kwargs())
-    diffusion = _plain(config.diffusion)
+    _flatten_per_stream("streams", _plain(getattr(config, "streams", None)),
+                        kwargs)
+    extras = getattr(config, "provider_kwargs", None)
+    if callable(extras):
+        kwargs.update(extras())
+    diffusion = _plain(getattr(config, "diffusion", None))
     if diffusion:
         kwargs["diffusion"] = diffusion
 
@@ -1185,5 +986,9 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
             f"provider(model_type={model_type!r}) returned "
             f"{type(spec).__name__}, it must return a WorldModelSpec"
         )
-    spec = _apply_heads(spec, _plain(config.heads))
-    return _apply_backend(spec, config.attention_backend, config.attention_block_size)
+    spec = _apply_heads(spec, _plain(getattr(config, "heads", None)))
+    return _apply_backend(spec, getattr(config, "attention_backend", None),
+                          getattr(config, "attention_block_size", None))
+
+
+

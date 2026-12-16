@@ -40,7 +40,6 @@ import torch
 from torch.nn import functional as F
 
 from loongforge.embodied.model.arch.builder import WorldModel
-from loongforge.embodied.model.arch.loss_proto import WeightInputs
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
 from loongforge.embodied.model.arch.diffusion.timesteps import TimestepSampler, UniformShift
 from loongforge.embodied.model.arch.spec.core import get_provider
@@ -267,7 +266,7 @@ def run_arch(case, device) -> dict:
     torch.manual_seed(2026)
     runtime = model.add_noise(batch, model.draw(batch))
     rng_next = torch.rand(4, device=device)
-    loss, metrics = model.compute_losses(runtime, _arch_outputs(runtime, prediction), step=0)
+    loss, metrics = model.compute_losses(None, runtime, _arch_outputs(runtime, prediction), step=0)
     video = metrics["video_flow/weight"] * metrics["loss_video_flow"].item()
     out = {"video noise": runtime.noised["video"], "video t": runtime.model_timesteps["video"],
            "noisy action": runtime.noised["action"], "action t": runtime.model_timesteps["action"],
@@ -275,8 +274,8 @@ def run_arch(case, device) -> dict:
            "loss_action": torch.tensor(metrics["loss_action_flow"].item(), dtype=torch.float64),
            "loss_video": torch.tensor(video, dtype=torch.float64),
            "rng next": rng_next}
-    if "action" in runtime.loss_valid_mask:
-        out["loss padding"] = ~runtime.loss_valid_mask["action"]
+    if "action" in runtime.loss_valid:
+        out["loss padding"] = ~runtime.loss_valid["action"]
     return out
 
 
@@ -305,8 +304,8 @@ def test_bsmntw_matches_master_training_weight(master, shift, dtype):
     sampler = TimestepSampler(UniformShift(shift=shift))
     t = bsmntw_inputs(DTYPES[dtype])
     expected = master.Scheduler(shift=shift).training_weight(t)
-    _exact("bsmntw", Bsmntw()(WeightInputs(t, sampler, 1000)), expected)
-    _exact("bsmntw scalar", Bsmntw()(WeightInputs(t[3:4], sampler, 1000)),
+    _exact("bsmntw", Bsmntw()(t, sampler=sampler, num_train_timesteps=1000), expected)
+    _exact("bsmntw scalar", Bsmntw()(t[3:4], sampler=sampler, num_train_timesteps=1000),
            master.Scheduler(shift=shift).training_weight(t[3:4]))
 
 
@@ -368,7 +367,7 @@ def test_l3_steps_do_not_sync_the_host(padding):
 
     def step():
         runtime = model.add_noise(batch, model.draw(batch))
-        return model.compute_losses(runtime, _arch_outputs(runtime, prediction), step=0)
+        return model.compute_losses(None, runtime, _arch_outputs(runtime, prediction), step=0)
 
     step()
     torch.cuda.synchronize()

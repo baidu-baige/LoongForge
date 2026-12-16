@@ -6,27 +6,24 @@
 from __future__ import annotations
 
 from .schedule import ConstantSigma, NoiseSchedule, RectifiedFlow
-from .spec import DiffusionSpec, NoiseMasker, StreamNoisingSpec
+from .spec import DiffusionSpec
 from .stepping import (EulerSampler, Sampler, SteppingGate, Trajectory,
                        UniformSteps)
 from .timesteps import (
     BetaDist, Constant, LogitNormal, RngPolicy, TimestepDistribution,
     TimestepSampler, UniformShift,
 )
-from .loss import (BatchGate, Bsmntw, CosineDistance, FrameDeltaTarget,
-                   LossMaskSpec, LossSpec, MaskedMean, MeanSquaredError, PooledMaskedMean,
-                   SampleMean, TimestepThresholdGate, TokenMeanSquaredError,
-                   VideoLossMaskSpec, WeightRamp)
+from .loss import (BatchGate, Bsmntw, CosineDistance, LossMaskSpec, LossSpec,
+                   MeanSquaredError, TokenMeanSquaredError, UniformWeight,
+                   WeightRamp)
 
 __all__ = [
     # loss specs and implementations (protocols: arch/loss_proto.py)
-    "LossSpec", "LossMaskSpec", "VideoLossMaskSpec", "WeightRamp", "BatchGate",
-    "FrameDeltaTarget",
+    "LossSpec", "LossMaskSpec", "WeightRamp", "BatchGate",
     "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
-    "Bsmntw",
-    "MaskedMean", "PooledMaskedMean", "SampleMean", "TimestepThresholdGate",
+    "UniformWeight", "Bsmntw",
     # spec
-    "DiffusionSpec", "NoiseMasker", "StreamNoisingSpec",
+    "DiffusionSpec",
     # timesteps
     "TimestepDistribution", "TimestepSampler", "RngPolicy",
     "UniformShift", "LogitNormal", "BetaDist", "Constant",

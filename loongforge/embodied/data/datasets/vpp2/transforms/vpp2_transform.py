@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -17,23 +18,22 @@ from loongforge.embodied.data.datasets.transforms.registry import (
     TransformBuilderContext,
     register_transform_builder,
 )
-from loongforge.embodied.data.datasets.transforms.utils.normalizer import compute_linear_norm_params
-from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
-    DEFAULT_ROBOT_PROMPT,
-    cache_path,
-    extract_cached_text_payload,
-    format_robot_prompt,
-)
 
 
-DEFAULT_PROMPT = DEFAULT_ROBOT_PROMPT
+DEFAULT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
 
 
 def _linear_params(stats: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
-    return compute_linear_norm_params(
-        {"global_min": stats["global_min"], "global_max": stats["global_max"]},
-        mode="min/max",
-    )
+    input_min = torch.as_tensor(stats["global_min"], dtype=torch.float32)
+    input_max = torch.as_tensor(stats["global_max"], dtype=torch.float32)
+    input_range = input_max - input_min
+    ignore_dim = input_range < 1e-4
+    input_range = input_range.clone()
+    input_range[ignore_dim] = 2.0
+    scale = 2.0 / input_range
+    offset = -1.0 - scale * input_min
+    offset[ignore_dim] = -input_min[ignore_dim]
+    return scale, offset
 
 
 class VPP2LinearNormalizeTransform(BaseTransform):
@@ -83,22 +83,15 @@ class VPP2KeyMappingTransform(BaseTransform):
     def _load_context(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
         if self.text_embedding_cache_dir is None:
             raise ValueError("VPP2 requires text_embedding_cache_dir")
-        path = cache_path(
-            Path(self.text_embedding_cache_dir),
-            prompt,
-            self.context_len,
-            self.text_embedding_cache_tag,
+        digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        path = Path(self.text_embedding_cache_dir) / (
+            f"{digest}.t5_len{self.context_len}.{self.text_embedding_cache_tag}.pt"
         )
         if not path.is_file():
             raise FileNotFoundError(f"Missing VPP2 text cache: {path}")
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        # VPP2's canonical padding mask takes precedence over the FastWAM alias.
-        if payload.get("mask") is not None and "context_mask" in payload:
-            payload = {**payload, "context_mask": payload["mask"]}
-        try:
-            context, mask = extract_cached_text_payload(payload)
-        except KeyError as exc:
-            raise KeyError(f"Missing VPP2 text cache context/mask: {path}") from exc
+        context = payload["context"]
+        mask = payload["mask"].bool()
         if tuple(context.shape[:1]) != (self.context_len,) or tuple(mask.shape) != (self.context_len,):
             raise ValueError(f"Invalid VPP2 cache shapes in {path}: {tuple(context.shape)}, {tuple(mask.shape)}")
         context = context.clone()
@@ -122,7 +115,7 @@ class VPP2KeyMappingTransform(BaseTransform):
         video = video.permute(1, 0, 2, 3).contiguous()
 
         task = str(data.get("task", ""))
-        prompt = format_robot_prompt(task, DEFAULT_PROMPT)
+        prompt = task if task.startswith("A video recorded") else DEFAULT_PROMPT.format(task=task)
         context, context_mask = self._load_context(prompt)
         proprio = torch.as_tensor(data["observation.state"], dtype=torch.float32)
         if proprio.ndim == 1:

@@ -14,11 +14,9 @@ stay decoupled: **a head does not take part in the joint attention**.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Protocol
+from typing import Any, Protocol
 
 from torch import Tensor
-
-from ..streams.conditions import Condition
 
 __all__ = ["OutputHead"]
 
@@ -26,13 +24,15 @@ __all__ = ["OutputHead"]
 class OutputHead(Protocol):
     """One output head. Two responsibilities: compute the output, declare its width.
 
-    ``forward`` receives a read-only mapping of the conditions declared on
-    ``HeadSpec``. An unconditional head receives an empty mapping.
+    ``forward``'s ``conditions`` is a read-only mapping, there for heads that
+    need conditions (action heads usually want state / proprio). Heads that do
+    not need it can just ignore it: an empty mapping is the normal case, so no
+    branching is required.
     """
 
     def forward(self, hidden: Tensor, *,
                 timestep_embedding: Tensor | None = None,
-                conditions: Mapping[str, Condition]) -> Tensor:
+                conditions: Mapping[str, Any] | None = None) -> Tensor:
         """Map a hidden state to an output.
 
         Args:
