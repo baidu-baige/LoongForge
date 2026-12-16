@@ -1,0 +1,588 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for RoboCasa365 adapter, payload builders, planning, and reporting."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from loongforge.data.embodied.gr00t_n1_6.transforms.utils import (
+    EMBODIMENT_STAT_CONFIGS,
+    EMBODIMENT_TAG_TO_PROJECTOR_INDEX,
+    MODALITY_CONFIGS,
+)
+from loongforge.evaluation.embodied.action_decoders import IdentityDecoder, build_action_decoder
+from loongforge.evaluation.embodied.adapters.robocasa365 import (
+    ROBOCASA365_ACTION_DIM,
+    ROBOCASA365_TARGET50_SPLITS,
+    ROBOCASA365_TARGET50_TASKS,
+    ROBOCASA365_TASK_HORIZONS,
+    ROBOCASA365_TASK_TO_SPLIT,
+    RoboCasa365Adapter,
+    convert_action_12d_to_dict,
+    get_robocasa365_horizon,
+    resolve_robocasa365_tasks,
+)
+from loongforge.evaluation.embodied.factories.gr00t_n1_6_factory import (
+    _STATISTICS_TAG_ALIASES,
+    _statistics_for_tag,
+)
+from loongforge.evaluation.embodied.metrics.robocasa365_report import (
+    format_markdown_summary,
+    summarize_robocasa365,
+)
+from loongforge.evaluation.embodied.orchestrator.config import resolve_action_decoder_key
+from loongforge.evaluation.embodied.orchestrator.coordinator import GPU_SIM_FAMILIES
+from loongforge.evaluation.embodied.orchestrator.planning import (
+    benchmark_family,
+    plan_shards,
+)
+from loongforge.evaluation.embodied.payload_builders.gr00t_n1_6 import GrootN1d6PayloadBuilder
+from loongforge.evaluation.embodied.payload_builders.pi05 import Pi05PayloadBuilder
+
+
+def _synthetic_gym_obs() -> dict:
+    rng = np.random.default_rng(0)
+    return {
+        "video.robot0_agentview_left": np.full((256, 256, 3), 10, dtype=np.uint8),
+        "video.robot0_agentview_right": np.full((256, 256, 3), 20, dtype=np.uint8),
+        "video.robot0_eye_in_hand": np.full((256, 256, 3), 30, dtype=np.uint8),
+        "state.end_effector_position_relative": np.array([1.0, 2.0, 3.0], dtype=np.float32),
+        "state.end_effector_rotation_relative": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        "state.gripper_qpos": np.array([0.04, -0.04], dtype=np.float32),
+        "state.base_position": np.array([4.0, 5.0, 6.0], dtype=np.float32),
+        "state.base_rotation": np.array([0.1, 0.2, 0.3, 0.9], dtype=np.float32),
+        "annotation.human.task_description": "open the drawer",
+        "unused_extra": rng.normal(size=(2,)).astype(np.float32),
+    }
+
+
+def test_target50_counts_and_horizons():
+    assert len(ROBOCASA365_TARGET50_SPLITS["atomic_seen"]) == 18
+    assert len(ROBOCASA365_TARGET50_SPLITS["composite_seen"]) == 16
+    assert len(ROBOCASA365_TARGET50_SPLITS["composite_unseen"]) == 16
+    assert len(ROBOCASA365_TARGET50_TASKS) == 50
+    assert len(set(ROBOCASA365_TARGET50_TASKS)) == 50
+    assert set(ROBOCASA365_TASK_HORIZONS.keys()) == set(ROBOCASA365_TARGET50_TASKS)
+    assert get_robocasa365_horizon("OpenDrawer", fallback_to_pkg=False) == 750
+    assert get_robocasa365_horizon("SearingMeat", fallback_to_pkg=False) == 4350
+    assert get_robocasa365_horizon("ArrangeBreadBasket", fallback_to_pkg=False) == 4350
+    assert resolve_robocasa365_tasks("target50") == list(ROBOCASA365_TARGET50_TASKS)
+    assert resolve_robocasa365_tasks("atomic_seen") == list(ROBOCASA365_TARGET50_SPLITS["atomic_seen"])
+
+
+def test_adapter_obs_and_action_roundtrip():
+    adapter = RoboCasa365Adapter(task_name="OpenDrawer", split="pretrain")
+    canonical = adapter.obs_to_canonical(_synthetic_gym_obs(), {"episode_id": "ep0", "episode_step": 3})
+
+    assert canonical["instruction"] == "open the drawer"
+    assert canonical["images"]["left"].shape == (256, 256, 3)
+    assert int(canonical["images"]["left"][0, 0, 0]) == 10
+    assert int(canonical["images"]["right"][0, 0, 0]) == 20
+    assert int(canonical["images"]["wrist"][0, 0, 0]) == 30
+    assert canonical["meta"]["task_split"] == "atomic_seen"
+
+    action_12d = np.arange(ROBOCASA365_ACTION_DIM, dtype=np.float32)
+    action_dict = adapter.action_from_canonical({"actions": action_12d})
+    assert np.allclose(action_dict["action.end_effector_position"], [0, 1, 2])
+    assert np.allclose(action_dict["action.end_effector_rotation"], [3, 4, 5])
+    assert np.allclose(action_dict["action.gripper_close"], [6])
+    assert np.allclose(action_dict["action.base_motion"], [7, 8, 9, 10])
+    assert np.allclose(action_dict["action.control_mode"], [11])
+
+    # 2D chunk input takes first step cleanly
+    chunk_dict = convert_action_12d_to_dict(np.stack([action_12d, action_12d + 100.0], axis=0))
+    assert np.allclose(chunk_dict["action.end_effector_position"], [0, 1, 2])
+
+
+def test_groot_n1_6_robocasa365_contract():
+    assert EMBODIMENT_TAG_TO_PROJECTOR_INDEX["robocasa365_panda_omron"] == 10
+    assert EMBODIMENT_TAG_TO_PROJECTOR_INDEX["robocasa365_panda_omron"] == EMBODIMENT_TAG_TO_PROJECTOR_INDEX["new_embodiment"]
+    assert "robocasa365_panda_omron" in MODALITY_CONFIGS
+    assert "robocasa365_panda_omron" in EMBODIMENT_STAT_CONFIGS
+    assert _STATISTICS_TAG_ALIASES["robocasa365_panda_omron"] == "new_embodiment"
+
+    aliased = _statistics_for_tag({"new_embodiment": {"state": {}, "action": {}}}, "robocasa365_panda_omron")
+    assert "robocasa365_panda_omron" in aliased
+
+    adapter = RoboCasa365Adapter(task_name="OpenDrawer")
+    canonical = adapter.obs_to_canonical(_synthetic_gym_obs(), {})
+    builder = GrootN1d6PayloadBuilder(
+        yaml_model={
+            "view_layout": "robocasa365_wrist_first",
+            "state_encoding": "robocasa365_groot16d",
+            "action_encoding": "panda_omron_12d",
+            "action_dim": 12,
+            "action_horizon": 16,
+        }
+    )
+    payload = builder.build(canonical, {})
+    # Camera order: [wrist (30), left (10), right (20)]
+    assert [int(img[0, 0, 0]) for img in payload["images"]] == [30, 10, 20]
+    # State order: [eef_pos(3), eef_rot(4), gripper_qpos(2), base_pos(3), base_rot(4)]
+    expected_state = np.array(
+        [1, 2, 3, 0, 0, 0, 1, 0.04, -0.04, 4, 5, 6, 0.1, 0.2, 0.3, 0.9],
+        dtype=np.float32,
+    )
+    assert payload["state"].shape == (16,)
+    assert np.allclose(payload["state"], expected_state)
+    decoder_key = resolve_action_decoder_key(builder, adapter)
+    assert isinstance(build_action_decoder(decoder_key), IdentityDecoder)
+
+
+def test_pi05_robocasa365_contract():
+    adapter = RoboCasa365Adapter(task_name="OpenDrawer")
+    canonical = adapter.obs_to_canonical(_synthetic_gym_obs(), {})
+    builder = Pi05PayloadBuilder(
+        yaml_model={
+            "view_layout": "robocasa365",
+            "state_encoding": "robocasa365_16d",
+            "action_encoding": "panda_omron_12d",
+            "action_dim": 12,
+            "action_horizon": 50,
+            "openpi_image_size": 224,
+            "empty_cameras": 0,
+        }
+    )
+    payload = builder.build(canonical, {})
+    # Camera order: [left (10), wrist (30), right (20)], resized to 224x224
+    assert [img.shape for img in payload["images"]] == [(224, 224, 3)] * 3
+    assert [int(img[10, 10, 0]) for img in payload["images"]] == [10, 30, 20]
+    assert "image_mask" not in payload
+    # State order: [eef_pos(3), eef_rot(4), base_pos(3), base_rot(4), gripper_qpos(2)]
+    expected_state = np.array(
+        [1, 2, 3, 0, 0, 0, 1, 4, 5, 6, 0.1, 0.2, 0.3, 0.9, 0.04, -0.04],
+        dtype=np.float32,
+    )
+    assert payload["state"].shape == (16,)
+    assert np.allclose(payload["state"], expected_state)
+    decoder_key = resolve_action_decoder_key(builder, adapter)
+    assert isinstance(build_action_decoder(decoder_key), IdentityDecoder)
+
+
+def test_planning_lpt_and_gpu_family():
+    cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": "target50",
+            "episodes_per_task": 50,
+            "plan_order": "lpt",
+        },
+        "run": {"seed": 7},
+    }
+    assert benchmark_family(cfg) == "robocasa365"
+    assert "robocasa365" in GPU_SIM_FAMILIES
+    shards = plan_shards(cfg, total_workers=8)
+    assert len(shards) == 50
+    assert sum(s["expected"] for s in shards) == 2500
+    # LPT orders longest horizons first (SearingMeat / ArrangeBreadBasket = 4350)
+    first_two = {shards[0]["overrides"]["benchmark"]["task_name"], shards[1]["overrides"]["benchmark"]["task_name"]}
+    assert first_two == {"SearingMeat", "ArrangeBreadBasket"}
+    last_horizon = get_robocasa365_horizon(shards[-1]["overrides"]["benchmark"]["task_name"], fallback_to_pkg=False)
+    assert last_horizon == 450
+
+
+def test_robocasa365_report_aggregation():
+    records = []
+    official = {}
+    for task in ROBOCASA365_TARGET50_TASKS:
+        split = ROBOCASA365_TASK_TO_SPLIT[task]
+        n_succ = 25 if split == "atomic_seen" else (5 if split == "composite_seen" else 1)
+        official[task] = n_succ / 50.0
+        for ep in range(50):
+            records.append(
+                {
+                    "episode_id": f"robocasa365/pretrain/{task}/ep={ep}",
+                    "env_name": task,
+                    "success": int(ep < n_succ),
+                    "steps": 100,
+                }
+            )
+    report = summarize_robocasa365(
+        records,
+        reference_name="groot_n1_6_multitask",
+        official_per_task=official,
+    )
+    assert report["tasks_present"] == 50
+    assert report["episodes"] == 2500
+    assert pytest.approx(report["splits"]["atomic_seen"]["task_mean_success_rate"]) == 0.50
+    assert pytest.approx(report["splits"]["composite_seen"]["task_mean_success_rate"]) == 0.10
+    assert pytest.approx(report["splits"]["composite_unseen"]["task_mean_success_rate"]) == 0.02
+    assert pytest.approx(report["overall_task_mean"]) == (18 * 0.50 + 16 * 0.10 + 16 * 0.02) / 50.0
+    assert pytest.approx(report["paired_official_comparison"]["mean_diff_pp"]) == 0.0
+    md = format_markdown_summary(report)
+    assert "atomic_seen" in md and "**Overall**" in md
+
+
+def test_runner_apply_config_propagates_cuda_visible_devices():
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    args = robocasa365_runner.build_argparser().parse_args([])
+    cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "task_name": "OpenDrawer",
+            "split": "pretrain",
+            "episodes_per_task": 5,
+            "terminate_on_success": False,
+        },
+        "server": {"host": "127.0.0.1", "port": 61200},
+        "run": {"seed": 7, "cuda_visible_devices": "3", "output_dir": "/tmp/test_rc365"},
+    }
+    args = robocasa365_runner._apply_config(args, cfg)
+    assert args.task_name == "OpenDrawer"
+    assert args.episodes_per_task == 5
+    assert args.terminate_on_success is False
+    assert args.cuda_visible_devices == "3"
+
+
+def test_groot_payload_builder_formalize_language_switch():
+    from loongforge.evaluation.embodied.payload_builders.gr00t_n1_6 import GrootN1d6PayloadBuilder
+
+    img = np.zeros((256, 256, 3), dtype=np.uint8)
+    canonical = {
+        "images": {"left": img, "right": img, "wrist": img},
+        "instruction": "Open the left drawer.",
+        "state_raw": {
+            "end_effector_position_relative": np.zeros(3, dtype=np.float32),
+            "end_effector_rotation_relative": np.array([0, 0, 0, 1], dtype=np.float32),
+            "gripper_qpos": np.zeros(2, dtype=np.float32),
+            "base_position": np.zeros(3, dtype=np.float32),
+            "base_rotation": np.array([0, 0, 0, 1], dtype=np.float32),
+        },
+    }
+
+    default_builder = GrootN1d6PayloadBuilder(
+        yaml_model={
+            "view_layout": "robocasa365_wrist_first",
+            "state_encoding": "robocasa365_groot16d",
+            "action_encoding": "panda_omron_12d",
+            "action_dim": 12,
+            "action_horizon": 50,
+        }
+    )
+    assert default_builder.build(canonical, {})["instructions"] == ["Open the left drawer."]
+
+    formal_builder = GrootN1d6PayloadBuilder(
+        yaml_model={
+            "view_layout": "robocasa365_wrist_first",
+            "state_encoding": "robocasa365_groot16d",
+            "action_encoding": "panda_omron_12d",
+            "action_dim": 12,
+            "action_horizon": 50,
+            "formalize_language": True,
+        }
+    )
+    assert formal_builder.build(canonical, {})["instructions"] == ["open the left drawer"]
+
+
+def test_groot_n1_6_factory_statistics_tag_alias():
+    from loongforge.evaluation.embodied.factories.gr00t_n1_6_factory import _statistics_for_tag
+
+    raw_stats = {"new_embodiment": {"state": {"gripper_qpos": {"mean": [0.0]}}, "action": {}}}
+    aliased = _statistics_for_tag(raw_stats, "robocasa365_panda_omron")
+    assert "robocasa365_panda_omron" in aliased
+    assert aliased["robocasa365_panda_omron"] == raw_stats["new_embodiment"]
+
+
+def test_write_standard_outputs_incremental_no_duplicates(tmp_path):
+    from loongforge.evaluation.embodied.metrics.results import append_jsonl
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    records = [
+        {
+            "benchmark": "robocasa365",
+            "task_suite": "atomic_seen",
+            "task_id": 0,
+            "episode_idx": i,
+            "episode_id": f"robocasa365/pretrain/OpenDrawer/ep={i}",
+            "env_name": "OpenDrawer",
+            "success": i % 2,
+            "steps": 100 + i,
+            "episode_time_sec": 12.5,
+        }
+        for i in range(3)
+    ]
+    for rec in records:
+        append_jsonl(tmp_path / "results.jsonl", rec)
+
+    robocasa365_runner._write_standard_outputs(str(tmp_path), records, append_results=False)
+    lines = (tmp_path / "results.jsonl").read_text().strip().splitlines()
+    assert len(lines) == 3
+    assert (tmp_path / "summary.csv").exists()
+    assert (tmp_path / "suite_summary.csv").exists()
+
+
+def test_robocasa365_scene_snapshots_roundtrip(tmp_path):
+    import random
+
+    from loongforge.evaluation.embodied.orchestrator import scene_snapshots
+
+    class _FakeKitchen:
+        def __init__(self, seed: int) -> None:
+            self.rng = np.random.default_rng(seed)
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeGymEnv:
+        def __init__(self, seed: int) -> None:
+            self.env = _FakeKitchen(seed)
+            self.unwrapped = self
+            self.closed = False
+
+        def reset(self):
+            return float(self.env.rng.random()), float(np.random.random()), random.random()
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _make():
+        np.random.seed(7)
+        random.seed(7)
+        return _FakeGymEnv(7)
+
+    path = scene_snapshots.robocasa365_snapshot_path(tmp_path, "pretrain", "OpenDrawer", 7)
+    info = scene_snapshots.dump_robocasa365_snapshots(_make, episodes=5, path=path)
+    assert info["episodes"] == 5
+    env_rngs, np_states, py_states = scene_snapshots.load_robocasa365_snapshots(path)
+    assert len(env_rngs) == len(np_states) == len(py_states) == 5
+
+    # Run sequential resets as reference
+    seq_env = _make()
+    seq_vals = [seq_env.reset() for _ in range(5)]
+
+    # Jump straight to episode 3 on a fresh env using snapshot[3]
+    np.random.seed(999)
+    random.seed(999)
+    jump_env = _FakeGymEnv(123)
+    scene_snapshots.apply_robocasa365_snapshot(jump_env, env_rngs[3], np_states[3], py_states[3])
+    assert jump_env.reset() == seq_vals[3]
+
+
+def test_robocasa365_planning_episode_sharding_and_lpt_long(tmp_path):
+    from loongforge.evaluation.embodied.orchestrator import coordinator, planning
+
+    # Without scene_snapshot_dir under per_task -> 1 shard per task (50 shards)
+    unsharded_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": "target50",
+            "episodes_per_task": 50,
+            "env_seed_mode": "per_task",
+            "episodes_per_chunk": 5,
+            "plan_order": "lpt",
+        },
+        "run": {"seed": 7},
+    }
+    unsharded = plan_shards(unsharded_cfg, total_workers=96)
+    assert len(unsharded) == 50
+    assert all(s["expected"] == 50 and s["overrides"]["benchmark"]["episode_offset"] == 0 for s in unsharded)
+
+    # Guard rejects hand-built split under per_task without snapshot dir
+    bad_shards = [
+        {"id": "OpenDrawer/eps=0-4", "overrides": {"benchmark": {"task_name": "OpenDrawer", "episode_offset": 0, "episodes_per_task": 5}}, "expected": 5},
+        {"id": "OpenDrawer/eps=5-9", "overrides": {"benchmark": {"task_name": "OpenDrawer", "episode_offset": 5, "episodes_per_task": 5}}, "expected": 5},
+    ]
+    with pytest.raises(ValueError, match="per_task"):
+        planning._assert_per_task_not_split(unsharded_cfg, bad_shards)
+
+    # With scene_snapshot_dir + lpt_long + long_task_episodes_per_chunk -> exact 2,500 episodes
+    sharded_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": "target50",
+            "episodes_per_task": 50,
+            "env_seed_mode": "per_task",
+            "scene_snapshot_dir": str(tmp_path),
+            "episodes_per_chunk": 5,
+            "plan_order": "lpt_long",
+            "long_task_steps": 2400,
+            "long_task_episodes_per_chunk": 2,
+        },
+        "run": {"seed": 7},
+    }
+    shards = plan_shards(sharded_cfg, total_workers=96)
+    assert sum(s["expected"] for s in shards) == 2500
+    long_tasks = {t for t, h in ROBOCASA365_TASK_HORIZONS.items() if h >= 2400}
+    short_tasks = set(ROBOCASA365_TARGET50_TASKS) - long_tasks
+    # All long-task shards (2 eps each) appear before any short-task shard (5 eps each)
+    n_long_shards = len(long_tasks) * 25
+    assert all(s["overrides"]["benchmark"]["task_name"] in long_tasks and s["expected"] == 2 for s in shards[:n_long_shards])
+    assert all(s["overrides"]["benchmark"]["task_name"] in short_tasks and s["expected"] == 5 for s in shards[n_long_shards:])
+    # Repair splitter natively narrows RoboCasa365 episode shards via episode_offset
+    repaired = coordinator._repair_shards(shards[-1], chunk=1)
+    assert len(repaired) == 5
+    assert [r["overrides"]["benchmark"]["episode_offset"] for r in repaired] == [
+        shards[-1]["overrides"]["benchmark"]["episode_offset"] + i for i in range(5)
+    ]
+
+
+def test_robocasa365_calibrate_is_gpu_sim():
+    from loongforge.evaluation.embodied.orchestrator.calibration.calibrate import is_gpu_sim
+
+    assert is_gpu_sim({"benchmark": {"name": "robocasa365"}}) is True
+
+
+def test_robocasa365_runner_skip_intra_chunk_obs_and_offset(tmp_path, monkeypatch):
+    import os
+    import random
+
+    from loongforge.evaluation.embodied.orchestrator import scene_snapshots
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    class _FakeObservable:
+        def __init__(self, fill_val: int) -> None:
+            self._data_shape = (256, 256, 3)
+            self.calls = 0
+            self._fill_val = fill_val
+
+            def _sensor(obs_cache=None):
+                self.calls += 1
+                return np.full((256, 256, 3), self._fill_val, dtype=np.uint8)
+
+            _sensor.__modality__ = "image"
+            self._sensor = _sensor
+
+    class _FakeInnerEnv:
+        def __init__(self, seed: int) -> None:
+            self.rng = np.random.default_rng(seed)
+            self._observables = {
+                "robot0_agentview_left_image": _FakeObservable(11),
+                "robot0_agentview_right_image": _FakeObservable(22),
+                "robot0_eye_in_hand_image": _FakeObservable(33),
+            }
+
+        def _get_observations(self, force_update: bool = False):
+            out = {}
+            for k, obs in self._observables.items():
+                assert hasattr(obs._sensor, "__modality__")
+                out[k] = obs._sensor(None)
+            return out
+
+        def close(self) -> None:
+            pass
+
+    class _FakeGymEnv:
+        def __init__(self, seed: int) -> None:
+            self.env = _FakeInnerEnv(seed)
+            self.unwrapped = self
+
+        def get_observation(self, raw_obs):
+            return {
+                "video.robot0_agentview_left": raw_obs["robot0_agentview_left_image"],
+                "video.robot0_agentview_right": raw_obs["robot0_agentview_right_image"],
+                "video.robot0_eye_in_hand": raw_obs["robot0_eye_in_hand_image"],
+                "state.end_effector_position_relative": np.zeros(3, dtype=np.float32),
+                "state.end_effector_rotation_relative": np.array([0, 0, 0, 1], dtype=np.float32),
+                "state.gripper_qpos": np.zeros(2, dtype=np.float32),
+                "state.base_position": np.zeros(3, dtype=np.float32),
+                "state.base_rotation": np.array([0, 0, 0, 1], dtype=np.float32),
+                "annotation.human.task_description": f"ep_tag={round(float(self._ep_val), 6)}",
+            }
+
+        def reset(self, seed=None):
+            if seed is not None:
+                self.env.rng = np.random.default_rng(seed)
+            self._ep_val = float(self.env.rng.random())
+            return self.get_observation(self.env._get_observations(force_update=True)), {"success": False}
+
+        def step(self, action):
+            return self.get_observation(self.env._get_observations()), 0.0, False, False, {"success": False}
+
+        def close(self) -> None:
+            pass
+
+    # Pre-dump 4 snapshots
+    snap_dir = tmp_path / "snaps"
+    snap_path = scene_snapshots.robocasa365_snapshot_path(snap_dir, "pretrain", "OpenDrawer", 7)
+
+    def _make_for_snap():
+        np.random.seed(7)
+        random.seed(7)
+        return _FakeGymEnv(7)
+
+    scene_snapshots.dump_robocasa365_snapshots(_make_for_snap, episodes=4, path=snap_path)
+    ref_env = _make_for_snap()
+    ref_descs = [ref_env.reset()[0]["annotation.human.task_description"] for _ in range(4)]
+
+    # Fake PolicyClient returning 4-step chunks and recording every image it sees
+    seen_left_means = []
+
+    class _FakeClient:
+        def __init__(self, host, port):
+            self.metadata = {"chunk_execute_steps": 4, "action_dim": 12}
+
+        def reset(self, ep_id):
+            pass
+
+        def predict_action(self, **payload):
+            imgs = payload["images"]
+            seen_left_means.append(float(np.mean(imgs[0])))
+            return {"ok": True, "data": {"actions": np.zeros((4, 12), dtype=np.float32)}}
+
+        def close(self):
+            pass
+
+    created_envs = []
+
+    def _fake_make_env(task_name, split, seed, enable_render, cuda_visible_devices=""):
+        e = _FakeGymEnv(seed if seed is not None else 0)
+        created_envs.append(e)
+        return e
+
+    monkeypatch.setattr(robocasa365_runner, "_make_gym_env", _fake_make_env)
+    monkeypatch.setattr(robocasa365_runner, "PolicyClient", _FakeClient)
+    robocasa365_runner._SCENE_SNAPSHOT_CACHE.clear()
+
+    args = robocasa365_runner.build_argparser().parse_args([])
+    cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "task_name": "OpenDrawer",
+            "split": "pretrain",
+            "episode_offset": 2,
+            "episodes_per_task": 2,
+            "env_seed_mode": "per_task",
+            "scene_snapshot_dir": str(snap_dir),
+            "max_steps": 8,
+            "return_action_chunk": True,
+            "skip_intra_chunk_obs": True,
+            "sim_cpu_threads": 1,
+        },
+        "model": {
+            "backend": "loongforge",
+            "model_type": "pi05",
+            "action_dim": 12,
+            "state_dim": 16,
+            "action_horizon": 50,
+            "view_layout": "robocasa365",
+            "state_encoding": "robocasa365_16d",
+            "action_encoding": "panda_omron_12d",
+        },
+        "server": {"host": "127.0.0.1", "port": 61999},
+        "run": {"seed": 7, "output_dir": str(tmp_path / "out")},
+    }
+    args.raw_config = cfg
+    args = robocasa365_runner._apply_config(args, cfg)
+    res = robocasa365_runner.run_evaluation(args)
+
+    assert os.environ.get("OMP_NUM_THREADS") == "1"
+    assert res["episode_ids"] == [
+        "robocasa365/pretrain/OpenDrawer/ep=2",
+        "robocasa365/pretrain/OpenDrawer/ep=3",
+    ]
+    # Every policy call saw real rendered camera pixels (never the zero placeholder!)
+    assert len(seen_left_means) == 4  # 2 episodes x (8 steps / 4 chunk)
+    assert all(m > 0.0 for m in seen_left_means)
+    # Camera sensor was skipped on intra-chunk steps: per 8-step episode, 1 reset + 2 boundary steps = 3 renders (vs 9 unskipped)
+    left_obs = created_envs[0].env._observables["robot0_agentview_left_image"]
+    assert left_obs.calls == 6  # 2 episodes * 3 renders instead of 18!
+    # Check exact scene descriptions matched sequential episodes 2 & 3
+    import json
+    written = [json.loads(line) for line in (tmp_path / "out" / "results.jsonl").read_text().splitlines()]
+    assert [w["task_description"] for w in written] == [ref_descs[2], ref_descs[3]]
+    assert all(w["scene_snapshot"] == str(snap_path) for w in written)

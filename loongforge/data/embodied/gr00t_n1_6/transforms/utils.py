@@ -459,6 +459,9 @@ EMBODIMENT_TAG_TO_PROJECTOR_INDEX = {
     # trains under the NEW_EMBODIMENT tag (new_embodiment projector), but its modality layout
     # differs from LoongForge's own new_embodiment entry (SO100 single arm).
     "robodojo_arx_x5": 10,
+    # Official RoboCasa365 GR00T-N1.6 multitask checkpoint fine-tunes under NEW_EMBODIMENT
+    # (projector index 10) with Panda-Omron 16D state / 12D absolute action and wrist-first views.
+    "robocasa365_panda_omron": 10,
 }
 
 """SO100 modality metadata configuration"""
@@ -683,6 +686,64 @@ ROBODOJO_ARX_X5_MODALITY_CONFIG = {
     "language": ModalityConfig(delta_indices=[0], modality_keys=["annotation.human.task_description"]),
 }
 
+"""RoboCasa365 Panda-Omron modality metadata configuration"""
+ROBOCASA365_PANDA_OMRON_MODALITY_META = {
+    "state": {
+        "end_effector_position_relative": {"start": 0, "end": 3},
+        "end_effector_rotation_relative": {"start": 3, "end": 7},
+        "gripper_qpos": {"start": 7, "end": 9},
+        "base_position": {"start": 9, "end": 12},
+        "base_rotation": {"start": 12, "end": 16},
+    },
+    "action": {
+        "end_effector_position": {"start": 0, "end": 3},
+        "end_effector_rotation": {"start": 3, "end": 6},
+        "gripper_close": {"start": 6, "end": 7},
+        "base_motion": {"start": 7, "end": 11},
+        "control_mode": {"start": 11, "end": 12},
+    },
+}
+
+"""RoboCasa365 Panda-Omron modality configuration"""
+ROBOCASA365_PANDA_OMRON_MODALITY_CONFIG = {
+    "video": ModalityConfig(
+        delta_indices=[0],
+        modality_keys=[
+            "robot0_eye_in_hand",
+            "robot0_agentview_left",
+            "robot0_agentview_right",
+        ],
+    ),
+    "state": ModalityConfig(
+        delta_indices=[0],
+        modality_keys=[
+            "end_effector_position_relative",
+            "end_effector_rotation_relative",
+            "gripper_qpos",
+            "base_position",
+            "base_rotation",
+        ],
+    ),
+    "action": ModalityConfig(
+        delta_indices=list(range(16)),
+        modality_keys=[
+            "end_effector_position",
+            "end_effector_rotation",
+            "gripper_close",
+            "base_motion",
+            "control_mode",
+        ],
+        action_configs=[
+            ActionConfig(rep=ActionRepresentation.ABSOLUTE, type=ActionType.NON_EEF, format=ActionFormat.DEFAULT),
+            ActionConfig(rep=ActionRepresentation.ABSOLUTE, type=ActionType.NON_EEF, format=ActionFormat.DEFAULT),
+            ActionConfig(rep=ActionRepresentation.ABSOLUTE, type=ActionType.NON_EEF, format=ActionFormat.DEFAULT),
+            ActionConfig(rep=ActionRepresentation.ABSOLUTE, type=ActionType.NON_EEF, format=ActionFormat.DEFAULT),
+            ActionConfig(rep=ActionRepresentation.ABSOLUTE, type=ActionType.NON_EEF, format=ActionFormat.DEFAULT),
+        ],
+    ),
+    "language": ModalityConfig(delta_indices=[0], modality_keys=["annotation.human.task_description"]),
+}
+
 """Modality configurations mapping"""
 MODALITY_CONFIGS = {
     "new_embodiment": SO100_MODALITY_CONFIG,
@@ -690,6 +751,7 @@ MODALITY_CONFIGS = {
     "behavior_r1_pro": BEHAVIOR_R1_PRO_MODALITY_CONFIG,
     "oxe_widowx": OXE_WIDOWX_MODALITY_CONFIG,
     "robodojo_arx_x5": ROBODOJO_ARX_X5_MODALITY_CONFIG,
+    "robocasa365_panda_omron": ROBOCASA365_PANDA_OMRON_MODALITY_CONFIG,
 }
 
 """Embodiment statistics configurations"""
@@ -707,6 +769,10 @@ EMBODIMENT_STAT_CONFIGS = {
     "robodojo_arx_x5": {
         "modality_meta": ROBODOJO_ARX_X5_MODALITY_META,
         "modality_config": ROBODOJO_ARX_X5_MODALITY_CONFIG,
+    },
+    "robocasa365_panda_omron": {
+        "modality_meta": ROBOCASA365_PANDA_OMRON_MODALITY_META,
+        "modality_config": ROBOCASA365_PANDA_OMRON_MODALITY_CONFIG,
     },
 }
 

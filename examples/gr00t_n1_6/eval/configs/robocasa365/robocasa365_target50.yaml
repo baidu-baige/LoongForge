@@ -1,0 +1,97 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# GR00T-N1.6 x RoboCasa365 full target50 multitask protocol (parallel accelerated):
+# 50 tasks (18 atomic_seen + 16 composite_seen + 16 composite_unseen) x 50 episodes = 2,500 episodes.
+# Official leaderboard reference (Abhi03/grootn16_robocasa365_multitask_learning, checkpoint-120000):
+# Overall 21.9% (Atomic-Seen 51.1% / Composite-Seen 9.4% / Composite-Unseen 1.7%).
+#
+# Generate scene RNG snapshots once before running:
+#   python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
+#     --benchmark robocasa365 --tasks target50 --split pretrain --seed 42 \
+#     --episodes 50 --jobs 48 --gpus 0,1,2,3,4,5,6,7 --out /path/to/robocasa365_snapshots/seed42
+#
+# Replace every /path/to/... placeholder before use.
+
+benchmark:
+  name: robocasa365
+  tasks: target50
+  split: pretrain
+  episodes_per_task: 50
+  env_seed_mode: per_task
+  scene_snapshot_dir: /path/to/robocasa365_snapshots/seed42
+  episodes_per_chunk: 5
+  plan_order: lpt_long            # dispatch all shards of long-horizon tasks first
+  long_task_steps: 2400
+  long_task_episodes_per_chunk: 2 # keep 4,350-step shards short to eliminate tail stragglers
+  num_envs: 1
+  max_steps: 0                    # 0 = official robocasa v1.0.1 per-task horizon
+  terminate_on_success: true
+  return_action_chunk: true
+  skip_intra_chunk_obs: true      # skip unread camera renders inside client-owned chunks
+  sim_cpu_threads: 1              # prevent CPU thread oversubscription across concurrent sims
+
+model:
+  backend: loongforge
+  model_type: Gr00tN1d6
+  name: gr00t-n1.6-robocasa365
+  base_model_path: /path/to/GR00T-N1.6-3B
+  model_name: /path/to/eagle3-processor
+  vlm_tokenizer_path: /path/to/eagle3-processor
+  view_layout: robocasa365_wrist_first
+  state_encoding: robocasa365_groot16d
+  action_encoding: panda_omron_12d
+  action_dim: 12
+  state_dim: 16
+  action_horizon: 50
+  max_action_dim: 128
+  max_state_dim: 128
+  use_flash_attention: true
+  formalize_language: true
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+pools:
+  gpu_sim:
+    n_sims_per_server: 12         # tune with orchestrator/calibration/calibrate.py for your host
+    placement: co_locate
+
+coordinator:
+  probe_ping_timeout_sec: 60
+
+server:
+  host: 127.0.0.1
+  port: 61400
+  health_port: 61401
+  start_timeout_sec: 1200
+  python: /path/to/envs/loongforge/bin/python
+  random_init: false
+  ckpt_path: /path/to/grootn16_robocasa365_multitask_learning/checkpoint-120000
+  dataset_statistics_path: /path/to/grootn16_robocasa365_multitask_learning/checkpoint-120000/statistics.json
+  embodiment_tag: robocasa365_panda_omron
+  chunk_execute_steps: 8
+  use_bf16: true
+  batching:
+    enabled: true
+    max_batch_size: 16
+    max_wait_ms: 5
+  loongforge_root: /path/to/LoongForge
+  log: /path/to/output/robocasa365_groot_n1_6/policy_server.log
+
+env:
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /path/to/LoongForge
+
+run:
+  seed: 42
+  output_dir: /path/to/output/robocasa365_groot_n1_6
+  timestamped_output: false
+  max_retries: 2
+  repair_episodes_per_chunk: 1
+  unit_timeout_sec: 7200
+
+timeouts:
+  policy_call_ms: 180000
+  per_step_sec: 300
+  per_episode_sec: 1800

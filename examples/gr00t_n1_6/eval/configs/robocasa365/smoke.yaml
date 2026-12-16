@@ -1,0 +1,62 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Single-GPU smoke test: GR00T-N1.6 on RoboCasa365 OpenDrawer (5 episodes).
+# Replace every /path/to/... placeholder before use.
+
+benchmark:
+  name: robocasa365
+  task_name: OpenDrawer
+  split: pretrain
+  episodes_per_task: 5
+  num_envs: 1
+  max_steps: 0
+  terminate_on_success: false
+  return_action_chunk: true
+
+model:
+  backend: loongforge
+  model_type: Gr00tN1d6
+  base_model_path: /path/to/GR00T-N1.6-3B
+  model_name: /path/to/eagle3-processor-groot-n1d6
+  vlm_tokenizer_path: /path/to/eagle3-processor-groot-n1d6
+  view_layout: robocasa365_wrist_first
+  state_encoding: robocasa365_groot16d
+  action_encoding: panda_omron_12d
+  action_dim: 12
+  state_dim: 16
+  action_horizon: 50
+  max_action_dim: 128
+  max_state_dim: 128
+  use_flash_attention: true
+  formalize_language: true
+
+server:
+  host: 127.0.0.1
+  port: 61220
+  health_port: 61221
+  start_timeout_sec: 1200
+  python: /path/to/envs/loongforge/bin/python
+  random_init: false
+  ckpt_path: /path/to/grootn16_robocasa365_multitask_learning/checkpoint-120000
+  dataset_statistics_path: /path/to/grootn16_robocasa365_multitask_learning/checkpoint-120000/statistics.json
+  embodiment_tag: robocasa365_panda_omron
+  chunk_execute_steps: 8
+  use_bf16: true
+  loongforge_root: /path/to/LoongForge
+  log: /path/to/output/robocasa365_groot_n1_6_smoke/policy_server.log
+
+env:
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /path/to/LoongForge
+
+run:
+  seed: 42
+  output_dir: /path/to/output/robocasa365_groot_n1_6_smoke
+  cuda_visible_devices: "0"
+  timestamped_output: false
+
+timeouts:
+  policy_call_ms: 180000
+  per_step_sec: 300
+  per_episode_sec: 1800
