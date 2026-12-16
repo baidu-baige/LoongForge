@@ -18,10 +18,79 @@ Statistics dict format:
 Degenerate case handling: eps-based (zero-range denominators replaced with eps).
 """
 
-from typing import Dict
+from collections.abc import Mapping, Sequence
+from typing import Any, Dict
 
 import numpy as np
 import torch
+
+
+LINEAR_NORM_MODE_ALIASES: Dict[str, str] = {
+    "min_max": "min/max",
+    "q99": "q01/q99",
+    "mean_std": "z-score",
+}
+CANONICAL_LINEAR_NORM_MODES: frozenset[str] = frozenset({"min/max", "q01/q99", "z-score"})
+
+
+def compute_linear_norm_params(
+    stat: Mapping[str, Any],
+    *,
+    mode: str,
+    eps: float = 1e-4,
+    degenerate_span: float = 2.0,
+    std_eps: float = 1e-8,
+    passthrough: Sequence[int] = (),
+    dtype: torch.dtype = torch.float32,
+    allow_aliases: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute affine ``(scale, offset)`` parameters for linear normalization.
+
+    Resolves both plain keys (``min``/``max``/``q01``/``q99``/``mean``/``std``)
+    and ``global_*`` aliases, handles degenerate spans (``< eps`` replaced with
+    ``degenerate_span``), and optionally overrides ``passthrough`` dimensions to
+    ``scale=1.0, offset=0.0``.
+    """
+    canonical_mode = LINEAR_NORM_MODE_ALIASES.get(mode, mode) if allow_aliases else mode
+    if canonical_mode not in CANONICAL_LINEAR_NORM_MODES:
+        raise ValueError(f"Unsupported linear normalization mode: {mode!r}")
+
+    def _read(key: str) -> torch.Tensor:
+        raw = stat.get(key)
+        if raw is None:
+            raw = stat.get(f"global_{key}")
+        if raw is None:
+            raise KeyError(f"Missing normalization statistic {key!r} (or 'global_{key}')")
+        return torch.as_tensor(raw, dtype=dtype).clone()
+
+    if canonical_mode == "z-score":
+        std = _read("std")
+        mean = _read("mean")
+        denom = std + std_eps
+        scale = 1.0 / denom
+        offset = -mean / denom
+    else:
+        low_key, high_key = ("min", "max") if canonical_mode == "min/max" else ("q01", "q99")
+        minimum = _read(low_key)
+        maximum = _read(high_key)
+        span = (maximum - minimum).clone()
+        ignore = span < eps
+        span[ignore] = degenerate_span
+        scale = 2.0 / span
+        offset = -1.0 - scale * minimum
+        offset[ignore] = -minimum[ignore]
+
+    if passthrough:
+        if scale.ndim != 1:
+            raise ValueError("Passthrough dimensions require 1D normalization statistics")
+        if min(passthrough) < 0 or max(passthrough) >= scale.numel():
+            raise ValueError("Passthrough dimensions exceed stats width")
+        idx = list(passthrough)
+        scale = scale.clone()
+        offset = offset.clone()
+        scale[idx] = 1.0
+        offset[idx] = 0.0
+    return scale, offset
 
 
 class Normalizer:
