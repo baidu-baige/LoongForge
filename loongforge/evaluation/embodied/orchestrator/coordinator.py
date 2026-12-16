@@ -59,7 +59,7 @@ from loongforge.evaluation.embodied.orchestrator.validation import (
 
 PORT_STRIDE = 20
 DEFAULT_PORT_BASE = 6000  # outside the kernel ephemeral range (10000-61000), see docs §4
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robolab"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo", "robolab"}
 PLACEMENT_MODES = {"co_locate", "separate"}
 UNITS_PER_SLOT = 4  # shards per worker slot: slack so fast slots can steal work
 DEFAULT_MAX_RETRIES = 2  # episode-level infra retries (episode_error / timeouts) per unit
@@ -361,7 +361,7 @@ def _assert_ports_free(ports: List[int]) -> None:
 
 def _launch_unit(
     config: Dict[str, Any],
-    shard: tuple,
+    shard: Shard,
     index: int,
     external_url: str,
     output_dir: Path,
@@ -369,9 +369,10 @@ def _launch_unit(
     gpu: int | None = None,
     pin_gpu: bool = False,
     sim_gpu: int | None = None,
+    build_config: Callable[..., Dict[str, Any]] = _shard_config,
 ) -> subprocess.Popen:
     """Launch one unit as an ``orchestrator.run`` subprocess pointed at its server."""
-    shard_cfg = _shard_config(
+    shard_cfg = build_config(
         config, shard, external_url, str(output_dir / f"worker_{index}"),
         gpu=gpu, pin_gpu=pin_gpu, worker_index=index,
     )
@@ -552,12 +553,17 @@ def _unit_timeout_sec(config: Dict[str, Any], shards: List[tuple]) -> float:
 
 
 def _await_slot(
-    pool: Dict[subprocess.Popen, tuple], started_at: Dict[int, float], timeout_sec: float
-) -> Tuple[subprocess.Popen, bool]:
+    pool: Dict[subprocess.Popen, tuple],
+    started_at: Dict[int, float],
+    timeout_sec: float,
+    max_wait_sec: Optional[float] = None,
+) -> Tuple[Optional[subprocess.Popen], bool]:
     """Block until a unit finishes or blows its wall-clock budget.
 
     Returns ``(proc, timed_out)``; a timed-out unit is killed here so its slot frees
-    and it goes through the usual retry/repair path.
+    and it goes through the usual retry/repair path. With ``max_wait_sec`` it gives up
+    after that long and returns ``(None, False)``, so a caller that is only waiting for
+    a launch window (``launch_stagger_sec``) can dispatch instead.
 
     The kill goes through ``_terminate`` (SIGTERM first, then SIGKILL) rather than
     ``_kill_tree`` so the unit process can run its ``finally`` teardown: a runner
@@ -565,7 +571,10 @@ def _await_slot(
     shared file gets a chance to restore it. A SIGKILL here would leave whatever it
     was writing half-finished, permanently.
     """
+    give_up = time.time() + max_wait_sec if max_wait_sec is not None else None
     while True:
+        if give_up is not None and time.time() >= give_up:
+            return None, False
         for proc in list(pool):
             if proc.poll() is not None:
                 return proc, False
@@ -799,10 +808,9 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     return len(seen) >= max(1, int(expected or 1))
 
 
-
 def _run_batch(
     config: Dict[str, Any],
-    shards: List[tuple],
+    shards: List[Shard],
     indices: List[int],
     slots: List[tuple[str, int]],
     output_dir: Path,
@@ -811,6 +819,10 @@ def _run_batch(
     pin_gpu: bool = False,
     on_launch: Optional[Callable[[subprocess.Popen], None]] = None,
     launch_attempts: Optional[Dict[Tuple[Any, str, int], int]] = None,
+    stagger_sec: float = 0.0,
+    retry_first: bool = False,
+    build_config: Optional[Callable[..., Dict[str, Any]]] = None,
+    completion: Optional[Callable[[Path, int, Shard], bool]] = None,
 ) -> Tuple[Dict[int, int], List[int]]:
     """Run ``indices`` (into ``shards``) through a bounded pool fed by a global queue.
 
@@ -830,33 +842,57 @@ def _run_batch(
     attempts: Dict[int, int] = {}
     started_at: Dict[int, float] = {}
     pool: Dict[subprocess.Popen, tuple] = {}
+    last_launch: Dict[Any, float] = {}
     while pending or pool:
         while pending and free_slots:
-            slot = free_slots.pop()
+            # ``launch_stagger_sec``: at most one launch per sim GPU in that window. Isaac Sim
+            # processes starting on the same card at the same moment crash (curobo CUDA-graph
+            # capture errors, then a hung crash dialog); other GPUs are unaffected.
+            ready = [s for s in reversed(free_slots)
+                     if time.time() - last_launch.get(slots[s][1], float("-inf")) >= stagger_sec]
+            if not ready:
+                break
+            slot = ready[0]
+            free_slots.remove(slot)
             index = pending.pop(0)
             url, gpu = slots[slot]
+            last_launch[gpu] = time.time()
             started_at[index] = time.time()
             if launch_attempts is not None:
                 key = _attempt_key(shards[index])
                 patch = shards[index].setdefault("overrides", {}).setdefault("benchmark", {})
                 patch["retry_attempt"] = int(launch_attempts.get(key, 0))
                 launch_attempts[key] = patch["retry_attempt"] + 1
+            worker_hooks = {"build_config": build_config} if build_config is not None else {}
             if pin_gpu:
                 proc = _launch_unit(
-                    config, shards[index], index, url, output_dir, tmp, gpu=gpu, pin_gpu=True
+                    config, shards[index], index, url, output_dir, tmp, gpu=gpu, pin_gpu=True, **worker_hooks
                 )
             else:
-                proc = _launch_unit(config, shards[index], index, url, output_dir, tmp, sim_gpu=gpu)
+                proc = _launch_unit(config, shards[index], index, url, output_dir, tmp, sim_gpu=gpu, **worker_hooks)
             if on_launch is not None:
                 on_launch(proc)
             pool[proc] = (slot, index)
-        finished, timed_out = _await_slot(pool, started_at, timeout_sec)
+        if pending and free_slots:  # only the stagger window is holding a launch back
+            wait = min(last_launch.get(slots[s][1], float("-inf")) + stagger_sec for s in free_slots) - time.time()
+            if not pool:
+                time.sleep(max(0.0, wait))
+                continue
+            finished, timed_out = _await_slot(pool, started_at, timeout_sec, max_wait_sec=max(0.0, wait))
+            if finished is None:
+                continue
+        else:
+            finished, timed_out = _await_slot(pool, started_at, timeout_sec)
         slot, index = pool.pop(finished)
         free_slots.append(slot)
         returncodes[index] = finished.returncode
         expected = int((shards[index] or {}).get("expected") or 1)
-        completed = _unit_completed(output_dir, index, expected)
-        if (finished.returncode != 0 or timed_out) and not completed:
+        completed = (_unit_completed(output_dir, index, expected) if completion is None
+                     else completion(output_dir, index, shards[index]))
+        rejected = completion is not None and not completed
+        if rejected:
+            returncodes[index] = finished.returncode or 1
+        if (finished.returncode != 0 or timed_out or rejected) and not completed:
             if finished.returncode == GAVE_UP_RETURNCODE:
                 failures.append(index)
                 continue
@@ -865,7 +901,12 @@ def _run_batch(
                 # A re-queued unit reuses the same output dir; LIBERO/CALVIN's
                 # guard would refuse it unless we ask to resume the partial run.
                 shards[index].setdefault("overrides", {}).setdefault("run", {})["resume"] = True
-                pending.append(index)  # re-queue once; a fresh unit may just be a flaky sim
+                # re-queue once; a fresh unit may just be a flaky sim. ``retry_first`` puts it at
+                # the head of the queue: under LPT order a late retry of a long unit is the tail.
+                if retry_first:
+                    pending.insert(0, index)
+                else:
+                    pending.append(index)
             else:
                 failures.append(index)
         # A unit that wrote every expected episode is done even when the
@@ -879,6 +920,12 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     concurrency = max(1, len(server_gpus) * n_per_server)
     _validate_gpu_resources(config, n_per_server, is_gpu_sim, placement)
     plan = plan_shards(config, concurrency)
+    family = benchmark_family(config)
+    family_scheduler = None
+    if family == "robodojo":
+        from loongforge.evaluation.embodied.orchestrator.runners.robodojo import scheduling
+
+        family_scheduler = scheduling
     expected_by_shard = {shard["id"]: int(shard["expected"]) for shard in plan}
     shards_by_id = {shard["id"]: shard for shard in plan}
 
@@ -971,6 +1018,10 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     )
     max_repair_rounds = int(coordinator_cfg.get("max_repair_rounds") or MAX_REPAIR_ROUNDS)
     watchdog_started = False
+    # ``launch_stagger_sec``: seconds between two unit launches on the same sim GPU.
+    # ``retry_first``: a re-queued unit goes to the head of the queue instead of the tail.
+    stagger_sec = float(coordinator_cfg.get("launch_stagger_sec") or 0.0)
+    retry_first = bool(coordinator_cfg.get("retry_first", False))
     unit_procs: List[subprocess.Popen] = []
     started = time.time()
     previous_sigterm = _install_sigterm_cleanup()
@@ -998,15 +1049,29 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # One counter per unit slot: the worker turns it into a candidate-seed
             # salt, so a retry walks seeds the previous launch never tried.
             launch_attempts: Dict[Tuple[Any, str, int], int] = {}
-            _, failed_units = _run_batch(
-                config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
-                pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
-            )
+            if family_scheduler is not None:
+                def dispatch(shards, indices, **worker_hooks):
+                    return _run_batch(
+                        config, shards, indices, slots, output_dir, tmp, unit_timeout,
+                        pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
+                        stagger_sec=stagger_sec, retry_first=retry_first, **worker_hooks,
+                    )
+
+                failed_units, repair_rounds = family_scheduler.run_shards(
+                    config, plan, slots, output_dir, dispatch, timeout_sec=unit_timeout,
+                    stagger_sec=stagger_sec, max_repair_rounds=max_repair_rounds,
+                )
+            else:
+                _, failed_units = _run_batch(
+                    config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
+                    pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
+                    stagger_sec=stagger_sec, retry_first=retry_first,
+                )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
             # ``episode_id`` (and a runner with resume only redoes what is missing).
             # Only a still-incomplete run after max_repair_rounds needs a human.
-            for _ in range(max_repair_rounds):
+            for _ in range(0 if family_scheduler is not None else max_repair_rounds):
                 records = read_records_by_unit(output_dir, len(all_shards))
                 launched = [shard["id"] for shard in all_shards]
                 short = short_shards(expected_by_shard, launched, records)
@@ -1022,7 +1087,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
-                    launch_attempts=launch_attempts,
+                    launch_attempts=launch_attempts, stagger_sec=stagger_sec, retry_first=retry_first,
                 )
                 failed_units.extend(extra_failed)
                 repair_rounds += 1
@@ -1045,7 +1110,14 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
     launched_ids = [shard["id"] for shard in all_shards]
-    validation = validate(expected_by_shard, launched_ids, read_records_by_unit(output_dir, len(all_shards)))
+    if family_scheduler is not None:
+        validation, summary = family_scheduler.report(output_dir, plan)
+        if failed_units:
+            validation["ok"] = False
+    else:
+        records = read_records_by_unit(output_dir, len(all_shards))
+        validation = validate(expected_by_shard, launched_ids, records)
+        summary = _aggregate(output_dir, len(all_shards))
     print(f"[coordinator] {format_report(validation)}", flush=True)
     _publish_idle_exit(config, output_dir)
     if validation["unexpected"]:
@@ -1069,7 +1141,10 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             flush=True,
         )
     # Persist the plan + launch order so ``python -m ...validation`` can re-check offline.
-    (output_dir / "plan.json").write_text(json.dumps({"shards": plan, "launched": launched_ids}), encoding="utf-8")
+    saved_plan = {"shards": plan, "launched": launched_ids}
+    if family_scheduler is not None:
+        saved_plan["family"] = family
+    (output_dir / "plan.json").write_text(json.dumps(saved_plan), encoding="utf-8")
     result = {
         "benchmark": (config.get("benchmark") or {}).get("suites")
         or (config.get("benchmark") or {}).get("suite")
@@ -1090,7 +1165,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "elapsed_sec": round(time.time() - started, 1),
         "output_dir": str(output_dir),
         "validation": validation,
-        "summary": _aggregate(output_dir, len(all_shards)),
+        "summary": summary,
     }
     (output_dir / "coordinator_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
