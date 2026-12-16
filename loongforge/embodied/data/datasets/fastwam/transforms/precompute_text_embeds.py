@@ -29,28 +29,34 @@ cache files consumable by ``FastWAMPreprocessor``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
-import re
 from pathlib import Path
 from typing import Iterable
 
 import torch
 
+if __package__:
+    from loongforge.embodied.data.datasets import lerobot_metadata
+    from loongforge.embodied.data.datasets.transforms.utils import wan_text_cache
+else:
+    # Direct script execution must also work without importing the dataset package or LeRobot.
+    import sys
+
+    datasets_dir = Path(__file__).resolve().parents[2]
+    sys.path[:0] = [str(datasets_dir), str(datasets_dir / "transforms" / "utils")]
+    try:
+        import lerobot_metadata
+        import wan_text_cache
+    finally:
+        del sys.path[:2]
+
 
 DEFAULT_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B"
 DEFAULT_TOKENIZER_MODEL_ID = "Wan-AI/Wan2.1-T2V-1.3B"
-DEFAULT_PROMPT_TEMPLATE = "A video recorded from a robot's point of view executing the following instruction: {task}"
+DEFAULT_PROMPT_TEMPLATE = wan_text_cache.DEFAULT_ROBOT_PROMPT
 
 logger = logging.getLogger("precompute_fastwam_text_embeds")
-
-
-def _model_id_to_enc_id(model_id: str) -> str:
-    """Convert a HuggingFace model ID to a filesystem-safe encoder identifier."""
-    base = str(model_id).split("/")[-1]
-    enc_id = re.sub(r"[^a-z0-9]+", "", base.lower())
-    return enc_id or "textenc"
 
 
 def _read_jsonl(path: Path) -> Iterable[dict]:
@@ -63,37 +69,27 @@ def _read_jsonl(path: Path) -> Iterable[dict]:
 
 
 def _tasks_from_lerobot_root(root: Path) -> list[str]:
-    """Collect task strings from a LeRobot dataset root's meta/tasks.jsonl."""
-    task_paths = []
-    direct_tasks_path = root / "meta" / "tasks.jsonl"
-    if direct_tasks_path.exists():
-        task_paths.append(direct_tasks_path)
+    """Collect v2 JSONL or v3 Parquet tasks from one dataset or its immediate children."""
+    meta = root / "meta"
+    if (meta / "tasks.jsonl").is_file() or (meta / "tasks.parquet").is_file():
+        sources = [meta]
     else:
-        task_paths.extend(sorted(root.glob("*/meta/tasks.jsonl")))
+        sources = sorted(root.glob("*/meta"))
 
-    if not task_paths:
-        return []
-
-    tasks = []
-    for tasks_path in task_paths:
-        for item in _read_jsonl(tasks_path):
-            task = item.get("task") or item.get("instruction") or item.get("prompt")
-            if task is not None:
-                tasks.append(str(task))
-    return tasks
+    return [task for source in sources for task in lerobot_metadata.read_source_task_texts(source.parent)]
 
 
 def _tasks_from_file(path: Path) -> list[str]:
     """Load task strings from a plain text or JSONL prompt file."""
     if path.suffix == ".jsonl":
         tasks = []
+        keys = ("task", "instruction", "prompt", "text")
         for item in _read_jsonl(path):
-            if isinstance(item, dict):
-                task = item.get("task") or item.get("instruction") or item.get("prompt") or item.get("text")
-            else:
-                task = item
-            if task is not None:
-                tasks.append(str(task))
+            values = (item.get(key) for key in keys) if isinstance(item, dict) else (item,)
+            for task in values:
+                if task is not None and str(task).strip():
+                    tasks.append(str(task))
+                    break
         return tasks
 
     with path.open("r", encoding="utf-8") as handle:
@@ -106,7 +102,7 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
     for root in dataset_roots:
         root_tasks = _tasks_from_lerobot_root(root)
         if not root_tasks:
-            logger.warning("No tasks found under %s/meta/tasks.jsonl or %s/*/meta/tasks.jsonl", root, root)
+            logger.warning("No tasks.jsonl or tasks.parquet entries found under %s", root)
         tasks.extend(root_tasks)
     for path in prompt_files:
         tasks.extend(_tasks_from_file(path))
@@ -123,66 +119,7 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
 
 def _format_prompt(task: str) -> str:
     """Apply the prompt template to a task string, skipping already-formatted prompts."""
-    if task.startswith("A video recorded"):
-        return task
-    return DEFAULT_PROMPT_TEMPLATE.format(task=task)
-
-
-def _resolve_dtype(dtype: str):
-    """Map a dtype string (bf16/fp16/fp32 and aliases) to a torch.dtype."""
-    normalized = dtype.lower()
-    if normalized in {"bf16", "bfloat16"}:
-        return torch.bfloat16
-    if normalized in {"fp16", "float16", "half"}:
-        return torch.float16
-    if normalized in {"fp32", "float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported dtype: {dtype}")
-
-
-def _load_text_encoder(args: argparse.Namespace, device: str, dtype: torch.dtype):
-    """Load the Wan T5 text encoder and tokenizer from the configured model paths."""
-    from loongforge.embodied.model.fastwam.wan.loader import _load_registered_model, _resolve_configs
-    from loongforge.embodied.model.fastwam.wan.text_encoder import HuggingfaceTokenizer
-
-    _, text_config, _, tokenizer_config = _resolve_configs(
-        model_id=args.model_id,
-        tokenizer_model_id=args.tokenizer_model_id,
-        redirect_common_files=True,
-    )
-    text_config.download_if_necessary()
-    tokenizer_config.download_if_necessary()
-
-    text_encoder = _load_registered_model(
-        text_config.path,
-        "wan_video_text_encoder",
-        torch_dtype=dtype,
-        device=device,
-    ).eval()
-    tokenizer = HuggingfaceTokenizer(
-        name=tokenizer_config.path,
-        seq_len=args.context_len,
-        clean="whitespace",
-    )
-    return text_encoder, tokenizer
-
-
-def _encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length."""
-    ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
-    ids = ids.to(device)
-    mask = mask.to(device, dtype=torch.bool)
-    context = text_encoder(ids, mask)
-    seq_lens = mask.gt(0).sum(dim=1).long()
-    for index, seq_len in enumerate(seq_lens):
-        context[index, seq_len:] = 0
-    return context.cpu(), mask.cpu()
-
-
-def _cache_path(cache_dir: Path, prompt: str, context_len: int, enc_id: str) -> Path:
-    """Return the cache file path for a given prompt, context length, and encoder id."""
-    digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    return cache_dir / f"{digest}.t5_len{context_len}.{enc_id}.pt"
+    return wan_text_cache.format_robot_prompt(task, DEFAULT_PROMPT_TEMPLATE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -190,7 +127,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset-root", action="append", default=[],
-        help="LeRobot dataset root with meta/tasks.jsonl. Can be repeated.",
+        help="LeRobot root with meta/tasks.jsonl or meta/tasks.parquet. Can be repeated.",
     )
     parser.add_argument(
         "--prompt-file", action="append", default=[],
@@ -232,10 +169,10 @@ def main() -> None:
 
     cache_dir = Path(args.output_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    enc_id = _model_id_to_enc_id(args.model_id)
+    enc_id = wan_text_cache.model_id_to_enc_id(args.model_id)
     pending = [
         prompt for prompt in prompts
-        if args.overwrite or not _cache_path(cache_dir, prompt, args.context_len, enc_id).exists()
+        if args.overwrite or not wan_text_cache.cache_path(cache_dir, prompt, args.context_len, enc_id).exists()
     ]
 
     logger.info("Collected %d unique prompt(s); %d need encoding", len(prompts), len(pending))
@@ -247,27 +184,33 @@ def main() -> None:
     if args.device == "cuda" and not torch.cuda.is_available():
         logger.warning("CUDA is not available; falling back to CPU")
         args.device = "cpu"
-    dtype = _resolve_dtype(args.dtype)
-    text_encoder, tokenizer = _load_text_encoder(args, args.device, dtype)
+    from loongforge.embodied.model.fastwam.wan.loader import load_wan_text_encoder
+    from loongforge.embodied.model.fastwam.wan.text_encoder import encode_batch, resolve_dtype
+
+    text_encoder, tokenizer = load_wan_text_encoder(
+        model_id=args.model_id,
+        tokenizer_model_id=args.tokenizer_model_id,
+        context_len=args.context_len,
+        device=args.device,
+        dtype=resolve_dtype(args.dtype),
+    )
 
     for start in range(0, len(pending), args.batch_size):
         batch_prompts = pending[start:start + args.batch_size]
-        context, mask = _encode_batch(text_encoder, tokenizer, batch_prompts, args.device)
+        context, mask = encode_batch(text_encoder, tokenizer, batch_prompts, args.device)
         for prompt, prompt_context, prompt_mask in zip(batch_prompts, context, mask, strict=True):
-            path = _cache_path(cache_dir, prompt, args.context_len, enc_id)
-            torch.save(
-                {
-                    "context": prompt_context.to(torch.float32),
-                    "mask": prompt_mask.to(torch.bool),
-                    "prompt": prompt,
-                    "model_id": args.model_id,
-                    "tokenizer_model_id": args.tokenizer_model_id,
-                    "context_len": args.context_len,
-                },
-                path,
+            path = wan_text_cache.cache_path(cache_dir, prompt, args.context_len, enc_id)
+            payload = wan_text_cache.text_cache_payload(
+                prompt_context, prompt_mask, prompt=prompt, model_id=args.model_id,
+                tokenizer_model_id=args.tokenizer_model_id, context_len=args.context_len,
             )
+            torch.save(payload, path)
         logger.info("Encoded %d/%d prompt(s)", min(start + len(batch_prompts), len(pending)), len(pending))
 
 
 if __name__ == "__main__":
     main()
+else:
+    # Keep the original module exports without loading the model package for standalone cache hits.
+    from loongforge.embodied.model.fastwam.wan.text_encoder import encode_batch as encode_batch
+    from loongforge.embodied.model.fastwam.wan.text_encoder import resolve_dtype as resolve_dtype

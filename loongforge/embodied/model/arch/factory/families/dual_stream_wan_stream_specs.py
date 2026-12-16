@@ -15,8 +15,8 @@ first half of the three, and neither YAML nor the launch arguments can name it
 
 from __future__ import annotations
 
+from ...streams.blocks import WanVaeEncoder
 from ...streams.spec import StreamSpec, TokenTimestep
-from ...towers import build_wan_vae
 from ...spec.core import Spec
 
 
@@ -129,6 +129,7 @@ def _dual_stream_wan_streams(
     return (
         StreamSpec(
             name="video",
+            raw_ndim=5,
             impl=video_impl,
             residual_width=video_residual_width,
             num_heads=video_num_heads,
@@ -140,13 +141,12 @@ def _dual_stream_wan_streams(
             token_timestep=video_token_timestep,
             timestep_embed_width=timestep_embed_width,
             writable=True,
-            # All three family members read pixels, so the frozen Wan VAE is a
-            # family-level fact rather than a per-model one. Which generation
-            # gets built is decided inside the builder from the geometry.
-            source_encoder=Spec(build_wan_vae),
+            # Pixel inputs use the Wan VAE selected by the latent geometry.
+            source_encoder=Spec(WanVaeEncoder),
         ),
         StreamSpec(
             name="action",
+            raw_ndim=3,
             impl=action_impl,
             residual_width=action_residual_width,
             num_heads=action_num_heads,

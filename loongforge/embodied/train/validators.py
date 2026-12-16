@@ -10,6 +10,7 @@ data_cfg (DataConfig).
 """
 
 import logging
+import numbers
 import os
 
 from loongforge.embodied.optimizer.tensor_wise_optimizer.validation import validate_tensor_wise_args
@@ -125,6 +126,17 @@ def validate(training_args, model_cfg, data_cfg):
             raise ValueError(
                 "--lr-decay-start-iters must be at least --lr-warmup-iters "
                 "and less than the scheduler steps"
+            )
+    factor = training_args.lr_warmup_start_factor
+    if factor is not None:
+        if training_args.lr_decay_style != "linear_warmup_cosine_annealing":
+            raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing")
+        if isinstance(factor, bool) or not isinstance(factor, numbers.Real) or not 0 < factor <= 1:
+            raise ValueError(f"--lr-warmup-start-factor must be a number in (0, 1], got {factor!r}")
+        if training_args.lr_warmup_iters <= 0 or lr_schedule_steps <= 1:
+            raise ValueError(
+                "--lr-warmup-start-factor requires positive effective warmup steps "
+                f"(got lr_warmup_iters={training_args.lr_warmup_iters}, scheduler_steps={lr_schedule_steps})"
             )
     if training_args.lr_warmup_iters >= lr_schedule_steps:
         logger.warning(

@@ -256,10 +256,10 @@ def _fastwam(config: Any = None, *,
         LossSpec(name="action_flow", head="action_flow",
                  objective=TokenMeanSquaredError(), weight_of=Bsmntw()),
     )
-    loss_masks = {
-        "video": LossMaskSpec("image_is_pad", unit="video_frame"),
-        "action": LossMaskSpec("action_is_pad"),
-    }
+    loss_masks = (
+        ("video", LossMaskSpec("image_is_pad", unit="video_frame")),
+        ("action", LossMaskSpec("action_is_pad")),
+    )
 
     heads = (
         # 48 is the Wan2.2 VAE latent channel count, sourced from

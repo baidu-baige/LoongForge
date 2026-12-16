@@ -431,13 +431,13 @@ def test_token_mse_means_features_then_the_valid_tokens():
     prediction, target = torch.randn(2, 4, 3), torch.randn(2, 4, 3)
     token = (prediction - target).square().mean(dim=2)
     valid = torch.tensor([[True, True, False, False], [False] * 4])
-    out = TokenMeanSquaredError()(prediction, target, valid=valid)
+    out = TokenMeanSquaredError()(prediction, target, valid_mask=valid)
     assert out.shape == (2,)
     assert torch.allclose(out[0], token[0, :2].mean())
     assert out[1].item() == 0.0          # no valid token: 0, not NaN
     assert torch.allclose(TokenMeanSquaredError()(prediction, target), token.mean(dim=1))
     with pytest.raises(ValueError, match=r"\[B, T\]"):
-        TokenMeanSquaredError()(prediction, target, valid=valid[:, :3])
+        TokenMeanSquaredError()(prediction, target, valid_mask=valid[:, :3])
 
 
 def test_objectives_without_masking_reject_a_valid_mask():
@@ -445,7 +445,7 @@ def test_objectives_without_masking_reject_a_valid_mask():
     valid = torch.ones(2, 4, dtype=torch.bool)
     for objective in (MeanSquaredError(), CosineDistance()):
         with pytest.raises(ValueError, match="TokenMeanSquaredError"):
-            objective(prediction, prediction, valid=valid)
+            objective(prediction, prediction, valid_mask=valid)
 
 
 def test_token_mse_on_the_frame_axis_is_the_fastwam_video_reduction():
@@ -457,7 +457,7 @@ def test_token_mse_on_the_frame_axis_is_the_fastwam_video_reduction():
     valid = torch.tensor([[True, True, True, False], [True, False, False, False]])
     counted = valid.to(frame.dtype)
     expected = (frame * counted).sum(dim=1) / counted.sum(dim=1).clamp(min=1.0)
-    assert torch.equal(TokenMeanSquaredError(axis=2)(prediction, target, valid=valid), expected)
+    assert torch.equal(TokenMeanSquaredError(axis=2)(prediction, target, valid_mask=valid), expected)
 
 
 def test_token_mse_axis_is_validated():

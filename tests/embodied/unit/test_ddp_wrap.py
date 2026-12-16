@@ -37,6 +37,7 @@ def test_ddp_only_registers_explicit_comm_hook(monkeypatch, deterministic, custo
     monkeypatch.setattr(parallel, "filter_kwargs", lambda *args: {})
     ctx = SimpleNamespace(device=torch.device("cpu"))
     assert parallel._wrap_ddp(nn.Linear(2, 1), args, ctx, torch.float32) is ddp
+    assert ctx.data_parallel_group is group
     assert len(calls) == int(custom_hook)
     if calls:
         assert calls[0]["hook"] is hook
