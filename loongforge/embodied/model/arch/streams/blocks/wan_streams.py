@@ -47,26 +47,30 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
     from ...spec.world import WorldModelSpec
 
-__all__ = ["ActionStream", "WanDiTStream", "WanVideoStream",
-           "build_context_projector", "pack_cross_kv"]
+__all__ = ["ActionStream", "WanDeltaVideoStream", "WanDiTStream",
+           "WanVideoStream", "build_context_projector", "pack_cross_kv"]
 
 
 def pack_cross_kv(state: StreamState) -> StreamState:
-    """Pack ``state.extras['cross_kv']`` slots into shared storage."""
+    """Match the strides of a concatenated context sliced by slot.
+
+    VPP2 projects image and text keys from views of the same batch storage.
+    Independent contiguous tensors can change the projection's rounding.
+    Leave incompatible slots separate to preserve their widths and dtypes.
+    """
     context = state.extras["cross_kv"]
-    names = tuple(context)
-    if len(names) <= 1:
+    if len(context) <= 1:
         return state
-    packed = torch.cat([context[name] for name in names], dim=1)
+    if len({(value.shape[-1], value.dtype, value.device) for value in context.values()}) != 1:
+        return state
+    packed = torch.cat(tuple(context.values()), dim=1)
     sliced: dict[str, Tensor] = {}
     offset = 0
-    for name in names:
-        length = context[name].shape[1]
+    for name, value in context.items():
+        length = value.shape[1]
         sliced[name] = packed[:, offset:offset + length]
         offset += length
-    extras = dict(state.extras)
-    extras["cross_kv"] = {**context, **sliced}
-    return replace(state, extras=extras)
+    return replace(state, extras={**state.extras, "cross_kv": sliced})
 
 
 class _MLPProj(nn.Module):
@@ -99,30 +103,33 @@ class _MLPProj(nn.Module):
 
 def build_context_projector(form: str, *, in_width: int,
                             out_width: int) -> nn.Module:
-    """Build a condition projector: condition width to stream residual width.
+    """Build a condition projector from input width to slot width.
 
-    Both shapes come from the existing code and are **not** interchangeable:
+    The provider selects one of three projector forms per slot:
       - ``"mlp2"`` = ``Linear -> GELU(tanh) -> Linear``, the existing
         ``text_embedding`` (``wan_video_dit.py:373-377``);
       - ``"mlp_proj"`` = the five-stage form with two LayerNorms, the
         existing ``img_emb`` (``:398``, the CLIP path).
+      - ``"identity"`` passes the condition at its declared width.
 
-    The shape name is a **pure implementation detail** carried by
-    ``Spec.params`` (key ``context_proj``) and appears in no spec field: it
-    changes no externally visible shape, only how these few layers are
-    arranged.
+    The form lives in ``Spec.params["context_proj"]``. The stream uses the
+    projector's output width for that slot's K/V projections in every layer.
 
     Args:
-        form: ``"mlp2"`` or ``"mlp_proj"``.
+        form: ``"mlp2"``, ``"mlp_proj"`` or ``"identity"``.
         in_width: Condition width before projection.
-        out_width: Stream residual width.
+        out_width: Width consumed by the cross-attention slot.
 
     Returns:
         The projector module.
 
     Raises:
-        ValueError: If ``form`` is not one of the two known names.
+        ValueError: If the projector form or its widths are incompatible.
     """
+    if form == "identity":
+        if in_width != out_width:
+            raise ValueError(f"identity context projector requires matching widths, got {in_width} and {out_width}")
+        return nn.Identity()
     if form == "mlp2":
         return nn.Sequential(
             nn.Linear(in_width, out_width),
@@ -133,8 +140,7 @@ def build_context_projector(form: str, *, in_width: int,
         return _MLPProj(in_width, out_width)
     raise ValueError(
         f"build_context_projector: unknown projector shape {form!r}; "
-        "valid names are 'mlp2' (existing text_embedding) and "
-        "'mlp_proj' (existing img_emb)"
+        "valid names are 'mlp2', 'mlp_proj' and 'identity'"
     )
 
 
@@ -197,7 +203,10 @@ class WanDiTStream(nn.Module):
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, context_proj: Mapping[str, str] | None = None,
                  eps: float = 1e-6, qk_norm: bool = True,
-                 cross_attn_norm: bool = True) -> None:
+                 cross_attn_norm: bool = True, norm_cls: type[nn.LayerNorm] | None = None,
+                 cross_attn_contiguous_mask: bool = False,
+                 timestep_first: bool = False,
+                 rope_base_dtype: torch.dtype | None = None) -> None:
         """Build the per-stream parameters from the spec.
 
         Args:
@@ -210,6 +219,13 @@ class WanDiTStream(nn.Module):
             eps: Epsilon for the norms inside each block.
             qk_norm: Whether to use RMSNorm on q and k.
             cross_attn_norm: Whether ``norm3`` is affine.
+            norm_cls: LayerNorm implementation for the block residuals.
+            cross_attn_contiguous_mask: Expand each key mask to a contiguous
+                per-query mask once during stream preparation.
+            timestep_first: Evaluate timestep embedding before token/context
+                projections to preserve ZeRO bucket ordering.
+            rope_base_dtype: Explicit inverse-frequency base precision for RoPE
+                construction; ``None`` uses ``torch.float64``.
 
         Raises:
             ValueError: If ``context_proj`` names a slot that is not in
@@ -219,6 +235,9 @@ class WanDiTStream(nn.Module):
         self.spec = spec
         self.geometry = geometry
         self.world = world
+        self._timestep_first = timestep_first
+        self._cross_attn_contiguous_mask = cross_attn_contiguous_mask
+        self._rope_base_dtype = torch.float64 if rope_base_dtype is None else rope_base_dtype
         width = spec.residual_width
         forms = dict(context_proj or {})
         unknown = sorted(set(forms) - set(spec.cross_kv_slots))
@@ -229,13 +248,16 @@ class WanDiTStream(nn.Module):
                 f"from this stream's cross_kv_slots="
                 f"{list(spec.cross_kv_slots)}"
             )
-        self.context_embedding = nn.ModuleDict({
-            slot: build_context_projector(
-                forms.get(slot, "mlp2"),
-                in_width=_condition_width(world, slot),
-                out_width=width)
-            for slot in spec.cross_kv_slots
-        })
+        self.context_embedding = nn.ModuleDict()
+        kv_widths: dict[str, int] = {}
+        for slot in spec.cross_kv_slots:
+            form = forms.get(slot, "mlp2")
+            in_width = _condition_width(world, slot)
+            out_width = in_width if form == "identity" else width
+            self.context_embedding[slot] = build_context_projector(
+                form, in_width=in_width, out_width=out_width)
+            if out_width != width:
+                kv_widths[slot] = out_width
         if spec.needs_timestep:
             embed_width = spec.timestep_embed_width
             assert embed_width is not None      # guaranteed by __post_init__
@@ -254,7 +276,8 @@ class WanDiTStream(nn.Module):
                 head_dim=spec.head_dim, ffn_width=spec.mlp_width,
                 num_modulation_slots=spec.modulation_slots.width,
                 cross_kv_slots=spec.cross_kv_slots, eps=eps,
-                qk_norm=qk_norm, cross_attn_norm=cross_attn_norm)
+                qk_norm=qk_norm, cross_attn_norm=cross_attn_norm,
+                cross_kv_widths=kv_widths, norm_cls=norm_cls)
             for _ in range(spec.num_layers)
         ])
         # Per-token RoPE frequency table, ``[L, 1, head_dim/2]`` complex;
@@ -264,6 +287,11 @@ class WanDiTStream(nn.Module):
         # checkpoints have no such key, so registering a buffer would add an
         # unexpected key to a strict load.
         self._freqs: Tensor | None = None
+
+    @property
+    def rope_base_dtype(self) -> torch.dtype:
+        """Inverse-frequency base precision used to construct RoPE tables."""
+        return self._rope_base_dtype
 
     # ---- the two things a subclass must provide ----
 
@@ -305,10 +333,13 @@ class WanDiTStream(nn.Module):
         Returns:
             A ``StreamState`` with hidden tokens, optional modulation, and
             ``extras`` holding ``cross_kv`` and, when applicable,
-            ``t_embed``. Without ``token_timestep`` the modulation is
+            ``t_embed``. Each optional ``cross_kv_mask`` entry is a boolean
+            key mask ``[B, Lc]`` or its contiguous expansion ``[B, L, Lc]``.
+            Without ``token_timestep`` the modulation is
             ``[B, slots, W]`` and ``t_embed`` is ``[B, W]``; with it they
-            gain a token axis and become ``[B, L, slots, W]`` and
-            ``[B, L, W]``.
+            gain a token axis. Modulation covers all stream tokens, while
+            ``t_embed`` covers only the original positions used by the video
+            output head, including alignment slots.
 
         Raises:
             ValueError: If the entry output width differs from
@@ -316,23 +347,34 @@ class WanDiTStream(nn.Module):
                 with ``needs_timestep=False``, or if it is missing for a
                 stream with ``needs_timestep=True``.
         """
-        tokens = self._embed(x, conditions)
+        self._ensure_freqs_device(x.device)
+        if self._timestep_first:
+            t_embed, modulation = self._embed_timestep(timestep)
+            tokens = self._embed(x, conditions)
+            context = self._embed_context(conditions)
+        else:
+            tokens = self._embed(x, conditions)
+            context = self._embed_context(conditions)
+            t_embed, modulation = self._embed_timestep(timestep)
         if tokens.shape[-1] != self.spec.residual_width:
             raise ValueError(
                 f"stream {self.spec.name!r}: the entry produced width "
                 f"{tokens.shape[-1]} but "
                 f"residual_width={self.spec.residual_width}"
             )
-        context, context_key_valid = self._embed_context(conditions)
-        extras: dict[str, Any] = {"cross_kv": context}
-        # Keep the complex128 source out of Module.to(dtype=...), and move
-        # only this forward's positions once for all layers and both Q/K.
-        extras["freqs"] = (
-            None if self._freqs is None else
-            self._freqs[:tokens.shape[1]].to(device=tokens.device))
-        if context_key_valid:
-            extras["cross_kv_mask"] = context_key_valid
-        modulation: Tensor | None = None
+        tokens, modulation = self._finalize_prepared(tokens, t_embed, modulation)
+        return self._build_state(tokens, context, t_embed, modulation)
+
+    def _ensure_freqs_device(self, device: torch.device) -> None:
+        """Optional hook for subclasses that rebuild derived RoPE tables on ``device``."""
+
+    def _finalize_prepared(
+        self, tokens: Tensor, t_embed: Tensor | None, modulation: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Optional hook for subclasses that append static tokens after entry projections."""
+        return tokens, modulation
+
+    def _embed_timestep(self, timestep: Tensor | None) -> tuple[Tensor | None, Tensor | None]:
         if self.time_embedding is None:
             if timestep is not None:
                 raise ValueError(
@@ -340,29 +382,51 @@ class WanDiTStream(nn.Module):
                     "but received a timestep; it has no time_embedding to "
                     "consume it"
                 )
-        else:
-            if timestep is None:
-                raise ValueError(
-                    f"stream {self.spec.name!r} has needs_timestep=True but "
-                    "prepare received no timestep (V5 should have caught "
-                    "this at construction time)"
-                )
-            assert self.spec.timestep_embed_width is not None
-            assert self.time_projection is not None
-            values = self._expand_timestep(timestep)
-            # As master's pre_dit: the embedding follows t's dtype, then the
-            # weights' (t stays float32 under RngPolicy(sigma_dtype="float32")).
-            time_input = sinusoidal_embedding(
-                self.spec.timestep_embed_width, values.reshape(-1))
-            t_embed = self.time_embedding(
-                time_input.to(dtype=self.time_embedding[0].weight.dtype))
-            if self.spec.token_timestep is not None:
-                t_embed = t_embed.unflatten(0, tuple(values.shape))
+            return None, None
+        if timestep is None:
+            raise ValueError(
+                f"stream {self.spec.name!r} has needs_timestep=True but "
+                "prepare received no timestep (V5 should have caught "
+                "this at construction time)"
+            )
+        return self._project_timestep(self._expand_timestep(timestep))
+
+    def _build_state(
+        self, tokens: Tensor, context: tuple[dict[str, Tensor], dict[str, Tensor]],
+        t_embed: Tensor | None, modulation: Tensor | None,
+    ) -> StreamState:
+        """Pack the outputs of the stream's entry projections."""
+        cross_kv, context_key_valid = context
+        # Share this forward's device-local RoPE table across all layers and Q/K.
+        freqs = None if self._freqs is None else self._freqs[:tokens.shape[1]].to(device=tokens.device)
+        extras: dict[str, Any] = {"cross_kv": cross_kv, "freqs": freqs}
+        if context_key_valid:
+            if self._cross_attn_contiguous_mask:
+                # Query length is final only after appending auxiliary tokens.
+                context_key_valid = {
+                    slot: valid[:, None, :].expand(-1, tokens.shape[1], -1).contiguous()
+                    for slot, valid in context_key_valid.items()
+                }
+            extras["cross_kv_mask"] = context_key_valid
+        if t_embed is not None:
             extras["t_embed"] = t_embed
-            modulation = self.time_projection(t_embed).unflatten(
-                -1, (self.spec.modulation_slots.width, self.spec.residual_width))
         return pack_cross_kv(StreamState(stream=self.spec.name, hidden=tokens,
                                          modulation=modulation, extras=extras))
+
+    def _project_timestep(self, values: Tensor) -> tuple[Tensor, Tensor]:
+        """Project timesteps already expanded to their stream positions."""
+        assert self.spec.timestep_embed_width is not None
+        assert self.time_embedding is not None
+        assert self.time_projection is not None
+        time_input = sinusoidal_embedding(
+            self.spec.timestep_embed_width, values.reshape(-1))
+        t_embed = self.time_embedding(
+            time_input.to(dtype=self.time_embedding[0].weight.dtype))
+        if self.spec.token_timestep is not None:
+            t_embed = t_embed.unflatten(0, tuple(values.shape))
+        modulation = self.time_projection(t_embed).unflatten(
+            -1, (self.spec.modulation_slots.width, self.spec.residual_width))
+        return t_embed, modulation
 
     def pre_attn(self, state: StreamState, *, local_layer_id: int) -> QKV:
         block = self.blocks[local_layer_id]
@@ -457,7 +521,7 @@ class WanDiTStream(nn.Module):
             bus: Condition bus, or None.
 
         Returns:
-            A pair: slot name to ``[B, Lc, residual_width]`` projected
+            A pair: slot name to ``[B, Lc, slot_width]`` projected
             condition, and slot name to ``[B, Lc]`` bool key padding mask
             holding only the slots that have one.
 
@@ -567,27 +631,14 @@ def _pad_tokens(tokens: Tensor, total: int) -> Tensor:
     return torch.cat([tokens, pad], dim=1)
 
 
-def _pad_freqs(freqs: Tensor, total: int) -> Tensor:
-    """Pad the per-token RoPE table to ``total`` rows with ones.
-
-    Ones mean the identity rotation. Padding with zeros would multiply q/k at
-    the padded positions straight to 0; those positions are masked anyway,
-    but the identity rotation makes "take the first L rows" and "take the
-    whole table then slice" produce the same values, removing a discrepancy
-    that only appears when align_to > 1.
-
-    Args:
-        freqs: ``[L, 1, D/2]`` complex table.
-        total: Target row count.
-
-    Returns:
-        ``[total, 1, D/2]``, or ``freqs`` unchanged if it is long enough.
-    """
-    rows = freqs.shape[0]
-    if rows >= total:
+def _pad_freqs(freqs: Tensor, geometry: GeometrySpec) -> Tensor:
+    """Insert identity rotations between video patches and any appended tokens."""
+    real = geometry.video_seq_len
+    padding = geometry.padded_seq_len - real
+    if not padding:
         return freqs
-    ones = torch.ones(total - rows, *freqs.shape[1:], dtype=freqs.dtype)
-    return torch.cat([freqs, ones], dim=0)
+    ones = freqs.new_ones((padding, *freqs.shape[1:]))
+    return torch.cat((freqs[:real], ones, freqs[real:]))
 
 
 class WanVideoStream(WanDiTStream):
@@ -627,13 +678,15 @@ class WanVideoStream(WanDiTStream):
         self.patch_embedding = nn.Conv3d(
             in_channels, spec.residual_width,
             kernel_size=geometry.patch_size, stride=geometry.patch_size)
+        self._rope_end = rope_end
         # Derived, non-buffer data must remain real even during meta builds:
         # to_empty/load_state_dict only materialize parameters and buffers.
-        with torch.device("cpu"):
-            self._freqs = _pad_freqs(
-                assemble_freqs_3d(rope_freqs_3d(spec.head_dim, rope_end),
-                                  geometry.patch_grid),
-                geometry.padded_seq_len)
+        self._freqs = self._init_rope_freqs(torch.device("cpu"))
+
+    def _init_rope_freqs(self, device: torch.device) -> Tensor:
+        with torch.device(device):
+            parts = rope_freqs_3d(self.spec.head_dim, self._rope_end, base_dtype=self._rope_base_dtype)
+        return _pad_freqs(assemble_freqs_3d(parts, self.geometry.patch_grid), self.geometry)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Concatenate channel conditions, patchify, flatten, and pad.
@@ -745,6 +798,68 @@ class WanVideoStream(WanDiTStream):
         return tokens
 
 
+class WanDeltaVideoStream(WanVideoStream):
+    """WAN video stream extended with one static spatial future-delta query map."""
+
+    def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
+                 world: WorldModelSpec, **kwargs: Any) -> None:
+        timestep = spec.token_timestep
+        if timestep is None or timestep.clean_prefix < 1:
+            raise ValueError(
+                "WanDeltaVideoStream requires token_timestep with clean_prefix >= 1 "
+                "so the future-delta query can locate the current frame"
+            )
+        super().__init__(spec=spec, geometry=geometry, world=world, **kwargs)
+        num_tokens = geometry.tokens_per_frame
+        reference = next(self.parameters())
+        self.future_delta_queries = nn.Parameter(
+            torch.randn(1, num_tokens, spec.residual_width,
+                        device=reference.device, dtype=reference.dtype)
+            / spec.residual_width**0.5
+        )
+
+    def _init_rope_freqs(self, device: torch.device) -> Tensor:
+        frames, height, width = self.geometry.patch_grid
+        time = torch.arange(frames + 1, device=device, dtype=torch.float64)
+        time[-1] = self.spec.token_timestep.clean_prefix - 0.5
+        parts = rope_freqs_3d(
+            self.spec.head_dim, end=max(height, width),
+            base_dtype=self._rope_base_dtype,
+            temporal_positions=time,
+        )
+        freqs = assemble_freqs_3d(parts, (frames + 1, height, width))
+        return _pad_freqs(freqs, self.geometry)
+
+    def _ensure_freqs_device(self, device: torch.device) -> None:
+        # Rebuild directly on ``device`` (rather than ``.to(device)``) to match
+        # GPU float64 trigonometry bit-for-bit with the community reference.
+        if self._freqs is None or self._freqs.device != device:
+            self._freqs = self._init_rope_freqs(device)
+
+    def _append_query_modulation(self, real: Tensor, real_modulation: Tensor) -> Tensor:
+        """Project one zero timestep per sample and broadcast over query rows."""
+        assert self.spec.timestep_embed_width is not None
+        assert self.time_embedding is not None and self.time_projection is not None
+        weight_dtype = self.time_embedding[0].weight.dtype
+        slots = (self.spec.modulation_slots.width, self.spec.residual_width)
+        query = self.time_embedding(sinusoidal_embedding(
+            self.spec.timestep_embed_width, real.new_zeros(real.shape[0])).to(weight_dtype))
+        query_mod = self.time_projection(query).unflatten(-1, slots)[:, None].expand(
+            -1, self.geometry.tokens_per_frame, -1, -1)
+        return torch.cat((real_modulation, query_mod), dim=1).contiguous()
+
+    def _finalize_prepared(
+        self, tokens: Tensor, t_embed: Tensor | None, modulation: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        assert t_embed is not None and modulation is not None
+        queries = self.future_delta_queries.to(
+            device=tokens.device, dtype=tokens.dtype).expand(tokens.shape[0], -1, -1)
+        return (
+            torch.cat((tokens, queries), dim=1),
+            self._append_query_modulation(t_embed, modulation),
+        )
+
+
 class ActionStream(WanDiTStream):
     """Action stream: one ``Linear`` entry plus 1-D RoPE.
 
@@ -784,7 +899,9 @@ class ActionStream(WanDiTStream):
         self.action_encoder = nn.Linear(geometry.action_dim,
                                         spec.residual_width)
         with torch.device("cpu"):
-            self._freqs = rope_freqs_1d(spec.head_dim, rope_end).unsqueeze(1)
+            self._freqs = rope_freqs_1d(
+                spec.head_dim, rope_end, base_dtype=self._rope_base_dtype
+            ).unsqueeze(1)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Project packed actions to the residual width.

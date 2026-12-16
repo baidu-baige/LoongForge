@@ -338,6 +338,18 @@ def test_a_head_receives_exactly_the_conditions_it_declares(monkeypatch):
     """
     spec = _with_head_conditions(tiny_spec("vpp2"), "action_flow",
                                  ("text", "proprio"))
+    class ConditionHead(torch.nn.Module):
+        def __init__(self, *, spec, geometry, world):
+            super().__init__()
+            self.output_width = spec.output_width
+
+        def forward(self, hidden, *, timestep_embedding, conditions):
+            text = conditions["text"].value.mean(dim=(1, 2))
+            proprio = conditions["proprio"].value.mean(dim=(1, 2))
+            return (text + proprio)[:, None, None].expand(-1, hidden.shape[1], self.output_width)
+
+    action = replace(spec.head("action_flow"), impl=Spec(ConditionHead))
+    spec = replace(spec, heads=tuple(action if h.name == action.name else h for h in spec.heads))
     model = world(spec)
     seen: dict[str, dict] = {}
     for name, module in model.heads.items():
@@ -359,6 +371,12 @@ def test_a_head_receives_exactly_the_conditions_it_declares(monkeypatch):
         assert (condition.key_valid is None) == (want.key_valid is None)
         if want.key_valid is not None:
             assert torch.equal(condition.key_valid, want.key_valid)
+
+
+def test_builtin_head_rejects_unused_conditions():
+    spec = _with_head_conditions(tiny_spec("vpp2"), "action_flow", ("text",))
+    with pytest.raises(ValueError, match="does not consume conditions"):
+        world(spec)
 
 
 def test_head_conditions_are_checked_at_declaration():
