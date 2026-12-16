@@ -136,7 +136,7 @@ def test_invalid_observation_and_unknown_model():
     (True, 1, 1, 1, 0.03, "env_done", 1, 1),
     (True, None, 3, 10, 0.03, "env_done", 3, 2),
     (True, None, 20, 5, 0.03, "chunk_budget", 5, 3),
-    (False, None, 20, 10, 0.03, "no_progress", 6, 3),
+    (False, None, 20, 18, 0.03, "no_progress", 14, 7),
     (False, None, 20, 10, 0.2, "contact_stall", 3, 2),
     (True, None, 0, 5, 0.03, "env_done", 0, 0),
 ])
@@ -495,3 +495,77 @@ def test_hier_prompt_guides_skipping_vla_and_ik_recovery():
     assert "skip `vla_act` and start directly with `move_eef`" in prompt
     assert "do not chain repeated large `vla_act` chunks" in prompt
     assert "`partial_arrival` or `refused`" in prompt
+
+
+def test_monitor_allows_slow_steady_motion_but_catches_micro_jitter_stall():
+    robot = JointRobot()
+    obs = robot.reset(SPEC)
+    mon_steady = Sys1Monitor(robot.arm_step_rad, still_chunks=5, warmup_chunks=2, joint_motion_rad=0.025)
+    for i in range(1, 9):
+        mon_steady.begin_chunk(obs)
+        cmd = action_to_step(chunk(joint=0.01 * i, gripper=1)[0])
+        obs = robot.step_joints(cmd)
+        assert mon_steady.after_step(obs, cmd) is None
+        assert mon_steady.end_chunk(obs) is None
+
+    obs = robot.reset(SPEC)
+    mon_jitter = Sys1Monitor(robot.arm_step_rad, still_chunks=5, warmup_chunks=2, joint_motion_rad=0.025)
+    outcomes = []
+    for i in range(7):
+        mon_jitter.begin_chunk(obs)
+        jitter = 0.008 if i % 2 == 0 else -0.008
+        cmd = action_to_step(chunk(joint=jitter, gripper=1)[0])
+        obs = robot.step_joints(cmd)
+        assert mon_jitter.after_step(obs, cmd) is None
+        outcomes.append(mon_jitter.end_chunk(obs))
+    assert outcomes[:-1] == [None] * 6
+    assert outcomes[-1] == "no_progress"
+
+
+def test_monitor_pixel_diff_gate_vetoes_no_progress_when_scene_changes():
+    robot = JointRobot(track=False)
+    obs = robot.reset(SPEC)
+    mon = Sys1Monitor(
+        robot.arm_step_rad, still_chunks=3, warmup_chunks=1, joint_motion_rad=0.025, pixel_diff_threshold=3.0
+    )
+    still_cmd = action_to_step(chunk(joint=0, gripper=1)[0])
+    for step_idx in range(4):
+        mon.begin_chunk(obs)
+        obs = robot.step_joints(still_cmd)
+        img = np.zeros((32, 32, 3), dtype=np.uint8)
+        r0 = (step_idx * 6) % 20
+        img[r0 : r0 + 10, r0 : r0 + 10] = 220
+        obs = replace(obs, cameras={**obs.cameras, "cam_head": CameraFrame(img)})
+        assert mon.after_step(obs, still_cmd) is None
+        assert mon.end_chunk(obs) is None
+
+
+def test_hier_empty_locate_guard_and_relative_delta_move_eef():
+    robot = JointRobot()
+    obs = robot.reset(SPEC)
+    # Attach depth to cam_head so locate works cleanly without external camera_model.
+    depth = np.full((32, 32), 1.0, dtype=np.float32)
+    cam = obs.cameras["cam_head"]
+    obs = replace(obs, cameras={**obs.cameras, "cam_head": CameraFrame(cam.rgb, depth=depth)})
+    policy = VLAPolicyClient(infer=Mock(return_value={"actions": chunk()}))
+    segmenter = Mock()
+    segmenter.segment.return_value = []
+    tools = HierBimanualToolset(robot, obs, vla_policies=policy, segmenter=segmenter)
+
+    r1 = tools.locate(text="missing a").data
+    r2 = tools.locate(text="missing b").data
+    r3 = tools.locate(text="missing c").data
+    assert r1["found"] == []
+    assert r2["found"] == []
+    assert r3["error"] == "locate_empty_limit_reached"
+
+    # Relative delta move_eef advances obs.steps and resets the empty-locate streak.
+    z_before = float(tools.obs.arms["left"].eef_pos[2])
+    move_res = tools.move_eef(targets={"left_dz": 0.05}).data
+    assert move_res["outcome"] == "reached"
+    assert float(tools.obs.arms["left"].eef_pos[2]) == pytest.approx(z_before + 0.05, abs=1e-4)
+
+    cam2 = tools.obs.cameras["cam_head"]
+    tools.obs = replace(tools.obs, cameras={**tools.obs.cameras, "cam_head": CameraFrame(cam2.rgb, depth=depth)})
+    r4 = tools.locate(text="missing d").data
+    assert r4["found"] == [] and "error" not in r4

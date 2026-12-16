@@ -31,7 +31,7 @@ class HierBimanualToolset(BimanualPoseToolset):
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
     ) -> None:
-        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter)
+        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter, max_consecutive_empty_locate=2)
         self._policies = (
             dict(vla_policies) if isinstance(vla_policies, Mapping)
             else {vla_policies.model_type: vla_policies}
@@ -58,19 +58,22 @@ class HierBimanualToolset(BimanualPoseToolset):
             "`chunk_budget` (ran without stalling) and the fresh frames show the robot moving toward the "
             "right target or advancing the task, call `vla_act` again to continue rather than abandoning "
             "the VLA for `move_eef`.\n"
-            "- **When to skip `vla_act` and start directly with `move_eef`**: Do NOT burn an initial "
-            "`vla_act` chunk when the task requires (a) tool-mediated pushing or alignment under fragile "
-            "constraints (e.g. pushing objects without lifting them), (b) explicit memory, occlusion "
-            "tracking, spatial swaps, or symbolic/math target selection, or (c) millimeter-level "
-            "insertion or strict grasp orientation where a rough VLA grasp can tip or misalign the "
-            "object. Start directly with `move_eef`.\n"
-            "- **When to switch to `move_eef`**: Switch immediately to `move_eef` when (1) a `vla_act` "
-            "chunk moves toward the wrong object, makes no clear task progress, or leaves the object "
-            "poorly grasped—do not chain repeated large `vla_act` chunks that exhaust the step budget, "
-            "(2) `vla_act` returns `no_progress`, `contact_stall`, or `policy_error`, or (3) you need "
-            "a brief arm retraction / clearance adjustment before resuming `vla_act`. If `move_eef` "
-            "returns `partial_arrival` or `refused`, lift to a safe clearance height and adjust wrist "
-            "orientation in smaller increments rather than commanding a large single-turn wrist flip."
+            "- **When to skip `vla_act` and start directly with `move_eef`**: For standard grasping, "
+            "stacking, sorting, packing, pouring, folding, or tube/object placement, start with "
+            "`vla_act` first so the trained VLA handles low-level contact and grasping; only skip "
+            "`vla_act` at turn 0 when the task clearly cannot be solved by reactive VLA prompts alone: "
+            "(a) tool-mediated pushing or alignment under fragile constraints (e.g. pushing objects "
+            "without lifting them), or (b) explicit memory, occlusion tracking, spatial swaps, or "
+            "symbolic/math target selection.\n"
+            "- **When to switch between `vla_act` and `move_eef`**: Switch to `move_eef` when (1) "
+            "two consecutive `vla_act` chunks move toward the wrong object, make no clear task "
+            "progress, or leave the object poorly grasped—do not chain repeated large `vla_act` chunks "
+            "that exhaust the step budget, (2) `vla_act` returns `no_progress`, `contact_stall`, or "
+            "`policy_error`, or (3) you need a brief arm retraction / clearance adjustment before "
+            "resuming `vla_act`. Conversely, if `move_eef` repeatedly returns `partial_arrival` or "
+            "`refused` without progress on a standard manipulation step (never on memory, symbolic, "
+            "or tool-push tasks), lift to a safe clearance height, adjust wrist orientation in smaller "
+            "increments, or delegate back to `vla_act`."
         )
 
         if self.segmenter is not None:

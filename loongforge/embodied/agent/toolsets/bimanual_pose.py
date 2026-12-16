@@ -35,7 +35,7 @@ SYSTEM_PROMPT = """You control a dual-arm robot embodiment (`robodojo-arx-x5`) t
 ## HOW TO ACT
 
 - You receive RGB camera images, the current world-frame grasp-point state of both arms in the exact 14 dimensions `move_eef` takes, read-only arm joint angles, and a task instruction.
-- Respond with one tool call per turn. Call `move_eef` with a `targets` dict naming only the dimensions you want to change (unnamed pose dimensions hold their current value; gripper values stay latched at your last command).
+- Respond with one tool call per turn. Call `move_eef` with a `targets` dict naming only the dimensions you want to change (unnamed pose dimensions hold their current value; gripper values stay latched at your last command). For lifts, pushes, or fine adjustments, you can use relative delta keys (`left_dx`, `left_dy`, `left_dz`, `left_dpitch_deg`, `left_droll_deg`, `left_dyaw_deg`, and `right_*` equivalents) instead of computing absolute coordinates manually.
 - Valid dimension names: {labels}.
 - Per-dimension bounds: {bounds}.
 - Positions are metres; orientation angles (`pitch_deg`, `roll_deg`, `yaw_deg`) are degrees relative to a straight-down grasp (all zeros = straight down). Gripper is 0.0 (closed) to 1.0 (open).
@@ -120,6 +120,7 @@ class BimanualPoseToolset:
         enable_depth: bool = False,
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
+        max_consecutive_empty_locate: int = 0,
     ) -> None:
         self.embodiment = embodiment
         self.obs = obs
@@ -127,6 +128,9 @@ class BimanualPoseToolset:
         self.task_name = task_name or getattr(embodiment, "task_name", None)
         self.segmenter = segmenter
         self._segment_cache: Dict[Any, Any] = {}
+        self._locate_obs_steps: Optional[int] = None
+        self._empty_locate_streak_on_obs: int = 0
+        self._max_consecutive_empty_locate: int = int(max_consecutive_empty_locate)
         self.finished: Optional[str] = None
         self._give_up_warned = False
         self._arms = tuple(getattr(embodiment, "arms", rd_pose.ARMS))
@@ -139,6 +143,9 @@ class BimanualPoseToolset:
         instruction = self.obs.detailed_instruction or self.obs.instruction
         if self.segmenter is not None:
             perception_note = (
+                "When using direct `move_eef`, prefer 1-step grounded reaching via `move_eef(ground_arm=..., "
+                "ground_query=..., ground_offset=[dx, dy, dz], targets={...})` (e.g. `ground_offset=[0, 0, 0.08]` "
+                "for pre-grasp) instead of calling `locate` and manually adding coordinates. "
                 "When computing a direct `move_eef` target on a tabletop object, you can call "
                 '`locate(text, camera="cam_head", second_camera=None)` (0 env steps) with a short '
                 '1-3 word noun phrase (e.g. "blue block", "shovel") to measure its 3D world '
@@ -268,6 +275,20 @@ class BimanualPoseToolset:
             return ToolResult({"error": "second_camera must differ from camera"})
         if self.segmenter is None:
             return ToolResult({"error": "segmentation service is not configured"})
+        if self._locate_obs_steps != self.obs.steps:
+            self._locate_obs_steps = self.obs.steps
+            self._empty_locate_streak_on_obs = 0
+        if (
+            self._max_consecutive_empty_locate > 0
+            and self._empty_locate_streak_on_obs >= self._max_consecutive_empty_locate
+        ):
+            return ToolResult({
+                "error": "locate_empty_limit_reached",
+                "message": (
+                    f"Already received {self._empty_locate_streak_on_obs} consecutive empty locate results "
+                    "on the current observation; execute move_eef (with relative deltas or ground_query) or vla_act now."
+                ),
+            })
 
         frame = self.obs.cameras[camera]
         try:
@@ -289,17 +310,21 @@ class BimanualPoseToolset:
             matched = perception.measure_masks_two_views(
                 [i.mask for i in first], model_a, [i.mask for i in second], model_b, table_z
             )
+            found_two = [
+                {
+                    "score": round(first[item["index_a"]].score, 3),
+                    **{key: item[key] for key in ("center", "top_z", "size", "height", "gap_mm")},
+                }
+                for item in matched
+            ]
+            self._empty_locate_streak_on_obs = (
+                self._empty_locate_streak_on_obs + 1 if not found_two else 0
+            )
             return ToolResult({
                 "query": query,
                 "mode": "two_view_rgb",
                 "cameras": [camera, second_camera],
-                "found": [
-                    {
-                        "score": round(first[item["index_a"]].score, 3),
-                        **{key: item[key] for key in ("center", "top_z", "size", "height", "gap_mm")},
-                    }
-                    for item in matched
-                ],
+                "found": found_two,
             })
 
         found = []
@@ -316,6 +341,9 @@ class BimanualPoseToolset:
                     "score": round(inst.score, 3),
                     **{key: measured[key] for key in ("center", "top_z", "size")},
                 })
+        self._empty_locate_streak_on_obs = (
+            self._empty_locate_streak_on_obs + 1 if not found else 0
+        )
         return ToolResult({
             "query": query,
             "mode": "depth" if frame.depth is not None else "table_plane_rgb",
@@ -382,20 +410,123 @@ class BimanualPoseToolset:
             payload["message"] = result.message
         return ToolResult(payload)
 
+    def _ground_target_xyz(
+        self, query: str, camera: str, offset: Optional[List[float]]
+    ) -> Tuple[Optional[np.ndarray], Optional[Dict[str, Any]]]:
+        if self.segmenter is None:
+            return None, {"outcome": "localization_failed", "executed_steps": 0, "message": "segmentation service is not configured"}
+        if camera not in self.obs.cameras:
+            return None, {"outcome": "localization_failed", "executed_steps": 0, "message": f"unknown camera {camera!r}"}
+        frame = self.obs.cameras[camera]
+        try:
+            model_a = self._camera_model(camera) if frame.depth is None else None
+            table_z = self._table_z() if frame.depth is None else None
+        except ValueError as exc:
+            return None, {"outcome": "localization_failed", "executed_steps": 0, "message": str(exc)}
+        instances = self._segment_cached(query.strip(), camera, 0.3)
+        if isinstance(instances, dict):
+            return None, {"outcome": "localization_failed", "executed_steps": 0, **instances}
+        measured_list = []
+        for inst in instances:
+            if frame.depth is not None:
+                m = perception.measure_mask(frame, inst.mask)
+            else:
+                m = perception.measure_mask_on_table(inst.mask, *model_a, table_z, None)
+            if m is not None:
+                measured_list.append((inst.score, m))
+        if not measured_list:
+            return None, {
+                "outcome": "localization_failed",
+                "executed_steps": 0,
+                "query": query,
+                "message": f"Target {query!r} not found; retry with a simpler noun or use relative delta targets.",
+            }
+        non_table = [x for x in measured_list if max(x[1]["size"][:2]) <= 0.5]
+        pool = sorted(non_table or measured_list, key=lambda x: x[0], reverse=True)
+        _, best = pool[0]
+        off = np.zeros(3, dtype=np.float64) if offset is None else np.asarray(offset, dtype=np.float64)
+        if off.shape != (3,) or not np.all(np.isfinite(off)):
+            return None, {"error": "ground_offset must be a 3-element finite [dx, dy, dz] list"}
+        meta = {
+            "matches": len(pool),
+            "selected_center": [round(float(v), 4) for v in best["center"]],
+        }
+        if len(pool) > 1:
+            meta["candidates"] = [
+                {"score": round(float(sc), 3), "center": [round(float(v), 4) for v in m["center"]]}
+                for sc, m in pool[:4]
+            ]
+            meta["note"] = "Multiple matches found; moved to highest-score match. Call locate() if you need a specific other instance."
+        return np.asarray(best["center"], dtype=np.float64) + off, meta
+
     @tool(advances=True)
-    def move_eef(self, targets: Dict[str, float], note: str) -> ToolResult:
-        """Move one or both arms to absolute world-frame grasp-point targets and/or command grippers.
+    def move_eef(
+        self,
+        targets: Optional[Dict[str, float]] = None,
+        note: str = "",
+        ground_arm: Optional[str] = None,
+        ground_query: Optional[str] = None,
+        ground_offset: Optional[List[float]] = None,
+        ground_camera: str = "cam_head",
+    ) -> ToolResult:
+        """Move one or both arms using absolute targets, relative deltas, and/or 1-step semantic grounding.
 
         Args:
-            targets: Map of named dimension (e.g. left_x, left_z, left_yaw_deg, left_gripper, right_y)
-                to target value. Omit dimensions you want to hold unchanged.
-            note: What you observe right now and why you chose this motion, in one or two plain sentences.
+            targets: Optional map of dimension to value. Supports absolute keys (e.g. left_x, left_z,
+                left_yaw_deg, left_gripper, right_y) AND relative delta keys (left_dx, left_dy, left_dz,
+                left_dpitch_deg, left_droll_deg, left_dyaw_deg, and right_* equivalents).
+            note: Optional brief observation/intent note.
+            ground_arm: Arm ("left" or "right") for 1-step semantic grounded reaching (requires ground_query).
+            ground_query: Short 1-3 word noun phrase resolved via SAM3 into a 3D target for ground_arm.
+            ground_offset: Optional [dx, dy, dz] metres offset added to grounded object center (default [0, 0, 0.08]).
+            ground_camera: Camera view for ground_query (default "cam_head").
         """
         del note
-        if not targets:
-            return ToolResult({"error": "targets must specify at least one dimension"})
+        targets = dict(targets) if targets is not None else {}
         by_arm: Dict[str, Dict[str, float]] = {}
+
+        ground_meta: Optional[Dict[str, Any]] = None
+        if ground_query is not None or ground_arm is not None:
+            if not ground_query or not isinstance(ground_query, str) or not ground_query.strip():
+                return ToolResult({"error": "ground_query must be a nonempty noun phrase when using grounded reaching"})
+            if ground_arm not in self._arms:
+                return ToolResult({"error": f"ground_arm must be one of {list(self._arms)}, got {ground_arm!r}"})
+            eff_offset = [0.0, 0.0, 0.08] if ground_offset is None else ground_offset
+            xyz, err_or_meta = self._ground_target_xyz(ground_query, ground_camera, eff_offset)
+            if xyz is None:
+                return ToolResult(err_or_meta)
+            ground_meta = err_or_meta
+            for axis, coord in zip(("x", "y", "z"), xyz):
+                lo, hi = rd_pose.dimension_bounds(f"{ground_arm}_{axis}")
+                by_arm.setdefault(ground_arm, {})[axis] = float(np.clip(coord, lo, hi))
+
+        if not targets and not by_arm:
+            return ToolResult({"error": "targets or ground_query must specify at least one motion"})
+
+        _DELTA_TO_ABS = {
+            "dx": "x", "dy": "y", "dz": "z",
+            "dpitch_deg": "pitch_deg", "droll_deg": "roll_deg", "dyaw_deg": "yaw_deg",
+        }
         for label, raw_val in targets.items():
+            if isinstance(raw_val, bool):
+                return ToolResult({"error": f"{label} must be a finite number, got {raw_val!r}"})
+            val = float(raw_val)
+            if not np.isfinite(val):
+                return ToolResult({"error": f"{label} must be finite"})
+            arm, _, axis = label.partition("_")
+            if arm in self._arms and axis in _DELTA_TO_ABS:
+                abs_axis = _DELTA_TO_ABS[axis]
+                abs_label = f"{arm}_{abs_axis}"
+                cur = self.obs.arms[arm]
+                cur_pitch, cur_roll, cur_yaw = rd_pose.quat_xyzw_to_angles(cur.eef_quat)
+                cur_map = {
+                    "x": float(cur.eef_pos[0]), "y": float(cur.eef_pos[1]), "z": float(cur.eef_pos[2]),
+                    "pitch_deg": float(cur_pitch), "roll_deg": float(cur_roll), "yaw_deg": float(cur_yaw),
+                }
+                base_val = by_arm.get(arm, {}).get(abs_axis, cur_map[abs_axis])
+                lo, hi = rd_pose.dimension_bounds(abs_label)
+                by_arm.setdefault(arm, {})[abs_axis] = float(np.clip(base_val + val, lo, hi))
+                continue
             if label not in self._valid_labels:
                 return ToolResult(
                     {
@@ -403,15 +534,9 @@ class BimanualPoseToolset:
                         "valid_dimensions": list(rd_pose.dimension_labels(self._arms)),
                     }
                 )
-            if isinstance(raw_val, bool):
-                return ToolResult({"error": f"{label} must be a finite number, got {raw_val!r}"})
-            val = float(raw_val)
-            if not np.isfinite(val):
-                return ToolResult({"error": f"{label} must be finite"})
             lo, hi = rd_pose.dimension_bounds(label)
             if not (lo <= val <= hi):
                 return ToolResult({"error": f"{label}={val} out of bounds [{lo}, {hi}]"})
-            arm, _, axis = label.partition("_")
             by_arm.setdefault(arm, {})[axis] = val
 
         arm_targets: Dict[str, ArmTarget] = {}
@@ -441,7 +566,10 @@ class BimanualPoseToolset:
             arm_targets[arm] = ArmTarget(pos=pos, quat=quat, gripper=gripper)
 
         result = self.embodiment.move_arms(arm_targets)
-        return self._after_motion(result, requested_poses)
+        res = self._after_motion(result, requested_poses)
+        if ground_meta is not None and isinstance(res.data, dict):
+            res.data["grounded"] = ground_meta
+        return res
 
     @tool
     def pixel_to_world(self, camera: str, pixels: List[Pixel]) -> ToolResult:

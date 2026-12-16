@@ -107,7 +107,7 @@ class VLASkillExecutor:
                     if outcome is not None:
                         break
                 if outcome is None:
-                    outcome = monitor.end_chunk()
+                    outcome = monitor.end_chunk(obs)
         except VLAPolicyError as exc:
             if outcome != "env_done":
                 outcome, message = "policy_error", str(exc)

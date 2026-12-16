@@ -146,6 +146,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.append("--depth")
     if args.no_random:
         argv.append("--no-random")
+    if getattr(args, "allow_model_substitution", False):
+        argv.append("--allow-model-substitution")
 
     agent_run.main(argv)
 
@@ -231,6 +233,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--reasoning-effort", default=None)
     p_run.add_argument("--depth", action="store_true", help="enable metric depth + pixel_to_world")
     p_run.add_argument("--no-random", action="store_true", help="exclude *_random Generalization variants")
+    p_run.add_argument(
+        "--allow-model-substitution",
+        action="store_true",
+        help="allow endpoint to answer with a mapped or aliased model name",
+    )
     p_run.add_argument("--include-starred", action="store_true", help="include * entries in output table")
     p_run.set_defaults(func=_cmd_run)
 

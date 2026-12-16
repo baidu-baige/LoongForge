@@ -61,7 +61,7 @@ def _image_data_url(rgb: np.ndarray) -> str:
 
 def image_limit_in(error: str) -> int:
     """The per-request image limit an endpoint states when it refuses a request for carrying too many, else 0."""
-    found = re.search(r"maximum number of images \((\d+)\)|maximum allowed:\s*(\d+)", error, re.I)
+    found = re.search(r"maximum number of images \((\d+)\)|(?:maximum allowed|max data-uri per request):\s*(\d+)", error, re.I)
     if not found:
         return 0
     return int(found.group(1) or found.group(2))
