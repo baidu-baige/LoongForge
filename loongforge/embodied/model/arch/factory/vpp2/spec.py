@@ -327,8 +327,9 @@ def _vpp2(config: Any = None, *,
         LossSpec(name="action_flow", head="action_flow",
                  objective=TokenMeanSquaredError(), weight_of=Bsmntw()),
     )
-    loss_masks = {"action": LossMaskSpec("action_is_pad",
-                                         keep_key="action_terminal_mask")}
+    loss_masks = (
+        ("action", LossMaskSpec("action_is_pad", keep_key="action_terminal_mask")),
+    )
 
     # 4. L0. The geometry is defined before the head table because the
     #    ``video_flow`` head takes its ``output_width`` from

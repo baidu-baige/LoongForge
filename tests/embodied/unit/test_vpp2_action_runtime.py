@@ -181,7 +181,7 @@ def test_generic_action_loss_matches_previous_runtime(dtype, padding):
         prediction, runtime.targets["action"], runtime.model_timesteps["action"],
         WanActionScheduler(5.0), _action_loss_is_pad(batch))
     total, metrics = core.compute_losses(
-        None, runtime, {"action_flow": prediction}, step=7, batch=batch)
+        runtime, {"action_flow": prediction}, step=7, batch=batch)
     torch.testing.assert_close(metrics["loss_action_flow"], expected, rtol=0, atol=0)
     torch.testing.assert_close(total, 1.2 * expected, rtol=0, atol=0)
     assert torch.equal(metrics["loss"], total.detach())

@@ -129,6 +129,7 @@ def _dual_stream_wan_streams(
     return (
         StreamSpec(
             name="video",
+            raw_ndim=5,
             impl=video_impl,
             residual_width=video_residual_width,
             num_heads=video_num_heads,
@@ -147,6 +148,7 @@ def _dual_stream_wan_streams(
         ),
         StreamSpec(
             name="action",
+            raw_ndim=3,
             impl=action_impl,
             residual_width=action_residual_width,
             num_heads=action_num_heads,

@@ -821,7 +821,7 @@ class ArchModelBase(nn.Module, ABC):
     def _mask_keys(self) -> tuple[str, ...]:
         """Batch keys of the boolean masks the spec reads, in declaration order."""
         keys: list[str] = []
-        for mask_spec in self.spec.loss_masks.values():
+        for _, mask_spec in self.spec.loss_masks:
             keys.extend(mask_spec.batch_keys)
         for loss in self.spec.losses:
             if loss.loss_mask is not None:

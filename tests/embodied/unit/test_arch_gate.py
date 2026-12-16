@@ -31,6 +31,7 @@ import torch
 from omegaconf import OmegaConf
 
 from loongforge.embodied.model.arch.builder import WorldModel
+from loongforge.embodied.model.arch.loss_proto import WeightInputs
 from loongforge.embodied.data.datasets.vpp2.transforms.data_configuration_vpp2 \
     import VPP2DataConfig
 from loongforge.embodied.data.datasets.vpp2.transforms.vpp2_collator \
@@ -784,8 +785,8 @@ def test_yaml_shift_reaches_the_sampler_and_the_bsmntw_weight():
     assert type(sampler.distribution.shift) is float
     (loss,) = [loss for loss in moved_spec.losses if loss.head == "action_flow"]
     t = torch.tensor([500.0])
-    before = loss.weight_of(t, sampler=base.sampler_for("action"), num_train_timesteps=1000)
-    after = loss.weight_of(t, sampler=sampler, num_train_timesteps=1000)
+    before = loss.weight_of(WeightInputs(t, base.sampler_for("action"), 1000))
+    after = loss.weight_of(WeightInputs(t, sampler, 1000))
     assert not torch.equal(before, after)
 
 
