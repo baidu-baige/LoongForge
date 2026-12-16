@@ -37,11 +37,23 @@ from megatron.core.enums import Fp8Recipe
 from loongforge.models.dispatch import multiacc_modules
 from loongforge.engines.megatron import get_args
 
+
+class _DeepSeekKVOnlyMLASelfAttention(MLASelfAttention):
+    """Keep the plain query projection used by DeepSeek-V2-Lite checkpoints."""
+
+    def _resolve_qk_norm_config(self, submodules: MLASelfAttentionSubmodules):
+        layer_classes = super()._resolve_qk_norm_config(submodules)
+        layer_classes["linear_q_proj"] = submodules.linear_q_proj
+        return layer_classes
+
+
 def _get_deepseek_layer_with_te_spec(
     num_experts: Optional[int] = None,
     moe_grouped_gemm: Optional[bool] = True,
     qk_layernorm: Optional[bool] = False,
     experimental_attention_variant: Optional[str] = None,
+    *,
+    q_lora_rank: Optional[int],
 ) -> ModuleSpec:
     """Get the transformer layer spec for deepseek
     
@@ -56,6 +68,8 @@ def _get_deepseek_layer_with_te_spec(
 
     # Default specs for attention module and its submodules, which can be overridden by experimental attention variants.
     mla_attention_module = MLASelfAttention
+    if qk_layernorm and q_lora_rank is None and experimental_attention_variant is None:
+        mla_attention_module = _DeepSeekKVOnlyMLASelfAttention
     core_attention = multiacc_modules.DotProductAttention
     linear_q_up_proj = (multiacc_modules.TELayerNormColumnParallelLinear if qk_layernorm
                         else multiacc_modules.TEColumnParallelLinear)
@@ -188,7 +202,6 @@ def _get_mlp_module_spec(
         submodules=MoESubmodules(
             shared_experts=ModuleSpec(
                 module=SharedExpertMLP,
-                params={"gate": False},
                 submodules=MLPSubmodules(
                     linear_fc1=shared_linear_fc1,
                     linear_fc2=shared_linear_fc2,
@@ -225,6 +238,7 @@ def get_deepseek_decoder_block_and_mtp_spec(
         moe_grouped_gemm=False,
         qk_layernorm=config.qk_layernorm,
         experimental_attention_variant=config.experimental_attention_variant,
+        q_lora_rank=config.q_lora_rank,
     )
 
     moe_layer_spec = _get_deepseek_layer_with_te_spec(
@@ -232,6 +246,7 @@ def get_deepseek_decoder_block_and_mtp_spec(
         moe_grouped_gemm=config.moe_grouped_gemm,
         qk_layernorm=config.qk_layernorm,
         experimental_attention_variant=config.experimental_attention_variant,
+        q_lora_rank=config.q_lora_rank,
     )
 
     # In FP8 training, replace `linear_q_down_proj` and `linear_kv_down_proj`
@@ -317,6 +332,7 @@ def get_deepseek_decoder_block_and_mtp_spec(
                     moe_grouped_gemm=config.moe_grouped_gemm,
                     qk_layernorm=config.qk_layernorm,
                     experimental_attention_variant=config.experimental_attention_variant,
+                    q_lora_rank=config.q_lora_rank,
                 )
         else:
             transformer_layer_spec_for_mtp = block_spec

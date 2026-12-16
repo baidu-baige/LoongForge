@@ -32,7 +32,7 @@ def add_llm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
              "Default: False"
     )
     group.add_argument(
-        "--dsa-kernel-backend",
+        "--lf-dsa-kernel-backend",
         type=str,
         default="auto",
         choices=["auto", "sm100", "sm80", "torch_ref", "tilelang"],

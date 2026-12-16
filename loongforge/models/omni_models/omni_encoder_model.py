@@ -28,6 +28,35 @@ from loongforge.data.dp_balance.vit_balance import dp_balance_vit_encoder
 from loongforge.engines.megatron import get_args
 
 
+def _filter_padded_images(images, image_grid_thw, image_flags):
+    """Drop image slots whose strict-mode padding flag is zero.
+
+    The InternVL task encoder pads the image dimension to a fixed
+    ``num_images_expected`` under ``strict_mode`` and marks padded slots with
+    ``image_flags == 0``. Those slots must not reach the vision encoder,
+    otherwise the encoder returns features for padding while input_ids contains
+    no corresponding ``<IMG_CONTEXT>`` tokens.
+    """
+    if not isinstance(images, torch.Tensor) or image_flags is None:
+        return images, image_grid_thw
+
+    flags = image_flags.reshape(-1)
+    if flags.numel() == 0 or flags.numel() != images.shape[0]:
+        return images, image_grid_thw
+    if bool(flags.all()):
+        return images, image_grid_thw
+
+    active = flags.to(dtype=torch.bool)
+    images = images[active]
+    if (
+        isinstance(image_grid_thw, torch.Tensor)
+        and image_grid_thw.ndim > 0
+        and image_grid_thw.shape[0] == flags.numel()
+    ):
+        image_grid_thw = image_grid_thw[active]
+    return images, image_grid_thw
+
+
 class _DummyEncoderPassthrough(torch.autograd.Function):
     """Ties encoder/projector params into the autograd graph without paying
     the cost of an out-of-place op on the full [seq, hidden] input_embeds.
@@ -151,6 +180,8 @@ class OmniEncoderModel(torch.nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
+        import loongforge.models.encoder  # noqa: F401
+
         self.config = config
         self.mix_used_vision_encoder = getattr(config, "mix_used_vision_encoder", True)
         self.mix_used_vision_projector = getattr(
@@ -349,10 +380,24 @@ class OmniEncoderModel(torch.nn.Module):
         images: Optional[Dict[str, torch.Tensor]] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         inference_params: Optional[Dict] = None,
+        image_flags: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Forward function for image encoding."""
+        original_images = images
+        images, image_grid_thw = _filter_padded_images(images, image_grid_thw, image_flags)
         args = get_args()
+        # Text-only InternVL batches have a placeholder but no image tokens.
+        # Keep the encoder and projector in backward without reshaping a zero batch.
+        dummy_image = (
+            images is not original_images
+            and images.ndim == 4
+            and images.shape[0] == 0
+            and image_grid_thw is None
+            and not args.use_vit_dp_balance
+        )
+        if dummy_image:
+            images = original_images[:1]
         if args.use_vit_dp_balance:
             if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
                 change_parallel_state("image_encoder")
@@ -371,16 +416,16 @@ class OmniEncoderModel(torch.nn.Module):
 
         image_token_id = self.image_encoder.config.image_token_id
         n_image_tokens = (input_ids == image_token_id).sum().item()
-        n_image_features = image_embeddings.shape[0]
+        n_image_features = 0 if dummy_image else image_embeddings.shape[0]
 
         if n_image_tokens != n_image_features:
             raise ValueError(
                 f"Image features {n_image_features} != image tokens {n_image_tokens}"
             )
         if inference_params is not None:
-            inference_params.key_value_memory_dict["image_tokens_count"] = (
-                image_embeddings.shape[0]
-            )
+            inference_params.key_value_memory_dict["image_tokens_count"] = n_image_features
+        if dummy_image:
+            return _DummyEncoderPassthrough.apply(input_embeds, image_embeddings), None, []
 
         images_mask = (
             (input_ids == image_token_id)

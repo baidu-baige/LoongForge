@@ -4,6 +4,7 @@
 """VLM-only Megatron arguments."""
 
 import argparse
+from loongforge.training import TrainingPhase
 
 from packaging.version import Version as PkgVersion
 
@@ -410,7 +411,8 @@ def _validate_extra_multimodal_args(args):
     if args.model_family not in constants.VisionLanguageModelFamilies.names():
         return
 
-    args.variable_seq_lengths = True
+    if args.training_phase != TrainingPhase.SFT:
+        args.variable_seq_lengths = True
 
     if not (args.packing_pretrain_data or args.packing_sft_data):
         args.packing_buffer_size = None

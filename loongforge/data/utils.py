@@ -17,13 +17,13 @@ from datasets.distributed import split_dataset_by_node
 from megatron.core import mpu, tensor_parallel, parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 
-from megatron.legacy.data.data_samplers import MegatronPretrainingRandomSampler
+from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training.datasets.data_samplers import MegatronPretrainingRandomSampler
 
 from loongforge.engines.megatron import get_args, get_model_config, get_tokenizer
 from loongforge.data import constants
 from loongforge.data.llm.sft_data_collator import DataCollatorForSupervisedDataset
 from loongforge.engines.megatron.tokenizer import AutoTokenizerFromHF
-from loongforge.engines.megatron.checkpointing import get_checkpoint_name, read_tracker_iteration
 
 
 if TYPE_CHECKING:
@@ -283,6 +283,8 @@ def build_savable_dataloader_iter(dataloader, preprocessor=None):
             iteration = getattr(args, "iteration", 0) or 0
             if iteration > 0:
                 candidates.append(iteration)
+
+            from loongforge.engines.megatron.checkpointing import read_tracker_iteration
 
             tracker_result = read_tracker_iteration(dl_load)
             if tracker_result is not None:

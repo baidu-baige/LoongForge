@@ -45,7 +45,6 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper as DSAIndexerLossLoggingHelperFused,
-    get_dsa_index_share_topk_holder,
     is_dsa_skip_topk_layer,
     source_dsa_compute_layer,
 )
@@ -760,6 +759,8 @@ class DSAttentionFused(MegatronModule):
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L491-L597
     """
 
+    supports_dsa_mtp = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -788,7 +789,7 @@ class DSAttentionFused(MegatronModule):
         # Cross-layer top-k index sharing (IndexShare, GLM-5.2). MTP layers always own an indexer.
         self.index_topk_freq = getattr(self.config, "dsa_indexer_topk_freq", 1)
         self.index_skip_topk_offset = getattr(self.config, "dsa_indexer_skip_topk_offset", 0)
-        self.index_share = self.index_topk_freq > 1
+        self.index_share = self.index_topk_freq > 1 and not is_mtp_layer
         self.skip_topk = (
             self.index_share
             and not is_mtp_layer
@@ -861,14 +862,19 @@ class DSAttentionFused(MegatronModule):
         """
         sq = query.size(0)
 
-        topk_holder = (
-            get_dsa_index_share_topk_holder(
-                packed_seq_params, index_share_carrier, self.skip_topk, self.layer_number,
-                self.source_layer
-            )
-            if self.index_share
-            else None
-        )
+        # MCore 0.20 no longer exports the old holder helper. Keep indices
+        # scoped to this forward, including activation recomputation.
+        topk_holder = None
+        if self.index_share:
+            carrier = index_share_carrier if index_share_carrier is not None else packed_seq_params
+            if carrier is None:
+                carrier = attention_mask
+            if carrier is None:
+                raise RuntimeError("Fused DSA index sharing requires a per-forward carrier")
+            topk_holder = getattr(carrier, "_dsa_index_share_topk_holder", None)
+            if topk_holder is None:
+                topk_holder = {}
+                carrier._dsa_index_share_topk_holder = topk_holder
 
         if self.skip_topk:
             # ===================================
@@ -988,7 +994,7 @@ class DSAttentionFused(MegatronModule):
                 DSAIndexerLossLoggingHelperFused.save_loss_to_tracker(
                     loss=indexer_loss,
                     layer_number=self.layer_number,
-                    num_layers=self.config.num_layers + getattr(self.config, "mtp_num_layers", 0),
+                    num_layers=self.config.num_layers + (getattr(self.config, "mtp_num_layers", None) or 0),
                 )
 
             # Attach loss to output

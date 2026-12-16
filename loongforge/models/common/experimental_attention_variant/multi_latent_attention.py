@@ -22,9 +22,7 @@ except ImportError:
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.models.common.embeddings import apply_rotary_pos_emb
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_group_commit,
-    fine_grained_offloading_group_start,
-    get_fine_grained_offloading_context,
+    FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (
@@ -73,6 +71,8 @@ class MLASelfAttentionFused(MLASelfAttention):
         cp_comm_type: Optional[str] = None,
         pg_collection: ProcessGroupCollection = None,
         is_mtp_layer: bool = False,
+        pp_layer_offset: Optional[int] = None,
+        name: Optional[str] = None,
     ) -> None:
         if config.enable_chunkpipe:
             patched_config = config
@@ -87,6 +87,8 @@ class MLASelfAttentionFused(MLASelfAttention):
             cp_comm_type=cp_comm_type,
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
+            pp_layer_offset=pp_layer_offset,
+            name=name,
         )
         # Note: chunkpipe cache is initialized in parent class MLASelfAttention.__init__
         # via init_chunk_key_value_cache_mla() when config.enable_chunkpipe is True
@@ -934,8 +936,9 @@ class MLASelfAttentionFused(MLASelfAttention):
                 query, key, value, attention_mask, packed_seq_params=packed_seq_params
             )
         else:
-            if self.offload_core_attention and self.training:
-                query = fine_grained_offloading_group_start(query, name="core_attn")
+            core_manager = off_interface(
+                self.offload_core_attention and self.training, query, "core_attn"
+            )
 
             if inference_context is None or inference_context.is_static_batching():
                 extra_kwargs = {
@@ -944,7 +947,7 @@ class MLASelfAttentionFused(MLASelfAttention):
                     # Per-forward carrier for cross-layer top-k index sharing (IndexShare).
                     "index_share_carrier": index_share_carrier,
                 }
-                with get_fine_grained_offloading_context(self.offload_core_attention):
+                with core_manager as query:
                     core_attn_out = self.core_attention(
                         query,
                         key,
@@ -994,10 +997,9 @@ class MLASelfAttentionFused(MLASelfAttention):
                 )
                 if not inference_context.is_decode_only():
                     core_attn_out = rearrange(core_attn_out, "s b h d -> s b (h d)")
-            if self.offload_core_attention and self.training:
-                (core_attn_out,) = fine_grained_offloading_group_commit(
-                    core_attn_out, name="core_attn", forced_released_tensors=[query, key, value]
-                )
+            core_attn_out = core_manager.group_offload(
+                core_attn_out, forced_released_tensors=[query, key, value]
+            )
 
         if self.cache_mla_latents and inference_context.is_decode_only():
             core_attn_out = torch.einsum("sbhc,hdc->sbhd", core_attn_out, self.up_v_weight)
@@ -1017,14 +1019,10 @@ class MLASelfAttentionFused(MLASelfAttention):
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
             self.qkv_up_checkpoint = None
 
-        if self.offload_attn_proj:
-            core_attn_out = fine_grained_offloading_group_start(core_attn_out, name="attn_proj")
-        with get_fine_grained_offloading_context(self.offload_attn_proj):
+        proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
+        with proj_manager as core_attn_out:
             output, bias = self.linear_proj(core_attn_out)
-        if self.offload_attn_proj:
-            output, bias = fine_grained_offloading_group_commit(
-                output, bias, name="attn_proj", forced_released_tensors=[core_attn_out]
-            )
+        output = proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
 
         return output, bias
 

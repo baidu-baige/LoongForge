@@ -53,6 +53,8 @@ class ChunkPipeStateCacheMixin:
     chunk's forward microbatch index in ``micro_batch_to_cache_chunk_map``.
     """
 
+    chunkpipe_cache_owner = True
+
     # ------------------------------------------------------------------
     # Slot management (mirrors attention.setup_chunkpipe_kv_cache_config)
     # ------------------------------------------------------------------

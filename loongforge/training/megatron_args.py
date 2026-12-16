@@ -267,6 +267,13 @@ def _add_extra_training_args(parser: argparse.ArgumentParser):
     # the upstream parser. Mutates the already-registered action's choices/help
     # in place (this provider runs after add_megatron_arguments).
     _extend_cuda_graph_scope_choices(parser)
+    group.add_argument(
+        "--mtp-loss-scaling-factor-decay-ratio",
+        type=float,
+        default=None,
+        help="Multiply the BaseGPT MTP loss scale by this ratio for each additional depth.",
+    )
+
 
     return parser
 
@@ -847,6 +854,12 @@ def validate_megatron_args(args):
     """Validate Megatron arguments"""
     _align_wan_packing_seq_length(args)
     _validate_legacy_pipeline_args(args)
+    # MCore derives sft_chunkpipe_mode during validation.
+    if (
+        getattr(args, "training_phase", None) == TrainingPhase.SFT
+        and getattr(args, "enable_chunkpipe", False)
+    ):
+        args.sft = True
     validate_args(args)
 
 
@@ -864,6 +877,16 @@ def _validate_extra_tokenizer_args(args):
         args.additional_special_tokens = [
             token.strip() for token in args.additional_special_tokens.split(",")
         ]
+
+
+def sft_uses_variable_seq_lengths(args):
+    """Overlap and certain MoE dispatchers need fixed shapes even in SFT."""
+    if getattr(args, "use_fixed_seq_lengths", False) or getattr(args, "tp_comm_overlap", False):
+        return False
+    return not (
+        (getattr(args, "num_experts", None) or 0) > 0
+        and getattr(args, "moe_token_dispatcher_type", None) in ("allgather", "alltoall_seq")
+    )
 
 
 def _validate_extra_sft_args(args):
@@ -908,22 +931,7 @@ def _validate_extra_sft_args(args):
             args.sft_sort_batch is None or not args.sft_sort_batch
         ), '--sft-sort-batch" cannot be used together with --sft-data-streaming'
 
-    if args.use_fixed_seq_lengths:
-        args.variable_seq_lengths = False
-    else:
-        # Defaults to True but enforced as fixed-length for specific features (e.g., tp-comm-overlap/ moe allgather)
-        args.variable_seq_lengths = True
-        if args.tp_comm_overlap:
-            # tp_comm_overlap requires fixed-length
-            args.variable_seq_lengths = False
-
-        if (
-            args.num_experts is not None
-            and args.num_experts > 0
-            and args.moe_token_dispatcher_type in ["allgather", "alltoall_seq"]
-        ):
-            # allgather or alltoall_seq requires fixed-length
-            args.variable_seq_lengths = False
+    args.variable_seq_lengths = sft_uses_variable_seq_lengths(args)
 
     if args.packing_sft_data:
         if args.micro_batch_size > 1:
@@ -958,19 +966,10 @@ def _validate_extra_sft_args(args):
     # set to True in megatron arguments.py, so we don't need to re-check it.
     # `data_parallel_size` is recomputed locally with megatron's formula.
     if getattr(args, "enable_chunkpipe", False):
-        # A-series (Ampere / sm80) fused-DSA backend only supports ChunkPipe in
-        # pretrain; the SFT ChunkPipe path is not implemented for it yet.
-        from loongforge.models.common.experimental_attention_variant.dsa_kernel_backend import (
-            BACKEND_SM80,
-            resolve_backend_name,
-        )
-
-        if resolve_backend_name(args) == BACKEND_SM80:
+        if getattr(args, "use_dsa_fused", False):
             raise NotImplementedError(
-                "SFT ChunkPipe is not supported on the sm80 (A-series / Ampere) "
-                "fused-DSA backend yet; only pretrain is supported. Use "
-                "--training-phase pretrain, or select a non-sm80 "
-                "--dsa-kernel-backend."
+                "LF fused DSA requires fixed-size caches and cannot consume packed SFT "
+                "ChunkPipe groups. Disable --use-dsa-fused or --enable-chunkpipe."
             )
         if args.sft_data_streaming:
             raise NotImplementedError(
@@ -1191,19 +1190,9 @@ def _check_arg_is_not_none(args, arg):
 # Adapted from megatron/training/arguments.py
 def validate_custom_model_args(name: str, args: argparse.Namespace, component_config: Mapping) -> None:
     """Validate non-foundation model arguments."""
-    if args.custom_pipeline_recompute_layers is not None:
-        assert args.recompute_granularity == "full", \
-            "recompute-granularity should be full, when custom-pipeline-recompute-layers is set."
-
-        pp_recompute_splits = []
-        if args.custom_pipeline_recompute_layers.find(',') != -1:
-            pp_recompute_splits = [int(s) for s in args.custom_pipeline_recompute_layers.split(',')]
-
-        assert len(pp_recompute_splits) == args.pipeline_model_parallel_size, (
-            f"the number of elements in --custom-pipeline-recompute-layers must be equal to "
-            f"pipeline size {args.pipeline_model_parallel_size}")
-
-        args.custom_pipeline_recompute_layers = pp_recompute_splits
+    if getattr(args, "custom_pipeline_recompute_layers", None) is not None:
+        warnings.warn(f"Ignoring foundation-only custom_pipeline_recompute_layers for {name}.")
+        args.custom_pipeline_recompute_layers = None
     # Temporary model parallel size. Added by loongforge
     if args.pipeline_model_parallel_size > 1:
         warnings.warn(f"WARNING: Now for {name}, we only support pipeline model parallel size 1.")
@@ -1840,7 +1829,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         args.iterations_to_skip.extend(iterations_to_skip_from_file)
 
     # Make sure all functionality that requires Gloo process groups is disabled.
-    if not args.enable_gloo_process_groups:
+    if not args.use_gloo_process_groups:
         if args.use_distributed_optimizer:
             # If using distributed optimizer, must use distributed checkpointing.
             # Legacy checkpointing uses Gloo process groups to collect full distributed

@@ -40,6 +40,7 @@ from megatron.core.utils import (
     check_param_hashes_across_dp_replicas,
     get_model_config,
     StragglerDetector,
+    unwrap_model,
 )
 from megatron.core.num_microbatches_calculator import (
     get_num_microbatches,
@@ -73,7 +74,13 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallel as megatron_FSDP,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.optimizer import get_megatron_optimizer, OptimizerConfig
+from megatron.core.optimizer import (
+    OptimizerConfig,
+    ParamGroupOverride,
+    ParamKey,
+    get_megatron_optimizer,
+    get_standard_config_overrides,
+)
 from megatron.core.rerun_state_machine import get_rerun_state_machine, RerunDataIterator, RerunState
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_utils import track_moe_metrics
@@ -100,7 +107,6 @@ from .checkpointing import (
 from megatron.training.utils import (
     calc_params_l2_norm,
     report_memory,
-    unwrap_model,
     update_use_dist_ckpt,
     logical_and_across_model_parallel_group,
     reduce_max_stat_across_model_parallel_group,
@@ -108,8 +114,8 @@ from megatron.training.utils import (
 )
 from megatron.training.theoretical_memory_usage import report_theoretical_memory
 from megatron.training.async_utils import maybe_finalize_async_save
+from megatron.training.utils.log_utils import append_to_progress_log
 from megatron.training.training import (
-    append_to_progress_log,
     print_datetime,
     build_train_valid_test_data_iterators,
     evaluate_and_print_results,
@@ -135,16 +141,9 @@ from .initialize import initialize_loongforge_megatron
 from loongforge.data.dp_balance.train_hooks import train_step_decorator, train_log_decorator
 
 
-# Add project root to Python path
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+from loongforge._hf_bridge import ensure_bridge_path, is_hf_checkpoint, resolve_convert_pp_layout
 
-# Add tools directory to Python path
-tools_path = os.path.join(project_root, "tools")
-if tools_path not in sys.path:
-    sys.path.insert(0, tools_path)
-
+ensure_bridge_path()
 from mcore_bridge.checkpoint.hf_checkpoint_loader import load_hf_checkpoint_online
 from mcore_bridge.checkpoint.hf_checkpoint_saver import save_hf_checkpoint_online
 
@@ -192,45 +191,6 @@ def register_per_microbatch_graph_wrapper(model_name: str, wrapper_cls: type):
 def get_per_microbatch_graph_wrapper(model_name: str):
     """Look up a registered per-microbatch CUDA graph wrapper, or None."""
     return _PER_MICROBATCH_GRAPH_REGISTRY.get(model_name)
-
-
-def is_hf_checkpoint(load_path):
-    """Check if the checkpoint is in HuggingFace format."""
-    if load_path is None:
-        return False
-    safe_index_path = os.path.join(load_path, "model.safetensors.index.json")
-    safe_path = os.path.join(load_path, "model.safetensors")
-    bin_index_path = os.path.join(load_path, "pytorch_model.bin.index.json")
-    bin_path = os.path.join(load_path, "pytorch_model.bin")
-    return (
-        os.path.exists(safe_index_path)
-        or os.path.exists(safe_path)
-        or os.path.exists(bin_index_path)
-        or os.path.exists(bin_path)
-    )
-
-
-def _resolve_convert_pp_layout(model_config):
-    """Resolve ``pipeline_model_parallel_layout`` for the Bridge converter.
-
-    For pure-LLM configs the layout lives on ``model_config`` itself. For VLM
-    (OmniCombinationModel / VLMModelConfig) configs it lives on the foundation
-    sub-config, because VLMModelConfig does not carry the field at the top
-    level. Returning None here makes the converter fall back to a balanced VPP
-    partition, which disagrees with the model's custom layout and breaks
-    ``load_state_dict(strict=True)`` during bridge online loading.
-    """
-    layout = getattr(model_config, "pipeline_model_parallel_layout", None)
-    if layout is None:
-        foundation = getattr(model_config, "foundation", None)
-        if foundation is not None:
-            layout = getattr(foundation, "pipeline_model_parallel_layout", None)
-    if layout is None:
-        return None
-    # Parser._build_param_dict requires convert_pp_layout.layout to be populated.
-    if getattr(layout, "layout", None) is None:
-        return None
-    return layout
 
 
 @torch.no_grad()
@@ -335,6 +295,7 @@ class MegatronTrainer(object):
         process_non_loss_data_func=None,
         get_embedding_ranks=None,
         get_position_embedding_ranks=None,
+        pretrain_func=None,
     ):
         """
         train_valid_test_dataset_provider: a function that takes the size of
@@ -352,6 +313,7 @@ class MegatronTrainer(object):
             tensorboard. It takes `collected data`(list of tensors),
             `current iteration index` and `tensorboard writer` as arguments.
         """
+        self.pretrain_func = pretrain_func or pretrain
         self.train_args = train_args
         self.train_valid_test_datasets_provider = train_valid_test_dataset_provider
         self.model_provider = model_provider
@@ -365,7 +327,7 @@ class MegatronTrainer(object):
         """start training"""
         self.train_valid_test_datasets_provider.is_distributed = True
 
-        pretrain(
+        self.pretrain_func(
             train_args=self.train_args,
             train_valid_test_dataset_provider=self.train_valid_test_datasets_provider,
             model_provider=self.model_provider,
@@ -445,7 +407,7 @@ def pretrain(
     timers = get_timers()
 
     if args.log_progress:
-        append_to_progress_log("Starting job")
+        append_to_progress_log(args.save, "Starting job")
 
     # Initialize fault tolerance
     # NOTE: ft_integration functions other than `setup` are no-op if the FT is not initialized
@@ -836,7 +798,7 @@ def get_model(
             # Temporarily set args.load for load_hf_checkpoint_online
             orig_load = args.load
             args.load = args.pretrained_checkpoint
-            _pp_layout = _resolve_convert_pp_layout(model_config)
+            _pp_layout = resolve_convert_pp_layout(model_config)
             if _pp_layout is not None:
                 args.convert_pp_layout = _pp_layout
 
@@ -910,7 +872,7 @@ def get_model(
 
     # Fp16 conversion.
     if args.fp16 or args.bf16:
-        param_pattern = args.use_fp32_dtype_for_param_pattern
+        param_pattern = getattr(args, "use_fp32_dtype_for_param_pattern", None)
         if param_pattern and not isinstance(param_pattern, list):
             param_pattern = [param_pattern]
 
@@ -985,7 +947,6 @@ def get_model(
             if args.use_megatron_fsdp and args.use_precision_aware_optimizer:
                 kwargs["preserve_fp32_weights"] = False
 
-            kwargs["force_turn_on_bucketing"] = args.force_turn_on_bucketing
             ddp_config = DistributedDataParallelConfig(**kwargs)
 
             # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
@@ -1087,26 +1048,19 @@ def setup_model_and_optimizer(
     config = OptimizerConfig(**kwargs)
     config.timers = timers
 
-    # If the user is asking for a non-zero embedding init std, skip weight decay for embeddings
-    # to avoid embeddings from shrinking to zero as recommended in https://arxiv.org/abs/2312.16903
-    # default_skip_embedding_weight_decay=args.embedding_init_method_std is not None,
-
-    # Control whether to force every parameter into the weight‑decay group.
-    # Legacy default (flag unset) keeps the old behavior: force everything.
-    # When --force-all-weight-decay true/false is provided, we respect that choice.
-    if getattr(args, "force_all_weight_decay", None):
-        no_wd_decay_cond = (False,)
+    # MCore 0.20 moved weight-decay grouping into config_overrides. Preserve the
+    # legacy LoongForge rule: a non-zero embedding init std excludes embedding
+    # weights from weight decay (https://arxiv.org/abs/2312.16903).
+    config_overrides = get_standard_config_overrides(config=config)
+    if getattr(args, "embedding_init_method_std", None) is not None:
+        config_overrides[ParamKey(name="*embedding*")] = ParamGroupOverride(wd_mult=0.0)
 
     optimizer = get_megatron_optimizer(
         config,
         model,
-        no_wd_decay_cond,
-        scale_lr_cond,
-        lr_mult,
-        use_gloo_process_groups=args.enable_gloo_process_groups,
-        # If the user is asking for a non-zero embedding init std, skip weight decay for embeddings
-        #  to avoid embeddings from shrinking to zero as recommended in https://arxiv.org/abs/2312.16903
-        default_skip_embedding_weight_decay=args.embedding_init_method_std is not None,
+        config_overrides=config_overrides,
+        use_gloo_process_groups=args.use_gloo_process_groups,
+        dump_param_to_param_group_map=args.dump_param_to_param_group_map,
     )
     opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -1207,7 +1161,7 @@ def setup_model_and_optimizer(
             "Megatron FSDP and HF checkpoint loading cannot be used together. Please set --use-megatron-fsdp to False."
         )
         timers("load-checkpoint", log_level=0).start(barrier=True)
-        _pp_layout = _resolve_convert_pp_layout(model_config)
+        _pp_layout = resolve_convert_pp_layout(model_config)
         if _pp_layout is not None:
             args.convert_pp_layout = _pp_layout
             print_rank_0(
@@ -1295,6 +1249,7 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
     tokens_so_far = args.consumed_train_samples * args.seq_length
     saved_ckpt_prefix = "Saving async checkpoint" if args.async_save else "Saved checkpoint"
     append_to_progress_log(
+        args.save,
         f"{saved_ckpt_prefix}\tIteration: {iteration}\t"
         f"Job throughput: {job_throughput:.1f} TFLOP/s/GPU\t"
         f"Cumulative throughput: {cumulative_throughput:.1f} TFLOP/s/GPU\t"
@@ -2403,7 +2358,10 @@ def train(
     # Setup some training config params.
     config.grad_scale_func = optimizer.scale_loss
     config.timers = timers
-    if isinstance(model[0], (megatron_FSDP, DDP)) and args.overlap_grad_reduce:
+    is_ddp_or_megatron_fsdp = isinstance(model[0], DDP) or (
+        isinstance(megatron_FSDP, type) and isinstance(model[0], megatron_FSDP)
+    )
+    if is_ddp_or_megatron_fsdp and args.overlap_grad_reduce:
         assert config.no_sync_func is None, (
             "When overlap_grad_reduce is True, config.no_sync_func must be None; "
             "a custom no_sync_func is not supported when overlapping grad-reduce"

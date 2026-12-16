@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -16,6 +17,13 @@ from torch import Tensor
 from transformer_engine.pytorch.attention.rope import (
     apply_rotary_pos_emb as te_apply_rotary_pos_emb,
 )
+
+try:
+    _TE_ROPE_HAS_MSCALE = "mscale" in inspect.signature(
+        te_apply_rotary_pos_emb
+    ).parameters
+except (TypeError, ValueError):
+    _TE_ROPE_HAS_MSCALE = True
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -88,6 +96,7 @@ def apply_rotary_pos_emb(
     rotary_interleaved: bool = False,
     mscale: float = 1.0,
     cp_group: torch.distributed.ProcessGroup = None,
+    max_seqlen: Optional[int] = None,
 ):
     """
     Reroute to the appropriate apply_rotary_pos_emb function depending on
@@ -95,16 +104,23 @@ def apply_rotary_pos_emb(
 
     NOTE: the RoPE of vision model should not be applied like thd-format because all
     freqs of each token have been computed.
+
+    ``max_seqlen`` is part of the MCore 0.20 ``apply_rotary_fn`` call contract.
+    Vision frequencies are already materialized per token, so no length-based
+    cache lookup is needed here; the argument is accepted explicitly rather
+    than dropped through ``**kwargs``.
     """
 
-    if config.apply_rope_fusion:
+    # Older TE only supports unit scaling. Fall through for non-unit scaling.
+    if config.apply_rope_fusion and (_TE_ROPE_HAS_MSCALE or mscale == 1.0):
+        scale = {"mscale": mscale} if _TE_ROPE_HAS_MSCALE else {}
         return te_apply_rotary_pos_emb(
             t.unsqueeze(1),
             freqs,
             tensor_format="sbhd",
             interleaved=rotary_interleaved,
             fused=True,
-            mscale=mscale,
+            **scale,
         ).squeeze(1)
 
     return _apply_rotary_pos_emb_bshd(

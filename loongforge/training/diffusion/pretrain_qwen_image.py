@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 
 from loongforge.data.diffusion.latent_dataset import TensorDataset
 from loongforge.models.factory import get_model_provider
-from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.engines.megatron.runner import MegatronTrainer, pretrain as training_utils_pretrain
 from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.engines.megatron import get_args, get_model_config, print_rank_0
@@ -343,4 +343,5 @@ def pretrain_qwen_image_trainer(train_args):
         model_provider=model_provider,
         model_type=ModelType.encoder_or_decoder,
         forward_step_func=partial(forward_step, diffusion),
+        pretrain_func=training_utils_pretrain,
     )

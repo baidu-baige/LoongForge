@@ -120,6 +120,7 @@ class Glm5NextConfig(BaseModelMLAConfig):
     attention_dropout: float = 0.0
     add_bias_linear: bool = False
     add_qkv_bias: bool = False
+    qk_layernorm: bool = True
     gated_linear_unit: bool = True
     activation_func: object = F.silu
     activation_func_clamp_value: float | None = 10.0
@@ -138,6 +139,7 @@ class Glm5NextConfig(BaseModelMLAConfig):
     moe_router_dtype: str | None = "fp32"
     moe_token_dispatcher_type: str = "allgather"
     moe_grouped_gemm: bool = False
+    moe_use_legacy_grouped_gemm: bool = False
     moe_layer_freq: list[int] | int | None = None
     enable_hyper_connections: bool = True
     num_residual_streams: int = 4
@@ -187,6 +189,8 @@ class Glm5NextConfig(BaseModelMLAConfig):
         self.moe_router_group_topk = self.topk_group
         self.moe_router_topk_scaling_factor = self.routed_scaling_factor
         self.num_residual_streams = self.hc_mult
+        self.enable_mhc_connections = bool(self.enable_hyper_connections)
+        self.mhc_num_residual_streams = self.num_residual_streams
         self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
         self.layernorm_epsilon = self.rms_norm_eps
         self.activation_func_clamp_value = self.swiglu_limit

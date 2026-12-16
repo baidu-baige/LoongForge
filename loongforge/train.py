@@ -4,7 +4,16 @@
 """Training entry that picks the engine for a model and runs its registered recipe."""
 
 import argparse
+import os
 import sys
+
+# Direct script execution starts with the package directory on sys.path.
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from loongforge._hf_bridge import ensure_bridge_path
+
+ensure_bridge_path()
 
 from loongforge.models.catalog import TrainingEngine, get_model_spec
 from loongforge.training.trainer_builder import build_model_trainer
