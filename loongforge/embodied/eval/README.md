@@ -21,25 +21,25 @@ Benchmark env (client)                          Policy server
                            PolicyRequest / Response
 ```
 
-Every benchmark drives the same four-stage chain: `Adapter.obs_to_canonical` → `PayloadBuilder.build` → `model.predict_action` (over RPC) → `ActionDecoder`. Details for code contributors: the [evaluation protocol](docs/eval_protocol.md) and the [model integration guide](docs/model_integration.md).
+Every benchmark drives the same four-stage chain: `Adapter.obs_to_canonical` → `PayloadBuilder.build` → `model.predict_action` (over RPC) → `ActionDecoder`. Details for code contributors: the [evaluation protocol](../../../docs/source/embodied_tutorial/eval_docs/eval_protocol.md) and the [model integration guide](../../../docs/source/embodied_tutorial/eval_docs/model_integration.md).
 
 ## Docs
 
 | Doc | Audience | Content |
 |---|---|---|
-| [User guide](docs/user_guide_en.md) | eval users | Supported models/benchmarks, quick start, config reference, outputs, troubleshooting |
-| [Benchmark pages](docs/benchmarks/libero.md) | eval users | Per-benchmark reproduction guides (env setup, run, verification) |
-| [Model integration](docs/model_integration.md) | code contributors | New-model integration checklist + `predict_action` contract + development notes |
-| [Evaluation protocol](docs/eval_protocol.md) | code contributors | Architecture, components, data protocol, PolicyClient interface |
-| [Benchmark environments](docs/benchmark_envs.md) | eval users | Verified per-benchmark env version records (install per the official benchmark homepages) |
+| [User guide](../../../docs/source/embodied_tutorial/eval_docs/user_guide.md) | eval users | Supported models/benchmarks, quick start, config reference, outputs, troubleshooting |
+| [Benchmark pages](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/index.md) | eval users | Per-benchmark reproduction guides (env setup, run, verification) |
+| [Model integration](../../../docs/source/embodied_tutorial/eval_docs/model_integration.md) | code contributors | New-model integration checklist + `predict_action` contract + development notes |
+| [Evaluation protocol](../../../docs/source/embodied_tutorial/eval_docs/eval_protocol.md) | code contributors | Architecture, components, data protocol, PolicyClient interface |
+| [Benchmark environments](../../../docs/source/embodied_tutorial/eval_docs/benchmark_envs.md) | eval users | Verified per-benchmark env version records (install per the official benchmark homepages) |
 | [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md) | eval users | Multi-GPU orchestration: config reference, chunk execution, N calibration, result-alignment caveats |
 
 ## Quick Start
 
 The example below runs LIBERO with pi05:
 
-1. **Set up the LIBERO environment** — please refer to the official [LIBERO repository](https://github.com/Lifelong-Robot-Learning/LIBERO) for installation; for the eval client deps and common issues, check the [LIBERO guide](docs/benchmarks/libero.md#step-1-environment-setup); the verified environment version lists are in [benchmark_envs.md](docs/benchmark_envs.md).
-2. **Get the weights and edit the config** — download [lerobot/pi05_libero_finetuned_v044](https://huggingface.co/lerobot/pi05_libero_finetuned_v044), then fill the `/path/to/...` placeholders in `examples/embodied/pi05/eval/configs/libero/object_smoke.yaml`. A field-by-field example: the [user guide](docs/user_guide_en.md#2-quick-start); the config layout: [user guide §3](docs/user_guide_en.md#3-configuration-reference).
+1. **Set up the LIBERO environment** — please refer to the official [LIBERO repository](https://github.com/Lifelong-Robot-Learning/LIBERO) for installation; for the eval client deps and common issues, check the [LIBERO guide](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/libero.md#step-1-environment-setup); the verified environment version lists are in [benchmark_envs.md](../../../docs/source/embodied_tutorial/eval_docs/benchmark_envs.md).
+2. **Get the weights and edit the config** — download [lerobot/pi05_libero_finetuned_v044](https://huggingface.co/lerobot/pi05_libero_finetuned_v044), then fill the `/path/to/...` placeholders in `examples/embodied/pi05/eval/configs/libero/object_smoke.yaml`. A field-by-field example: the [user guide](../../../docs/source/embodied_tutorial/eval_docs/user_guide.md#2-quick-start); the config layout: [user guide §3](../../../docs/source/embodied_tutorial/eval_docs/user_guide.md#3-configuration-reference).
 
 3. **Run** — execute the script inside the **benchmark** environment:
 
@@ -48,7 +48,7 @@ The example below runs LIBERO with pi05:
     examples/embodied/pi05/eval/run_libero_eval.sh
     ```
 
-The LIBERO simulator runs in the benchmark environment; the policy server is launched from the YAML `server.python` field, pointing at the LoongForge environment. Other models/benchmarks: the [user guide](docs/user_guide_en.md) and the [benchmark pages](docs/benchmarks/libero.md).
+The LIBERO simulator runs in the benchmark environment; the policy server is launched from the YAML `server.python` field, pointing at the LoongForge environment. Other models/benchmarks: the [user guide](../../../docs/source/embodied_tutorial/eval_docs/user_guide.md) and the [benchmark pages](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/index.md).
 
 To run several sim workers per GPU behind a global queue, add `servers:` and `pools:` to the YAML and use the parallel entry (`examples/embodied/pi05/eval/run_*_eval_parallel.sh`). Configuration, chunk switches, N calibration and result-alignment caveats: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
 
@@ -78,35 +78,44 @@ Full config reference, N calibration and result-alignment caveats: [Parallel eva
 
 ## Supported Matrix
 
-| | LIBERO | CALVIN | SimplerEnv (WidowX) | RoboTwin | ManiSkill |
-|---|---|---|---|---|---|
-| **pi05** | ✅ task success ([lerobot/pi05_libero_finetuned_v044](https://huggingface.co/lerobot/pi05_libero_finetuned_v044)) | connectivity only | connectivity only | ✅ task success ([motus-robotics/pi0.5_robotwin2](https://huggingface.co/motus-robotics/pi0.5_robotwin2)) | connectivity only |
-| **xvla** | ✅ task success ([2toINF/X-VLA-LIBERO](https://huggingface.co/2toINF/X-VLA-LIBERO)) | connectivity only | ✅ task success ([2toINF/X-VLA-WidowX](https://huggingface.co/2toINF/X-VLA-WidowX)) | ✅ task success ([2toINF/X-VLA-RoboTwin2](https://huggingface.co/2toINF/X-VLA-RoboTwin2)) | connectivity only |
-| **GR00T-N1.6** | ✅ task success ([0xAnkitSingh/GR00T-N1.6-LIBERO](https://huggingface.co/0xAnkitSingh/GR00T-N1.6-LIBERO)) | — | ✅ task success ([nvidia/GR00T-N1.6-bridge](https://huggingface.co/nvidia/GR00T-N1.6-bridge)) | — | — |
-| **GR00T-N1.7** | ✅ task success ([nvidia/GR00T-N1.7-LIBERO](https://huggingface.co/nvidia/GR00T-N1.7-LIBERO)) | — | ✅ task success ([nvidia/GR00T-N1.7-SimplerEnv-Bridge](https://huggingface.co/nvidia/GR00T-N1.7-SimplerEnv-Bridge)) | — | — |
+| Model | LIBERO | CALVIN | SimplerEnv (WidowX) | RoboTwin | RoboDojo | ManiSkill |
+|---|---|---|---|---|---|---|
+| **Pi0.5** | task success ([lerobot/pi05_libero_finetuned_v044](https://huggingface.co/lerobot/pi05_libero_finetuned_v044)) | connectivity only | connectivity only | task success ([motus-robotics/pi0.5_robotwin2](https://huggingface.co/motus-robotics/pi0.5_robotwin2)) | task success (`ckpt/RoboDojo/Pi_05`) | connectivity only |
+| **xvla** | task success ([2toINF/X-VLA-LIBERO](https://huggingface.co/2toINF/X-VLA-LIBERO)) | connectivity only | task success ([2toINF/X-VLA-WidowX](https://huggingface.co/2toINF/X-VLA-WidowX)) | task success ([2toINF/X-VLA-RoboTwin2](https://huggingface.co/2toINF/X-VLA-RoboTwin2)) | task success (`ckpt/RoboDojo/X_VLA`) | connectivity only |
+| **GR00T-N1.6** | task success ([0xAnkitSingh/GR00T-N1.6-LIBERO](https://huggingface.co/0xAnkitSingh/GR00T-N1.6-LIBERO)) | — | task success ([nvidia/GR00T-N1.6-bridge](https://huggingface.co/nvidia/GR00T-N1.6-bridge)) | — | smoke run only — no official RoboDojo checkpoint | — |
+| **GR00T-N1.7** | task success ([nvidia/GR00T-N1.7-LIBERO](https://huggingface.co/nvidia/GR00T-N1.7-LIBERO)) | — | task success ([nvidia/GR00T-N1.7-SimplerEnv-Bridge](https://huggingface.co/nvidia/GR00T-N1.7-SimplerEnv-Bridge)) | — | task success (`ckpt/RoboDojo/GR00T_N17`) | — |
+| **FastWAM** | task success | — | — | task success | task success (`ckpt/RoboDojo/FastWAM`) | — |
+| **LingBot-VA** | task success (Long) | — | — | task success | per-episode agreement with the official run (`ckpt/RoboDojo/Lingbot_VA` scores ~0 on RoboDojo) | — |
+| **LingBot-VLA-v2** | — | — | — | task success ([robbyant/lingbot-vla-v2-6b-robotwin](https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin)) | — | — |
+| **Spatial_Forcing** | — | — | — | — | task success (`ckpt/RoboDojo/Spatial_Forcing`) | — |
+| **DreamZero-AgiBot** | — | — | — | — | smoke run only — no official RoboDojo checkpoint | — |
 
-- **Task success**: at least one episode passed the benchmark's official success criterion.
-- **Weights**: parentheses show the Hugging Face weight (`org/name`) that achieved the run.
+- **Task success**: at least one episode passed the benchmark's official success criterion. RoboDojo results check the evaluation pipeline against released checkpoints, not LoongForge training results.
+- **Weights**: RoboDojo checkpoint paths are relative to [RoboDojo-Benchmark/RoboDojo](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo). See the [RoboDojo guide](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/robodojo.md) for verification details.
 - **Connectivity only**: the pipeline runs with `random_init: true` and no score — either no domain weights are released, or the benchmark assets block a full run (e.g. xvla CALVIN: the weights are public, but the official online rollout needs the original-format validation dataset).
-- **—**: not supported yet — coming soon.
-- **GR00T-N1.7** additionally needs `transformers 4.57.3` in the policy env, the version Isaac-GR00T declares. The 5.3.0 our own `pyproject.toml` installs silently degrades every benchmark (`libero_10` 46/50 → 11/50, WidowX 85/120 → 35/120). See the [LIBERO](docs/patches/libero/gr00t_n1_7.md) / [SimplerEnv](docs/patches/simplerenv/gr00t_n1_7.md) guides.
-- **Detailed results**: see the per-benchmark [benchmark pages](docs/benchmarks/libero.md).
+- **—**: no result listed.
+- **GR00T-N1.7** additionally needs `transformers 4.57.3` in the policy env, the version Isaac-GR00T declares. The 5.3.0 our own `pyproject.toml` installs silently degrades every benchmark (`libero_10` 46/50 → 11/50, WidowX 85/120 → 35/120). See the [LIBERO](../../../examples/embodied/gr00t_n1_7/LIBERO/README.md#3-evaluation-setup) / [SimplerEnv](../../../examples/embodied/gr00t_n1_7/SimplerEnv/README.md#3-evaluation-setup) guides.
+- **Detailed results**: see the [benchmark pages](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/index.md).
 
 ## Performance
 
-Parallel evaluation runs one inference service per GPU plus `N` sim workers per GPU behind a global queue, and accelerates the official scripts while leaving success rates unchanged. Measured on 8×A800-80GB (LIBERO full 2000 episodes, same-backend pairing; RoboTwin full 5000 episodes, GPU-sim):
+Parallel evaluation runs one inference service per GPU plus `N` sim workers per GPU behind a global queue. Measured on 8×A800-80GB (LIBERO full 2000 episodes, same-backend pairing; RoboTwin full 5000 episodes, GPU-sim):
 
-| Model | Benchmark | Scope | Before | After (E2E) | After (steady) | Speedup (E2E / steady) |
+| Model | Benchmark | Scope | Before | After (E2E) | After (worker) | Speedup (E2E / worker) |
 |---|---|---|---|---|---|---|
-| π0.5 | LIBERO (EGL) | 4 suites, 50 ep/task | 80.24 min | 16.28 min | 12.55 min | 4.9× / 6.1× |
-| π0.5 | RoboTwin | clean, 100 ep/task | 41.03 h | 1.77 h | 1.668 h | 23.2× / 24.6× |
-| FastWAM | LIBERO (OSMesa) | 4 suites, 50 ep/task | 173.7 min | 20.32 min | 16.80 min | 8.5× / 10.1× |
+| Pi0.5 | LIBERO (EGL) | 4 suites, 50 ep/task | 80.24 min | 16.28 min | 12.55 min | 4.9× / 6.4× |
+| Pi0.5 | RoboTwin | Easy, 100 ep/task | 41.03 h | 1.77 h | 1.668 h | 23.2× / 24.6× |
+| FastWAM | LIBERO (OSMesa) | 4 suites, 50 ep/task | 173.7 min | 20.32 min | 16.80 min | 8.5× / 10.3× |
 | FastWAM | LIBERO (EGL) | 4 suites, 50 ep/task | 73.9 min | 18.02 min | 14.57 min | 4.1× / 5.1× |
-| FastWAM | RoboTwin | clean, 100 ep/task | 28.6 h | 1.93 h | 1.84 h | 14.8× / 15.5× |
-| FastWAM | RoboTwin | random, 100 ep/task | 32.0 h | 2.36 h | 2.29 h | 13.5× / 14.0× |
+| FastWAM | RoboTwin | Easy, 100 ep/task | 28.6 h | 1.93 h | 1.84 h | 14.8× / 15.5× |
+| FastWAM | RoboTwin | Hard, 100 ep/task | 32.0 h | 2.36 h | 2.29 h | 13.5× / 14.0× |
 
-`Before` = unaccelerated (official serial) evaluation; `After` = parallel evaluation (E2E = coordinator start to last record, steady = worker phase only, model load excluded). Per-benchmark measured tables and N sweeps: [LIBERO](docs/benchmarks/libero.md), [RoboTwin](docs/benchmarks/robotwin.md); shared configuration and calibration: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
+`Before` is the official LIBERO script with the same rendering backend, or the original RoboTwin setup for each model (16 slots for FastWAM Easy). RoboTwin Easy and Hard correspond to `demo_clean` and `demo_randomized`.
+
+Both speedups use the full `Before` time as the numerator. Divide by `After (E2E)` for the end-to-end speedup (coordinator start to last record), or by `After (worker)` for the worker-phase ratio (excluding parallel service startup). Use E2E to compare total run times. Displayed times are rounded, so ratios calculated from them may differ slightly from the benchmark reports.
+
+Measured runs and worker-count sweeps: [LIBERO](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/libero.md#measured-speedup) and [RoboTwin](../../../docs/source/embodied_tutorial/eval_docs/benchmarks/robotwin.md#measured-speedup); shared configuration and calibration: [Parallel evaluation](../../../docs/source/embodied_tutorial/eval_docs/parallel_eval.md).
 
 ## Model Interface
 
-LoongForge model servers share a `predict_action(images, instructions, state=None, dataset_stats=None)` interface instead of a bespoke policy adapter per model. Client-side payload assembly lives in the per-model `PayloadBuilder`; env-side action decoding lives in the `ActionDecoder`; normalization stays inside the model's `predict_action()`. Architecture and protocol: the [evaluation protocol](docs/eval_protocol.md). Step-by-step integration checklist: the [model integration guide](docs/model_integration.md).
+LoongForge model servers share a `predict_action(images, instructions, state=None, dataset_stats=None)` interface instead of a bespoke policy adapter per model. Client-side payload assembly lives in the per-model `PayloadBuilder`; env-side action decoding lives in the `ActionDecoder`; normalization stays inside the model's `predict_action()`. Architecture and protocol: the [evaluation protocol](../../../docs/source/embodied_tutorial/eval_docs/eval_protocol.md). Step-by-step integration checklist: the [model integration guide](../../../docs/source/embodied_tutorial/eval_docs/model_integration.md).
