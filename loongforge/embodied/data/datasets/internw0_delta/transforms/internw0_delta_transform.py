@@ -15,6 +15,7 @@ import torch
 from loongforge.embodied.data.datasets.transforms.base import BaseTransform
 from loongforge.embodied.data.datasets.transforms.registry import (
     TransformBuilderContext,
+    register_transform_builder,
 )
 from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
     DEFAULT_ROBOT_PROMPT,
@@ -332,6 +333,7 @@ class InternW0KeyMappingTransform(BaseTransform):
         return output
 
 
+@register_transform_builder("internw0_delta")
 def build_internw0_transforms(ctx: TransformBuilderContext):
     """Build the native InternW0 per-sample transform."""
     if get_internw0_capabilities(ctx.dataset).is_prepared:

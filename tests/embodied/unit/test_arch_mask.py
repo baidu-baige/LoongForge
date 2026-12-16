@@ -21,9 +21,14 @@ import math
 import pytest
 import torch
 
+from loongforge.embodied.input_masks import MaskInputs, fold_causal_frame_padding, mask_columns, mask_scope
+from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec
+from loongforge.embodied.model.arch.geometry import GeometrySpec
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
 from loongforge.embodied.model.arch.visibility.mask import (
-    KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask, Scenario)
+    KNOWN_BACKENDS, AttentionPlan, Capability, CompiledMask,
+    Scenario, pack_key_masks)
+from loongforge.embodied.model.arch.factory.internw0_delta.preprocess import _video_token_masks
 from loongforge.embodied.model.arch.visibility.rules import (
     frame_causal, same_stream, stream_edge)
 
@@ -334,3 +339,214 @@ def test_supports_negotiation_table():
         same_stream(), Scenario(phase="train",
                                 backend="varlen")) is Capability.EXACT
     assert cap(backend="flash") is Capability.UNSUPPORTED
+
+
+def test_loss_mask_combines_cells_steps_and_features_without_modifying_inputs():
+    rule = LossMaskSpec("pad", keep_key="keep", valid_key="cells", dim_pad_key="features")
+    assert rule.batch_keys == ("pad", "keep", "cells", "features")
+    raw = torch.zeros(1, 3, 2)
+    batch = {
+        "pad": torch.tensor([[False, True, True]]),
+        "keep": torch.tensor([[False, True, False]]),
+        "cells": torch.tensor([[[True, True, True], [True, False, True]]]).transpose(1, 2),
+        "features": torch.tensor([[True, False]]),
+    }
+    original = batch["cells"].clone()
+    assert rule.padded(batch, raw, stream="sensor", temporal_stride=1).tolist() == [[False, False, True]]
+    valid = rule.valid(batch, raw, stream="sensor")
+    assert valid.tolist() == [[[False, True], [False, False], [False, False]]]
+    torch.testing.assert_close(batch["cells"], original)
+    assert rule.valid({}, raw, stream="sensor") is None
+
+
+@pytest.mark.parametrize("key", ["", 3, []])
+def test_loss_mask_rejects_invalid_field_names(key):
+    with pytest.raises(ValueError, match="nonempty"):
+        LossMaskSpec("pad", valid_key=key)
+
+
+def test_canvas_validity_projection_helpers():
+    """Latent and patch masks require full-cell coverage."""
+    video = torch.zeros(2, 4, 3, 4, 4)
+    pixel = torch.ones(2, 8, 8, dtype=torch.bool)
+    pixel[0, 6:, :] = False
+    pixel[1, 7, 7] = False
+    masks = MaskInputs({"canvas": pixel})
+    spatial = masks.canvas("canvas", video, spatial_size=(4, 4))
+    assert spatial is not None
+    assert spatial.shape == (2, 4, 4)
+    assert spatial[0, :3].all() and not spatial[0, 3].any()
+    assert spatial[1, 3, 3].item() is False
+    for scale in (1, 255):
+        integer = MaskInputs({"canvas": pixel.to(torch.uint8) * scale})
+        assert torch.equal(integer.canvas("canvas", video, spatial_size=(4, 4)), spatial)
+    with pytest.raises(ValueError, match="canvas"):
+        masks.canvas("canvas", video, spatial_size=(0, 4))
+    with pytest.raises(ValueError, match="canvas"):
+        MaskInputs({"canvas": pixel[:, :0]}).canvas("canvas", video, spatial_size=(4, 4))
+    tokens = masks.canvas("canvas", video, spatial_size=(4, 4), patch_size=(2, 2))
+    assert tokens.tolist() == [
+        [True, True, False, False],
+        [True, True, True, False],
+    ]
+    assert masks.canvas("canvas", video, spatial_size=(4, 4)) is spatial
+    assert masks.canvas("canvas", video, spatial_size=(4, 4), patch_size=(2, 2)) is tokens
+    assert masks.canvas("missing", video, spatial_size=(4, 4)) is None
+    with pytest.raises(ValueError, match="canvas"):
+        MaskInputs({"canvas": torch.ones(2, 8)}).canvas("canvas", video, spatial_size=(4, 4))
+
+
+@pytest.mark.parametrize("patch_size", [(2, 2), (3, 4), (0, 2)])
+def test_patch_validity_rejects_partial_tiles(patch_size):
+    with pytest.raises(ValueError, match="must tile"):
+        pixels = torch.ones(2, 3, 6, dtype=torch.bool)
+        MaskInputs({"canvas": pixels}).canvas("canvas", pixels, spatial_size=(3, 6), patch_size=patch_size)
+
+
+def test_mask_columns_folding_video_tokens_and_from_stream_masks():
+    """Fold causal padding and assemble layout-ordered InternW0 masks."""
+    video = torch.zeros(2, 4, 3, 4, 4)
+    assert fold_causal_frame_padding(
+        None, video, key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+    ) is None
+    pixel_pad = torch.tensor([
+        [False, True, True, True, True, False, True, True, True],
+        [True, False, False, False, False, True, True, True, True],
+    ])
+    folded = fold_causal_frame_padding(
+        pixel_pad, video, key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+    )
+    assert folded is not None and folded.tolist() == [[False, True, False], [True, False, True]]
+    with pytest.raises(ValueError, match="image_is_pad"):
+        fold_causal_frame_padding(
+            torch.zeros(2, 5, dtype=torch.bool), video,
+            key="image_is_pad", stream="video", latent_frames=3, temporal_stride=4,
+        )
+    with pytest.raises(ValueError, match="action_is_pad"):
+        mask_columns("not-a-tensor", video, key="action_is_pad", stream="action")
+
+    geo = GeometrySpec(
+        frame_height=32, frame_width=32, num_frames=9, num_views=1,
+        vae_spatial_stride=8, vae_temporal_stride=4, patch_size=(1, 2, 2),
+        latent_channels=4, align_to=8, action_horizon=4,
+        action_video_freq_ratio=2, action_dim=3,
+    )
+    # latent_grid=(3,4,4), tokens_per_frame=4, video_seq_len=12, padded_seq_len=16
+    frame_valid = torch.tensor([[True, False, True], [True, True, False]])
+    token_valid = torch.tensor([[True, True, False, False], [True, False, True, True]])
+    v_keys, v_queries = _video_token_masks(geo, frame_valid, token_valid=token_valid)
+    assert v_keys.shape == (2, 20) and v_queries is not None and v_queries.shape == (2, 20)
+    assert not v_keys[:, 12:16].any() and not v_queries[:, 12:16].any()
+    assert torch.equal(v_keys[:, 16:], token_valid)
+    assert torch.equal(v_queries[:, 16:], token_valid)
+    v_keys_only, v_queries_none = _video_token_masks(geo, frame_valid)
+    assert v_queries_none is None and v_keys_only[:, 16:].all()
+    with pytest.raises(ValueError, match="frame_valid"):
+        _video_token_masks(geo, torch.ones(2, 2, dtype=torch.bool))
+    with pytest.raises(ValueError, match="token_valid"):
+        _video_token_masks(geo, frame_valid, token_valid=torch.ones(2, 3, dtype=torch.bool))
+
+    layout = TokenLayout(
+        segments=(SegmentRange("video", 0, 20), SegmentRange("action", 20, 24)),
+        labels={"stream_id": torch.zeros(24, dtype=torch.long)},
+    )
+    action_keys = torch.ones(2, 4, dtype=torch.bool)
+    assembled = pack_key_masks(layout, {"action": action_keys, "video": v_keys})
+    assert torch.equal(assembled, torch.cat((v_keys, action_keys), dim=1))
+
+    with pytest.raises(ValueError, match="unknown streams"):
+        pack_key_masks(layout, {"video": v_keys, "action": action_keys, "extra": action_keys})
+    with pytest.raises(KeyError, match="missing stream 'action'"):
+        pack_key_masks(layout, {"video": v_keys})
+    with pytest.raises(ValueError, match="must be bool"):
+        pack_key_masks(layout, {"video": v_keys.float(), "action": action_keys})
+    with pytest.raises(ValueError, match="must have shape"):
+        pack_key_masks(layout, {"video": v_keys[:, :-1], "action": action_keys})
+    with pytest.raises(ValueError, match="batch size mismatch"):
+        pack_key_masks(layout, {"video": v_keys, "action": action_keys[:1]})
+
+
+def test_append_stream_tokens_rejects_unknown_label_overrides_and_require_mask():
+    """``append_stream_tokens`` rejects typos and ``ConditionSpec.materialize`` enforces ``require_mask``."""
+    from loongforge.embodied.model.arch.streams.conditions import ConditionSpec, InjectionKind
+    from test_arch_blocks import tiny_spec
+
+    layout = tiny_spec("vpp2").build_layout()
+    with pytest.raises(KeyError, match="unknown label_overrides"):
+        layout.append_stream_tokens("video", 1, label_overrides={"typo_label": 0})
+
+    cond = ConditionSpec(
+        name="vlm", kind=InjectionKind.CROSS_ATTENTION, targets=("action",),
+        width=8, source_key="vlm", mask_key="vlm_mask", require_mask=True,
+    )
+    with pytest.raises(ValueError, match="require_mask=True"):
+        cond.materialize(torch.zeros(2, 3, 8), key_valid=None)
+
+
+def test_input_masks_separate_fields_windows_and_patch_sizes():
+    pixel = torch.ones(2, 8, 8, dtype=torch.bool)
+    raw = torch.empty(2, 4, 3, 4, 4)
+    pad = torch.tensor([[False, True, True, False, False], [True, False, False, True, True]])
+    masks = MaskInputs({"a": pixel, "b": ~pixel, "pad": pad})
+    assert masks.canvas("a", raw, spatial_size=(4, 4)).all()
+    assert not masks.canvas("b", raw, spatial_size=(4, 4)).any()
+    assert masks.canvas("a", raw, spatial_size=(2, 2)).shape == (2, 2, 2)
+    assert masks.canvas("a", raw, spatial_size=(4, 4), patch_size=(2, 2)).shape == (2, 4)
+    assert masks.canvas("a", raw, spatial_size=(4, 4), patch_size=(1, 2)).shape == (2, 8)
+    frame = masks.frame_padding("pad", raw, stream="video", latent_frames=3, temporal_stride=2)
+    assert frame is masks.frame_padding("pad", raw, stream="video", latent_frames=3, temporal_stride=2)
+    assert frame.tolist() == [[False, True, False], [True, False, True]]
+    assert masks.frame_padding("pad", raw, stream="video", latent_frames=2, temporal_stride=4).shape == (2, 2)
+    with pytest.raises(ValueError, match="pad"):
+        masks.frame_padding("pad", raw[:1], stream="video", latent_frames=3, temporal_stride=2)
+
+
+def test_input_mask_reuse_preserves_terminal_steps_and_rejects_bad_shapes():
+    raw = torch.zeros(2, 3, 4)
+    pad = torch.tensor([[False, True, False], [False, False, True]])
+    cells = torch.ones_like(raw, dtype=torch.bool)
+    batch = {"cells": cells, "pad": pad, "keep": pad}
+    ordinary = LossMaskSpec("pad", valid_key="cells")
+    keep = LossMaskSpec("pad", keep_key="keep", valid_key="cells")
+    with mask_scope(batch):
+        result = ordinary.valid(batch, raw, stream="s")
+        assert result is ordinary.valid(batch, raw, stream="s")
+        assert torch.equal(result, (~pad).unsqueeze(-1).expand_as(cells))
+        assert keep.valid(batch, raw, stream="s").all()
+        assert cells.all()
+        with pytest.raises(ValueError, match="cell"):
+            ordinary.valid(batch, raw[:, :, :-1], stream="s")
+
+
+def test_mask_scope_restores_nested_calls_and_expires_in_copied_contexts():
+    from contextvars import copy_context
+
+    batch = {"canvas": torch.ones(1, 4, 4, dtype=torch.bool)}
+    raw = torch.ones(1, 1, 2, 2)
+    with mask_scope(batch):
+        outer = MaskInputs.for_batch(batch)
+        assert outer.canvas("canvas", raw, spatial_size=(2, 2)).all()
+        child = copy_context()
+        with pytest.raises(RuntimeError, match="aborted"):
+            with mask_scope(batch):
+                assert MaskInputs.for_batch(batch) is not outer
+                raise RuntimeError("aborted")
+        assert MaskInputs.for_batch(batch) is outer
+        assert MaskInputs.for_batch(dict(batch)) is not outer
+    batch["canvas"].zero_()
+    late = child.run(MaskInputs.for_batch, batch)
+    assert late is not outer
+    assert not late.canvas("canvas", raw, spatial_size=(2, 2)).any()
+
+
+def test_compiled_mask_scope_handles_changing_input_values():
+    def project(batch):
+        with mask_scope(batch):
+            masks = MaskInputs.for_batch(batch)
+            return masks.canvas("canvas", batch["raw"], spatial_size=(2, 2))
+
+    compiled = torch.compile(project, backend="eager", fullgraph=True)
+    batch = {"raw": torch.zeros(1, 2, 2), "canvas": torch.ones(1, 4, 4, dtype=torch.bool)}
+    assert compiled(batch).all()
+    batch["canvas"].zero_()
+    assert not compiled(batch).any()

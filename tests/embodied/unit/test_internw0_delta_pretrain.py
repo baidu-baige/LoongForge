@@ -4,13 +4,16 @@
 """Native InternW0 pretraining batch and sampler contracts."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 from loongforge.embodied.data.datasets.internw0_delta.samplers import InternW0RankBatchSampler
+from loongforge.embodied.data.datasets.internw0_delta import pretrain_dataset
 from loongforge.embodied.data.datasets.internw0_delta.pretrain_dataset import (
     PretrainSourceConfig, load_pretrain_manifest,
 )
@@ -32,6 +35,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_
 
 
 from loongforge.embodied.data.datasets.internw0_delta.capabilities import InternW0DatasetCapabilities
+from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 
 
 class _PreparedDataset(Dataset):
@@ -157,6 +161,50 @@ def test_manifest_loader_rejects_duplicate_source_names(tmp_path):
     path.write_text(json.dumps({"sources": [source, {**source, "root": str(tmp_path / "other")}]}))
     with pytest.raises(ValueError, match="source names must be unique"):
         load_pretrain_manifest(path)
+
+
+@pytest.mark.parametrize("mode", ("canonical", "projected", "retimed"))
+def test_native_reader_queries_preserve_source_windows(monkeypatch, tmp_path, mode):
+    source = _source_config(tmp_path)
+    if mode == "canonical":
+        lengths = {f"derived.{key}80": length for key, length in (
+            ("state", 33), ("state_mask", 33), ("action", 32), ("action_mask", 32),
+        )}
+        metadata_key = "derived.contract"
+    else:
+        projection = {
+            "slots": {"right": {"joint": {"state_key": "state", "action_key": "action", "target_slice": [0, 2]}}},
+            "required_semantics": {"key": "convention", "value": "test"},
+        }
+        if mode == "retimed":
+            projection["action_pose_semantics"] = "state_delta_common"
+        source = replace(source, projection=projection, slow_motion_factor=2 if mode == "retimed" else 1)
+        lengths = dict.fromkeys(("state", "action"), 18 if mode == "retimed" else 33)
+        metadata_key = "convention"
+    sources = [source, replace(source, version="v3.0")]
+    calls = []
+    monkeypatch.setattr(pretrain_dataset, "load_pretrain_manifest", lambda _: ({}, sources))
+    monkeypatch.setattr(pretrain_dataset, "LeRobotV2Dataset", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(pretrain_dataset, "_InternW0PretrainV3Dataset", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(pretrain_dataset, "_PretrainSourceDataset", lambda *args: _PreparedDataset())
+    pretrain_dataset.build_internw0_pretrain_dataset(
+        InternW0DeltaConfig(action_vlm_context_width=None),
+        InternW0DataConfig(native_pretrain=True, require_vlm_cache=False),
+        SimpleNamespace(dataset_path="manifest.yaml", streaming=False, video_backend="pyav"),
+    )
+
+    table = pd.DataFrame({**dict.fromkeys(lengths, [[1.0], [2.0]]), metadata_key: ["a", "b"]})
+    v2, v3 = calls
+    sample = v2["state_action_query_fn"](table, 0, 32)
+    assert sample[metadata_key] == "a"
+    image = "observation.images.image"
+    timestamps = v3["delta_timestamps_fn"](None, {"features": {image: {"dtype": "video"}}}, 10)
+    for key, length in lengths.items():
+        assert sample[key].shape == (length, 1)
+        assert sample[key][-1].item() == 2.0
+        assert sample[f"{key}_is_pad"].tolist() == [False, False, *([True] * (length - 2))]
+        assert timestamps[key] == [offset / 10 for offset in range(length)]
+    assert timestamps[image] == [offset / 10 for offset in v2["observation_delta_indices"]]
 
 
 def test_canonical_pretrain_fields_keep_validity_and_next_frame_padding(tmp_path):

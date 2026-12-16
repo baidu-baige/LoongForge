@@ -18,9 +18,8 @@ from loongforge.embodied.model.registry import register_model
 
 from ..checkpoint import SplitCheckpointMixin
 from ..families import DualStreamWanBase
-from ...streams.blocks.wan_clip import bind_wan_clip_contract
 from .config import Vpp2Config
-from .preprocess import (action_loss_is_pad, require_context_mask,
+from .preprocess import (BATCH_CHECK_MASK_KEYS, action_loss_is_pad, require_context_mask,
                          validate_vpp2_action_spec, vpp2_condition_clips,
                          vpp2_target_latents)
 from .transfer import (VPP2_PROJECTION_MODULE_PATHS, vpp2_split_to_arch,
@@ -38,9 +37,7 @@ class Vpp2ArchModel(SplitCheckpointMixin, DualStreamWanBase):
     frozen_streams = ("video",)
     active_streams = ("action",)
     tower_dtypes = {"vae": torch.float32, "image_encoder": torch.float16}
-    passthrough_keys = ("action_is_pad", "action_loss_is_pad",
-                        "action_terminal_mask", "context_mask")
-    bind_image_encoder = staticmethod(bind_wan_clip_contract)
+    passthrough_keys = BATCH_CHECK_MASK_KEYS
 
     # Preprocessing hooks: bound as methods, so each receives the model.
     condition_clips = vpp2_condition_clips
@@ -49,14 +46,10 @@ class Vpp2ArchModel(SplitCheckpointMixin, DualStreamWanBase):
     # Opt-in declarations read by ArchModelBase.
     spec_checks = (validate_vpp2_action_spec,)
     batch_checks = (require_context_mask, action_loss_is_pad)
-    unsupported_config_flags = ("gradient_checkpointing",)
     metric_aliases = {"loss_action": "loss"}
     zero_metrics = ("loss_video",)
 
     # SplitCheckpointMixin declarations.
-    split_sources = {"video": ("video_checkpoint_path", "dit"),
-                     "action": ("action_dit_pretrained_path",
-                                "backbone_state_dict")}
+    split_sources = {"video": "dit", "action": "backbone_state_dict"}
     split_transfer = staticmethod(vpp2_split_to_arch)
     preserved_module_paths = VPP2_PROJECTION_MODULE_PATHS
-    preserved_source_field = "projection_init_checkpoint"

@@ -22,6 +22,7 @@ from loongforge.embodied.data.datasets.internw0_delta.internw0_delta_dataset imp
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
     InternW0DataConfig,
+    validate_internw0_training_data,
 )
 from loongforge.embodied.data.datasets.lerobot_dataset import (
     EpisodeRelativeObservationQuery,
@@ -353,6 +354,43 @@ def test_v3_rejects_state_action_query_fn_explicitly(roots):
             lerobotdataset_version="v3.0",
             state_action_query_fn=dummy,
         )
+
+
+@pytest.mark.parametrize("recipe", ("ebench", "robotwin", "robodojo", "ebench_joint_ee"))
+def test_native_posttrain_validates_vlm_source_and_window(recipe):
+    cfg = InternW0DeltaConfig(action_vlm_context_width=4)
+    data = InternW0DataConfig(
+        native_posttrain_recipe=recipe, native_posttrain_augmentation=False,
+        norm_stats_path="stats.json", require_vlm_cache=False,
+    )
+    with pytest.raises(ValueError, match="vlm_cache_dir"):
+        validate_internw0_training_data(None, cfg, data)
+    cached = replace(data, vlm_cache_dir="features")
+    validate_internw0_training_data(None, cfg, cached)
+    validate_internw0_training_data(None, replace(cfg, action_vlm_encoder={"model_path": "test/model"}), data)
+    with pytest.raises(ValueError, match="num_video_frames"):
+        validate_internw0_training_data(None, cfg, replace(cached, num_video_frames=5))
+    # Inline inputs can be supplied directly, but the native v2 reader needs a cache directory.
+    required = replace(data, require_vlm_cache=True)
+    validate_internw0_training_data(None, cfg, required)
+    args = SimpleNamespace(streaming=False, lerobotdataset_version="v2.1")
+    with pytest.raises(ValueError, match="vlm_cache_dir"):
+        validate_internw0_training_data(args, cfg, required)
+    validate_internw0_training_data(args, cfg, replace(required, vlm_cache_dir="features"))
+
+
+@pytest.mark.parametrize("version", ("v2.0", "v2.1"))
+def test_libero_v2_requires_external_vlm_cache_for_cache_only_inputs(version):
+    cfg = InternW0DeltaConfig(action_vlm_context_width=4, action_vlm_encoder={"model_path": "test/model"})
+    data = InternW0DataConfig(native_posttrain_recipe="libero", libero_augmentation=False, require_vlm_cache=True)
+    args = SimpleNamespace(streaming=False, lerobotdataset_version=version)
+    with pytest.raises(ValueError, match="vlm_cache_dir"):
+        validate_internw0_training_data(args, cfg, data)
+    valid = validate_internw0_training_data(args, cfg, replace(data, vlm_cache_dir="features"))
+    assert not valid.has_online_vlm
+    assert validate_internw0_training_data(args, cfg, replace(data, require_vlm_cache=False)).has_online_vlm
+    args.lerobotdataset_version = "v3.0"
+    validate_internw0_training_data(args, cfg, data)
 
 
 def test_lightweight_read_source_tasks_and_pure_runtime_validator(roots):

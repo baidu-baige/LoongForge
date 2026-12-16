@@ -882,6 +882,22 @@ def test_undeclared_derived_target_cannot_override_flow_or_head_targets():
     torch.testing.assert_close(total, flow.new_tensor(9.0))
 
 
+def test_derived_target_can_declare_a_batch_input_on_the_wan_shell():
+    from test_arch_gate import make_shell, pixel_batch
+
+    base = tiny_spec("vpp2")
+    target = BatchInputHook(
+        lambda batch, clean, spec: clean["action"] * batch["scale"],
+        (("scale", torch.float32),),
+    )
+    loss = LossSpec(name="action_scaled", head="action_flow", target_fn=target)
+    shell = make_shell(replace(base, losses=(loss,)))
+    encoded = shell.encode_batch({**pixel_batch(shell), "scale": torch.tensor(2, dtype=torch.int32)})
+    runtime = shell.core.add_noise(encoded, shell.core.draw(encoded))
+    assert encoded["scale"].dtype == torch.float32
+    assert torch.equal(runtime.derived_targets["action_scaled"], encoded["action"] * 2)
+
+
 def test_frame_delta_target_orders_patches_and_checks_window():
     spec = tiny_spec("vpp2")
     video = torch.arange(32, dtype=torch.float32).square().reshape(1, 2, 4, 2, 2)

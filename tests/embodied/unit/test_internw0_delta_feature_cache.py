@@ -23,6 +23,8 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configurat
     InternW0DataConfig,
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_collator import (
+    RAW_VIDEO_KEYS,
+    VAE_LATENT_KEYS,
     InternW0DeltaPreprocessor,
 )
 from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_transform import (
@@ -252,6 +254,46 @@ def raw_sample():
     return {"action": torch.zeros(32, 80), "observation.state": torch.zeros(80)}
 
 
+def test_transform_checks_community_cache_dataset_fingerprint(tmp_path, raw_sample):
+    _make_cache(tmp_path)
+    model = InternW0DeltaConfig(action_vlm_context_width=4)
+    sample = {**raw_sample, "index": 1}
+    config = InternW0DataConfig(
+        vlm_cache_dir=str(tmp_path),
+        cache_dataset_fingerprint="test-dataset-order",
+        require_text_embedding_cache=False,
+    )
+    assert InternW0KeyMappingTransform(model, config)(sample)["vlm_context_cache"].shape == (1, 4)
+
+    wrong_order = InternW0DataConfig(
+        vlm_cache_dir=str(tmp_path),
+        cache_dataset_fingerprint="different-order",
+        require_text_embedding_cache=False,
+    )
+    with pytest.raises(ValueError, match="dataset fingerprint mismatch"):
+        InternW0KeyMappingTransform(model, wrong_order)(sample)
+
+
+def test_file_cache_keeps_int64_sample_index(tmp_path, raw_sample):
+    for index, marker in ((16777216, 16.0), (16777217, 17.0)):
+        torch.save(
+            {"context": torch.full((2, 4), marker), "mask": torch.ones(2, dtype=torch.bool)},
+            tmp_path / f"sample_{index}.pt",
+        )
+    config = InternW0DataConfig(vlm_cache_dir=str(tmp_path), require_text_embedding_cache=False)
+    transform = InternW0KeyMappingTransform(InternW0DeltaConfig(action_vlm_context_width=4), config)
+    output = transform({**raw_sample, "index": torch.tensor(16777217, dtype=torch.int64)})
+    assert output["vlm_context_cache"][0, 0].item() == 17.0
+
+
+@pytest.mark.parametrize("index", [None, -1, 1.0, True, torch.tensor([1, 2])])
+def test_file_cache_rejects_missing_or_invalid_index(tmp_path, raw_sample, index):
+    config = InternW0DataConfig(vlm_cache_dir=str(tmp_path), require_text_embedding_cache=False)
+    transform = InternW0KeyMappingTransform(InternW0DeltaConfig(action_vlm_context_width=4), config)
+    with pytest.raises(ValueError, match="non-negative integer index"):
+        transform({**raw_sample, "index": index})
+
+
 @pytest.mark.parametrize("configured", [False, True])
 def test_required_t5_cache_rejects_missing_context(tmp_path, raw_sample, configured):
     model = InternW0DeltaConfig(tokenizer_max_len=4)
@@ -261,6 +303,51 @@ def test_required_t5_cache_rejects_missing_context(tmp_path, raw_sample, configu
         transform(raw_sample)
     supplied = {**raw_sample, "context": torch.ones(4, 4096), "context_mask": torch.ones(4, dtype=torch.bool)}
     assert transform(supplied)["context_mask"].all()
+
+
+def test_required_vlm_cache_rejects_misses_before_online_fallback(raw_sample):
+    model = InternW0DeltaConfig(action_vlm_context_width=4)
+    config = InternW0DataConfig(require_text_embedding_cache=False, require_vlm_cache=True)
+    transform = InternW0KeyMappingTransform(model, config, defer_vlm_online_encoding=True)
+    sample = {**raw_sample, "vlm_current_images": torch.zeros(2, 3, 4, 4)}
+    with pytest.raises(FileNotFoundError, match="requires a complete VLM cache"):
+        transform(sample)
+
+
+def test_optional_vae_cache_uses_rgb_for_partial_or_mixed_hits(tmp_path, raw_sample):
+    model = InternW0DeltaConfig()
+    data = InternW0DataConfig(
+        vae_cache_dir=str(tmp_path),
+        require_text_embedding_cache=False,
+        use_image_transform=False,
+    )
+    transform = InternW0KeyMappingTransform(model, data)
+    raw = {**raw_sample, "observation.images.image": torch.zeros(11, 3, 384, 256, dtype=torch.uint8)}
+    full = {key: torch.ones(1) for key in VAE_LATENT_KEYS}
+    torch.save({"video_latents": full["video_latents"]}, tmp_path / "sample_0.pt")
+    torch.save(full, tmp_path / "sample_1.pt")
+    partial = transform({**raw, "index": 0})
+    cached = transform({**raw, "index": 1})
+    assert set(VAE_LATENT_KEYS).isdisjoint(partial)
+
+    collate = InternW0DeltaPreprocessor(model, data)
+    batch = collate([cached, partial]).to_sample()
+    assert set(RAW_VIDEO_KEYS).issubset(batch)
+    assert set(VAE_LATENT_KEYS).isdisjoint(batch)
+    assert set(VAE_LATENT_KEYS).issubset(collate([cached, cached]).to_sample())
+    latent_only = {key: value for key, value in cached.items() if key not in RAW_VIDEO_KEYS}
+    assert set(RAW_VIDEO_KEYS).isdisjoint(collate([cached, latent_only]).to_sample())
+    with pytest.raises(ValueError, match="complete RGB inputs"):
+        collate([latent_only, partial])
+
+    required = InternW0DataConfig(
+        vae_cache_dir=str(tmp_path),
+        require_vae_cache=True,
+        require_text_embedding_cache=False,
+        use_image_transform=False,
+    )
+    with pytest.raises(KeyError, match="VAE cache missing fields"):
+        InternW0KeyMappingTransform(model, required)({**raw, "index": 0})
 
 
 def test_collator_uses_sorted_pool_columns_for_mixed_action_policies():
