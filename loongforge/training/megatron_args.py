@@ -32,6 +32,7 @@ from loongforge.engines.megatron import (
 )
 from loongforge.engines.megatron.tokenizer import get_default_tokenizer
 from loongforge.engines.megatron.utils.model_config import apply_model_config_args
+from loongforge.models import catalog as constants
 from loongforge.training import TrainingPhase
 from loongforge.training.diffusion.args import (
     _align_wan_packing_seq_length,
@@ -839,6 +840,14 @@ def validate_loongforge_extra_args(args: argparse.Namespace, config: DictConfig)
     apply_model_config_args(args, config)
     _validate_vlm_model_args(args)
     _validate_llm_model_args(args)
+    # DeepSeek-V4 keeps the legacy group-query field for checkpoint
+    # compatibility, while MCore 0.20 represents MLA as a separate mode and
+    # rejects both flags at once.
+    if (
+        args.model_family == constants.LanguageModelFamilies.DEEPSEEK_V4
+        and args.multi_latent_attention
+    ):
+        args.group_query_attention = False
     _validate_extra_tokenizer_args(args)
     _validate_extra_sft_args(args)
     _validate_extra_training_args(args)
@@ -860,7 +869,32 @@ def validate_megatron_args(args):
         and getattr(args, "enable_chunkpipe", False)
     ):
         args.sft = True
-    validate_args(args)
+    # Native validation counts symbols, whereas LF YAML and PP layouts count logical pairs.
+    pattern = getattr(args, "hybrid_layer_pattern", None)
+    if not pattern or (
+        getattr(args, "model_family", None) != constants.LanguageModelFamilies.DEEPSEEK_V4
+    ):
+        validate_args(args)
+        return
+    main = pattern.split("/")[0]
+    if "|" in main and args.pipeline_model_parallel_layout is None:
+        if (
+            args.decoder_first_pipeline_num_layers is not None
+            or args.decoder_last_pipeline_num_layers is not None
+        ):
+            raise ValueError("Specify either DeepSeek-V4 pattern splits or first/last stage sizes")
+        parts = main.split("|")
+        if any(not part or len(part) % 2 for part in parts):
+            raise ValueError("Split DeepSeek-V4 patterns only between complete attention/FFN pairs")
+        args.pipeline_model_parallel_layout = (
+            "E" + "|".join("t" * (len(part) // 2) for part in parts)
+            + "m" * (args.mtp_num_layers or 0) + "L"
+        )
+    args.hybrid_layer_pattern = None
+    try:
+        validate_args(args)
+    finally:
+        args.hybrid_layer_pattern = pattern
 
 
 def _validate_extra_tokenizer_args(args):

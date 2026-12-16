@@ -3,11 +3,145 @@
 
 """DeepSeek-V4 model config."""
 
-from typing import Optional, Union, List
+from typing import Iterable, List, Optional, Sequence, Union
 from dataclasses import dataclass
+import warnings
+
+from omegaconf import ListConfig
 
 from loongforge.models.common.base_model_config import BaseModelMLAConfig
 from loongforge.models.catalog import LanguageModelFamilies
+
+
+_COMPRESS_RATIO_SYMBOLS = {0: "W", 4: "C", 128: "H"}
+
+
+def _decoder_layer_is_moe(
+    layer_id: int,
+    num_layers: int,
+    moe_layer_freq: Union[int, Sequence[int], None],
+) -> bool:
+    """Return whether a decoder layer owns a MoE FFN."""
+    if moe_layer_freq is None:
+        moe_layer_freq = 1
+    if isinstance(moe_layer_freq, (list, tuple, ListConfig)):
+        if len(moe_layer_freq) != num_layers:
+            raise ValueError(
+                f"moe_layer_freq length ({len(moe_layer_freq)}) must equal "
+                f"num_layers ({num_layers})."
+            )
+        value = moe_layer_freq[layer_id]
+        if value not in (0, 1, False, True):
+            raise ValueError(
+                "DeepSeek-V4 hybrid patterns require binary moe_layer_freq entries."
+            )
+        return bool(value)
+    if not isinstance(moe_layer_freq, int) or moe_layer_freq <= 0:
+        raise ValueError("moe_layer_freq must be a positive integer or a binary layer list.")
+    return layer_id % moe_layer_freq == 0
+
+
+def _ratio_symbol(ratio: int) -> str:
+    try:
+        return _COMPRESS_RATIO_SYMBOLS[ratio]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unsupported DeepSeek-V4 compress ratio {ratio}; "
+            f"expected one of {sorted(_COMPRESS_RATIO_SYMBOLS)}."
+        ) from exc
+
+
+def _pipeline_pattern(config, pattern):
+    """Keep logical PP/VPP cuts for conversion and split only between attention/FFN pairs."""
+    from megatron.core.transformer.enums import LayerType
+    from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+
+    main, _, mtp = pattern.partition("/")
+    pp = config.pipeline_model_parallel_size
+    vp = config.virtual_pipeline_model_parallel_size or 1
+    layout = config.pipeline_model_parallel_layout
+    first = config.num_layers_in_first_pipeline_stage
+    last = config.num_layers_in_last_pipeline_stage
+    explicit = config.hybrid_layer_pattern
+    if explicit is not None and explicit.replace("|", "") != pattern:
+        raise ValueError("DeepSeek-V4 pattern conflicts with compression ratios or MoE placement")
+
+    if layout is not None:
+        if config.mtp_standalone:
+            raise ValueError("DeepSeek-V4 requires MTP on the final pipeline stage")
+        counts = [
+            rank[v].count(LayerType.decoder)
+            for v in range(vp) for rank in layout.layout
+        ]
+    elif first is not None or last is not None:
+        middle = pp - int(first is not None) - int(last is not None)
+        remaining = config.num_layers - (first or 0) - (last or 0)
+        sizes = [remaining // max(middle, 1)] * pp
+        if first is not None:
+            sizes[0] = first
+        if last is not None:
+            sizes[-1] = last
+        counts = [n // vp for n in sizes] * vp
+    elif explicit and "|" in explicit:
+        counts = [len(part) // 2 for part in explicit.split("/")[0].split("|")]
+    else:
+        base, extra = divmod(config.num_layers, pp * vp)
+        counts = [base + (i < extra) for i in range(pp * vp)]
+
+    if len(counts) != pp * vp or min(counts) < 1 or sum(counts) != config.num_layers:
+        raise ValueError(f"Invalid DeepSeek-V4 logical pipeline splits {counts} for PP={pp}, VPP={vp}")
+    parts = []
+    offset = 0
+    for count in counts:
+        parts.append(main[offset : offset + 2 * count])
+        offset += 2 * count
+    result = "|".join(parts) + ("/" + mtp if mtp else "")
+    if explicit and "|" in explicit and explicit != result:
+        raise ValueError("DeepSeek-V4 pattern must respect the configured logical pipeline splits")
+
+    # The native hybrid allocator rejects first/last counts together with separators.
+    config.num_layers_in_first_pipeline_stage = config.num_layers_in_last_pipeline_stage = None
+    if layout is None and pp * vp > 1:
+        text = "E" + "|".join("t" * n for n in counts) + "m" * (config.mtp_num_layers or 0) + "L"
+        config.pipeline_model_parallel_layout = PipelineParallelLayerLayout(text, pp)
+    return result
+
+
+def build_deepseek_v4_hybrid_layer_pattern(
+    csa_compress_ratios: Iterable[int],
+    num_layers: int,
+    mtp_num_layers: int = 0,
+    moe_layer_freq: Union[int, Sequence[int], None] = 1,
+) -> str:
+    """Build the unified HybridModel pattern for DeepSeek-V4."""
+    ratios: List[int] = list(csa_compress_ratios)
+    expected_length = num_layers + mtp_num_layers
+    if len(ratios) != expected_length:
+        raise ValueError(
+            f"csa_compress_ratios length ({len(ratios)}) must equal "
+            f"num_layers + mtp_num_layers ({expected_length})."
+        )
+
+    decoder_parts: List[str] = []
+    for layer_id in range(num_layers):
+        decoder_parts.append(_ratio_symbol(ratios[layer_id]))
+        decoder_parts.append(
+            "E" if _decoder_layer_is_moe(layer_id, num_layers, moe_layer_freq) else "-"
+        )
+
+    pattern = "".join(decoder_parts)
+    if mtp_num_layers <= 0:
+        return pattern
+
+    mtp_ratios = ratios[num_layers:]
+
+    mtp_symbol = _ratio_symbol(mtp_ratios[0])
+    if any(_ratio_symbol(ratio) != mtp_symbol for ratio in mtp_ratios[1:]):
+        raise ValueError(
+            "MCore Hybrid MTP requires the same attention pattern at every MTP depth."
+        )
+    mtp_pattern = f"{mtp_symbol}E"
+    return pattern + "/" + "/".join([mtp_pattern] * mtp_num_layers)
 
 
 @dataclass
@@ -42,7 +176,7 @@ class DeepseekV4Config(BaseModelMLAConfig):
     num_experts: int = None
     moe_ffn_hidden_size: int = None
     moe_shared_expert_intermediate_size: int = None
-    moe_layer_freq: Optional[Union[int, List[int]]] = None
+    moe_layer_freq: Optional[Union[int, List[int]]] = 1
     moe_n_hash_layers: int = 0
     actual_vocab_size: Optional[int] = None
     moe_router_topk_scaling_factor: Optional[float] = None
@@ -60,7 +194,81 @@ class DeepseekV4Config(BaseModelMLAConfig):
             self.num_moe_experts = self.num_experts
         if self.moe_ffn_hidden_size is None:
             self.moe_ffn_hidden_size = self.ffn_hidden_size
+        if self.moe_layer_freq is None:
+            self.moe_layer_freq = 1
 
+        # Native MCore hash routing uses different public field names than the
+        # DeepSeek-V4 HF/config contract.
+        self.moe_num_hash_layers = self.moe_n_hash_layers
+        if self.actual_vocab_size is not None:
+            self.hash_moe_vocab_size = self.actual_vocab_size
+
+        # Map V4-specific HC fields to the MCore 0.20 mHC configuration.
+        self.enable_mhc_connections = self.hc_mult > 1
+        self.mhc_num_residual_streams = self.hc_mult
+        self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
+        self.mhc_init_gating_factor = self.hc_eps
+        self.return_mhc_multistream_for_mtp = True
+
+        # W layers use full qk_pos_emb_dim RoPE. Yarn C/H layers encode their
+        # percent through YarnRotaryEmbedding and do not consume this value.
+        self.rotary_percent = 1.0
+
+        # Map V4-specific DSA indexer fields to Megatron TransformerConfig fields
+        self.dsa_indexer_head_dim = self.index_head_dim
+        self.dsa_indexer_n_heads = self.index_n_heads
+        self.dsa_indexer_topk = self.index_topk
+
+        # DeepSeek-V4 always uses qk_layernorm
+        self.qk_layernorm = True
+        # MCore encodes MLA as its own attention mode and rejects the legacy
+        # group-query flag even though the YAML keeps it for HF compatibility.
+        self.group_query_attention = False
+
+        # DSv4 hybrid derives MLA latent dimensions from the HF-style head dimensions.
+        self.hetereogenous_dist_checkpoint = True
+
+        # Native grouped low-rank output projection fields.
+        self.output_projection_groups = self.o_groups
+        self.output_projection_lora_rank = self.o_lora_rank
+
+        # Map swiglu_limit to activation_func_clamp_value for shared expert MLP
+        self.activation_func_clamp_value = self.swiglu_limit
+
+        # LoongForge's historical DSA backend names are not all valid for
+        # MCore's native DSV4 hybrid path. Preserve the reference/safe choices
+        # and select cuDNN for auto on SM90+, otherwise use the unfused path.
+        legacy_dsa_backend = self.dsa_kernel_backend
+        if legacy_dsa_backend == "auto":
+            import torch
+
+            if torch.cuda.is_available():
+                sm_major, _ = torch.cuda.get_device_capability()
+                self.dsa_kernel_backend = "cudnn" if sm_major >= 9 else "none"
+            else:
+                self.dsa_kernel_backend = "none"
+        else:
+            dsa_backend_map = {
+                "sm100": "cudnn",
+                "sm80": "none",
+                "torch_ref": "none",
+                "tilelang": "none",
+            }
+            if legacy_dsa_backend in ("sm80", "tilelang"):
+                warnings.warn(
+                    f"DeepSeek-V4 does not support dsa_kernel_backend={legacy_dsa_backend!r}; "
+                    "falling back to the native 'none' backend.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            if legacy_dsa_backend in dsa_backend_map:
+                self.dsa_kernel_backend = dsa_backend_map[legacy_dsa_backend]
+            elif legacy_dsa_backend not in (None, "none", "cudnn"):
+                raise ValueError(
+                    f"Unsupported dsa_kernel_backend for DeepSeek-V4: {legacy_dsa_backend!r}"
+                )
+
+        self.is_hybrid_model = True
         super().__post_init__(**kwargs)
 
         assert self.num_moe_experts and self.num_moe_experts > 0, "DeepSeek-V4 requires MoE."
@@ -82,32 +290,27 @@ class DeepseekV4Config(BaseModelMLAConfig):
             "MLA down projection fusion must be disabled for DeepSeek-V4 hybrid attention."
         )
 
-        # Map V4-specific HC fields to Megatron TransformerConfig fields
-        self.enable_hyper_connections = True
-        self.num_residual_streams = self.hc_mult
-        self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
-        self.mhc_init_gating_factor = self.hc_eps
-
-        # Map V4-specific DSA indexer fields to Megatron TransformerConfig fields
-        self.dsa_indexer_head_dim = self.index_head_dim
-        self.dsa_indexer_n_heads = self.index_n_heads
-        self.dsa_indexer_topk = self.index_topk
-
-        # DeepSeek-V4 always uses qk_layernorm
-        self.qk_layernorm = True
-
-        # DSv4 hybrid derives MLA latent dimensions from the HF-style head dimensions.
-        self.qk_head_dim = self.v_head_dim - self.qk_pos_emb_head_dim
-        self.kv_lora_rank = self.qk_head_dim
-        self.hetereogenous_dist_checkpoint = True
-
-        # Map swiglu_limit to activation_func_clamp_value for shared expert MLP
-        self.activation_func_clamp_value = self.swiglu_limit
-
         if self.moe_n_hash_layers > 0:
             assert self.actual_vocab_size is not None, (
                 "actual_vocab_size must be set when moe_n_hash_layers > 0."
             )
+            assert self.hash_moe_vocab_size == self.actual_vocab_size, (
+                "hash_moe_vocab_size must match actual_vocab_size for DeepSeek-V4."
+            )
+            assert self.moe_num_hash_layers == self.moe_n_hash_layers, (
+                "moe_num_hash_layers must match moe_n_hash_layers for DeepSeek-V4."
+            )
+
+        # HybridModel uses num_layers for physical main-pattern execution and
+        # metric slot sizing. Preserve the HF/checkpoint logical layer count for
+        # ratio derivation and checkpoint conversion.
+        pattern = build_deepseek_v4_hybrid_layer_pattern(
+            self.csa_compress_ratios, self.num_layers, mtp_layers, self.moe_layer_freq
+        )
+        self.hybrid_layer_pattern = _pipeline_pattern(self, pattern)
+        self.num_attention_layers = self.num_layers
+        self.num_layers *= 2
+        self.csa_compress_ratios = [value for ratio in self.csa_compress_ratios for value in (ratio, 0)]
 
     # ── CSA / HCA (Compressed Sparse Attention) ──────────────────────────────
     csa_window_size: int = 128
@@ -156,9 +359,12 @@ class DeepseekV4Config(BaseModelMLAConfig):
     # ── MTP ────────────────────────────────────────────────────────────────────
     mtp_num_layers: int = 0
     mtp_loss_coef: float = 0.1
+    hybrid_layer_pattern: Optional[str] = None
+    num_attention_layers: Optional[int] = None
 
     model_spec = [
-        "loongforge.models.foundation.deepseek_v4.deepseek_v4_layer_spec",
-        "get_deepseek_v4_decoder_block_and_mtp_spec",
+        "loongforge.models.foundation.deepseek_v4.deepseek_v4_model",
+        "get_deepseek_v4_hybrid_stack_spec",
     ]
     model_type = LanguageModelFamilies.DEEPSEEK_V4
+    model_backend = "hybrid"

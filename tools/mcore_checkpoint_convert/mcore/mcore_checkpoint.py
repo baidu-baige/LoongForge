@@ -30,7 +30,7 @@ from mcore_checkpoint_convert.common.common_checkpoint import (
     TRANSFORMER, TRANSFORMER_TPL, MTP_LAYER_PREFIX, FIRST_LAYER_NAMES, BASE_NAMES, MOE_EXPERT_PROJS, LAST_LAYER_NAMES,
     LAYER_LOCAL_LAST_NAMES, MTP_NAMES,
     MTP_SHARED_HEAD_HEAD, MOE_SHARED_EXPERT, MOE_EXPERT, MTP_NAME_PREFIX_FOR_LAYER,
-    HC_NAMES
+    HC_NAMES, MTP_WORD_EMBEDDING,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -70,7 +70,22 @@ class McoreCheckpoint(AbstractCheckpoint):
             if MTP_NAME_PREFIX_FOR_LAYER in self.name_map
             else None
         )
+        module_args = c_config.get("module", {})
+        self.is_dsv4_hybrid = (
+            module_args.get("experimental_attention_variant") == "dsv4_hybrid"
+        )
+        self.dsv4_hybrid_has_mhc = int(module_args.get("hc_mult", 1) or 1) > 1
 
+    def _layer_target(self, name, local_id, name_prefix, is_mtp):
+        """Resolve a logical parameter identically in both conversion directions."""
+        if self.is_dsv4_hybrid and name == MTP_WORD_EMBEDDING:
+            return None, None
+        if not self.is_dsv4_hybrid or is_mtp:
+            return local_id, name_prefix
+        is_ffn = name.startswith(("hc_ffn_", "moe.", "mlp.", "post_attention_", "post_mlp_"))
+        # mHC parameters live on the wrapper. All other parameters live on its inner layer.
+        nested = self.dsv4_hybrid_has_mhc and not name.startswith(("hc_attn_", "hc_ffn_"))
+        return 2 * local_id + int(is_ffn), "inner_layer" if nested else None
 
     @staticmethod
     def check_done_files(save_path, layer_dict, expert_dict=None):
@@ -259,17 +274,23 @@ class McoreCheckpoint(AbstractCheckpoint):
                     for c_name in BASE_NAMES:
                         if layer_id >= num_layers and c_name in HC_NAMES:
                             continue
+                        item_m_layer_id, item_name_prefix = self._layer_target(
+                            c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                        )
                         self.m_base.common_to_mcore(
-                            c_name, c_ckpt, m_dict, t_name, layer_id, m_layer_id,
+                            c_name, c_ckpt, m_dict, t_name, layer_id, item_m_layer_id,
                             layer_prefix=layer_prefix, ep_id=ep_id,
-                            name_prefix=name_prefix, clear_source=clear_source,
+                            name_prefix=item_name_prefix, clear_source=clear_source,
                         )
                     # ====moe shared_expert
                     for c_name in MOE_EXPERT_PROJS:
+                        item_m_layer_id, item_name_prefix = self._layer_target(
+                            c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                        )
                         self.m_base.common_to_mcore(
-                            c_name, c_ckpt, m_dict, t_name, layer_id, m_layer_id,
+                            c_name, c_ckpt, m_dict, t_name, layer_id, item_m_layer_id,
                             layer_prefix=layer_prefix, ep_id=ep_id,
-                            expert_name=MOE_SHARED_EXPERT, name_prefix=name_prefix,
+                            expert_name=MOE_SHARED_EXPERT, name_prefix=item_name_prefix,
                             clear_source=clear_source,
                         )
 
@@ -277,19 +298,31 @@ class McoreCheckpoint(AbstractCheckpoint):
                     if expert_dict is not None:
                         for expert_id in expert_dict[ep_id]:
                             for c_name in MOE_EXPERT_PROJS:
+                                item_m_layer_id, item_name_prefix = self._layer_target(
+                                    c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                                )
                                 self.m_moe.common_e_to_mcore(
                                     MOE_EXPERT, c_name, c_ckpt, m_dict, t_name,
-                                    layer_id, m_layer_id, ep_id, expert_id,
-                                    layer_prefix=layer_prefix, name_prefix=name_prefix,
+                                    layer_id, item_m_layer_id, ep_id, expert_id,
+                                    layer_prefix=layer_prefix,
+                                    name_prefix=item_name_prefix,
                                 )
 
                     # MTP
                     if layer_id >= num_layers:
                         for c_name in MTP_NAMES:
+                            # The main embedding already owns the root key at PP1.
+                            if self.is_dsv4_hybrid and c_name == MTP_WORD_EMBEDDING and (
+                                m_layer_id != 0 or (p == 0 and stage_index == 0)
+                            ):
+                                continue
                             if c_name == MTP_SHARED_HEAD_HEAD:
                                 continue
-                            self.m_base.common_to_mcore(c_name, c_ckpt, m_dict, t_name, layer_id, m_layer_id,
-                                    layer_prefix=layer_prefix, ep_id=ep_id, clear_source=clear_source)
+                            local_id, _ = self._layer_target(c_name, m_layer_id, None, is_mtp=True)
+                            self.m_base.common_to_mcore(
+                                c_name, c_ckpt, m_dict, t_name, layer_id, local_id,
+                                layer_prefix=layer_prefix, ep_id=ep_id, clear_source=clear_source,
+                            )
 
                     # final pp
                     if layer_id == num_layers - 1:
@@ -575,14 +608,23 @@ class McoreCheckpoint(AbstractCheckpoint):
                         continue
 
                     for c_name in BASE_NAMES:
-                        self.m_base.mcore_to_common(c_name, c_ckpt, self.m_dict, t_name, layer_id, m_layer_id,
-                                                    layer_prefix=layer_prefix, name_prefix=name_prefix)
+                        if self.is_dsv4_hybrid and layer_id >= num_layers and c_name in HC_NAMES:
+                            continue
+                        item_m_layer_id, item_name_prefix = self._layer_target(
+                            c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                        )
+                        self.m_base.mcore_to_common(c_name, c_ckpt, self.m_dict, t_name, layer_id, item_m_layer_id,
+                                                    layer_prefix=layer_prefix,
+                                                    name_prefix=item_name_prefix)
                     # ====moe shared_expert
                     for c_name in MOE_EXPERT_PROJS:
+                        item_m_layer_id, item_name_prefix = self._layer_target(
+                            c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                        )
                         self.m_base.mcore_to_common(
-                            c_name, c_ckpt, self.m_dict, t_name, layer_id, m_layer_id,
+                            c_name, c_ckpt, self.m_dict, t_name, layer_id, item_m_layer_id,
                             expert_name=MOE_SHARED_EXPERT, layer_prefix=layer_prefix,
-                            name_prefix=name_prefix,
+                            name_prefix=item_name_prefix,
                         )
 
                     # EXPERT
@@ -591,17 +633,23 @@ class McoreCheckpoint(AbstractCheckpoint):
                         e_m_dict = self.ep_mcore_state_dict[ep_id]
                         for expert_id in expert_ids:
                             for c_name in MOE_EXPERT_PROJS:
+                                item_m_layer_id, item_name_prefix = self._layer_target(
+                                    c_name, m_layer_id, name_prefix, layer_id >= num_layers
+                                )
                                 self.m_moe.mcore_e_to_common(
                                     MOE_EXPERT, c_name, c_ckpt, e_m_dict, t_name,
-                                    layer_id, m_layer_id, expert_id,
-                                    layer_prefix=layer_prefix, name_prefix=name_prefix,
+                                    layer_id, item_m_layer_id, expert_id,
+                                    layer_prefix=layer_prefix, name_prefix=item_name_prefix,
                                 )
 
                     # MTP
                     if layer_id >= num_layers:
                         for c_name in MTP_NAMES:
+                            if self.is_dsv4_hybrid and c_name == MTP_WORD_EMBEDDING and m_layer_id != 0:
+                                continue
+                            local_id, _ = self._layer_target(c_name, m_layer_id, None, is_mtp=True)
                             self.m_base.mcore_to_common(
-                                c_name, c_ckpt, self.m_dict, t_name, layer_id, m_layer_id,
+                                c_name, c_ckpt, self.m_dict, t_name, layer_id, local_id,
                                 layer_prefix=layer_prefix,
                             )
 

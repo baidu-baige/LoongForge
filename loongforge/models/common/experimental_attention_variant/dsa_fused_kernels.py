@@ -17,6 +17,8 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.utils import get_te_version, is_te_min_version
 from megatron.core.fusions.fused_mla_yarn_rope_apply import _get_thd_token_idx
 
+from loongforge.models.common.indexer_grad import _unscale_indexer_grad
+
 # The five DSA kernels (indexer fwd/bwd, top-k, sparse MLA fwd/bwd) are resolved
 # lazily by dsa_kernel_backend so that importing this module does not require the
 # SM90/SM100 wheels.  Binding them at import time made `import dsa_fused` -- and
@@ -2440,10 +2442,6 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
             d_weights = d_weights * q_scale * ctx.softmax_scale
             # Same kernel + same blockwise FP8 dequant as the CSA indexer, hence
             # the same eps-floor hazard; reuse its unscale helper.
-            from loongforge.models.foundation.deepseek_v4.deepseek_v4_csa import (
-                _unscale_indexer_grad,
-            )
-
             d_q = _unscale_indexer_grad(d_q, q_scale)
             d_k = _unscale_indexer_grad(d_k, k_scale)
         else:

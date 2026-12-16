@@ -223,6 +223,16 @@ def pretrain_with_mcore(
             partial(_load_hf_weights, args=train_args, model_config=model_config),
         )
 
+    if getattr(model_config, "experimental_attention_variant", None) == "dsv4_hybrid":
+        # Logging uses physical HybridStack indices. HF conversion keeps the logical args.
+        if runtime_args is train_args:
+            runtime_args = copy(train_args)
+        runtime_args.num_layers = model_config.num_layers
+        runtime_args.hybrid_layer_pattern = model_config.hybrid_layer_pattern
+        runtime_args.moe_num_hash_layers = model_config.moe_num_hash_layers
+        runtime_args.mtp_num_layers = model_config.mtp_num_layers
+        runtime_args.csa_compress_ratios = model_config.csa_compress_ratios
+
     runtime_args.model_type = model_type
     cfg = pretrain_cfg_container_from_args(runtime_args, None)
     set_global_variables(runtime_args, cfg, build_tokenizer=False)
