@@ -25,11 +25,38 @@ def check_model_config(model_config: BaseModelConfig):
     return model_config
 
 
+def _configure_hetero_dp(model, args):
+    if args.enable_full_hetero_dp and args.enable_encoder_hetero_dp:
+        raise ValueError("Choose either encoder or full heterogeneous DP")
+    if args.enable_full_hetero_dp:
+        from loongforge.training.vlm.pretrain_vlm import finalize_full_hetero_grads
+
+        if args.pipeline_model_parallel_size != 1 or args.context_parallel_size != 1:
+            raise NotImplementedError("MCore full heterogeneous DP requires PP=CP=1")
+        if args.micro_batch_size != 1 or args.full_hetero_dp_cpu_offload or args.overlap_grad_reduce:
+            raise NotImplementedError(
+                "MCore full heterogeneous DP requires micro-batch-size=1 without "
+                "CPU offload or overlapping gradient reduction"
+            )
+        model.config.finalize_model_grads_func = finalize_full_hetero_grads
+
+    if model.encoder_model is not None:
+        # Each replica handles different samples in the decoder TP group.
+        # Text embeddings are already sharded within that group.
+        for name, param in model.encoder_model.named_parameters():
+            if not name.startswith("text_encoder."):
+                param.average_gradients_across_tp_domain = False
+                param.allreduce_gradients_across_tp_domain = True
+
+
 def omni_model_provider(
     pre_process: bool = True,
     post_process: bool = True,
     parallel_output: bool = True,
     vp_stage: Optional[int] = None,
+    config=None,
+    pg_collection=None,
+    **kwargs,
 ) -> OmniCombinationModel:
     """
     Construct and return an Omni combination model instance.
@@ -51,8 +78,12 @@ def omni_model_provider(
         - Supports encoder pipeline parallel processing
         - Includes language model related parameter configuration
     """
+    # MCore's provider fallback passes its resolved config and process groups.
+    # LoongForge still owns the concrete model config and reads it globally.
     args = get_args()
     model_config = get_model_config()
+    if getattr(model_config, "model_backend", None) == "mimo":
+        raise NotImplementedError("The MiMo VLM provider requires the separate MiMo integration.")
     # check_model_config(model_config)
     # build_transformer_config(args)
     # FIXME: Need to handle when model_type is encoder_and_decoder
@@ -67,13 +98,24 @@ def omni_model_provider(
     for name in ["image_encoder", "image_projector"]:
         component_config = getattr(model_config, name)
         component_config.pipeline_model_parallel_size = 1
-        component_config.tensor_model_parallel_size = 1
+        if name == "image_projector":
+            component_config.tensor_model_parallel_size = 1
         component_config.sequence_parallel = False
         component_config.tp_comm_overlap = False
         component_config.context_parallel_size = 1
         component_config.context_parallel_ulysses_degree = 1
         component_config.pipeline_model_parallel_layout = None
         component_config.mtp_num_layers = None
+        # Qwen2.5-VL's replicated vision parameters require explicit accumulation
+        # before the TP reduction. Keep the sharded decoder's fusion policy.
+        if (
+            getattr(model_config, "model_type", None) == "qwen2_5_vl"
+            and args.bf16
+            and args.tensor_model_parallel_size == 2
+            and args.pipeline_model_parallel_size == args.context_parallel_size == 1
+            and component_config.tensor_model_parallel_size == 1
+        ):
+            component_config.gradient_accumulation_fusion = False
 
     # TODO: fp8 support
     model = OmniCombinationModel(
@@ -95,4 +137,6 @@ def omni_model_provider(
         vp_stage=vp_stage,
     )
 
+    if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
+        _configure_hetero_dp(model, args)
     return model

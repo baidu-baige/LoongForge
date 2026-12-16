@@ -28,7 +28,7 @@ from loongforge.data.diffusion.packed_dataset import (
 from loongforge.models.diffusion.wan.wan_flow_match import FlowMatchScheduler
 from megatron.core.packed_seq_params import PackedSeqParams
 
-from loongforge.engines.megatron.runner import MegatronTrainer
+from loongforge.engines.megatron.runner import MegatronTrainer, pretrain as training_utils_pretrain
 from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from megatron.core import parallel_state
@@ -537,6 +537,7 @@ def pretrain_wan_trainer(train_args):
         model_provider=model_provider,
         model_type=ModelType.encoder_or_decoder,
         forward_step_func=partial(forward_step, diffusion),
+        pretrain_func=training_utils_pretrain,
     )
 
     return trainer

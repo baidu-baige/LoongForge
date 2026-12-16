@@ -450,6 +450,8 @@ def get_embedding_ranks(pp_ranks: List[int]):
 )
 def sft_llm_trainer(train_args):
     """build trainer"""
+    from loongforge.engines.megatron.mcore_runtime import pretrain_with_mcore
+
     trainer = MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=train_valid_test_datasets_provider,
@@ -457,6 +459,7 @@ def sft_llm_trainer(train_args):
         model_type=ModelType.encoder_or_decoder,
         forward_step_func=forward_step,
         get_embedding_ranks=get_embedding_ranks,
+        pretrain_func=partial(pretrain_with_mcore, allow_chunkpipe=True),
     )
 
     return trainer

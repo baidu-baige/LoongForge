@@ -15,7 +15,6 @@ from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexer,
     DSAttention,
-    get_dsa_index_share_topk_holder,
     unfused_dsa_fn,
 )
 from megatron.core.transformer.torch_norm import WrappedTorchNorm
@@ -428,7 +427,6 @@ class KPoolDSAttention(DSAttention):
         attn_mask_type=None,
         attention_bias=None,
         packed_seq_params=None,
-        index_share_carrier=None,
     ) -> torch.Tensor:
         if attention_bias is not None:
             raise ValueError("GLM-5.3 sparse attention does not accept attention bias")
@@ -436,12 +434,10 @@ class KPoolDSAttention(DSAttention):
         key, _ = _cp_reconstruct(key, self.pg_collection.cp, 0)
         value, _ = _cp_reconstruct(value, self.pg_collection.cp, 0)
         sequence_length = query.shape[0]
-        holder = get_dsa_index_share_topk_holder(
-            packed_seq_params,
-            index_share_carrier,
-            self.skip_topk,
-            self.layer_number,
-            self.source_layer,
+        holder = (
+            self._get_index_share_topk_holder(packed_seq_params, attention_mask)
+            if self.index_share
+            else None
         )
         if self.skip_topk:
             if self.source_layer not in holder:

@@ -32,7 +32,7 @@ e4m3 (TransformerEngine ``Float8BlockQuantizer``, which needs SM89+), while SM80
 runs BF16 because Ampere has no FP8 tensor cores.  Callers must branch on
 :attr:`DSAKernelBackend.indexer_is_fp8` rather than assuming FP8.
 
-Selection order: explicit ``--dsa-kernel-backend`` > ``LOONGFORGE_DSA_KERNEL_BACKEND``
+Selection order: explicit ``--lf-dsa-kernel-backend`` > ``LOONGFORGE_DSA_KERNEL_BACKEND``
 env var > compute capability.  ``torch_ref`` is intentionally kept as a permanent
 option: it is the numerical ground truth used to validate the CUDA kernels, and it
 is the only backend that runs without any custom kernel installed.
@@ -87,7 +87,7 @@ _SM80_INDEXER_BLOCK_ELEMS = 1 << 29
 _MISSING_HINT = (
     "fused DSA backend {backend!r} needs {what}. "
     "Install the matching kernel package, or fall back with "
-    "--dsa-kernel-backend torch_ref (correct but slow)."
+    "--lf-dsa-kernel-backend torch_ref (correct but slow)."
 )
 
 
@@ -115,7 +115,7 @@ def _requested_backend(args=None) -> str:
             args = get_args()
         except Exception:  # noqa: BLE001 - args not initialised outside training
             args = None
-    value = getattr(args, "dsa_kernel_backend", None) if args is not None else None
+    value = getattr(args, "lf_dsa_kernel_backend", None) if args is not None else None
     if not value:
         value = os.environ.get("LOONGFORGE_DSA_KERNEL_BACKEND")
     if not value:

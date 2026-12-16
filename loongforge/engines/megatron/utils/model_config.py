@@ -22,8 +22,8 @@ from loongforge.models.common.vlm_model_config import VLMModelConfig
 # Model YAML may use the constructor name for a Megatron argument.
 _MODEL_ARG_ALIASES = {
     "fp8_param": "fp8_param_gather",
-    "layernorm_epsilon": "norm_epsilon",
-    "layernorm_zero_centered_gamma": "apply_layernorm_1p",
+    "norm_epsilon": "layernorm_epsilon",
+    "apply_layernorm_1p": "layernorm_zero_centered_gamma",
     "num_moe_experts": "num_experts",
     "num_layers_in_first_pipeline_stage": "decoder_first_pipeline_num_layers",
     "num_layers_in_last_pipeline_stage": "decoder_last_pipeline_num_layers",
@@ -128,7 +128,10 @@ def _instantiate_transformer_config(args: Namespace, config: DictConfig, model: 
         pipeline_dtype=args.params_dtype,
     )
     for name, destination in _MODEL_ARG_ALIASES.items():
-        constructor_fields[name] = validated[destination]
+        # MCore 0.20 exposes LayerNorm options by their constructor names.
+        # Legacy YAML aliases were normalized before validation.
+        if name in core.__dataclass_fields__:
+            constructor_fields[name] = validated[destination]
     # Vision configs can specify a group count without setting the text GQA flag.
     if not args.group_query_attention and (
         "num_query_groups" not in sources or ("group_query_attention" in sources and args.group_query_attention is False)

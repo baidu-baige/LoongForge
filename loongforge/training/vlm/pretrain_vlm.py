@@ -28,7 +28,7 @@ from transformers import DataCollatorForSeq2Seq
 from loongforge.models import catalog as constants
 from loongforge.engines.megatron import get_args, get_model_config
 
-from loongforge.engines.megatron.runner import MegatronTrainer, dump_model_input_example_once
+from loongforge.engines.megatron.runner import MegatronTrainer
 from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer
 from loongforge.data.utils import (
@@ -67,6 +67,11 @@ def _batch_has_non_dummy_value(data, key):
     if isinstance(v, (list, tuple)):
         return bool(v)
     return v is not None
+
+
+def _packed_max_seqlen(cu_seqlens: torch.Tensor) -> int:
+    """Return the longest packed segment, including the padding segment."""
+    return (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
 
 
 def get_batch_on_this_tp_rank(data_iterator):
@@ -131,13 +136,14 @@ def get_batch_on_this_tp_rank(data_iterator):
     packed_seq_params = None
     if cu_lengths.shape != torch.Size([1, 1]):
         assert cu_lengths.shape[0] == 1, "micro-batch-size must be 1 for packing"
+        packed_max_seqlen = _packed_max_seqlen(cu_lengths[0])
         packed_seq_params = PackedSeqParams(
             qkv_format="thd",
             cu_seqlens_q=cu_lengths[0],
             cu_seqlens_kv=cu_lengths[0],
             cu_seqlens_cpu=cu_lengths_cpu[0],
-            max_seqlen_q=max_lengths[0].item(),
-            max_seqlen_kv=max_lengths[0].item(),
+            max_seqlen_q=packed_max_seqlen,
+            max_seqlen_kv=packed_max_seqlen,
         )
 
     batch = {
@@ -293,6 +299,69 @@ def clear_full_hetero_info(count=0):
     if manager.enabled:
         manager.clear()
 
+def _prepare_full_hetero_step(model, data_iterator):
+    """Precompute the encoder rounds before the first decoder microbatch."""
+    from megatron.core.num_microbatches_calculator import get_num_microbatches
+    from loongforge.engines.megatron.runner import gather_variable_shape_embeddings
+
+    group = mpu.get_model_parallel_group()
+    size = group.size()
+    count = get_num_microbatches()
+    if count % size:
+        raise ValueError("MCore full heterogeneous DP requires complete model-parallel rounds")
+    encode = get_attr_wrapped_model(model, "_encode_hetero_batch")
+    contexts = get_attr_wrapped_model(model, "vit_contexts")
+    for index in range(count // size):
+        # With PP=1 every encoder input is also consumed by the local decoder.
+        # Reading once avoids independent shuffling or augmentation between loaders.
+        batches = [get_batch(data_iterator) for _ in range(size)]
+        _vpp0_batch_cache.extend([batch] for batch in batches)
+        local, _, masks, deepstack = encode(batches)
+        contexts[index] = {
+            "local_embedding": local,
+            "local_visual_pos_masks": masks,
+            "local_deepstack_visual_embeds": deepstack,
+        }
+
+        def gather(tensor):
+            return gather_variable_shape_embeddings(tensor.detach().contiguous(), group=group)
+
+        embedding_list.append(gather(local))
+        visual_pos_masks_list.append(gather(masks) if masks is not None else None)
+        deepstack_visual_embeds_list.append([gather(x) for x in deepstack] if deepstack else None)
+        deepstack_grad_list.append([[None] * size for _ in deepstack] if deepstack else None)
+
+
+def finalize_full_hetero_grads(model, num_tokens=None, pg_collection=None, force_all_reduce=False):
+    """Return decoder gradients to the owners before MCore synchronizes parameters."""
+    from megatron.core.distributed import finalize_model_grads
+    from loongforge.engines.megatron.runner import scatter_variable_shape_embeddings
+
+    group = mpu.get_model_parallel_group()
+    size = group.size()
+    contexts = get_attr_wrapped_model(model[0], "vit_contexts")
+    try:
+        for index in range(len(contexts)):
+            ctx = contexts.pop(index)
+            tensors = [ctx["local_embedding"], *(ctx["local_deepstack_visual_embeds"] or [])]
+            start = index * size
+            gradients = [grad_list[start:start + size], *(deepstack_grad_list[index] or [])]
+            local_grads = [
+                scatter_variable_shape_embeddings(
+                    grads if group.rank() == 0 else None, tensor, group=group
+                )
+                for tensor, grads in zip(tensors, gradients)
+            ]
+            torch.autograd.backward(tensors, local_grads)
+    finally:
+        contexts.clear()
+        clear_full_hetero_info()
+
+    return finalize_model_grads(
+        model, num_tokens, pg_collection=pg_collection, force_all_reduce=force_all_reduce
+    )
+
+
 def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     """Forward training step.
 
@@ -316,7 +385,15 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     model_add_encoder = get_attr_wrapped_model(model, 'add_encoder')
     is_higher_vpp_chunk = args.enable_full_hetero_dp and (not model_add_encoder) and mpu.is_pipeline_first_stage()
 
-    if is_higher_vpp_chunk:
+    if args.enable_full_hetero_dp and args.pipeline_model_parallel_size == 1:
+        forward_group_id = forward_step_calling_count
+        inner_group_id = 0
+        if forward_group_id == 0:
+            with stimer(bdata=True):
+                _prepare_full_hetero_step(model, data_iterator)
+        batch_list.clear()
+        batch_list.extend(_vpp0_batch_cache[forward_group_id])
+    elif is_higher_vpp_chunk:
         vpp_counter = _vpp_counters.get('higher', 0)
         forward_group_id = vpp_counter // _ImageEncoderDataParallelSize
         inner_group_id = vpp_counter % _ImageEncoderDataParallelSize
@@ -361,9 +438,9 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
             packed_seq_params,
         ) = batch_list[inner_group_id].values()
 
-        dump_model_input_example_once(
-            tokens, labels, attn_mask, cu_lengths, packed_seq_params,
-        )
+        from loongforge.engines.megatron.mcore_runtime import _select_sft_clip_root
+
+        _select_sft_clip_root(args, packed_seq_params)
 
         loss_func = getattr(model_config, "loss_func", default_loss_func)
 
@@ -445,7 +522,7 @@ def train_valid_test_dataset_provider(train_val_test_num_samples, vp_stage=None)
         )
 
         # Build encoder-specific iterator for full_hetero_dp
-        if getattr(args, 'enable_full_hetero_dp', False):
+        if getattr(args, 'enable_full_hetero_dp', False) and args.pipeline_model_parallel_size > 1:
             from loongforge.data.utils import (
                 build_full_hetero_encoder_data_iterator,
             )
@@ -485,7 +562,7 @@ def train_valid_test_dataset_provider(train_val_test_num_samples, vp_stage=None)
                 )
 
         # Build encoder-specific iterator for full_hetero_dp (Energon path)
-        if getattr(args, 'enable_full_hetero_dp', False):
+        if getattr(args, 'enable_full_hetero_dp', False) and args.pipeline_model_parallel_size > 1:
             from loongforge.data.vlm.dataloader_provider import (
                 build_full_hetero_encoder_energon_iterator,
             )
@@ -526,6 +603,8 @@ def get_embedding_ranks(pp_ranks: List[int]):
 )
 def pretrain_vlm_trainer(train_args):
     """build trainer"""
+    from loongforge.engines.megatron.mcore_runtime import pretrain_with_mcore
+
     trainer = MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=train_valid_test_dataset_provider,
@@ -533,6 +612,7 @@ def pretrain_vlm_trainer(train_args):
         model_type=ModelType.encoder_or_decoder,  # TODO: Heterogeneous TP/PP not supported yet
         forward_step_func=forward_step,
         get_embedding_ranks=get_embedding_ranks,
+        pretrain_func=pretrain_with_mcore,
     )
 
     return trainer

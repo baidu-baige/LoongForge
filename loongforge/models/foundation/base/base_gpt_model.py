@@ -13,7 +13,7 @@ from typing import Dict, Optional, Literal, Type
 from collections import OrderedDict
 
 logger = logging.getLogger(__name__)
-from megatron.core import parallel_state, tensor_parallel
+from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.inference.contexts import BaseInferenceContext
@@ -24,17 +24,19 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     RotaryEmbedding,
 )
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_init_chunk_handler,
+    FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import ModelType
+from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossAutoScaler,
     MTPLossLoggingHelper,
     MultiTokenPredictionBlock,
+    _compute_mtp_acceptance_counts,
     roll_tensor,
     tie_word_embeddings_state_dict,
 )
@@ -172,6 +174,7 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                     position_embedding_type=position_embedding_type,
                     scatter_to_sequence_parallel=_scatter_sp,
                     tp_group=self.pg_collection.tp,
+                    pg_collection=self.pg_collection,
                 )
             else:
                 self.embedding = language_embedding
@@ -241,7 +244,10 @@ class BaseGPTModel(BaseMegatronLanguageModule):
 
         if self.mtp_process:
             self.mtp = MultiTokenPredictionBlock(
-                config=self.config, spec=self.mtp_block_spec, vp_stage=vp_stage
+                config=self.config,
+                spec=self.mtp_block_spec,
+                vp_stage=vp_stage,
+                pg_collection=self.pg_collection,
             )
 
         # Output
@@ -262,7 +268,12 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                 self.embedding_activation_buffer = None
                 self.grad_output_buffer = None
 
-            self.output_layer = tensor_parallel.ColumnParallelLinear(
+            output_layer_cls = tensor_parallel.ColumnParallelLinear
+            if self.vocab_parallel_cross_entropy is None:
+                if self.config.defer_embedding_wgrad_compute:
+                    raise ValueError("Linear CE cannot defer embedding wgrad.")
+                output_layer_cls = LinearCrossEntropyModule
+            self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
                 config=config,
@@ -275,6 +286,7 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                 embedding_activation_buffer=self.embedding_activation_buffer,
                 grad_output_buffer=self.grad_output_buffer,
                 tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
 
         if self.pre_process or self.post_process or self.mtp_process:
@@ -457,18 +469,24 @@ class BaseGPTModel(BaseMegatronLanguageModule):
 
     def preprocess_for_fine_grained_offloading(self):
         """Preprocess for fine-grained activation offloading."""
-        fine_grained_offloading_init_chunk_handler(
-            self.vp_stage, self.config.min_offloaded_tensor_size
+        off_interface.init_chunk_handler(
+            pp_rank=self.pg_collection.pp.rank(),
+            vp_size=self.config.virtual_pipeline_model_parallel_size,
+            vp_stage=self.vp_stage,
+            min_offloaded_tensor_size=self.config.min_offloaded_tensor_size,
+            delta_offload_bytes_across_pp_ranks=self.config.delta_offload_bytes_across_pp_ranks,
+            activation_offload_fraction=self.config.activation_offload_fraction,
+            max_inflight_offloads=self.config.fine_grained_offloading_max_inflight_offloads,
         )
         if self.disable_param_offloading:
             for param in self.decoder.parameters():
-                param.offloading_activation = False
+                off_interface.mark_not_offload(param)
             if self.mtp_process:
                 for param in self.mtp.parameters():
-                    param.offloading_activation = False
+                    off_interface.mark_not_offload(param)
             if self.post_process:
                 for param in self.output_layer.parameters():
-                    param.offloading_activation = False
+                    off_interface.mark_not_offload(param)
             self.disable_param_offloading = False
 
     def forward(
@@ -604,7 +622,9 @@ class BaseGPTModel(BaseMegatronLanguageModule):
         
         # for all2all overlap 
         mtp_labels = labels
-        if mtp_in_postprocess:
+        mtp_group_total_tokens = None
+        mtp_step_num_groups = None
+        if mtp_in_postprocess and labels is not None:
             if extra_block_kwargs is not None:
                 extra_block_kwargs.pop('visual_pos_masks', None)
                 extra_block_kwargs.pop('deepstack_visual_embeds', None)
@@ -613,8 +633,6 @@ class BaseGPTModel(BaseMegatronLanguageModule):
             mtp_input_ids = input_ids
             mtp_position_ids = position_ids
             mtp_labels = labels
-            mtp_group_total_tokens = None
-            mtp_step_num_groups = None
 
             if getattr(self.config, 'enable_chunkpipe', False):
                 if getattr(self.config, 'sft_chunkpipe_mode', False):
@@ -629,8 +647,7 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                 else:
                     # Pretrain chunkpipe still uses next_batch from the iterator path.
                     next_batch = (extra_block_kwargs or {}).pop('next_batch', None)
-                    chunk_idx = (self.config.chunkpipe_forward_microbatch
-                                 % self.config.chunk_num_per_seq)
+                    chunk_idx = self.config.chunkpipe_chunk_idx_in_group
                     group_size = self.config.chunk_num_per_seq
                     is_last_chunk = (chunk_idx + 1 >= group_size)
                     if next_batch is not None and not is_last_chunk:
@@ -668,9 +685,8 @@ class BaseGPTModel(BaseMegatronLanguageModule):
         if not self.post_process:
             return hidden_states
 
-        if self.config.mtp_num_layers is not None and self.config.mtp_num_layers > 0:
-            def _fused_output_and_cross_entropy_mtp(hidden_states, output_weight, 
-                                                runtime_gather_output, labels, packed_seq_params, loss_mask):
+        if labels is not None and self.config.mtp_num_layers:
+            def _fused_output_and_cross_entropy_mtp(hidden_states, output_weight, labels, loss_mask):
                 mtp_labels = labels.clone()
                 hidden_states_list = torch.chunk(hidden_states, 1 + self.config.mtp_num_layers, dim=0)
                 hidden_states = hidden_states_list[0]
@@ -686,6 +702,7 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                 roll_packed_seq_params = packed_seq_params
                 if (
                     getattr(self.config, 'sft_chunkpipe_mode', False)
+                    and self.config.chunkpipe_current_group_size > 1
                     and mtp_labels.size(-1) > self.config.chunksize
                 ):
                     roll_packed_seq_params = None
@@ -713,27 +730,28 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                         self.config.chunk_sizes[self.config.chunkpipe_chunk_idx_in_group]
                         if self.config.enable_chunkpipe else None
                     )
-                    # Compute mtp loss without storing logits to save memory.
-                    mtp_loss = self.compute_output_layer_and_language_model_loss(
-                        hidden_states_list[mtp_layer_number + 1],
-                        labels=mtp_labels[:, :cur_chunk_len] if self.config.enable_chunkpipe else mtp_labels,
-                        weight=self.shared_embedding_or_output_weight()
-                        if self.share_embeddings_and_output_weights else self.output_layer.weight,
-                        sequence_parallel_enabled=self.output_layer.sequence_parallel,
-                        column_parallel_linear=self.output_layer,
-                        col_linear_kwargs={
-                            'weight': output_weight,
-                            'runtime_gather_output': runtime_gather_output,
-                        },
-                    )       
-                    
+                    targets = mtp_labels[:, :cur_chunk_len]
+                    layer_mask = loss_mask[:, :cur_chunk_len]
+                    log_metrics = self.training and (
+                        not self.config.enable_chunkpipe or torch.is_grad_enabled()
+                    )
+                    mtp_hidden = hidden_states_list[mtp_layer_number + 1]
+                    logits = predictions = None
+                    if self.vocab_parallel_cross_entropy is None:
+                        result = self.output_layer(
+                            mtp_hidden, weight=output_weight, labels=targets, return_argmax=log_metrics
+                        )
+                        if log_metrics:
+                            mtp_loss, predictions = result
+                        else:
+                            mtp_loss = result
+                    else:
+                        logits, _ = self.output_layer(
+                            mtp_hidden, weight=output_weight, runtime_gather_output=False
+                        )
+                        mtp_loss = self.compute_language_model_loss(targets, logits)
+                    mtp_loss = layer_mask * mtp_loss
                     if self.config.enable_chunkpipe:
-                        # Apply loss mask only within the current chunk range.
-                        # For SFT chunkpipe, normalize each chunk's contribution by
-                        # the source sequence's total valid-token count so that all
-                        # chunks of the same sequence accumulate to a sequence-level mean.
-                        loss_mask_chunk = loss_mask[:, :cur_chunk_len]
-                        mtp_loss = loss_mask_chunk * mtp_loss
                         if getattr(self.config, 'sft_chunkpipe_mode', False) and mtp_group_total_tokens is not None:
                             num_tokens = mtp_group_total_tokens.to(
                                 device=mtp_loss.device, dtype=mtp_loss.dtype
@@ -743,8 +761,6 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                             # cu_chunks[-1] == seq_length == chunksize * chunk_num_per_seq.
                             num_tokens = (self.config.cu_chunks[-1]
                                           - mtp_layer_number - 1)
-                    else:
-                        mtp_loss = loss_mask * mtp_loss
 
                     # Zero-safe normalization (ports the Megatron-LM MTP CP fix):
                     # a CP rank whose local shard contains no valid
@@ -758,16 +774,10 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                     else:
                         num_tokens_safe = max(num_tokens, 1)
 
-                    # Log MTP loss during training; for chunkpipe, only log during
-                    # forward recomputation in backward pass (chunkpipe_forward=False)
-                    should_log_mtp_loss = (
-                        not getattr(self.config, 'enable_chunkpipe', False)
-                        or not self.config.chunkpipe_forward
-                    )
-                    if self.training and should_log_mtp_loss:
-                        # TODO(shifangx): remove the use of parallel_state here
-                        # after moving loss logging to loss_func in pretrain_gpt.py
-                        
+                    if log_metrics:
+                        correct, total = _compute_mtp_acceptance_counts(
+                            logits, targets, layer_mask, tp_group=self.tp_group, preds=predictions
+                        )
                         mtp_log_loss = torch.sum(mtp_loss) / num_tokens_safe
                         if getattr(self.config, 'sft_chunkpipe_mode', False):
                             step_num_groups = 1.0
@@ -775,22 +785,27 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                                 step_num_groups = mtp_step_num_groups.to(
                                     device=mtp_loss.device, dtype=mtp_loss.dtype
                                 ).reshape(-1)[0]
-                            dp_size = parallel_state.get_data_parallel_world_size()
+                            dp_size = self.pg_collection.dp.size()
                             mtp_log_loss = mtp_log_loss * (
                                 dp_size * get_num_microbatches() / step_num_groups
                             )
 
-                        MTPLossLoggingHelper.save_loss_to_tracker(
+                        MTPLossLoggingHelper.save_metrics_to_tracker(
                             mtp_log_loss,
+                            correct,
+                            total,
                             mtp_layer_number,
                             self.config.mtp_num_layers,
-                            avg_group=parallel_state.get_data_parallel_group(
-                                with_context_parallel=True
-                            ),
+                            avg_group=self.pg_collection.dp_cp,
                         )
                     mtp_loss_scaling_factor = (
                         self.config.mtp_loss_scaling_factor
-                        * self.config.mtp_loss_scaling_factor_decay_ratio ** mtp_layer_number
+                        * getattr(
+                            self.config,
+                            "mtp_loss_scaling_factor_decay_ratio",
+                            1.0,
+                        )
+                        ** mtp_layer_number
                     )
                     mtp_loss_scale = mtp_loss_scaling_factor / self.config.mtp_num_layers
                     if self.config.calculate_per_token_loss:
@@ -805,13 +820,14 @@ class BaseGPTModel(BaseMegatronLanguageModule):
                 return hidden_states  
 
             if not getattr(self.config, 'enable_chunkpipe', False):
-                hidden_states = _fused_output_and_cross_entropy_mtp(hidden_states, output_weight, 
-                                        runtime_gather_output, mtp_labels, packed_seq_params, loss_mask)
+                hidden_states = _fused_output_and_cross_entropy_mtp(
+                    hidden_states, output_weight, mtp_labels, loss_mask
+                )
             else:
                 hidden_states = tensor_parallel.checkpoint(
                     _fused_output_and_cross_entropy_mtp,
                     self.config.distribute_saved_activations,
-                    hidden_states, output_weight, runtime_gather_output, mtp_labels, packed_seq_params, loss_mask
+                    hidden_states, output_weight, mtp_labels, loss_mask
                 )
 
         sequence_parallel_override = False
@@ -869,42 +885,23 @@ class BaseGPTModel(BaseMegatronLanguageModule):
         if labels is None:
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
-        
-        if not getattr(self.config, 'enable_chunkpipe', False):
-            loss = self.compute_output_layer_and_language_model_loss(
-                hidden_states,
-                labels=labels,
-                weight=self.shared_embedding_or_output_weight()
-                if self.share_embeddings_and_output_weights else self.output_layer.weight,
-                sequence_parallel_enabled=self.output_layer.sequence_parallel,
-                column_parallel_linear=self.output_layer,
-                col_linear_kwargs={
-                    'weight': output_weight,
-                    'runtime_gather_output': runtime_gather_output,
-                },
-            )
-        else: # Chunkpipe: use fused output and loss computation
-            def _compute_output_layer_and_loss(hidden_states_, labels_):
-                return self.compute_output_layer_and_language_model_loss(
-                    hidden_states_,
-                    labels=labels_,
-                    weight=self.shared_embedding_or_output_weight()
-                    if self.share_embeddings_and_output_weights else self.output_layer.weight,
-                    sequence_parallel_enabled=self.output_layer.sequence_parallel,
-                    column_parallel_linear=self.output_layer,
-                    col_linear_kwargs={
-                        'weight': output_weight,
-                        'runtime_gather_output': runtime_gather_output,
-                    },
-                )
 
-            loss = tensor_parallel.checkpoint(
+        def _compute_output_layer_and_loss(hidden, targets):
+            if self.vocab_parallel_cross_entropy is None:
+                return self.output_layer(hidden, weight=output_weight, labels=targets)
+            scores, _ = self.output_layer(
+                hidden, weight=output_weight, runtime_gather_output=runtime_gather_output
+            )
+            return self.compute_language_model_loss(targets, scores)
+
+        if self.config.enable_chunkpipe:
+            return tensor_parallel.checkpoint(
                 _compute_output_layer_and_loss,
                 self.config.distribute_saved_activations,
-                hidden_states, labels
-            )           
-
-        return loss
+                hidden_states,
+                labels,
+            )
+        return _compute_output_layer_and_loss(hidden_states, labels)
 
     def shared_embedding_or_output_weight(self) -> Tensor:
         """Gets the embedding weight or output logit weights when share input embedding and

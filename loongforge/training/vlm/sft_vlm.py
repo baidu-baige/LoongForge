@@ -37,11 +37,19 @@ def get_embedding_ranks(pp_ranks: List[int]):
     embedding_ranks = sorted(embedding_ranks)
     return embedding_ranks
 
-@register_model_trainer(model_family=constants.VisionLanguageModelFamilies.names(),
+@register_model_trainer(model_family=[
+                            family for family in constants.VisionLanguageModelFamilies.names()
+                            if family not in (
+                                constants.VisionLanguageModelFamilies.INTERN_VL,
+                                constants.VisionLanguageModelFamilies.ERNIE4_5_VL,
+                                constants.VisionLanguageModelFamilies.DEEPSEEK_V41,
+                            )
+                        ],
                         training_phase=TrainingPhase.SFT,
                         engine=constants.TrainingEngine.MEGATRON)
 def sft_vlm_trainer(train_args):
     """build trainer"""
+    from loongforge.engines.megatron.mcore_runtime import pretrain_with_mcore
     from loongforge.training.vlm import pretrain_vlm
     trainer = MegatronTrainer(
         train_args=train_args,
@@ -50,6 +58,7 @@ def sft_vlm_trainer(train_args):
         model_type=ModelType.encoder_or_decoder,
         forward_step_func=pretrain_vlm.forward_step,
         get_embedding_ranks=get_embedding_ranks,
+        pretrain_func=pretrain_with_mcore,
     )
 
     return trainer

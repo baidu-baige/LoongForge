@@ -22,6 +22,9 @@ def llm_model_provider(
     post_process: bool = True,
     parallel_output: bool = True,
     vp_stage: Optional[int] = None,
+    config=None,
+    pg_collection=None,
+    **kwargs,
 ):
     """Generic LLM model provider.
     
@@ -35,6 +38,8 @@ def llm_model_provider(
     """
     args = get_args()
 
+    # MCore's provider fallback passes its resolved config and process groups.
+    # LoongForge still owns the concrete model config and reads it globally.
     config = get_model_config()
 
     print_rank_0(f"Building {config.model_type} model...")
@@ -44,6 +49,8 @@ def llm_model_provider(
     
     # TODO: abstract this to a common dataclass
     config.padded_vocab_size = args.padded_vocab_size
+    if getattr(args, "mtp_loss_scaling_factor_decay_ratio", None) is not None:
+        config.mtp_loss_scaling_factor_decay_ratio = args.mtp_loss_scaling_factor_decay_ratio
     config.fp16_lm_cross_entropy = args.fp16_lm_cross_entropy
     config.rotary_seq_len_interpolation_factor = args.rotary_seq_len_interpolation_factor
     config.use_rope_scaling = args.use_rope_scaling

@@ -18,7 +18,6 @@ from megatron.core.enums import ModelType
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
 from megatron.core.models.backends import LocalSpecProvider
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexShareCarrier
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import build_module
 
@@ -105,7 +104,6 @@ class Glm5NextMTPLayer(nn.Module):
         output, _ = self.transformer_layer(
             hidden_states=projected,
             attention_mask=attention_mask.bool(),
-            index_share_carrier=DSAIndexShareCarrier(),
         )
         return self.final_layernorm(output)
 
@@ -258,7 +256,6 @@ class LanguageModel(nn.Module):
         return self.decoder(
             hidden_states=hidden_states,
             attention_mask=attention_mask.bool(),
-            index_share_carrier=DSAIndexShareCarrier(),
         )
 
 

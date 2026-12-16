@@ -83,6 +83,24 @@ def register_custom_resolvers():
     )
 
 
+def _normalize_dsa_backend(args):
+    """Translate legacy backend names before validating a native MCore config."""
+    backend = getattr(args, "dsa_kernel_backend", None)
+    if backend not in ("auto", "sm80", "sm100", "torch_ref", "tilelang"):
+        return
+    if getattr(args, "use_dsa_fused", False):
+        explicit = getattr(args, "lf_dsa_kernel_backend", None)
+        if explicit not in (None, "auto", backend):
+            raise ValueError("Conflicting LF fused DSA backend options")
+        args.lf_dsa_kernel_backend = backend
+        args.dsa_kernel_backend = None
+    elif backend != "tilelang":
+        # The native config chooses its architecture default when unset.
+        args.dsa_kernel_backend = {
+            "torch_ref": "none", "sm80": "none", "sm100": "cudnn", "auto": None,
+        }[backend]
+
+
 def parse_megatron_arguments(extra_args_provider=None, parse_unknown_args=False):
     """Parse megatron arguments."""
     parser = argparse.ArgumentParser(
@@ -90,10 +108,18 @@ def parse_megatron_arguments(extra_args_provider=None, parse_unknown_args=False)
     )
 
     parser = add_megatron_arguments(parser)
+    parser.set_defaults(sft_loss_log_mode="microbatch")
 
     # Custom arguments.
     if extra_args_provider is not None:
         parser = extra_args_provider(parser)
+
+    # Old LoongForge launchers use the same option for LF fused DSA and
+    # native DeepSeek-V4. Keep MCore's action and split the destinations below.
+    for action in parser._actions:
+        if "--dsa-kernel-backend" in action.option_strings:
+            action.choices = (*action.choices, "auto", "sm80", "sm100", "torch_ref")
+            break
 
     # Parse.
     hydra_overrides = []
@@ -101,6 +127,8 @@ def parse_megatron_arguments(extra_args_provider=None, parse_unknown_args=False)
         args, hydra_overrides = parser.parse_known_args()
     else:
         args = parser.parse_args()
+
+    _normalize_dsa_backend(args)
 
     # Args from environment
     # support MPI
@@ -110,6 +138,23 @@ def parse_megatron_arguments(extra_args_provider=None, parse_unknown_args=False)
     args.world_size = int(os.getenv("OMPI_COMM_WORLD_SIZE", "-1"))
     if args.world_size == -1:
         args.world_size = int(os.getenv("WORLD_SIZE", "1"))
+
+    # MCore 0.20 removed these legacy-only attributes. Keep LoongForge's
+    # validators and the retained diffusion runtime deterministic while leaving
+    # every feature disabled unless it is explicitly configured.
+    compatibility_defaults = {
+        "async_tensor_model_parallel_allreduce": True,
+        "chunk_num_per_seq": 0,
+        "preprocess_data_on_cpu": False,
+        "retro_add_retriever": False,
+        "retro_cyclic_train_iters": None,
+        "retro_project_dir": None,
+        "use_custom_fsdp": False,
+        "use_legacy_models": False,
+    }
+    for key, value in compatibility_defaults.items():
+        if not hasattr(args, key):
+            setattr(args, key, value)
 
     return args, hydra_overrides
 
@@ -221,8 +266,10 @@ def parse_arguments(
 
 def parse_args_from_config(args: argparse.Namespace) -> None:
     """Build and store the model configuration after argument validation."""
-    set_model_config(build_model_config(args, get_hydra_config()))
-    _register_selective_fp8_decision()
+    model_config = build_model_config(args, get_hydra_config())
+    set_model_config(model_config)
+    if not _register_selective_fp8_decision() and _has_selective_fp8_config(model_config):
+        raise RuntimeError("The installed MCore cannot register the selective FP8 initialization policy")
 
 
 def _register_selective_fp8_decision():
@@ -237,9 +284,25 @@ def _register_selective_fp8_decision():
         from loongforge.engines.megatron.fp8_dynamic_policy import selective_fp8_init_decision
         from megatron.core.fp8_utils import register_selective_fp8_init_decision
     except ImportError:
-        return
+        return False
 
     register_selective_fp8_init_decision(selective_fp8_init_decision)
+    return True
+
+
+def _has_selective_fp8_config(value):
+    """Return whether any nested model config explicitly enables selective FP8."""
+    if isinstance(value, dict):
+        return any(_has_selective_fp8_config(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_selective_fp8_config(item) for item in value)
+    if getattr(value, "selective_fp8", False):
+        return True
+    for attribute in ("foundation", "image_encoder", "video_encoder", "audio_encoder"):
+        nested = getattr(value, attribute, None)
+        if nested is not None and _has_selective_fp8_config(nested):
+            return True
+    return False
 
 
 def parse_train_args(args_defaults={}):
