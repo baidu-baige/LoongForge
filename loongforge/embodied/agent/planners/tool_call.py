@@ -145,11 +145,24 @@ class ToolCallPlanner:
         try:
             while motion_turns < self.max_turns and total_turns < self.max_turns * 2:
                 total_turns += 1
+                usage_before = (
+                    int(getattr(self.llm.usage, "prompt_tokens", 0)),
+                    int(getattr(self.llm.usage, "completion_tokens", 0)),
+                    int(getattr(self.llm.usage, "cached_tokens", 0)),
+                )
+                llm_started = time.perf_counter()
                 try:
                     reply = self.llm.chat(messages, toolkit.openai_tools())
                 except LLMError as exc:
                     end_reason, error = "llm_error", str(exc)
                     break
+                llm_elapsed = round(time.perf_counter() - llm_started, 3)
+                turn_llm_usage = {
+                    "prompt_tokens": int(getattr(self.llm.usage, "prompt_tokens", 0)) - usage_before[0],
+                    "completion_tokens": int(getattr(self.llm.usage, "completion_tokens", 0)) - usage_before[1],
+                    "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)) - usage_before[2],
+                    "llm_seconds": llm_elapsed,
+                }
                 raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
                 assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
                 if reply.get("reasoning_content"):
@@ -258,6 +271,8 @@ class ToolCallPlanner:
                     if pending_traces:
                         pending_traces[-1]["frame_paths_after"] = list(latest_frames)
                         pending_traces[-1]["images"] = list(latest_frames)
+                if pending_traces:
+                    pending_traces[0]["llm_usage"] = turn_llm_usage
                 for trace_rec in pending_traces:
                     recorder.trace(trace_rec)
                 if toolset.obs.success:
@@ -299,6 +314,12 @@ class ToolCallPlanner:
                 "summary": toolset.finished,
                 "max_score": round(max_score, 6),
                 "max_score_turn": max_score_turn,
+                "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)),
+                "cache_hit_rate": round(
+                    int(getattr(self.llm.usage, "cached_tokens", 0)) / self.llm.usage.prompt_tokens, 4
+                )
+                if self.llm.usage.prompt_tokens > 0
+                else 0.0,
             },
         )
 

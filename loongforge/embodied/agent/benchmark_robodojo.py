@@ -134,6 +134,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--base-url", args.base_url])
     if args.max_image_messages is not None:
         argv.extend(["--max-image-messages", str(args.max_image_messages)])
+    if getattr(args, "image_evict_batch", None) is not None:
+        argv.extend(["--image-evict-batch", str(args.image_evict_batch)])
+    if getattr(args, "reasoning_history", None) is not None:
+        argv.extend(["--reasoning-history", str(args.reasoning_history)])
+    if getattr(args, "image_jpeg_quality", None) is not None:
+        argv.extend(["--image-jpeg-quality", str(args.image_jpeg_quality)])
     if args.temperature is not None:
         argv.extend(["--temperature", str(args.temperature)])
     if args.max_tokens is not None:
@@ -230,6 +236,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--env-seed", type=int, default=0)
     p_run.add_argument("--max-turns", type=int, default=100)
     p_run.add_argument("--max-image-messages", type=int, default=None)
+    p_run.add_argument("--image-evict-batch", type=int, default=None)
+    p_run.add_argument("--reasoning-history", choices=("all", "current_turn", "none"), default=None)
+    p_run.add_argument("--image-jpeg-quality", type=int, default=None)
     p_run.add_argument("--temperature", type=float, default=None)
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--reasoning-effort", default=None)

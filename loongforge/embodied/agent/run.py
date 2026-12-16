@@ -100,6 +100,9 @@ def resolve_llm_config(args: argparse.Namespace) -> LLMConfig:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         max_image_messages=max_image_messages,
+        image_evict_batch=int(getattr(args, "image_evict_batch", 1) or 1),
+        reasoning_history=str(getattr(args, "reasoning_history", "all") or "all"),
+        image_jpeg_quality=int(getattr(args, "image_jpeg_quality", 95) or 95),
         extra_body=extra_body,
         stream=args.stream,
         require_served_model=not args.allow_model_substitution,
@@ -183,6 +186,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="image-bearing messages kept in requests; 0 keeps all (preset default if omitted)",
+    )
+    parser.add_argument(
+        "--image-evict-batch",
+        type=int,
+        default=1,
+        help="batch size for monotonic watermark image eviction (1: sliding window; >1 preserves KV prefix between batches)",
+    )
+    parser.add_argument(
+        "--reasoning-history",
+        choices=("all", "current_turn", "none"),
+        default="all",
+        help="which assistant turns replay reasoning_content (default: all)",
+    )
+    parser.add_argument(
+        "--image-jpeg-quality",
+        type=int,
+        default=95,
+        help="JPEG quality used when encoding cached camera frames for the LLM (default: 95)",
     )
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)

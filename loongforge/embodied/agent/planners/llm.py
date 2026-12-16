@@ -51,12 +51,49 @@ def text_part(text: str) -> Dict[str, Any]:
     return {"type": "text", "text": text}
 
 
-def _image_data_url(rgb: np.ndarray) -> str:
+def _image_data_url(rgb: np.ndarray, *, quality: int = 95) -> str:
     from PIL import Image
 
     buffer = io.BytesIO()
-    Image.fromarray(np.ascontiguousarray(rgb)).save(buffer, format="JPEG", quality=95)
+    Image.fromarray(np.ascontiguousarray(rgb)).save(buffer, format="JPEG", quality=quality)
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def _cached_image_data_url(part: Dict[str, Any], *, quality: int = 95) -> str:
+    rgb = part["image"]
+    cache_key = (id(rgb), int(quality))
+    cache = part.get("_data_url_cache")
+    if isinstance(cache, dict) and cache_key in cache:
+        return cache[cache_key]
+    url = _image_data_url(rgb, quality=quality)
+    if not isinstance(cache, dict):
+        cache = {}
+        part["_data_url_cache"] = cache
+    cache[cache_key] = url
+    return url
+
+
+def _extract_cached_tokens(usage: Any) -> int:
+    """Extract prompt/input cached token count across Chat Completions and Responses APIs."""
+    if usage is None:
+        return 0
+    for attr in ("prompt_tokens_details", "input_tokens_details"):
+        details = getattr(usage, attr, None)
+        if details is None and isinstance(usage, dict):
+            details = usage.get(attr)
+        if details is not None:
+            val = getattr(details, "cached_tokens", None)
+            if val is None and isinstance(details, dict):
+                val = details.get("cached_tokens")
+            if val:
+                return int(val)
+    for attr in ("prompt_cache_hit_tokens", "cache_read_input_tokens"):
+        val = getattr(usage, attr, None)
+        if val is None and isinstance(usage, dict):
+            val = usage.get(attr)
+        if val:
+            return int(val)
+    return 0
 
 
 def image_limit_in(error: str) -> int:
@@ -87,22 +124,40 @@ def _count_images(messages: List[Dict[str, Any]]) -> int:
 
 
 def to_openai(
-    messages: List[Dict[str, Any]], max_image_messages: int = 0, max_images: int = 0
+    messages: List[Dict[str, Any]],
+    max_image_messages: int = 0,
+    max_images: int = 0,
+    *,
+    image_evict_batch: int = 1,
+    reasoning_history: str = "all",
+    image_jpeg_quality: int = 95,
 ) -> List[Dict[str, Any]]:
     """Convert internal messages for the API.
 
-    Only the images of the last ``max_image_messages`` image-bearing messages are
-    sent (0 sends all); older ones become a short text placeholder so the
-    request size stays bounded on long episodes. ``max_images`` (0: no limit) caps
-    the number of images in the request the same way: the newest messages keep theirs.
+    When ``max_image_messages > 0``, at most ``max_image_messages`` image-bearing
+    messages carry images and older ones become a short text placeholder.
+    ``image_evict_batch`` (> 1) evicts oldest image-bearing messages in monotonic
+    batches behind a chunk watermark (keeping ``[max - batch + 1, max]`` image
+    messages) so intermediate turns preserve an immutable KV-cache prefix instead
+    of mutating an earlier message on every step. ``max_images`` (0: no limit)
+    enforces a hard cap on total images in the request.
+
+    ``reasoning_history`` controls which assistant turns replay ``reasoning_content``:
+    - ``"all"`` (default): replay all non-empty ``reasoning_content`` fields (safe for long-horizon reasoning & KV-prefix caching).
+    - ``"current_turn"``: keep only assistant messages after the latest
+      ``user`` message (preserving interleaved tool-call thinking while stripping
+      stale CoT from earlier turns).
+    - ``"none"``: strip all ``reasoning_content`` fields.
     """
     bearing = [
         i
         for i, m in enumerate(messages)
         if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
     ]
-    if max_image_messages > 0:
-        bearing = bearing[-max_image_messages:]
+    if max_image_messages > 0 and len(bearing) > max_image_messages:
+        batch = min(max(1, int(image_evict_batch)), max_image_messages)
+        evict = ((len(bearing) - max_image_messages + batch - 1) // batch) * batch
+        bearing = bearing[evict:]
     keep = set(bearing)
     image_positions = [
         (i, j)
@@ -113,10 +168,16 @@ def to_openai(
     if max_images > 0:
         image_positions = image_positions[-max_images:]
     keep_images = set(image_positions)
+    last_user_idx = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out = []
     for index, message in enumerate(messages):
-        if "reasoning_content" in message and not message["reasoning_content"]:
-            message = {key: value for key, value in message.items() if key != "reasoning_content"}
+        if "reasoning_content" in message:
+            keep_rc = bool(message["reasoning_content"]) and (
+                reasoning_history == "all"
+                or (reasoning_history == "current_turn" and index > last_user_idx)
+            )
+            if not keep_rc:
+                message = {key: value for key, value in message.items() if key != "reasoning_content"}
         content = message.get("content")
         if not isinstance(content, list):
             out.append(message)
@@ -126,7 +187,8 @@ def to_openai(
             if part.get("type") != "image":
                 parts.append(part)
             elif index in keep and (index, part_index) in keep_images:
-                parts.append({"type": "image_url", "image_url": {"url": _image_data_url(part["image"])}})
+                url = _cached_image_data_url(part, quality=image_jpeg_quality)
+                parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 parts.append(text_part(OMITTED_IMAGE))
         out.append({**message, "content": parts})
@@ -134,10 +196,23 @@ def to_openai(
 
 
 def to_responses_input(
-    messages: List[Dict[str, Any]], max_image_messages: int = 0, max_images: int = 0
+    messages: List[Dict[str, Any]],
+    max_image_messages: int = 0,
+    max_images: int = 0,
+    *,
+    image_evict_batch: int = 1,
+    reasoning_history: str = "all",
+    image_jpeg_quality: int = 95,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Convert internal messages to OpenAI Responses API ``(instructions, input)``."""
-    openai_messages = to_openai(messages, max_image_messages, max_images)
+    openai_messages = to_openai(
+        messages,
+        max_image_messages,
+        max_images,
+        image_evict_batch=image_evict_batch,
+        reasoning_history=reasoning_history,
+        image_jpeg_quality=image_jpeg_quality,
+    )
     system_parts: List[str] = []
     items: List[Dict[str, Any]] = []
     for message in openai_messages:
@@ -258,6 +333,7 @@ class Usage:
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     calls: int = 0
 
 
@@ -275,6 +351,9 @@ class LLMConfig:
     timeout_s: float = 600.0
     max_retries: int = 3
     max_image_messages: int = 0
+    image_evict_batch: int = 1
+    reasoning_history: str = "all"
+    image_jpeg_quality: int = 95
     extra_body: Dict[str, Any] = field(default_factory=dict)
     # Stream chat completions and assemble the reply locally. Needed for long generations
     # behind gateways that drop a connection with no bytes for ~90 s.
@@ -376,7 +455,14 @@ class LLMClient:
     ) -> Dict[str, Any]:
         request: Dict[str, Any] = {
             "model": self.config.model,
-            "messages": to_openai(messages, self.config.max_image_messages, self.max_images),
+            "messages": to_openai(
+                messages,
+                self.config.max_image_messages,
+                self.max_images,
+                image_evict_batch=self.config.image_evict_batch,
+                reasoning_history=self.config.reasoning_history,
+                image_jpeg_quality=self.config.image_jpeg_quality,
+            ),
         }
         if tools:
             request["tools"] = tools
@@ -396,6 +482,7 @@ class LLMClient:
         if response.usage is not None:
             self.usage.prompt_tokens += response.usage.prompt_tokens or 0
             self.usage.completion_tokens += response.usage.completion_tokens or 0
+            self.usage.cached_tokens += _extract_cached_tokens(response.usage)
         message = response.choices[0].message
         calls = [
             {"id": call.id, "name": call.function.name, "arguments": call.function.arguments}
@@ -437,6 +524,7 @@ class LLMClient:
         if usage is not None:
             self.usage.prompt_tokens += usage.prompt_tokens or 0
             self.usage.completion_tokens += usage.completion_tokens or 0
+            self.usage.cached_tokens += _extract_cached_tokens(usage)
         reasoning_text = "".join(reasoning) or None
         reply = {
             "content": "".join(content),
@@ -450,7 +538,14 @@ class LLMClient:
     def _chat_responses(
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
-        instructions, input_items = to_responses_input(messages, self.config.max_image_messages, self.max_images)
+        instructions, input_items = to_responses_input(
+            messages,
+            self.config.max_image_messages,
+            self.max_images,
+            image_evict_batch=self.config.image_evict_batch,
+            reasoning_history=self.config.reasoning_history,
+            image_jpeg_quality=self.config.image_jpeg_quality,
+        )
         request: Dict[str, Any] = {"model": self.config.model, "input": input_items}
         if instructions:
             request["instructions"] = instructions
@@ -475,4 +570,5 @@ class LLMClient:
         reply, in_tok, out_tok = parse_responses_reply(response)
         self.usage.prompt_tokens += in_tok
         self.usage.completion_tokens += out_tok
+        self.usage.cached_tokens += _extract_cached_tokens(getattr(response, "usage", None))
         return reply

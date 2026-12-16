@@ -225,3 +225,103 @@ def test_image_limit_and_413_auto_trim(monkeypatch):
     client.chat(msgs)
     assert len(calls) == 2
     assert client.max_images == 10
+
+
+def test_monotonic_watermark_eviction_preserves_prefix_between_batches() -> None:
+    rgb = np.zeros((4, 4, 3), np.uint8)
+    messages = []
+    sent_turns = []
+    for turn in range(1, 13):
+        messages.append({"role": "user", "content": [text_part(f"u{turn}"), image_part(rgb)]})
+        messages.append({"role": "assistant", "content": f"a{turn}"})
+        sent = to_openai(messages, max_image_messages=7, image_evict_batch=4)
+        sent_turns.append(sent)
+        img_indices = [
+            i for i, m in enumerate(sent)
+            if isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+        ]
+        assert len(img_indices) <= 7
+        if turn >= 8:
+            assert len(img_indices) >= 4
+    # Turns 9, 10, 11 must share an identical prefix with turn 8 (watermark stays at 4 evicted)
+    for t in (8, 9, 10):  # 0-based indices for turns 9, 10, 11
+        prev = sent_turns[t - 1]
+        assert sent_turns[t][: len(prev)] == prev
+    # Turn 12 (index 11) advances the watermark from 4 to 8 evicted (keeps last 4 image msgs)
+    img_count_12 = sum(
+        1 for m in sent_turns[11]
+        if isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+    )
+    assert img_count_12 == 4
+
+
+def test_reasoning_history_strips_prior_user_turns_but_keeps_current_turn() -> None:
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "content": None, "reasoning_content": "old thought 1", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "user", "content": "turn 2"},
+        {"role": "assistant", "content": None, "reasoning_content": "cur thought 2a", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+    ]
+    # Default preserves full reasoning_content across user turns
+    default_sent = to_openai(messages)
+    assert default_sent[2]["reasoning_content"] == "old thought 1"
+    assert default_sent[5]["reasoning_content"] == "cur thought 2a"
+
+    cur = to_openai(messages, reasoning_history="current_turn")
+    assert "reasoning_content" not in cur[2]
+    assert cur[5]["reasoning_content"] == "cur thought 2a"
+    # Original internal messages must not be mutated (transcript preserves full CoT)
+    assert messages[2]["reasoning_content"] == "old thought 1"
+
+    kept = to_openai(messages, reasoning_history="all")
+    assert kept[2]["reasoning_content"] == "old thought 1"
+    assert kept[5]["reasoning_content"] == "cur thought 2a"
+
+    none = to_openai(messages, reasoning_history="none")
+    assert "reasoning_content" not in none[2]
+    assert "reasoning_content" not in none[5]
+
+
+def test_image_encoding_cache_encodes_each_frame_once_and_stays_out_of_transcript(monkeypatch) -> None:
+    import loongforge.embodied.agent.planners.llm as llm_mod
+    from loongforge.embodied.agent.planners.llm import for_transcript
+
+    calls = 0
+    real_encode = llm_mod._image_data_url
+
+    def counting_encode(rgb, *, quality=95):
+        nonlocal calls
+        calls += 1
+        return real_encode(rgb, quality=quality)
+
+    monkeypatch.setattr(llm_mod, "_image_data_url", counting_encode)
+    part = image_part(np.zeros((8, 8, 3), np.uint8), frame="0000.png")
+    msgs = [{"role": "user", "content": [text_part("obs"), part]}]
+    first = to_openai(msgs, image_jpeg_quality=95)
+    second = to_openai(msgs, image_jpeg_quality=95)
+    assert calls == 1
+    assert first == second
+    # Transcript representation must not leak internal cache dict
+    logged = for_transcript(msgs[0])
+    assert logged["content"][1] == {"type": "image", "frame": "0000.png"}
+
+
+def test_usage_accumulates_cached_tokens(monkeypatch) -> None:
+    resp = SimpleNamespace(
+        model="DeepSeek-V4.1-Flash-1214",
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+        usage=SimpleNamespace(
+            prompt_tokens=2000,
+            completion_tokens=40,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1536),
+        ),
+    )
+    client = LLMClient(LLMConfig(model="DeepSeek-V4.1-Flash-1214", api_key="test"))
+    monkeypatch.setattr(client._client.chat.completions, "create", lambda **kw: resp)
+    client.chat([{"role": "user", "content": "hi"}])
+    assert client.usage.prompt_tokens == 2000
+    assert client.usage.completion_tokens == 40
+    assert client.usage.cached_tokens == 1536
