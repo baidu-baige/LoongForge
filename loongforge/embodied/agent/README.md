@@ -106,20 +106,23 @@ separate holdout layouts and reduce runtime model help across accepted versions.
   configuration can use these records as examples when writing a new program.
   See [program experience](rsi/EXPERIENCE.md).
 - `--skill-library` enables reuse of Python helpers across compatible tasks.
-  With `--skill-verify`, the model can extract a helper from a successful
-  development program. A separate driver tests it on five layouts outside the
-  development and holdout sets with zero runtime model calls. Publication
-  requires at least four task successes, a successful helper call on each
-  successful layout, and matching source snapshots.
+  With ten `--skill-verify` layouts, three independent development layouts
+  demonstrating a measured grasp and lift enable extraction. Publication
+  requires eight successful lifts on ten fresh layouts with zero runtime
+  model calls. See [measurement and transfer rules](rsi/SKILLS.md).
+- `--method-library` shares topic-based Markdown methods derived from published
+  skill cards. The program writer and the `hier` planner receive them as
+  guidance; see [shared methods](rsi/METHODS.md).
 
 For example, use a configured RoboDojo environment, SAM3 service, and model
 endpoint to discover skills while solving `stack_blocks`:
 
 ```bash
 python -m loongforge.embodied.agent.rsi.loop \
-  --task stack_blocks --dev 0-1 --skill-verify 2-6 --holdout 7-8 \
-  --env-seed 0 --depth --model gpt-6.2-sol --max-asks 0 \
-  --skill-library runs/shared_skills \
+  --task stack_blocks --dev 0-4 --skill-verify 5-14 --holdout 15-19 \
+  --transfer-task stack_blocks_random --transfer-layouts 0-4 --method-verify 5-9 \
+  --env-seed 0 --depth --model gpt-6.3-astra --api-style responses --max-asks 0 \
+  --skill-library runs/shared_skills --method-library runs/shared_methods \
   --experience-context robodojo-arx-rgbd-v1 --out runs/stack_blocks_discovery
 ```
 

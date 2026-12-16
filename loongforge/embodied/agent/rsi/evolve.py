@@ -80,6 +80,7 @@ class Proposal:
     usage: Dict[str, int] = field(default_factory=dict)
     driver: Optional[str] = None
     skill_ids: List[str] = field(default_factory=list)
+    method_ids: List[str] = field(default_factory=list)
 
 
 JUDGING = (
@@ -310,6 +311,7 @@ def propose(
     best_cap: Optional[int] = None,
     experience_text: str = "",
     skill_cards: Optional[List[Dict[str, Any]]] = None,
+    methods: Optional[List[Dict[str, Any]]] = None,
     verify_skill: bool = False,
     adapter: Optional[TaskAdapter] = None,
     max_repairs: int = 2,
@@ -330,6 +332,17 @@ def propose(
     )  # fmt: skip
     if experience_text:
         text += experience_text
+    shown_methods = []
+    if methods:
+        from loongforge.embodied.agent.rsi.methods import render_prompt
+
+        appendix, shown_methods = render_prompt(methods)
+        if shown_methods:
+            text += appendix
+            system += (
+                "\nIf a shared method guided the program, place a separate line `METHODS: <id>` "
+                "before the Python block, with comma-separated full IDs for the methods actually used."
+            )
     if skill_cards:
         from loongforge.embodied.agent.rsi.skills import compose, prompt_context
 
@@ -362,6 +375,10 @@ def propose(
         except (ValueError, SyntaxError) as exc:
             problem = str(exc)
         if problem is None:
+            reported_methods = {
+                item.strip() for line in reply_text.partition("```python")[0].splitlines()
+                if line.startswith("METHODS:") for item in line.removeprefix("METHODS:").split(",")
+            } if shown_methods else set()
             return Proposal(
                 source=source,
                 plan=plan,
@@ -374,6 +391,7 @@ def propose(
                 },
                 driver=driver,
                 skill_ids=skill_ids,
+                method_ids=[method_id for method_id in shown_methods if method_id in reported_methods],
             )
         logger.warning("model reply rejected: %s", problem)
         messages.append({"role": "assistant", "content": reply_text})

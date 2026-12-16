@@ -47,18 +47,71 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
-from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
-from loongforge.embodied.agent.rsi import evolve, gate
+from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig, ModelSubstituted
+from loongforge.embodied.agent.rsi import evolve, gate, subskills
 from loongforge.embodied.agent.rsi.adapters import feedback_metadata, get_adapter
 from loongforge.embodied.agent.rsi.attribute import VersionReport, collect
 from loongforge.embodied.agent.rsi.split import format_layouts, make_split, parse_layouts
 
 logger = logging.getLogger("loongforge.embodied.agent.rsi")
+
+
+class AuditedLLMClient(LLMClient):
+    """Record each RSI model request attempt, including gateway retries."""
+
+    def __init__(self, config: LLMConfig, directory: Path) -> None:
+        super().__init__(config)
+        self.directory = directory
+
+    def _call_with_retry(self, fn, request):
+        def send(**payload):
+            self.directory.mkdir(parents=True, exist_ok=True)
+            attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=self.directory))
+            (attempt / "request.json").write_text(json.dumps({
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "api_style": self.config.api_style,
+                "payload": {key: value for key, value in payload.items() if key != "extra_body"},
+            }, ensure_ascii=False), encoding="utf-8")
+            started = time.monotonic()
+            outcome = {"status": "interrupted"}
+            self.served_model = None
+            try:
+                reply = fn(**payload)
+                model = self.served_model if isinstance(reply, dict) else getattr(reply, "model", None)
+                outcome.update(served_model=model, response_id=getattr(reply, "id", None))
+                if not model:
+                    raise ModelSubstituted("gateway response omitted the served model")
+                self._check_served(model)
+                outcome["status"] = "ok"
+                return reply
+            except ModelSubstituted as exc:
+                outcome.update(status="model_rejected", served_model=self.served_model, reason=str(exc))
+                raise
+            except Exception as exc:
+                outcome.update(status="error", error_type=type(exc).__name__,
+                               status_code=getattr(exc, "status_code", None))
+                raise
+            finally:
+                outcome["seconds"] = round(time.monotonic() - started, 3)
+                (attempt / "outcome.json").write_text(json.dumps(outcome), encoding="utf-8")
+                self._last_attempt = attempt
+
+        return super()._call_with_retry(send, request)
+
+    def chat(self, messages, tools=None):
+        reply = super().chat(messages, tools)
+        (self._last_attempt / "reply.json").write_text(json.dumps({
+            "content": reply["content"], "tool_calls": reply["tool_calls"], "usage_cumulative": vars(self.usage),
+        }, ensure_ascii=False), encoding="utf-8")
+        return reply
 
 
 class Loop:
@@ -74,16 +127,36 @@ class Loop:
         self.skill_uses: Dict[str, List[str]] = {}
         self.skill_tokens = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
         self.skill_verify = parse_layouts(getattr(args, "skill_verify", ""))
+        self.physical_verification = len(self.skill_verify) == subskills.TRIALS
+        self.transfer_layouts = parse_layouts(getattr(args, "transfer_layouts", ""))
+        self.method_verify = parse_layouts(getattr(args, "method_verify", ""))
+        self.demonstrations = {}
+        self.method_library = None
+        self.methods = []
+        self.method_uses = {}
+        method_dir = getattr(args, "method_library", None)
         skill_dir = getattr(args, "skill_library", None)
         if self.skill_verify and (
-            not skill_dir or len(self.skill_verify) != 5
+            not skill_dir or len(self.skill_verify) not in (5, subskills.TRIALS)
             or set(self.skill_verify) & set(self.split.dev + self.split.holdout)
         ):
-            raise SystemExit("error: --skill-verify requires --skill-library and exactly five separate layouts")
-        if (getattr(args, "experience_dir", None) or skill_dir) and any(
+            raise SystemExit("error: --skill-verify requires --skill-library and ten independent layouts")
+        target = getattr(args, "transfer_task", None)
+        if target or self.transfer_layouts or self.method_verify:
+            if not self.physical_verification or not target or target == args.task or len(self.transfer_layouts) != 5:
+                raise SystemExit("error: transfer requires --skill-verify, a different --transfer-task and five --transfer-layouts")
+            if self.method_verify and (not method_dir or set(self.method_verify) & set(self.transfer_layouts)):
+                raise SystemExit("error: --method-verify requires a method library and fresh target layouts")
+        if self.skill_verify and method_dir and not self.method_verify:
+            raise SystemExit("error: method generation requires paired transfer and --method-verify layouts")
+        if self.physical_verification and not args.experience_dir:
+            args.experience_dir = str(self.out / "experience")
+        if self.skill_verify and not self.physical_verification:
+            logger.warning("Five-layout legacy whole-task evaluation selected. Use ten layouts for subskill discovery.")
+        if (getattr(args, "experience_dir", None) or skill_dir or method_dir or getattr(args, "audit_model_calls", False)) and any(
             (self.out / name).exists() for name in ("programs", "runs", "evolve", "best.py", "lineage.jsonl", "summary.json")
         ):
-            raise SystemExit("error: experience and skill runs need a fresh --out; old results must not validate new source")
+            raise SystemExit("error: runs using memory need a fresh --out; old results must not validate new source")
         if skill_dir:
             from loongforge.embodied.agent.rsi.skills import SkillLibrary, compatibility
 
@@ -95,8 +168,25 @@ class Loop:
                 f"{args.task}\n{self.adapter.recipe(args.task) or ''}", task=args.task,
                 reserved=self.split.holdout + self.skill_verify, limit=args.skill_top_k,
             )
+        if method_dir:
+            from loongforge.embodied.agent.rsi.methods import MethodLibrary
+            from loongforge.embodied.agent.rsi.skills import compatibility
+
+            if args.method_top_k < 0:
+                raise SystemExit("error: --method-top-k must be nonnegative")
+            self.method_library = MethodLibrary(Path(method_dir), compatibility(
+                self.adapter, args.depth, args.experience_context,
+            ))
+            self.methods = self.method_library.retrieve(
+                f"{args.task}\n{self.adapter.recipe(args.task) or ''}", args.task,
+                self.split.holdout + self.skill_verify, args.method_top_k,
+            )
         for name in ("programs", "runs", "evolve"):
             (self.out / name).mkdir(parents=True, exist_ok=True)
+        if getattr(args, "audit_model_calls", False):
+            manifest = vars(args).copy()
+            manifest["task_recipe"] = self.adapter.recipe(args.task) is not None
+            (self.out / "config.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         preset = dict(MODEL_PRESETS.get(args.preset or "", {}))
         model = args.model or preset.get("model")
         if not model:
@@ -105,7 +195,7 @@ class Loop:
             model=model,
             base_url=args.base_url,
             api_key=os.environ.get(args.api_key_env),
-            api_style=preset.get("api_style", "chat"),
+            api_style=getattr(args, "api_style", None) or preset.get("api_style", "chat"),
             reasoning_effort=args.reasoning_effort or preset.get("reasoning_effort"),
             stream=True,  # writing a program takes minutes; see LLMConfig.stream
             require_served_model=not args.allow_model_substitution,
@@ -143,7 +233,7 @@ class Loop:
         self.demos = []
         if args.demos:
             demos = self.adapter.load_demos(Path(args.demos), args.suite, args.task)
-            if self.experience is not None or self.skill_library is not None:
+            if self.experience is not None or self.skill_library is not None or self.method_library is not None:
                 # Keep holdout layouts out of the program writer's demonstrations.
                 demos = [demo for demo in demos if demo.layout in self.split.dev]
             self.demos = self.adapter.select_demos(demos, args.max_demos)
@@ -218,14 +308,15 @@ class Loop:
 
     def _run_episodes(
         self, program: Path, layouts: List[int], run_out: Path, attempt: int, cap: int = 0, *,
-        no_help: bool = False, device_id: Optional[int] = None,
+        no_help: bool = False, device_id: Optional[int] = None, task: Optional[str] = None,
     ) -> None:
         run_out.mkdir(parents=True, exist_ok=True)
-        execution = self.adapter.execution(self.args.task)
+        task = task or self.args.task
+        execution = self.adapter.execution(task)
         command = [
             sys.executable, "-u", "-m", "loongforge.embodied.agent.run",
             "--mode", "program", "--program", str(program),
-            "--embodiment", execution.embodiment, "--suite", self.args.suite, "--tasks", self.args.task,
+            "--embodiment", execution.embodiment, "--suite", self.args.suite, "--tasks", task,
             "--episodes", format_layouts(layouts), "--env-seed", str(self.args.env_seed),
             "--device-id", str(self.args.device_id if device_id is None else device_id),
             "--program-timeout", str(self.args.episode_timeout), "--out", str(run_out),
@@ -278,7 +369,7 @@ class Loop:
 
         In help mode ``self.caps[version]`` (set by the caller) is the budget the version is written for.
         """
-        llm = LLMClient(self.llm_config)
+        llm = self._model_client(f"program_v{version:03d}")
         best_source = self.program_path(best_version).read_text() if best_version else None
         optional = {}
         if self.experience is not None:
@@ -290,6 +381,11 @@ class Loop:
             )
             optional["experience_text"] = prompt_context(entries)
             self._exposure = merge_exposure(self._exposure, *(entry_exposure(entry) for entry in entries))
+        if self.methods:
+            from loongforge.embodied.agent.rsi.experience import merge_exposure
+
+            self._exposure = merge_exposure(self._exposure, *(entry["exposure"] for entry in self.methods))
+            optional["methods"] = self.methods
         if self.skill_cards:
             from loongforge.embodied.agent.rsi.experience import merge_exposure
 
@@ -306,6 +402,19 @@ class Loop:
             best_cap=self.caps.get(best_version) if best_version else None, adapter=self.adapter, **optional,
         )  # fmt: skip
         self.program_path(version).write_text(proposal.source)
+        if getattr(self.args, "audit_model_calls", False):
+            stage = self.out / "model_calls" / f"program_v{version:03d}"
+            stage.mkdir(parents=True, exist_ok=True)
+            (stage / "injections.json").write_text(json.dumps({
+                "experience_ids_shown": [entry["id"] for entry in entries if entry["id"] in optional["experience_text"]]
+                if self.experience is not None else [],
+                "skills_retrieved": [entry["id"] for entry in self.skill_cards],
+                "skills_bundled": proposal.skill_ids,
+                "methods_retrieved": [entry["id"] for entry in self.methods],
+                "methods_reported": proposal.method_ids,
+            }, indent=2), encoding="utf-8")
+        if self.methods:
+            self.method_uses[str(version)] = proposal.method_ids
         if proposal.driver is not None:
             (self.out / "evolve" / f"v{version:03d}_driver.py").write_text(proposal.driver)
             self.skill_uses[str(version)] = proposal.skill_ids
@@ -320,6 +429,16 @@ class Loop:
 
     def record(self, entry: Dict[str, Any]) -> None:
         with open(self.out / "lineage.jsonl", "a") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _model_client(self, stage: str) -> LLMClient:
+        if getattr(self.args, "audit_model_calls", False):
+            return AuditedLLMClient(self.llm_config, self.out / "model_calls" / stage)
+        return LLMClient(self.llm_config)
+
+    def _record_artifact(self, kind: str, path: Path, **metadata: Any) -> None:
+        entry = {"kind": kind, "path": str(path.resolve()), "sha256": sha256(path.read_bytes()).hexdigest(), **metadata}
+        with (self.out / "artifacts.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def _check_experience_contract(self) -> None:
@@ -342,28 +461,137 @@ class Loop:
             exposure=self._exposure,
         )
         self._experience_records.append(entry["id"])
+        self._record_artifact("experience", self.experience.directory / f"{entry['id']}.json",
+                              id=entry["id"], version=version, status=entry["status"], accepted=decision.accept)
+        if self.physical_verification and entry["status"] != "invalid":
+            observations = []
+            for episode in report.valid:
+                try:
+                    lift = subskills.observe(episode, self._experience_sources[version])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning("invalid development trace v%d layout %d: %s", version, episode.layout, exc)
+                    continue
+                if lift:
+                    lift.update(version=version, experience_id=entry["id"])
+                    observations.append(lift)
+                    self.demonstrations[episode.layout] = lift
+            with (self.out / "subskills.jsonl").open("a") as log:
+                log.write(json.dumps({"version": version, "action": subskills.ACTION, "observations": observations}) + "\n")
+
+    def _proposal(self, stage, task, directory, **options):
+        directory.mkdir(parents=True, exist_ok=True)
+        client = self._model_client(stage)
+        before = {key: getattr(client.usage, key) for key in self.skill_tokens}
+        try:
+            proposal = evolve.propose(
+                client, task, adapter=self.adapter, depth=self.args.depth, max_llm_retries=1, retry_wait_s=0, **options,
+            )
+        finally:
+            for key in self.skill_tokens:
+                self.skill_tokens[key] += getattr(client.usage, key) - before[key]
+            if getattr(client, "served_model", None):
+                self.served.add(client.served_model)
+        (directory / "prompt.txt").write_text(proposal.prompt_text)
+        (directory / "reply.txt").write_text(proposal.reply_text)
+        return proposal
+
+    def _blind_eval(self, directory, task, layouts, source):
+        directory.mkdir(parents=True, exist_ok=True)
+        program = directory / "verify.py"
+        program.write_text(source)
+        for attempt in range(2):
+            self._run_episodes(
+                program, layouts, directory, attempt, no_help=True, **({"task": task} if task != self.args.task else {}),
+                device_id=self.args.skill_verifier_device_id,
+            )
+            report = collect(directory, self.args.suite, task, layouts)
+            if program.read_text() != source:
+                raise ValueError("verification source changed during evaluation")
+            for episode in report.valid:
+                if (episode.help_calls or episode.record.get("program_sha") != sha256(source.encode()).hexdigest()[:12]
+                        or (episode.directory / "program.py").read_text() != source):
+                    raise ValueError("invalid model-free program evidence")
+            if not report.invalid_layouts:
+                break
+        return report
+
+    def _transfer(self, card):
+        task = self.args.transfer_task
+        layouts = self.transfer_layouts
+        if set(card["exposure"].get(task, [])) & set(layouts + self.method_verify):
+            raise ValueError("target layouts already exposed to skill")
+        directory = self.out / "skill_transfer"
+        control = self._proposal("transfer_control", task, directory / "control",
+                                 experience_text=subskills.control_instruction(card))
+        control_source, control_id, treatment_source = subskills.replace_helper(control.source, card)
+        baseline = self._blind_eval(directory / "control", task, layouts, control_source)
+        treatment = self._blind_eval(directory / "skill", task, layouts, treatment_source)
+        transfer = subskills.paired(baseline, treatment)
+        transfer.update(task=task, skill_id=card["id"],
+                        measured_layouts=[ep.layout for ep in treatment.valid
+                                          if subskills.observe(ep, treatment_source, card["id"])],
+                        control_measured_layouts=[ep.layout for ep in baseline.valid
+                                                  if subskills.observe(ep, control_source, control_id)])
+        transfer["passed"] = subskills.transfer_passed(transfer, card["id"], self.args.task)
+        path = directory / "transfer.json"
+        path.write_text(json.dumps(transfer, indent=2))
+        self._record_artifact("skill_transfer", path, id=card["id"], passed=transfer["passed"])
+        return transfer
+
+    def _method_test(self, method):
+        task = self.args.transfer_task
+        if set(method["exposure"].get(task, [])) & set(self.method_verify):
+            raise ValueError("method has seen target test layouts")
+        directory = self.out / "method_test"
+        pairs = []
+        for index in range(1, 4):
+            reports = {}
+            for arm in ("control", "method"):
+                name = f"pair{index}_{arm}"
+                target = directory / name
+                proposal = self._proposal(name, task, target, methods=[method] if arm == "method" else None)
+                if (method["id"] in proposal.prompt_text) != (arm == "method"):
+                    raise ValueError("unexpected method exposure")
+                reports[arm] = self._blind_eval(target, task, self.method_verify, proposal.source)
+            comparison = subskills.paired(reports["control"], reports["method"])
+            comparison.update(pair=index, reported=proposal.method_ids)
+            pairs.append(comparison)
+            path = directory / f"pair{index}.json"
+            path.write_text(json.dumps(comparison, indent=2))
+            self._record_artifact("method_pair", path, id=method["id"], pair=index)
+        return pairs
 
     def _discover_skill(self, version: int, report: VersionReport) -> dict:
         from loongforge.embodied.agent.rsi import skills
         from loongforge.embodied.agent.rsi.experience import report_problem, source_digest
 
         args = self.args
-        if report_problem(report, self.split.dev) or not report.successes:
-            return {"status": "skipped", "reason": "no successful program with complete development evidence"}
+        demonstrations = list(self.demonstrations.values())
+        if report_problem(report, self.split.dev) or (not self.physical_verification and not report.successes):
+            return {"status": "skipped", "reason": "insufficient development evidence"}
+        if self.physical_verification and len(demonstrations) < subskills.MIN_DEMOS:
+            return {"status": "skipped", "reason": "requires measured grasp_lift in three distinct development layouts",
+                    "demonstrations": demonstrations}
+        # A rolled-back program may contain a useful lift even when the best task program does not.
+        if self.physical_verification and version not in {row["version"] for row in demonstrations}:
+            version = max(row["version"] for row in demonstrations)
+            report = collect(self.out / "runs" / f"v{version:03d}", args.suite, args.task, self.split.dev, version)
         source = self.program_path(version).read_text()
         if any(ep.record.get("program_sha") != source_digest(source)[:12] for ep in report.valid):
             return {"status": "skipped", "reason": "development program hash mismatch"}
         directory = self.out / "skill_verification"
         directory.mkdir()
-        llm = LLMClient(self.llm_config)
+        llm = self._model_client("skill_discovery")
         before = {key: getattr(llm.usage, key) for key in self.skill_tokens}
         try:
             card = skills.discover(llm, args.task, source, report, self.adapter.api_doc(
                 depth=args.depth, max_asks=0, max_help=0,
-            ))
+            ), **({"demonstrations": demonstrations} if self.physical_verification else {}))
             if card is None:
                 return {"status": "skipped", "reason": "no portable subskill proposed"}
-            (directory / "proposal.json").write_text(json.dumps(card, ensure_ascii=False, indent=2))
+            proposal_path = directory / "proposal.json"
+            proposal_path.write_text(json.dumps(card, ensure_ascii=False, indent=2))
+            self._record_artifact("skill_candidate", proposal_path, id=card["id"], version=version)
         except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, SyntaxError, OSError) as exc:
             logger.warning("skill proposal failed: %s", exc)
             return {"status": "proposal_failed", "reason": str(exc)}
@@ -373,82 +601,43 @@ class Loop:
             if getattr(llm, "served_model", None):
                 self.served.add(llm.served_model)
 
+        assess = subskills.assessment if self.physical_verification else skills.verification_assessment
         attempts = []
-        verification = None
-        evidence = None
-        problem = None
-        for verifier_attempt in range(2):
-            evidence_dir = directory if verifier_attempt == 0 else directory / "attempt2"
-            evidence_dir.mkdir(exist_ok=True)
+        feedback = {}
+        for attempt in range(1, 3):
+            evidence_dir = directory if attempt == 1 else directory / "attempt2"
             result = {"id": card["id"], "name": card["name"], "evidence_dir": str(evidence_dir)}
-            verifier = LLMClient(self.llm_config)
-            before = {key: getattr(verifier.usage, key) for key in self.skill_tokens}
             try:
-                optional = {}
-                if verification is not None:
-                    # Keep the helper fixed and expose the rejected invocation
-                    # outcomes even when the whole task happened to succeed.
-                    optional = {
-                        "best_version": 1, "best_source": verification.driver, "best_report": evidence,
-                        "experience_text": "\n\n=== VERIFICATION FEEDBACK ===\n" + json.dumps({
-                            "reason": problem,
-                            "layouts": [{"layout": episode.layout,
-                                         "skill_calls": episode.record.get("skill_calls", []),
-                                         "stdout": episode.stdout[-4000:]}
-                                        for episode in evidence.episodes],
-                        }, ensure_ascii=False),
-                    }
-                verification = evolve.propose(
-                    verifier, args.task, adapter=self.adapter, depth=args.depth,
-                    with_images=verifier_attempt > 0 and not args.no_images,
-                    skill_cards=[card], verify_skill=True, max_llm_retries=1, retry_wait_s=0, **optional,
+                verification = self._proposal(
+                    f"skill_verifier_{attempt}", args.task, evidence_dir, skill_cards=[card], verify_skill=True,
+                    with_images=attempt > 1 and not args.no_images, **feedback,
                 )
-                program = evidence_dir / "verify.py"
-                program.write_text(verification.source)
-                (evidence_dir / "prompt.txt").write_text(verification.prompt_text)
-                (evidence_dir / "reply.txt").write_text(verification.reply_text)
-            except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, SyntaxError, OSError) as exc:
-                logger.warning("skill verifier attempt %d proposal failed: %s", verifier_attempt + 1, exc)
+                evidence = self._blind_eval(evidence_dir, args.task, self.skill_verify, verification.source)
+                result["evidence"] = evidence.to_dict()
+                assessment = assess(evidence, self.skill_verify, verification.source, card["id"])
+                result.update(status=assessment["verdict"], assessment=assessment, reason=assessment["reason"])
+            except (evolve.EvolveError, evolve.LLMError) as exc:
                 result.update(status="proposal_failed", reason=str(exc))
-            finally:
-                for key in self.skill_tokens:
-                    self.skill_tokens[key] += getattr(verifier.usage, key) - before[key]
-                if getattr(verifier, "served_model", None):
-                    self.served.add(verifier.served_model)
-
-            if "status" not in result:
-                try:
-                    for infra_attempt in range(2):
-                        if program.read_text() != verification.source:
-                            raise ValueError("verification source changed during evaluation")
-                        self._run_episodes(
-                            program, self.skill_verify, evidence_dir, infra_attempt, no_help=True,
-                            device_id=args.skill_verifier_device_id,
-                        )
-                        evidence = collect(evidence_dir, args.suite, args.task, self.skill_verify)
-                        if program.read_text() != verification.source:
-                            raise ValueError("verification source changed during evaluation")
-                        if not evidence.invalid_layouts:
-                            break
-                    assessment = skills.verification_assessment(
-                        evidence, self.skill_verify, verification.source, card["id"]
-                    )
-                    result["evidence"] = evidence.to_dict()
-                    result["assessment"] = assessment
-                    result["status"] = assessment["verdict"] if not evidence.invalid_layouts else "void"
-                    if assessment["reason"]:
-                        result["reason"] = assessment["reason"]
-                except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
-                    result.update(status="void", reason=str(exc))
-            attempts.append({"attempt": verifier_attempt + 1, **result})
-            (evidence_dir / "verification_report.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
-            retryable_void = result["status"] == "void" and evidence is not None and bool(evidence.invalid_layouts)
-            retryable_skill = (
-                result["status"] == "verified"
-                and result.get("assessment", {}).get("skill", {}).get("disposition") != "sound"
-            )
-            if result["status"] != "refuted" and not retryable_void and not retryable_skill:
+            except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
+                result.update(status="void", reason=str(exc))
+            attempt_report = evidence_dir / "attempt_report.json"
+            attempt_report.write_text(json.dumps(result, indent=2, ensure_ascii=False))
+            shutil.copyfile(attempt_report, evidence_dir / "verification_report.json")
+            self._record_artifact("skill_verification", attempt_report, id=card["id"], attempt=attempt, status=result["status"])
+            attempts.append({"attempt": attempt, **result})
+            # The physical benchmark stays blind. Legacy driver repair uses its original five layouts.
+            if self.physical_verification or result["status"] not in ("verified", "refuted"):
                 break
+            if result["status"] == "verified" and assessment["skill"]["disposition"] == "sound":
+                break
+            feedback = {
+                "best_version": 1, "best_source": verification.driver, "best_report": evidence,
+                "experience_text": "\n\n=== VERIFICATION FEEDBACK ===\n" + json.dumps({
+                    "reason": result["reason"],
+                    "layouts": [{"layout": ep.layout, "skill_calls": ep.record.get("skill_calls", []),
+                                 "stdout": ep.stdout[-4000:]} for ep in evidence.episodes],
+                }, ensure_ascii=False),
+            }
         result["attempts"] = attempts
         if result["status"] != "verified":
             return result
@@ -463,18 +652,55 @@ class Loop:
             for task, layouts in entry["exposure"].items():
                 exposure.setdefault(task, set()).update(layouts)
         try:
-            self.skill_library.publish(
+            published = self.skill_library.publish(
                 card, evidence, self.skill_verify, verification.source,
                 origin={"task": args.task, "suite": args.suite, "env_seed": args.env_seed, "version": version,
-                        "program_sha256": source_digest(source), "evidence_dir": str(evidence_dir)},
+                        "program_sha256": source_digest(source), "evidence_dir": str(evidence_dir),
+                        **({"demonstrations": demonstrations} if self.physical_verification else {})},
                 exposure={task: sorted(layouts) for task, layouts in exposure.items()},
             )
         except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
             return {**result, "status": "void", "reason": f"skill publication failed: {exc}"}
+        card_bytes = json.dumps(published, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+        card_path = self.skill_library.directory / f"{sha256(card_bytes).hexdigest()}.json"
+        self._record_artifact("skill", card_path, id=card["id"], version=version, evidence_dir=str(evidence_dir),
+                              source_program_sha256=published["origin"]["program_sha256"])
+        if self.transfer_layouts:
+            try:
+                transfer = self._transfer(published)
+                result["transfer"] = transfer
+                if not transfer["passed"]:
+                    return {**result, "status": "published", "method_skipped": "skill transfer failed"}
+                published = {**published, "transfer": transfer}
+            except (evolve.EvolveError, evolve.LLMError, ValueError, OSError, SyntaxError, KeyError, TypeError) as exc:
+                return {**result, "status": "published", "transfer_error": str(exc)}
+        if self.method_library is not None and self.transfer_layouts:
+            llm = self._model_client("method_derivation")
+            before = {key: getattr(llm.usage, key) for key in self.skill_tokens}
+            try:
+                record = self.method_library.derive(llm, published)
+                if record is not None:
+                    result["method"] = {key: record[key] for key in ("id", "topic", "revision")}
+                    method_path = self.method_library.directory / record["topic"] / f"{record['id']}.md"
+                    if not method_path.is_file():
+                        method_path = self.method_library.directory / method_path.name
+                    self._record_artifact("method", method_path, id=record["id"], source_skill_id=card["id"],
+                                          source_skill_file_sha256=card_path.stem, evidence_dir=str(evidence_dir))
+                    result["method_test"] = self._method_test(record)
+                else:
+                    result["method_skipped"] = "no portable procedure proposed"
+            except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, OSError) as exc:
+                logger.warning("method publication failed: %s", exc)
+                result["method_error"] = str(exc)
+            finally:
+                for key in self.skill_tokens:
+                    self.skill_tokens[key] += getattr(llm.usage, key) - before[key]
+                if getattr(llm, "served_model", None):
+                    self.served.add(llm.served_model)
         return {**result, "status": "published"}
 
     def _decide(self, best: Optional[VersionReport], candidate: VersionReport) -> gate.Decision:
-        if self.experience is not None or self.skill_library is not None:
+        if self.experience is not None or self.skill_library is not None or self.method_library is not None:
             from loongforge.embodied.agent.rsi.experience import report_problem
 
             problem = report_problem(candidate, self.split.dev)
@@ -499,7 +725,7 @@ class Loop:
             plan = self.write_version(version, None, None, [])
         best_report = self.evaluate(version, self.split.dev)
         best_version = version
-        if self.experience is not None or self.skill_library is not None:
+        if self.experience is not None or self.skill_library is not None or self.method_library is not None:
             baseline = self._decide(None, best_report)
             self._archive_experience(version, best_report, plan, baseline)
             if not baseline.accept:
@@ -562,6 +788,7 @@ class Loop:
         summary: Dict[str, Any] = {
             **feedback_metadata(self.adapter, args.task, self.split),
             "model": self.llm_config.model,
+            "api_style": self.llm_config.api_style,
             "dev_layouts": self.split.dev,
             "holdout_layouts": self.split.holdout,
             "rounds_done": rounds_done,
@@ -613,6 +840,11 @@ class Loop:
                     json.dumps(summary["skills"]["discovery"], indent=2, ensure_ascii=False)
                 )
                 summary["served_models"] = sorted(self.served)
+        if self.method_library is not None:
+            summary["methods"] = {
+                "retrieved": [{key: entry[key] for key in ("id", "topic", "name", "origin")} for entry in self.methods],
+                "reported_by_version": self.method_uses,
+            }
         summary["seconds"] = round(time.time() - started, 1)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         logger.info("done: best is v%03d (%s), %.0fs", best_version, best_report.headline(), summary["seconds"])
@@ -638,8 +870,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skill-library", help="shared directory of verified program helpers")
     parser.add_argument("--skill-top-k", type=int, default=3, help="maximum related helpers per proposal, 0 disables retrieval")
     parser.add_argument(
-        "--skill-verify", default="", help="exactly five independent layouts for ASPIRE-style skill verification"
+        "--skill-verify", default="", help="ten independent layouts for measured grasp-and-lift verification"
     )
+    parser.add_argument("--transfer-task", help="similar target task for paired skill transfer")
+    parser.add_argument("--transfer-layouts", default="", help="five target layouts for paired transfer")
+    parser.add_argument("--method-verify", default="", help="fresh target layouts for text-only paired evaluation")
     parser.add_argument(
         "--skill-verifier-device-id", type=int, default=None,
         help="GPU/device for the independent verifier, separate from task evaluation when available",
@@ -655,10 +890,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="local-unversioned",
         help="deployment/calibration label; change it after external simulator, robot or perception changes",
     )
+    parser.add_argument("--method-library", help="shared topic-based Markdown methods")
+    parser.add_argument("--method-top-k", type=int, default=3, help="maximum methods shown per proposal")
     parser.add_argument("--seed-program", default=None, help="start from this program instead of a model-written v1")
     parser.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--base-url", default=None)
+    parser.add_argument("--api-style", choices=("chat", "responses"), default=None,
+                        help="API surface for program, skill and method generation (default: the preset's)")
+    parser.add_argument("--audit-model-calls", action="store_true",
+                        help="save model request payloads and outcomes by RSI stage under --out/model_calls")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--reasoning-effort", default=None)
     parser.add_argument("--no-images", action="store_true", help="do not send failure frames to the model")

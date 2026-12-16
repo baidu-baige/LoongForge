@@ -19,6 +19,7 @@ from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
 if TYPE_CHECKING:
+    from loongforge.embodied.agent.rsi.methods import MethodLibrary
     from loongforge.embodied.agent.vla import VLAPolicyClient
 
 
@@ -75,11 +76,17 @@ class ToolCallPlanner:
         *,
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
+        method_library: Optional[MethodLibrary] = None,
+        method_top_k: int = 3,
+        method_recipe: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
+        self.method_library = method_library
+        self.method_top_k = method_top_k
+        self.method_recipe = method_recipe
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -103,6 +110,15 @@ class ToolCallPlanner:
             )
         else:
             toolset = PoseToolset(embodiment, initial_obs)
+        method_ids = []
+        methods_used: set[str] = set()
+        if self.vla_policies is not None and self.method_library is not None:
+            task = str(spec.task)
+            recipe = self.method_recipe(task) if self.method_recipe else None
+            entries = self.method_library.retrieve(
+                f"{task}\n{initial_obs.instruction or ''}\n{recipe or ''}", task, [spec.init_idx], self.method_top_k,
+            )
+            method_ids = toolset.set_methods(entries)
         toolkit = Toolkit(toolset.tools(), recorder)
         advancing = {item.name for item in toolkit.list_tools() if item.advances}
         messages: List[Dict[str, Any]] = [
@@ -153,7 +169,10 @@ class ToolCallPlanner:
                         if "error" not in result_data and outcome != "refused":
                             if call["name"] == "vla_act":
                                 vla_feedback = True
-                                moved |= result_data.get("executed_steps", 0) > 0
+                                executed = result_data.get("executed_steps", 0) > 0
+                                moved |= executed
+                                if executed and result_data.get("method_id") in method_ids:
+                                    methods_used.add(result_data["method_id"])
                             else:
                                 moved = True
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result_data)})
@@ -204,6 +223,11 @@ class ToolCallPlanner:
                 "model": self.llm.config.model,
                 "tool_calls": toolkit.calls,
                 "summary": toolset.finished,
+                **(
+                    {"methods_retrieved": method_ids, "methods_used": sorted(methods_used)}
+                    if self.method_library is not None
+                    else {}
+                ),
             },
         )
 

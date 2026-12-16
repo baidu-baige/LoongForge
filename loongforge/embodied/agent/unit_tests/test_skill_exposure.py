@@ -140,9 +140,14 @@ def test_loop_carries_all_shown_exposure_into_archive_and_published_skill(tmp_pa
             "skill": {"id": "new-skill", "disposition": "sound", "successful_calls": 4, "calls": 5},
         },
     )
-    monkeypatch.setattr(current, "_run_episodes", lambda *a, **kw: None)
-    monkeypatch.setattr(loop, "collect", lambda *a: report((10, 11, 12, 13, 14)))
-    current.skill_library = SimpleNamespace(publish=lambda *a, **kw: published.append(kw))
+    monkeypatch.setattr(current, "_blind_eval", lambda *a: report((10, 11, 12, 13, 14)))
+
+    def publish(*args, **kwargs):
+        published.append(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(current.skill_library, "publish", publish)
+    monkeypatch.setattr(current, "_record_artifact", lambda *args, **kwargs: None)
     result = current._discover_skill(2, report())
     assert result["status"] == "published"
     assert published[0]["exposure"] == {**expected, "stack_bowls": [0, 1, 5, 10, 11, 12, 13, 14]}

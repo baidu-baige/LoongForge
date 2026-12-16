@@ -285,12 +285,15 @@ class ProgramAPI:
         self.assist_refused = 0
         self._segment_cache: Dict[Any, Any] = {}
         self.skill_calls: List[Dict[str, Any]] = []
+        self._active_skill = None
 
     def track_skill(self, skill_id: str, function: Callable) -> Callable:
         """Wrap a bundled helper and record its measured completion outcome."""
         def invoke(api, *args, **kwargs):
             call = {"id": skill_id, "outcome": "running"}
             self.skill_calls.append(call)
+            previous = self._active_skill
+            self._active_skill = {"id": skill_id, "call": len(self.skill_calls)}
             try:
                 result = function(api, *args, **kwargs)
             except ProgramStop as stop:
@@ -299,6 +302,8 @@ class ProgramAPI:
             except BaseException:
                 call["outcome"] = "error"
                 raise
+            finally:
+                self._active_skill = previous
             completed = bool(result)
             if isinstance(result, dict):
                 completed = completed and not result.get("error") and result.get("ok") is not False
@@ -479,9 +484,13 @@ class ProgramAPI:
     def move(self, targets: Optional[Dict[str, float]] = None, **named: float) -> Dict[str, Any]:
         self._enter("move")
         merged = {**(targets or {}), **named}
+        before = bimanual_pose_summary(self._toolset.obs)["state"]
         data = dict(self._toolset.move_eef(merged, note="program").data)
         obs = self._toolset.obs
-        self._recorder.trace({"api": "move", "targets": merged, "result": data, "steps": obs.steps})
+        self._recorder.trace({
+            "api": "move", "targets": merged, "result": data, "steps": obs.steps,
+            "before": before, "measured": bimanual_pose_summary(obs)["state"], "skill": self._active_skill,
+        })
         if "error" in data:
             raise ValueError(f"api.move({merged}): {data['error']}")
         self.moves += 1

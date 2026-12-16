@@ -150,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_vla_arguments(parser)
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
+    parser.add_argument("--method-library", help="hier mode: shared topic-based Markdown methods")
+    parser.add_argument("--method-top-k", type=int, default=3, help="maximum methods shown per episode")
     parser.add_argument("--skill-library", help="program mode: shared verified helpers used by the program")
     parser.add_argument("--skill-context", default="local-unversioned", help="shared skill deployment/calibration label")
     parser.add_argument(
@@ -214,6 +216,8 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     policy = None
     planner_options = {}
+    if args.method_library and (args.mode != "hier" or args.method_top_k < 0):
+        parser.error("--method-library requires hier mode and a nonnegative --method-top-k")
     if args.mode == "hier":
         from loongforge.embodied.agent.toolsets.hier import HierBimanualToolset
         from loongforge.embodied.agent.vla import VLAPolicyClient
@@ -227,6 +231,19 @@ def main(argv=None) -> None:
             "vla_policies": policy,
             "toolset_factory": partial(HierBimanualToolset, replan_every=args.replan_every),
         }
+        if args.method_library:
+            from loongforge.embodied.agent.rsi.adapters import get_adapter
+            from loongforge.embodied.agent.rsi.methods import MethodLibrary
+            from loongforge.embodied.agent.rsi.skills import compatibility
+
+            adapter = get_adapter("robodojo")
+            planner_options.update(
+                method_library=MethodLibrary(Path(args.method_library), compatibility(
+                    adapter, args.depth, args.skill_context,
+                )),
+                method_top_k=args.method_top_k,
+                method_recipe=adapter.recipe,
+            )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
