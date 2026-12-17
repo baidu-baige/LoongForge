@@ -65,7 +65,7 @@ hf download lerobot/robotwin_unified --repo-type dataset \
 RoboTwin 配方开启了 `data.use_aloha_pi_delta_actions=true`，会把数据集中环境空间的 14 维关节动作转换为 pi 空间相对动作（手臂关节相对于 chunk 锚点的本体感知，夹爪在角度空间取绝对值），并在归一化前把 `observation.state` 改写为 pi 空间的本体感知。因此数据集的 `meta/stats.json` 必须同时提供 `action` 和 `observation.state` 的 pi 空间统计量。`build_pidelta_stats.py` 会创建一个轻量的 symlink 视图，并将其 `meta/stats.json` 替换为仓库内置的 pi 空间统计量：
 
 ```bash
-python examples/embodied/pi05/build_pidelta_stats.py \
+python examples/pi05/build_pidelta_stats.py \
     --src /workspace/data/robotwin_unified \
     --dst /workspace/data/robotwin_unified_pidelta
 ```
@@ -84,21 +84,21 @@ CHECKPOINT_PATH=/workspace/data/pi05_libero \
 TOKENIZER_PATH=/workspace/data/paligemma-3b-pt-224 \
 DATA_PATH=/workspace/data/libero \
 OUTPUT_DIR=/workspace/outputs/pi05_libero \
-bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh
+bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh
 
 # RoboTwin-2.0 —— 50 个 demo_clean 任务联合训练，8 卡 DDP，20 万步
 CHECKPOINT_PATH=/workspace/data/pi05_base \
 TOKENIZER_PATH=/workspace/data/paligemma-3b-pt-224 \
 DATA_PATH=/workspace/data/robotwin_unified_pidelta \
 OUTPUT_DIR=/workspace/outputs/pi05_robotwin \
-bash examples/embodied/pi05/RoboTwin/run_pi05_robotwin_ddp_finetune.sh
+bash examples/pi05/finetuning/run_pi05_robotwin_ddp_finetune.sh
 
 # 从 $OUTPUT_DIR 中最新的 checkpoint 续训
-bash examples/embodied/pi05/RoboTwin/run_pi05_robotwin_ddp_finetune.sh --resume
+bash examples/pi05/finetuning/run_pi05_robotwin_ddp_finetune.sh --resume
 
 # 冒烟测试：只跑 50 步验证训练链路
 TRAIN_ITERS=50 SAVE_INTERVAL=50 \
-  bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh
+  bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh
 ```
 
 checkpoint 保存在 `$OUTPUT_DIR/checkpoints/steps_<N>`，TensorBoard 日志保存在 `$OUTPUT_DIR/tensorboard`。别名权重只存一份，训练 checkpoint 可直接用于评测，无需做权重转换。
@@ -124,7 +124,7 @@ checkpoint 保存在 `$OUTPUT_DIR/checkpoints/steps_<N>`，TensorBoard 日志保
 | `NUM_WORKERS` | 4 | 16 | 单卡 DataLoader worker 数 |
 | `SEED` | 1000 | 1000 | 随机种子 |
 
-**模型与数据配置**：默认值定义在 `configs/models/embodied/pi05.yaml`，各配方按需覆盖。常用字段如下：
+**模型与数据配置**：默认值定义在 `configs/models/pi05/pi05.yaml`，各配方按需覆盖。常用字段如下：
 
 | 字段 | 默认值 | LIBERO | RoboTwin | 说明 |
 |---|:---:|:---:|:---:|---|
@@ -142,7 +142,7 @@ checkpoint 保存在 `$OUTPUT_DIR/checkpoints/steps_<N>`，TensorBoard 日志保
 无需修改配置文件，这些字段可以用 dotlist 形式直接传给启动脚本：
 
 ```bash
-bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh \
     data.max_token_len=160 model.gradient_checkpointing=true
 ```
 
@@ -150,7 +150,7 @@ bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh \
 
 ### 2.3 训练加速
 
-**分布式策略**：除两个 benchmark 配方外，`examples/embodied/pi05/` 下还有三个脚本用不同并行策略跑同一个模型。它们默认 `TRAIN_ITERS=20`、`SAVE_INTERVAL=0`，用于验证和对比各策略，而不是完整的复现配方：
+**分布式策略**：除两个 benchmark 配方外，`examples/pi05/finetuning/` 下还有三个脚本用不同并行策略跑同一个模型。它们默认 `TRAIN_ITERS=20`、`SAVE_INTERVAL=0`，用于验证和对比各策略，而不是完整的复现配方：
 
 | 脚本 | 策略 | 说明 |
 |---|---|---|
@@ -235,7 +235,7 @@ hf download LoongForge/Loongforge-pi05-RoboTwin --local-dir /workspace/data/pi05
 
 ### 4.1 启动评测
 
-评测由 YAML 配置驱动：先填好其中的 `/path/to/...` 占位符，再运行对应的启动脚本。下表路径相对于 `examples/embodied/pi05/`：
+评测由 YAML 配置驱动：先填好其中的 `/path/to/...` 占位符，再运行对应的启动脚本。下表路径相对于 `examples/pi05/`：
 
 | Benchmark | 配置 | 启动脚本 |
 |---|---|---|
@@ -249,14 +249,14 @@ hf download LoongForge/Loongforge-pi05-RoboTwin --local-dir /workspace/data/pi05
 # LIBERO
 REPO_ROOT=/workspace/LoongForge \
 BENCHMARK_PYTHON=/path/to/conda/envs/libero/bin/python \
-CONFIG=examples/embodied/pi05/eval/configs/libero/libero_pi05.yaml \
-bash examples/embodied/pi05/eval/run_libero_eval.sh
+CONFIG=examples/pi05/eval/configs/libero/libero_pi05.yaml \
+bash examples/pi05/eval/run_libero_eval.sh
 
 # RoboTwin-2.0
 REPO_ROOT=/workspace/LoongForge \
 BENCHMARK_PYTHON=/path/to/conda/envs/robotwin/bin/python \
-CONFIG=examples/embodied/pi05/eval/configs/robotwin/robotwin_pi05.yaml \
-bash examples/embodied/pi05/eval/run_robotwin_eval.sh
+CONFIG=examples/pi05/eval/configs/robotwin/robotwin_pi05.yaml \
+bash examples/pi05/eval/run_robotwin_eval.sh
 ```
 
 启动脚本会自行拉起和关闭 policy server，无需手动部署。smoke 配置（`libero/object_smoke.yaml`、`robotwin/adjust_bottle_smoke.yaml`）只跑单个任务和少量 episode，是验证 server / client 链路最快的方式。
@@ -313,7 +313,7 @@ YAML 的 `model:` 段必须与训练配方一致（`action_dim`、`state_dim`、
 |---|:---:|:---:|:---:|:---:|
 | `demo_clean` | 50 | 3,878 / 5,000 | 77.56% | 67.91% |
 
-> **注意**：逐任务的明细见 [`examples/embodied/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/embodied/pi05/LIBERO/README.md) 和 [`examples/embodied/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/embodied/pi05/RoboTwin/README.md)。
+> **注意**：逐任务的明细见 [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) 和 [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md)。
 
 ### 4.4 Rollout 示例
 

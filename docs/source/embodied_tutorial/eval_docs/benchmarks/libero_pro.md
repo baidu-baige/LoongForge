@@ -107,7 +107,7 @@ done
 
 ### 1.3 Generate the Env dimension
 
-`libero_*_env` bddl/init are produced at evaluation time by the official pipeline. **The launcher `examples/embodied/pi05/eval/run_libero_pro_eval.sh` already contains this generation logic**: run it with `GEN_ENV=1` and it generates any missing `libero_*_env` suites before the evaluation (requires `LIBERO_PRO_ROOT`; suites whose `*_env` directories already exist and are non-empty are skipped). You can also generate them yourself once, with the same official pipeline:
+`libero_*_env` bddl/init are produced at evaluation time by the official pipeline. **The launcher `examples/pi05/eval/run_libero_pro_eval.sh` already contains this generation logic**: run it with `GEN_ENV=1` and it generates any missing `libero_*_env` suites before the evaluation (requires `LIBERO_PRO_ROOT`; suites whose `*_env` directories already exist and are non-empty are skipped). You can also generate them yourself once, with the same official pipeline:
 
 ```python
 import os, shutil, sys, yaml
@@ -153,7 +153,7 @@ The launcher starts the parallel coordinator: one inference service per GPU list
 cd /path/to/LoongForge
 BENCHMARK_PYTHON=/path/to/libero_pro/bin/python \
 LIBERO_PRO_ROOT=<LIBERO-PRO> \
-  bash examples/embodied/pi05/eval/run_libero_pro_eval.sh
+  bash examples/pi05/eval/run_libero_pro_eval.sh
 ```
 
 The coordinator assigns each service a port starting at `LOONGFORGE_COORD_PORT_BASE` and pins each worker's renderer to its slot GPU. Do **not** export `CUDA_VISIBLE_DEVICES` / `MUJOCO_EGL_DEVICE_ID` around the launcher — that would collapse every service and renderer onto one card.
@@ -162,7 +162,7 @@ Environment variables:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `CONFIG` | eval YAML | `examples/embodied/pi05/eval/configs/libero/libero_pro.yaml` |
+| `CONFIG` | eval YAML | `examples/pi05/eval/configs/libero/libero_pro.yaml` |
 | `BENCHMARK_PYTHON` | LIBERO-Pro env interpreter (client) | `/path/to/libero_pro/bin/python` |
 | `LIBERO_PRO_ROOT` | LIBERO-Pro checkout (preflight) | unset |
 | `GEN_ENV` | `1` generates missing `libero_*_env` suites first | `0` |

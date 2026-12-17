@@ -38,22 +38,22 @@ The benchmark dataset is downloaded following the official LIBERO data instructi
 Run from inside the **benchmark** environment. The run scripts and eval YAMLs ship with `/path/to/...` placeholders — fill them in before running:
 
 ```bash
-cd /path/to/LoongForge-VLA
+cd /path/to/LoongForge
 
 # pi05
-examples/embodied/pi05/eval/run_libero_eval.sh
+examples/pi05/eval/run_libero_eval.sh
 
 # xvla
-examples/embodied/xvla/eval/run_libero_eval.sh
+examples/xvla/eval/run_libero_eval.sh
 
 # GR00T-N1.6
-examples/embodied/gr00t_n1_6/eval/run_libero_eval.sh
+examples/gr00t_n1_6/eval/run_libero_eval.sh
 
 # LingBot-VA (default config: libero_10_full.yaml, 10 tasks x 50 episodes)
-examples/embodied/lingbot_va/eval/run_libero_eval.sh
+examples/lingbot_va/eval/run_libero_eval.sh
 
 # FastWAM (default config: libero_spatial.yaml; set CONFIG for another suite)
-examples/embodied/fastwam/eval/run_libero_eval.sh
+examples/fastwam/eval/run_libero_eval.sh
 ```
 
 Environment variables:
@@ -61,7 +61,7 @@ Environment variables:
 | Variable | Meaning | Default |
 |---|---|---|
 | `CONFIG` | eval YAML config path | `<model>/eval/configs/libero/object_smoke.yaml` (xvla: `libero_weight_object_smoke.yaml`) |
-| `REPO_ROOT` | LoongForge-VLA repo root | `/path/to/LoongForge-VLA` |
+| `REPO_ROOT` | LoongForge repo root | `/path/to/LoongForge` |
 | `BENCHMARK_PYTHON` | LIBERO env interpreter | `/path/to/libero/bin/python` |
 | `CUDA_VISIBLE_DEVICES` | GPU id for the policy server | `0` |
 | `MUJOCO_GL` / `PYOPENGL_PLATFORM` | MuJoCo offscreen GL backend | `osmesa` |
@@ -69,7 +69,7 @@ Environment variables:
 
 > **Rendering backend.** `osmesa` is the simplest headless default (no NVIDIA EGL libs required). For maximum throughput on a GPU-visible host, prefer `egl`: on 8×A800 it measures ~14% faster per step than OSMesa (2.8 vs 3.1 ms/step).
 
-Key config fields (see `examples/embodied/<model>/eval/configs/libero/*.yaml`):
+Key config fields (see `examples/<model>/eval/configs/libero/*.yaml`):
 
 - `benchmark.suite` — `libero_object` | `libero_spatial` | `libero_goal` | `libero_10`
 - `benchmark.max_tasks` / `benchmark.episodes_per_task` — raise for full-suite / multi-episode eval (e.g. `max_tasks: 0`, `episodes_per_task: 10`)
@@ -101,6 +101,77 @@ Caveat on the GR00T-N1.6 LIBERO numbers: the shipped configs do not set
 whereas the official GR00T LIBERO client uses `--n_action_steps 8`. The numbers
 above are therefore not strictly the official protocol.
 
+## VPP2 LIBERO: released Video-10k + Action-30k
+
+VPP2 is wired into the standard payload/factory/RPC path and the existing parallel
+coordinator. This integration targets the upstream `original2000` protocol; it is
+not a claim of a completed full-suite success-rate reproduction.
+
+Provision the paired `checkpoints/libero/video_step010000.pt` and
+`action_step030000.pt` from [Haodong082399/VPP2](https://huggingface.co/Haodong082399/VPP2),
+the matching `dataset_stats.json`, and Wan2.1-I2V-14B-480P's config, VAE,
+CLIP, UMT5 and `google/umt5-xxl` tokenizer. The generic Video Stage1/Stage2 or
+RoboDojo checkpoints cannot replace this pair. Pretrained DiT shards and an
+Action training initializer are not needed: evaluation loads the exported pair
+directly. All runtime paths must point to provisioned local files.
+
+Use LIBERO revision `8f1084e3132a39270c3a13ebe37270a43ece2a01` with upstream VPP2's
+standard dependencies (`robosuite==1.4.0`, `mujoco==3.3.2`, NumPy 1.26.x).
+These model-specific pins differ from the older environment notes above; use
+an isolated environment. On PyTorch 2.6+, the trusted packaged NumPy initial
+states require compatibility with the old `torch.load` default: both VPP2
+launchers export `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` (serial entry delegates to
+the parallel one). Model loaders explicitly use `weights_only=True`, which the
+variable does not override.
+
+Fill the paths and GPU list in
+`examples/vpp2/eval/configs/libero/libero_standard_parallel.yaml`, then:
+
+```bash
+BENCHMARK_PYTHON=/path/to/vpp2/bin/python \
+  bash examples/vpp2/eval/run_libero_eval_parallel.sh --dry-run
+
+BENCHMARK_PYTHON=/path/to/vpp2/bin/python \
+  bash examples/vpp2/eval/run_libero_eval_parallel.sh
+```
+
+The `libero_standard.yaml` / `run_libero_eval.sh` variant uses N=1 with the
+same coordinator and protocol. N=2 is only an initial concurrency setting,
+not a measured optimum. Each selected GPU owns one policy server; the existing
+global FIFO dynamically assigns full task units to its simulation slots.
+Model batching is unsupported and must remain disabled.
+
+Protocol details:
+
+- Four suites, 10 tasks each, 50 packaged initial states indexed 0–49 per task.
+  One seed42 environment per task, sequential resets, 30 settle steps,
+  effective horizons 400/400/400/700 and native 256-square camera renders.
+- `prefer_controller_ee=false`, `controller_force_update=false`. The payload
+  converts the native xyzw quaternion to axis-angle before casting state8 to
+  float32; existing models retain the previous float32 quaternion field.
+- Two already-rotated views undergo `training_exact` antialiased tensor resize
+  to 224×224 and horizontal concatenation. No second rotation or uint8
+  requantization. Tokenizer length128, bf16, CPU action/video seeds42/43,
+  action horizon32, 10 Euler steps and shift5.
+- The wrapper returns the first10 predicted actions. `return_action_chunk=true`
+  and `skip_intra_chunk_obs=true` reuse the standard client-owned chunk path;
+  `continuous_gripper=true` passes through the wrapper's already binarized,
+  sign-inverted gripper without a second conversion.
+- Both launchers require `model.backend: loongforge` (mock is rejected), reject
+  `disable_action_cache`, and before launching verify in the benchmark
+  interpreter that `libero`, `robosuite==1.4.0` and `mujoco==3.3.2` resolve from
+  the audited checkout (runtime package bound on worker `PYTHONPATH`).
+- Keep `episodes_per_chunk=50`: independent episode shards, partial-unit
+  resume/retries or repair alter sequential reset RNG. The strict launcher
+  disables those paths locally and rejects incomplete or repaired runs as
+  protocol scores. Rerun an affected full task from its first initial state,
+  rather than treating an infrastructure failure as an ordinary failed episode.
+
+CPU tests are under `loongforge/evaluation/embodied/unit_tests/test_vpp2_eval_*.py`.
+They check preprocessing against isolated upstream helpers, checkpoint schemas,
+typed configuration, actual chunk consumption and task-level planning. They
+do not substitute for real-weight inference parity or full-suite evaluation.
+
 ## Parallel evaluation
 
 The parallel entry point runs one inference service per GPU plus `N` sim workers per GPU
@@ -109,7 +180,7 @@ unchanged. Background and the shared configuration reference:
 [Parallel evaluation](../parallel_eval.md).
 
 ```bash
-examples/embodied/pi05/eval/run_libero_eval_parallel.sh
+examples/pi05/eval/run_libero_eval_parallel.sh
 ```
 
 Start from `configs/libero/libero_pi05_parallel.yaml`. LIBERO-specific notes:
@@ -140,15 +211,15 @@ again. Generate them once per `(suite, seed, episodes_per_task)` and point
 
 ```bash
 # one task
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suite libero_10 --task 3 --seed 7 --episodes 50 --out /path/to/snapshots
 
 # every task of one suite, 10 at a time
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suite libero_10 --seed 7 --episodes 50 --out /path/to/snapshots --jobs 10
 
 # every suite in one directory (each task is an independent process)
-python -m loongforge.embodied.eval.orchestrator.scene_snapshots \
+python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
     --suites libero_10,libero_object,libero_goal,libero_spatial \
     --seed 7 --episodes 50 --out /path/to/snapshots --jobs 40
 ```

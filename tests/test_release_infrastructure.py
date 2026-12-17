@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-# --- tests/test_execution_slot.py ---
+# --- test_execution_slot ---
 REPOSITORY_ROOT = Path(__file__).parents[1]
 RESOLVE_SCRIPT = (
     REPOSITORY_ROOT
@@ -118,7 +118,7 @@ def test_insecure_slot_configuration_fails_closed(tmp_path):
     assert result.stderr.strip() == "execution-slot: insecure configuration"
     assert str(tmp_path) not in result.stderr
 
-# --- tests/test_release_storage_check.py ---
+# --- test_release_storage_check ---
 STORAGE_SCRIPT = (
     Path(__file__).parents[1] / ".github" / "scripts" / "check_docker_storage.sh"
 )
@@ -170,7 +170,7 @@ def test_storage_check_uses_remote_df_for_ssh_docker_host(tmp_path):
     assert result.returncode == 0
     assert result.stdout == "docker-storage: ok\n"
 
-# --- tests/test_release_promotion.py ---
+# --- test_release_promotion ---
 PROMOTION_SCRIPT = (
     Path(__file__).parents[1]
     / ".github"
@@ -519,7 +519,7 @@ def test_promotion_registry_verifier(tmp_path, monkeypatch, capsys, scenario):
     for secret in (username, password, auth, token):
         assert secret not in output.out + output.err
 
-# --- tests/test_release_image_compatibility.py ---
+# --- test_release_image_compatibility ---
 MODULE_PATH = Path(__file__).parents[1] / ".github" / "scripts" / "image_policy.py"
 SPEC = importlib.util.spec_from_file_location("image_policy", MODULE_PATH)
 image_policy = importlib.util.module_from_spec(SPEC)
@@ -550,7 +550,7 @@ def test_image_policy_accepts_inspect_array_and_ignores_graph_driver():
     )
     assert "/private/docker-data" not in metadata
 
-# --- tests/test_cleanup_debug_tags.py ---
+# --- test_cleanup_debug_tags ---
 CLEANUP_SCRIPT = Path(
     ".github/scripts/self_runner/cleanup_debug_tags.py",
 )
@@ -628,7 +628,7 @@ def test_dockerhub_cleanup_deletes_only_the_requested_tag(monkeypatch, capsys, s
         ("DELETE", "https://hub.docker.com/v2/repositories/loongforge/loongforge/tags/0.2.3_ci_test/"),
     ]
 
-# --- tests/test_release_config.py ---
+# --- test_release_config ---
 def run_loader(
     tmp_path: Path,
     *,
@@ -738,7 +738,7 @@ def test_credentials_loader_masks_only_its_registry_under_set_e(tmp_path):
     assert "::add-mask::hub-user" in result.stdout
     assert "iregistry" not in result.stdout
 
-# --- tests/test_runner_metadata_mask.py ---
+# --- test_runner_metadata_mask ---
 def test_mask_script_masks_config_and_additional_values(tmp_path):
     image_config = tmp_path / "image-config"
     image_config.write_text("PRIVATE_PATH=/private/image/path\nEMPTY=\n", encoding="utf-8")

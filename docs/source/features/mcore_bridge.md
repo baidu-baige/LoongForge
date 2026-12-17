@@ -344,16 +344,16 @@ Tests are organized by model family under `tests/mcore_bridge_roundtrip/`:
 
 | Model Family | Path |
 |-------------|------|
-| Qwen 2.5 | `test/qwen2.5/` |
-| Qwen 3 | `test/qwen3/` |
-| Qwen 2.5-VL | `test/qwen2.5vl/` |
-| DeepSeek V2 | `test/deepseek2/` |
-| DeepSeek V3 | `test/deepseek3/` |
-| LLaMA 3 | `test/llama3/` |
-| LLaMA 3.1 | `test/llama3.1/` |
-| InternVL 2.5 | `test/internvl2.5/` |
-| InternVL 3.5 | `test/internvl3.5/` |
-| LLaVA-OV 1.5 | `test/llavaov1.5/` |
+| Qwen 2.5 | `tests/mcore_bridge_roundtrip/qwen2.5/` |
+| Qwen 3 | `tests/mcore_bridge_roundtrip/qwen3/` |
+| Qwen 2.5-VL | `tests/mcore_bridge_roundtrip/qwen2.5vl/` |
+| DeepSeek V2 | `tests/mcore_bridge_roundtrip/deepseek2/` |
+| DeepSeek V3 | `tests/mcore_bridge_roundtrip/deepseek3/` |
+| LLaMA 3 | `tests/mcore_bridge_roundtrip/llama3/` |
+| LLaMA 3.1 | `tests/mcore_bridge_roundtrip/llama3.1/` |
+| InternVL 2.5 | `tests/mcore_bridge_roundtrip/internvl2.5/` |
+| InternVL 3.5 | `tests/mcore_bridge_roundtrip/internvl3.5/` |
+| LLaVA-OV 1.5 | `tests/mcore_bridge_roundtrip/llavaov1.5/` |
 
 ### Model Provider Selection
 
