@@ -65,7 +65,7 @@ hf download lerobot/robotwin_unified --repo-type dataset \
 The RoboTwin recipe sets `data.use_aloha_pi_delta_actions=true`, which converts the dataset's environment-space 14-D joint actions into pi-space relative actions (arm joints relative to the chunk-anchor proprioception, grippers absolute in angular space) and rewrites `observation.state` into pi-space proprioception before normalization. The dataset's `meta/stats.json` must therefore hold pi-space statistics for both `action` and `observation.state`. `build_pidelta_stats.py` creates a lightweight symlink view whose `meta/stats.json` is replaced with the pi-space statistics shipped in the repository:
 
 ```bash
-python examples/embodied/pi05/build_pidelta_stats.py \
+python examples/pi05/build_pidelta_stats.py \
     --src /workspace/data/robotwin_unified \
     --dst /workspace/data/robotwin_unified_pidelta
 ```
@@ -84,21 +84,21 @@ CHECKPOINT_PATH=/workspace/data/pi05_libero \
 TOKENIZER_PATH=/workspace/data/paligemma-3b-pt-224 \
 DATA_PATH=/workspace/data/libero \
 OUTPUT_DIR=/workspace/outputs/pi05_libero \
-bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh
+bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh
 
 # RoboTwin-2.0 — 50 demo_clean tasks trained jointly, 8 GPUs (DDP), 200,000 steps
 CHECKPOINT_PATH=/workspace/data/pi05_base \
 TOKENIZER_PATH=/workspace/data/paligemma-3b-pt-224 \
 DATA_PATH=/workspace/data/robotwin_unified_pidelta \
 OUTPUT_DIR=/workspace/outputs/pi05_robotwin \
-bash examples/embodied/pi05/RoboTwin/run_pi05_robotwin_ddp_finetune.sh
+bash examples/pi05/finetuning/run_pi05_robotwin_ddp_finetune.sh
 
 # Resume from the latest checkpoint in $OUTPUT_DIR
-bash examples/embodied/pi05/RoboTwin/run_pi05_robotwin_ddp_finetune.sh --resume
+bash examples/pi05/finetuning/run_pi05_robotwin_ddp_finetune.sh --resume
 
 # Smoke test: 50 iterations to validate the training pipeline
 TRAIN_ITERS=50 SAVE_INTERVAL=50 \
-  bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh
+  bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh
 ```
 
 Checkpoints are saved to `$OUTPUT_DIR/checkpoints/steps_<N>` and TensorBoard logs to `$OUTPUT_DIR/tensorboard`. Each aliased weight is stored once, so a training checkpoint can be evaluated directly; no conversion is needed.
@@ -124,7 +124,7 @@ Checkpoints are saved to `$OUTPUT_DIR/checkpoints/steps_<N>` and TensorBoard log
 | `NUM_WORKERS` | 4 | 16 | DataLoader workers per device |
 | `SEED` | 1000 | 1000 | Random seed |
 
-**Model and data configuration**: defaults live in `configs/models/embodied/pi05.yaml`; each recipe overrides what it needs. Commonly used fields:
+**Model and data configuration**: defaults live in `configs/models/pi05/pi05.yaml`; each recipe overrides what it needs. Commonly used fields:
 
 | Field | Default | LIBERO | RoboTwin | Description |
 |---|:---:|:---:|:---:|---|
@@ -142,7 +142,7 @@ Checkpoints are saved to `$OUTPUT_DIR/checkpoints/steps_<N>` and TensorBoard log
 Rather than editing the config file, pass `model:` / `data:` fields to the launch script in dotlist form:
 
 ```bash
-bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh \
+bash examples/pi05/finetuning/run_pi05_libero_ddp_finetune.sh \
     data.max_token_len=160 model.gradient_checkpointing=true
 ```
 
@@ -150,7 +150,7 @@ bash examples/embodied/pi05/LIBERO/run_pi05_libero_ddp_finetune.sh \
 
 ### 2.3 Training Acceleration
 
-**Distributed strategies**: besides the two benchmark recipes, three scripts under `examples/embodied/pi05/` run the same model under different parallelism strategies. They default to `TRAIN_ITERS=20` and `SAVE_INTERVAL=0`, so they are short runs for validating and comparing the strategies rather than full reproduction recipes:
+**Distributed strategies**: besides the two benchmark recipes, three scripts under `examples/pi05/finetuning/` run the same model under different parallelism strategies. They default to `TRAIN_ITERS=20` and `SAVE_INTERVAL=0`, so they are short runs for validating and comparing the strategies rather than full reproduction recipes:
 
 | Script | Strategy | Notes |
 |---|---|---|
@@ -235,7 +235,7 @@ hf download LoongForge/Loongforge-pi05-RoboTwin --local-dir /workspace/data/pi05
 
 ### 4.1 Launch
 
-Evaluation is driven by a YAML config: fill in the `/path/to/...` placeholders, then run the matching launch script. Paths below are relative to `examples/embodied/pi05/`:
+Evaluation is driven by a YAML config: fill in the `/path/to/...` placeholders, then run the matching launch script. Paths below are relative to `examples/pi05/`:
 
 | Benchmark | Config | Launch script |
 |---|---|---|
@@ -249,14 +249,14 @@ Evaluation is driven by a YAML config: fill in the `/path/to/...` placeholders, 
 # LIBERO
 REPO_ROOT=/workspace/LoongForge \
 BENCHMARK_PYTHON=/path/to/conda/envs/libero/bin/python \
-CONFIG=examples/embodied/pi05/eval/configs/libero/libero_pi05.yaml \
-bash examples/embodied/pi05/eval/run_libero_eval.sh
+CONFIG=examples/pi05/eval/configs/libero/libero_pi05.yaml \
+bash examples/pi05/eval/run_libero_eval.sh
 
 # RoboTwin-2.0
 REPO_ROOT=/workspace/LoongForge \
 BENCHMARK_PYTHON=/path/to/conda/envs/robotwin/bin/python \
-CONFIG=examples/embodied/pi05/eval/configs/robotwin/robotwin_pi05.yaml \
-bash examples/embodied/pi05/eval/run_robotwin_eval.sh
+CONFIG=examples/pi05/eval/configs/robotwin/robotwin_pi05.yaml \
+bash examples/pi05/eval/run_robotwin_eval.sh
 ```
 
 The launch script starts and stops the policy server itself; no manual deployment is needed. The smoke configs (`libero/object_smoke.yaml`, `robotwin/adjust_bottle_smoke.yaml`) run a single task with a handful of episodes and are the fastest way to confirm the server / client wiring.
@@ -313,7 +313,7 @@ The YAML's `model:` section must match the training recipe (`action_dim`, `state
 |---|:---:|:---:|:---:|:---:|
 | `demo_clean` | 50 | 3,878 / 5,000 | 77.56% | 67.91% |
 
-> **Note**: per-task breakdowns are in [`examples/embodied/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/embodied/pi05/LIBERO/README.md) and [`examples/embodied/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/embodied/pi05/RoboTwin/README.md).
+> **Note**: per-task breakdowns are in [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) and [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md).
 
 ### 4.4 Rollout Examples
 

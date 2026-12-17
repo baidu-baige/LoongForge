@@ -20,7 +20,7 @@ def prepare_models_list(args):
     """
     Determine the list of models to run based on arguments (models, extra_models, optional_subdir, include_optional).
     Supports running models from default 'configs/' or 'optional_configs/'.
-    For specific running modes, please refer to tests/README.md.
+    For specific running modes, please refer to tests/llm_vlm/README.md.
     """
     extra_dirs = list(args.extra_configs_dirs) if args.extra_configs_dirs else []
     need_optional = args.include_optional or args.optional_subdir or args.extra_models

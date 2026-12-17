@@ -17,9 +17,8 @@ from torch.utils.data import DataLoader, Dataset
 _PRECOMPUTE_PATH = (
     Path(__file__).resolve().parents[3]
     / "loongforge"
-    / "embodied"
     / "data"
-    / "datasets"
+    / "embodied"
     / "fastwam"
     / "transforms"
     / "precompute_text_embeds.py"
@@ -332,7 +331,7 @@ def test_main_multi_shard_disjoint_and_resumable(
 
 
 def test_collator_detaches_legacy_requires_grad_cache_and_pickles(tmp_path: Path):
-    from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_collator import FastWAMPreprocessor
+    from loongforge.data.embodied.fastwam.transforms.fastwam_collator import FastWAMPreprocessor
 
     model_cfg = SimpleNamespace(
         tokenizer_max_len=8,

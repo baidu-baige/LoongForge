@@ -587,7 +587,7 @@ class DeepseekV41DecoderBlock(nn.Module):
         if config.engram_enabled and any(
             self.first_layer <= layer < self.last_layer for layer in config.engram_layer_ids
         ):
-            from loongforge.utils import get_tokenizer
+            from loongforge.engines.megatron import get_tokenizer
 
             self.engram_hash = DeepseekV41NgramHash(config, get_tokenizer().hf_tokenizer())
         self.layers = nn.ModuleList(
