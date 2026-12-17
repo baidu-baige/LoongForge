@@ -104,6 +104,35 @@ class DatasetExportTest(unittest.TestCase):
         self.assertEqual(row["acceptance/repaired_frames"], 13)
         self.assertAlmostEqual(row["acceptance/original_tcp_rotation_max_deg"], 26.58)
 
+    def test_mixed_acceptance_exports_both_videos_and_all_rows(self):
+        rejected = "ep1"
+        make_video(self.ik / f"{rejected}_robot_on_bg.mp4", FRAMES, RATE)
+        shutil.copyfile(self.state / f"{EP}.npz", self.state / f"{rejected}.npz")
+        np.savez(
+            self.ik / f"{rejected}_ik.npz",
+            **dict(self.fields, ik_ok=np.zeros(FRAMES, dtype=bool)),
+            acceptance_original_passed=np.array(False),
+            acceptance_stable_passed=np.array(False),
+        )
+        self.export(
+            fps=RATE,
+            acceptance_original_passed=np.array(True),
+            acceptance_stable_passed=np.array(True),
+        )
+        metadata = pq.read_table(self.out / "meta/episodes/chunk-000/file-000.parquet").to_pylist()
+        self.assertEqual([row["acceptance/stable_passed"] for row in metadata], [True, False])
+        data = pq.read_table(self.out / "data/chunk-000/file-000.parquet")
+        self.assertEqual(data.column("episode_index").to_pylist(), [0] * FRAMES + [1] * FRAMES)
+        validate.run(
+            SimpleNamespace(
+                dataset_dir=str(self.out),
+                expect_episodes=2,
+                expect_frames=2 * FRAMES,
+                skip_loader_check=True,
+                depth_dir=None,
+            )
+        )
+
 
 class ResampleTest(unittest.TestCase):
     def test_frame_count_follows_the_target_rate(self):

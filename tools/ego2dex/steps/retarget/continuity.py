@@ -158,6 +158,24 @@ class ContinuousProblem:
         jac[12 : 12 + j] = np.eye(j) * cfg.velocity_weight * rate
         r[12 + j : 12 + 2 * j] = cfg.acceleration_weight * rate**2 * (q - self.predicted)
         jac[12 + j : 12 + 2 * j] = np.eye(j) * cfg.acceleration_weight * rate**2
+        start = 12 + 2 * j
+        self._collision_rows(r[start:], jac[start:])
+        self.cache_x = q.copy()
+        self.cached = (r, jac)
+        return self.cached
+
+    def midpoint_collisions(self, full_q, q):
+        self.cache_x = None
+        self.data.qpos[:] = full_q
+        self.data.qpos[self.qadr] = q
+        mujoco.mj_forward(self.model, self.data)
+        residual = np.zeros(len(self.pairs))
+        jacobian = np.zeros((len(self.pairs), self.joint_count))
+        self._collision_rows(residual, jacobian)
+        return residual, jacobian
+
+    def _collision_rows(self, r, jac):
+        cfg = self.cfg
         for c in self.data.contact:
             pair = tuple(sorted((int(c.geom1), int(c.geom2))))
             if self.stable_box_clearance and pair in self.box_pairs:
@@ -165,7 +183,7 @@ class ContinuousProblem:
             index = self.pairs.get(pair)
             if index is None or c.dist >= self.collision_residual_clearance:
                 continue
-            row = 12 + 2 * j + index
+            row = index
             depth = self.collision_residual_clearance - float(c.dist)
             slope = 1.0
             if self.collision_residual_clearance == 0.0:
@@ -187,9 +205,6 @@ class ContinuousProblem:
             jac[row] = -cfg.collision_weight * slope * normal @ (self.jp2 - self.jp)[:, self.vadr]
         if self.stable_box_clearance:
             self._box_clearance(r, jac)
-        self.cache_x = q.copy()
-        self.cached = (r, jac)
-        return self.cached
 
     def _box_clearance(self, residual, jacobian):
         from .box_clearance import box_gap_gradient
@@ -217,7 +232,7 @@ class ContinuousProblem:
             )
             if gap >= clearance:
                 continue
-            row = 12 + 2 * self.joint_count + index
+            row = index
             residual[row] = self.cfg.collision_weight * (clearance - gap)
             jacobian[row] = -self.cfg.collision_weight * gradient
 

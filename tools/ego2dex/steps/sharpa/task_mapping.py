@@ -3,6 +3,7 @@
 """Formal rigid-tool mapping against the frozen Orientation task definition."""
 
 import json
+import os
 from pathlib import Path
 
 import mujoco
@@ -10,7 +11,17 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 
-def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_path, output, stage=None):
+def solve_fixed_tool(
+    model,
+    rows,
+    times,
+    points,
+    valid,
+    seed_path,
+    reference_path,
+    output,
+    stage=None,
+):
     from .hand_swap import _fingers, sha
     from .rigid_retarget import palm_track
     from .coupled_mapping_v6 import remap_arms as initialize_palm
@@ -31,7 +42,10 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
     before = json.loads(
         seed_path.with_name(seed_path.name.replace("_joint_pose_seed.npz", "_joint_pose.json")).read_text()
     )["before"]
+    from steps.retarget.base_layout import BaseLayout
+
     reference = np.load(reference_path)
+    base_layout = BaseLayout.from_head(reference["obs_head_pose"])
     manifest = json.loads(Path(reference_path).with_name("manifest.json").read_text())
     wristP, wristR = palm_track(model, rows)
     observed = {}
@@ -55,8 +69,29 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
     # This is only an initializer. Its wrist-proxy result never certifies the
     # final Sharpa trajectory; the original articulated task TCP does below.
     initial = initialize_palm(
-        model, rows, times, output / "palm_initialization", target_positions=wristP, target_rotations=wristR
+        model,
+        rows,
+        times,
+        output / "palm_initialization",
+        target_positions=wristP,
+        target_rotations=wristR,
+        base_layout=base_layout,
     )
+    from steps.hands import palm_guard
+
+    palm_audit = None
+    if os.getenv("EGO2ROBOT_HAND_PALM_GUARD", "1") == "1":
+        sample_palm = np.unique(np.r_[np.arange(0, len(rows), 3), len(rows) - 1])
+        visibility = np.stack([observed[s] for s in palm_guard.SIDES], axis=1)
+
+        def palm_stats(candidate, sample):
+            _, rotations = palm_track(candidate["model"], candidate["qpos"][sample])
+            return palm_guard.summarize(rotations, wristR[sample], visibility[sample], normal_axis=0)
+
+        initial_stats = palm_stats(initial, sample_palm)
+        palm_audit = dict(initial=initial_stats, triggered=palm_guard.needs_reseed(initial_stats), selected="source")
+        (output / "palm_seed_audit.json").write_text(json.dumps(palm_audit, indent=2))
+
     if stage:
         stage("finger_initialization_under_fixed_mount")
     initial_dir = output / "finger_initialization"
@@ -93,6 +128,7 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
             palm_reference_rotations=wristR[sample],
             target_masks=masks[sample],
             angular_baseline=before,
+            base_layout=base_layout,
         )
         q = np.stack([np.interp(times, times[sample], coarse["qpos"][:, j]) for j in range(58)], axis=1)
         # Downsampling is confined to initialization. Final checks always
@@ -113,6 +149,7 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
             palm_reference_rotations=wristR,
             target_masks=masks,
             angular_baseline=before,
+            base_layout=base_layout,
         )
     else:
         coupled = remap_arms(
@@ -129,6 +166,7 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
             palm_reference_rotations=wristR,
             target_masks=masks,
             angular_baseline=before,
+            base_layout=base_layout,
         )
     if not coupled["record"]["passed"]:
         (output / "task_tcp_primary_rejection.json").write_text(json.dumps(coupled["record"], indent=2))
@@ -154,6 +192,7 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
             palm_reference_rotations=wristR,
             target_masks=masks,
             angular_baseline=before,
+            base_layout=base_layout,
         )
     # The real registered-hand global initializers run on the Sharpa model
     # backend; their own outputs are never acceptance certificates. Both the
@@ -179,12 +218,12 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
         )
     (output / "task_tcp_mapping_result.json").write_text(json.dumps(coupled["record"], indent=2))
     if not coupled["record"]["passed"]:
-        raise RuntimeError("Sharpa original task-TCP mapping failed; rejected candidate and evidence preserved")
+        coupled["record"]["diagnostic_rejection"] = "Sharpa task-TCP mapping rejected"
     # A selected recovery has already passed fresh native58, command/speed,
     # camera/workspace, collision and all-frame raster checks. Do not run a
     # legacy optional scene polish again and destroy that feasible result.
-    if not coupled["record"].get("native_and_pixel_acceptance_passed"):
-        from .scene_mapping import refine
+    if coupled["record"]["passed"] and not coupled["record"].get("native_and_pixel_acceptance_passed"):
+        from .scene_mapping import refine, RejectedScene
 
         try:
             coupled = refine(
@@ -203,33 +242,113 @@ def solve_fixed_tool(model, rows, times, points, valid, seed_path, reference_pat
                 output / "view_and_temporal_mapping",
                 stage,
             )
-        except RuntimeError:
+        except RejectedScene as rejection:
             # Baseline keeps its native solver/refiner path. Only after its
             # scene or raster rejection may a real global initializer recover
             # it; force does not bypass candidate acceptance or the once limit.
-            if recovery_session["mode"] == "off":
-                raise
-            recovered = recover(
-                coupled,
-                times,
-                P,
-                R,
-                masks,
-                reference,
-                manifest,
-                points,
-                tips,
-                wristP,
-                wristR,
-                before,
-                output,
-                stage,
-                force=True,
-                session=recovery_session,
-            )
+            recovered = coupled
+            if recovery_session["mode"] != "off":
+                recovered = recover(
+                    coupled,
+                    times,
+                    P,
+                    R,
+                    masks,
+                    reference,
+                    manifest,
+                    points,
+                    tips,
+                    wristP,
+                    wristR,
+                    before,
+                    output,
+                    stage,
+                    force=True,
+                    session=recovery_session,
+                )
             if recovered is coupled or not recovered["record"].get("native_and_pixel_acceptance_passed"):
-                raise
-            coupled = recovered
+                coupled = rejection.candidate
+                coupled["record"]["diagnostic_rejection"] = str(rejection)
+            else:
+                coupled = recovered
+    if palm_audit is not None and palm_audit["triggered"]:
+        from .scene_mapping import RejectedScene, refine
+        from .candidate_validation import check as validate_candidate
+
+        alternative = output / "palm_recovery"
+        try:
+            candidate = initialize_palm(
+                model,
+                rows,
+                times,
+                alternative / "initialization",
+                target_positions=wristP,
+                target_rotations=wristR,
+                base_layout=base_layout,
+                alternate_home=True,
+                observed=visibility,
+            )
+            finger_path = alternative / "fingers"
+            finger_path.mkdir(parents=True, exist_ok=True)
+            q_alt, _ = _fingers(candidate["model"], candidate["qpos"], points, observed, times, finger_path)
+            candidate = remap_arms(
+                candidate["model"],
+                q_alt,
+                times,
+                alternative / "task_tcp_mapping",
+                target_positions=P,
+                target_rotations=R,
+                initialization="existing",
+                optimize_fingers=True,
+                finger_targets=tips,
+                palm_reference_positions=wristP,
+                palm_reference_rotations=wristR,
+                target_masks=masks,
+                angular_baseline=before,
+                base_layout=base_layout,
+            )
+            if candidate["record"]["passed"]:
+                candidate = refine(
+                    candidate,
+                    times,
+                    P,
+                    R,
+                    masks,
+                    before,
+                    wristP,
+                    wristR,
+                    points,
+                    reference["obs_head_pose"],
+                    reference["intrinsics"],
+                    (manifest["height"], manifest["width"]),
+                    alternative / "view",
+                )
+                sample_stats = palm_stats(candidate, sample_palm)
+                full_stats = palm_stats(candidate, np.arange(len(rows)))
+                palm_audit.update(sampled=sample_stats, all_frames=full_stats)
+                if palm_guard.improves(initial_stats, sample_stats) and not palm_guard.needs_reseed(full_stats):
+                    checked, audit = validate_candidate(
+                        candidate,
+                        times,
+                        P,
+                        R,
+                        masks,
+                        reference,
+                        manifest,
+                        points,
+                        before,
+                        alternative / "independent_candidate",
+                        label="alternate_palm_home",
+                    )
+                    if audit["passed"]:
+                        palm_audit["selected"] = "alternate_home"
+                        coupled = checked
+        except RejectedScene as error:
+            palm_audit["rejection"] = str(error)
+        except (ValueError, np.linalg.LinAlgError, mujoco.FatalError) as error:
+            palm_audit["candidate_error"] = repr(error)
+        (output / "palm_seed_audit.json").write_text(json.dumps(palm_audit, indent=2))
+
     (output / "task_tcp_mapping_result.json").write_text(json.dumps(coupled["record"], indent=2))
     np.savez_compressed(output / "task_tcp_goals.npz", positions=P, rotations=R, masks=masks)
     np.savez_compressed(output / "palm_goals.npz", positions=wristP, rotations=wristR)

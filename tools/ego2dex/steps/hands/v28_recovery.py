@@ -18,7 +18,24 @@ def policy():
 
 
 def recover(
-    result, times, P, R, masks, ref, manifest, points, tips, wristP, wristR, workspace, before, output, place, polish
+    result,
+    times,
+    P,
+    R,
+    masks,
+    ref,
+    manifest,
+    points,
+    tips,
+    wristP,
+    wristR,
+    workspace,
+    before,
+    output,
+    place,
+    polish,
+    *,
+    recovery_policy=None,
 ):
     from .global_initializer_v28 import initialize
     from .projection_quality import verify
@@ -27,7 +44,11 @@ def recover(
     output = Path(output)
     report_path = output / "v28_recovery.json"
     report = dict(
-        policy=policy(), attempted=False, selected="baseline", acceptance_gates_unchanged=True, started=time.time()
+        policy=recovery_policy or policy(),
+        attempted=False,
+        selected="baseline",
+        acceptance_gates_unchanged=True,
+        started=time.time(),
     )
     if report["policy"] == "off" or result["record"]["passed"]:
         report["reason"] = "disabled" if report["policy"] == "off" else "already_passed"

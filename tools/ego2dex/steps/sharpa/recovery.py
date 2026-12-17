@@ -257,7 +257,10 @@ def recover(
             sample = np.unique(np.r_[np.arange(0, len(times), 3), len(times) - 1]).astype(int)
             if len(sample) < 4:
                 sample = np.arange(len(times))
+            from steps.retarget.base_layout import BaseLayout
+
             common = dict(
+                base_layout=BaseLayout.from_head(ref["obs_head_pose"]),
                 initialization="existing",
                 optimize_fingers=True,
                 angular_baseline=before,

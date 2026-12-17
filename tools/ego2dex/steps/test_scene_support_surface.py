@@ -1,10 +1,18 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
+import io
+import multiprocessing
+import os
 import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import mujoco
 import numpy as np
+
+from steps.retarget import ik
 
 from steps.retarget import base_search as retarget_base_search
 from steps.retarget.targets import _quat_to_mat
@@ -339,7 +347,11 @@ class SceneSupportSurfaceTest(unittest.TestCase):
         _check_estimate_horizontal_support_surface_from_metric_depth()
 
     def test_so_arm101_visual_sole_snaps_to_support_plane(self):
-        _check_so_arm101_visual_sole_snaps_to_support_plane()
+        try:
+            _check_so_arm101_visual_sole_snaps_to_support_plane()
+
+        except FileNotFoundError:
+            self.skipTest("SO-ARM101 model assets are not installed")
 
     def test_base_frame_accepts_dataset_gravity_direction(self):
         _check_base_frame_accepts_dataset_gravity_direction()
@@ -366,7 +378,11 @@ class SceneSupportSurfaceTest(unittest.TestCase):
         _check_pose_refinement_only_accepts_safe_improvement()
 
     def test_aloha_duplicated_arms_use_identical_tcp_axes(self):
-        spec = get_robot_spec("aloha_agilex")
+        try:
+            spec = get_robot_spec("aloha_agilex")
+
+        except FileNotFoundError:
+            self.skipTest("ALOHA model assets are not installed")
         self.assertIsNone(spec.tcp_rot_site_left)
         self.assertIsNone(spec.tcp_rot_site_right)
         R = _quat_to_mat(spec.tcp_rot_site)
@@ -378,6 +394,164 @@ class SceneSupportSurfaceTest(unittest.TestCase):
         assert _is_known_baseline_self_contact("left_left/base_link", "left_left/shoulder_link")
         assert _is_known_baseline_self_contact("right_left/shoulder_link", "right_left/base_link")
         assert not _is_known_baseline_self_contact("left_left/gripper_base", "left_left/upper_forearm_link")
+
+
+class BasePositionScreenTest(unittest.TestCase):
+    def run_grid(self, backend="dls", mode="balanced", workers=1, warm=0, frames=1, max_dist=1.0):
+        p = np.zeros((frames, 3))
+        p[:, 2] = np.arange(frames) / 64
+        rotations = np.repeat(np.eye(3)[None], frames, axis=0)
+        env = {"EGO2ROBOT_BASE_SEARCH_WORKERS": str(workers), "EGO2ROBOT_BASE_POSITION_WARM_START": str(warm)}
+        log = io.StringIO()
+        with (
+            patch.dict(os.environ, env),
+            patch.multiple(
+                retarget_base_search,
+                BASE_LATERAL=(-0.25, 0, 0.25),
+                BASE_VERTICAL=(0,),
+                BASE_UPRIGHT_YAW_DEG=(0, 90),
+                solve_arm_ik=self.pose,
+                solve_arm_ik_dls=self.pose,
+            ),
+            redirect_stdout(log),
+        ):
+            records, _ = search_base_pose(
+                SimpleNamespace(nq=1),
+                None,
+                None,
+                None,
+                None,
+                p,
+                rotations,
+                np.eye(3),
+                [1, 0, 0],
+                1,
+                1,
+                ik_solver=backend,
+                search_mode=mode,
+                base_orientation_mode="upright",
+                base_forward_offsets=(0,),
+                max_target_distance=max_dist,
+            )
+        return records, log.getvalue()
+
+    @staticmethod
+    def pose(*args, **kwargs):
+        return np.zeros(1), True, 0.0, 0.0
+
+    def test_parallel_ties_preserve_grid_order_and_shortlist(self):
+        parent = os.getpid()
+        second = multiprocessing.get_context("fork").Event()
+        for workers in (1, 2):
+
+            def solve(*args, **kwargs):
+                target = args[-1]
+                self.assertNotIn("q_init", kwargs)
+                if workers == 2:
+                    self.assertNotEqual(parent, os.getpid())
+                    if target[1] > 0:  # first grid point must wait for second
+                        self.assertTrue(second.wait(5))
+                    else:
+                        second.set()
+                return True, 0.0
+
+            with (
+                patch.object(retarget_base_search, "solve_arm_ik_position_only_dls", solve),
+                patch.object(retarget_base_search, "BASE_POSITION_SHORTLIST_FAST", 1),
+            ):
+                records, log = self.run_grid(mode="fast", workers=workers)
+            self.assertIn("2 translations, 2 frames, cold_retries=0", log)
+            self.assertEqual([r["orientation"][1] for r in records], [0, 90])
+            for r in records:
+                np.testing.assert_array_equal(r["base_pos"], [0, -0.25, 0])
+                self.assertEqual(r["position_rate"], 1.0)
+
+    def test_slow_skips_position_ik_and_empty_grid_keeps_fallback(self):
+        with patch.object(
+            retarget_base_search, "_position_mink_result", side_effect=AssertionError("unexpected position IK")
+        ):
+            slow, log = self.run_grid("mink", "slow", workers=2, warm=1)
+            self.assertIn("2 translations, 0 frames", log)
+            self.assertIn("base_search refine", log)
+            self.assertEqual([r["base_pos"][1] for r in slow], [-0.25] * 2 + [0.25] * 2)
+            empty, log = self.run_grid("mink", max_dist=0.01, warm=1)
+            self.assertIn("0 translations, 0 frames", log)
+            np.testing.assert_array_equal(empty[0]["base_pos"], [-0.3, 0.4, 0.15])
+            self.assertEqual(empty[0]["position_rate"], 0.0)
+
+    def test_real_mink_and_dls_cold_retry_and_two_value_api(self):
+        model = mujoco.MjModel.from_xml_string("""<mujoco><worldbody><body>
+            <joint name="slide" type="slide" axis="1 0 0" range="-1 1"/>
+            <geom type="sphere" size="0.02"/><site name="tip"/>
+            </body></worldbody></mujoco>""")
+        api = [
+            (ik.solve_arm_ik_position_only, ik._position_mink_result, ("site", "tip")),
+            (ik.solve_arm_ik_position_only_dls, ik._position_dls_result, ("site", 0)),
+        ]
+        for public, internal, ee in api:
+            args = (model, [0], [0], [0], ee)
+            with self.subTest(solver=public.__name__):
+                target = np.zeros(3)
+                cold_ok, cold_error = public(*args, target, max_iter=1)
+                self.assertTrue(cold_ok)
+                self.assertEqual(cold_error, 0.0)
+                self.assertFalse(public(*args, target, q_init=[0.25], max_iter=1)[0])
+
+                def solve(p, q_init):
+                    return internal(*args, p, q_init=q_init, max_iter=1)
+
+                seed, ok, error, retries = retarget_base_search._warm_position_frame(
+                    solve, target, np.array([0.25]), model.nq
+                )
+                self.assertEqual((ok, error, retries), (True, cold_error, 1))
+                np.testing.assert_array_equal(seed, model.qpos0)
+                # If the same frame is unreachable from both seeds, carry no state.
+                seed, ok, error, retries = retarget_base_search._warm_position_frame(
+                    solve, np.array([2.0, 0.0, 0.0]), seed, model.nq
+                )
+                self.assertEqual((seed, ok, retries), (None, False, 1))
+
+    def test_invalid_warm_residual_shape_or_exception_retries_once(self):
+        for bad in [
+            (np.zeros(2), True, 0.0),
+            (np.zeros(1), True, np.nan),
+            (np.zeros(1), True, 1.0),
+            ValueError("invalid seed"),
+        ]:
+
+            def solve(target, q_init):
+                if q_init is None:
+                    return np.zeros(1), True, 0.0
+                if isinstance(bad, Exception):
+                    raise bad
+                return bad
+
+            _, ok, error, retries = retarget_base_search._warm_position_frame(solve, np.zeros(3), np.ones(1), 1)
+            self.assertEqual((ok, error, retries), (True, 0.0, 1))
+
+    def test_warm_sequence_and_retry_per_orientation_and_translation(self):
+        for backend in ("mink", "dls"):
+            calls = []
+
+            def solve(*args, q_init, **kwargs):
+                calls.append((args[-1].copy(), q_init))
+                step = (len(calls) - 1) % 5
+                if step == 2:  # failed warm on frame 2
+                    return np.array([np.nan]), True, 0.0
+                return np.array([float(step)]), True, 0.001
+
+            with (
+                self.subTest(backend=backend),
+                patch.object(retarget_base_search, f"_position_{backend}_result", solve),
+            ):
+                records, log = self.run_grid(backend, frames=4, warm=1)
+                self.assertEqual(len(calls), 20)  # 2 positions x 2 orientations x 5 calls
+                for i in range(0, len(calls), 5):
+                    seeds = [None if q is None else q.item() for _, q in calls[i : i + 5]]
+                    self.assertEqual(seeds, [None, 0, 1, None, 3])
+                    np.testing.assert_array_equal(calls[i + 2][0], calls[i + 3][0])
+                self.assertTrue(all(r["position_rate"] == 1 for r in records))
+                self.assertIn("16 frames, cold_retries=4", log)
 
 
 if __name__ == "__main__":

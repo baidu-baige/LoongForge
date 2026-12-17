@@ -71,6 +71,10 @@ def allowed_contact(model, c):
     return True
 
 
+from .solver_performance import frame_blocks, reuse_physical_check, with_frame_workers
+
+
+@with_frame_workers
 def remap_arms(
     old_scene,
     old_track,
@@ -92,6 +96,7 @@ def remap_arms(
     head_poses=None,
     camera_K=None,
     image_shape=None,
+    base_layout=None,
 ):
     started = time.monotonic()
     output = Path(output)
@@ -165,6 +170,7 @@ def remap_arms(
             indent=2,
         )
     )
+    mount_bounds = base_layout.prepare_mount_bounds(bases) if base_layout is not None else None
     vm = virtual_model(bases, wide=initialization in ("wide", "swivelwide", "existing"))
     vd = mujoco.MjData(vm)
     # Alternative narrow phase is confined to the search model. Exported
@@ -197,7 +203,7 @@ def remap_arms(
     from .coarse_seed_qp import initialize
 
     if warm_seed is None and initialization != "existing":
-        x = initialize(vm, track, arm, base, wristP, wristR, times, output)
+        x = initialize(vm, track, arm, base, wristP, wristR, times, output, mount_bounds=mount_bounds)
     elif warm_seed is None:
         pass
     else:
@@ -231,6 +237,12 @@ def remap_arms(
                 indent=2,
             )
         )
+    if mount_bounds is not None:
+        # Legacy checkpoints store displacements relative to the old anchors.
+        # Drop only a side's infeasible translation, keeping its joint seed.
+        normals, room = mount_bounds
+        for i in np.flatnonzero(normals @ x[-12:] > room + 1e-8):
+            x[-12:].reshape(2, 6)[i, :3] = 0.0
     N = len(x)
     lo = np.r_[np.tile(vm.jnt_range[jids[:jcount], 0] + 1e-7, n), vm.jnt_range[jids[jcount:], 0] + 1e-7]
     hi = np.r_[np.tile(vm.jnt_range[jids[:jcount], 1] - 1e-7, n), vm.jnt_range[jids[jcount:], 1] - 1e-7]
@@ -341,9 +353,7 @@ def remap_arms(
     mask_proof = configure(vm, expand(x)[0].copy(), output)
     print("SEARCH_CONTACT_MASK_EQUIVALENCE", mask_proof, flush=True)
 
-    def evaluate(v, midpoint):
-        nonlocal latest_guard, latest_violation
-        q = expand(v)
+    def collect(q, midpoint, start, end):
         residual = []
         rowidx = []
         colidx = []
@@ -389,7 +399,7 @@ def remap_arms(
             values.extend(vv[~arm_mask])
             count += len(r)
 
-        for sample in range(2 * n - 1 if midpoint else n):
+        for sample in range(start, end):
             half = bool(sample % 2) if midpoint else False
             t = sample // 2 if midpoint else sample
             row = 0.5 * (q[t] + q[t + 1]) if half else q[t]
@@ -474,6 +484,35 @@ def remap_arms(
                     block([12000 * (-float(c.dist))], -12000 * normal @ (jp2 - jp)[:, va], t, half)
                 guard(-normal @ (jp2 - jp)[:, va], t, [float(c.dist) - 0.001], half)
                 violations.append(max(0.001 - float(c.dist), 0) / 0.003)
+        return residual, rowidx, colidx, values, grows, gcols, gvalues, gu, violations
+
+    def evaluate(v, midpoint):
+        nonlocal latest_guard, latest_violation
+        q = expand(v)
+        residual = []
+        rowidx = []
+        colidx = []
+        values = []
+        grows = []
+        gcols = []
+        gvalues = []
+        gu = []
+        violations = []
+        for chunk in frame_blocks(collect, q, midpoint):
+            offset = len(residual)
+            r_block, row_block, col_block, value_block = chunk[:4]
+            residual.extend(r_block)
+            rowidx.extend(index + offset for index in row_block)
+            colidx.extend(col_block)
+            values.extend(value_block)
+            guard_rows, guard_cols, guard_values, upper, violation_block = chunk[4:]
+            guard_offset = len(gu)
+            grows.extend(index + guard_offset for index in guard_rows)
+            gcols.extend(guard_cols)
+            gvalues.extend(guard_values)
+            gu.extend(upper)
+            violations.extend(violation_block)
+        count = len(residual)
         J = sparse.csr_matrix((values, (rowidx, colidx)), shape=(count, N))
         r = np.asarray(residual)
         prior = np.r_[np.tile(joint_prior, n), np.tile([0.3, 0.3, 0.3, 0.05, 0.05, 0.05], 2)]
@@ -492,6 +531,7 @@ def remap_arms(
             prior * (v - np.r_[track[:, control].ravel(), np.zeros(12)]),
         ], J
 
+    @reuse_physical_check
     def physical(v, label):
         nonlocal best
         q = expand(v).copy()
@@ -612,13 +652,23 @@ def remap_arms(
                 D,
                 np.repeat(3 * np.diff(times) - 1e-6, jcount),
                 caps,
+                mount_bounds=mount_bounds,
                 damping=damping,
                 linear_guard=latest_guard,
             )
             if step is None:
                 failed = info
                 step, info = bounded_step(
-                    J, r, x, lo, hi, D, np.repeat(3 * np.diff(times) - 1e-6, jcount), caps, damping=damping
+                    J,
+                    r,
+                    x,
+                    lo,
+                    hi,
+                    D,
+                    np.repeat(3 * np.diff(times) - 1e-6, jcount),
+                    caps,
+                    mount_bounds=mount_bounds,
+                    damping=damping,
                 )
                 info["hard_guard_attempt"] = failed
             row = dict(phase=phase, iteration=iteration, cost=cost, qp=info, violation_before=violation)

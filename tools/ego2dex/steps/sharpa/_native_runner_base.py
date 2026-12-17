@@ -120,14 +120,19 @@ def replace_pipeline_outputs(args, root, original_retarget, replacement_fn=None)
                 "timestamps_ns",
             ]
         }
-        # Resolution comes from the existing inpainted video, without resizing.
-        import cv2
+        from steps.front_barrier import input_shape
 
-        cap = cv2.VideoCapture(str(Path(root) / f"04_inpaint/{ep}/bg.mp4"))
-        ok, image = cap.read()
-        cap.release()
-        assert ok
-        H, W = image.shape[:2]
+        shape = input_shape()
+        if shape is None:
+            import cv2
+
+            cap = cv2.VideoCapture(str(Path(root) / f"04_inpaint/{ep}/bg.mp4"))
+            ok, image = cap.read()
+            cap.release()
+            if not ok:
+                raise ValueError(f"{ep}: cannot read the inpainted background")
+            shape = image.shape[:2]
+        H, W = shape
         from steps.config import dataset_intrinsics_k
 
         K = old["camera_K"] if "camera_K" in old else dataset_intrinsics_k(data["attributes"], img_shape=(H, W))

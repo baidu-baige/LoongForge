@@ -31,10 +31,21 @@ from steps.retarget.joint_pose import angular_eligible
 _ELASTIC = None
 
 
+def _init_elastic_worker(evaluate_chunk):
+    # The forked worker owns its evaluator and MuJoCo scratch data. Do not
+    # install a solve-specific closure in the parent (concurrent recoveries).
+    global _ELASTIC
+    _ELASTIC = evaluate_chunk
+
+
 def _elastic_worker(args):
     return _ELASTIC(*args)
 
 
+from .perf import timed, add
+
+
+@timed("elastic")
 def remap_arms(
     old_scene,
     old_track,
@@ -61,6 +72,7 @@ def remap_arms(
     candidate_view_score=None,
     min_iterations=0,
     view_weight=25.0,
+    base_layout=None,
     **unused,
 ):
     acceptance = current()
@@ -84,6 +96,10 @@ def remap_arms(
         )
         for s in ["left", "right"]
     }
+    if base_layout is not None:
+        # An archived arm seed or a recovery proposal can still start across the midline.
+        for side, sign in (("left", -1), ("right", 1)):
+            bases[side]["pos"] = base_layout.on_side(bases[side]["pos"], sign)
     vm = virtual_model(bases, wide=True)
     vm.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_NATIVECCD) | int(mujoco.mjtDisableBit.mjDSBL_MULTICCD)
     if os.environ.get("EGO2ROBOT_NATIVE_SEARCH") == "1":
@@ -113,6 +129,11 @@ def remap_arms(
     bdim = 0 if fixed_bases else 12
     N = n * mcount + bdim
     T = N + 4
+    if base_layout is not None and bdim:
+        base_rows, base_room = base_layout.translation_bounds(bases, stride=6)
+        side_rows = sparse.hstack(
+            [sparse.csr_matrix((2, n * mcount)), base_rows, sparse.csr_matrix((2, 4))], format="csr"
+        )
     motors = np.linalg.lstsq(M, (q - offset).T, rcond=None)[0].T
     initial = motors.copy()
     x = np.r_[motors.ravel(), np.zeros(bdim)]
@@ -158,6 +179,15 @@ def remap_arms(
     history = []
     best = None
     radius = 0.16
+    patience = max(0, int(os.environ.get("EGO2ROBOT_ELASTIC_NO_IMPROVEMENT_PATIENCE", "0")))
+    min_relative_improvement = max(0.0, float(os.environ.get("EGO2ROBOT_ELASTIC_MIN_RELATIVE_IMPROVEMENT", "1e-6")))
+    max_physical_failures = max(0, int(os.environ.get("EGO2ROBOT_ELASTIC_MAX_PHYSICAL_FAILURES", "0")))
+    no_improvement = 0
+    best_score = None
+    reference_score = None
+    best_iteration = None
+    stop_reason = "max_iterations"
+    consecutive_physical_failures = 0
 
     def expand(v):
         physical = offset + v[: n * mcount].reshape(n, mcount) @ M.T
@@ -401,6 +431,7 @@ def remap_arms(
     pool = None
     workers = max(1, int(os.environ.get("EGO2ROBOT_ELASTIC_WORKERS", "1")))
 
+    @timed("elastic_evaluate")
     def evaluate(v, assemble=False, midpoints=False):
         # Frames are split into contiguous chunks; recombination keeps the serial
         # order of rows and of the soft-cost summation, so results are bit-identical.
@@ -449,8 +480,19 @@ def remap_arms(
             soft_cost=soft_cost,
         )
 
+    last_physical = None
+
+    @timed("physical")
     def physical(v, label):
-        nonlocal best
+        nonlocal best, last_physical
+        # An unchanged x gives an identical audit and cannot change the best candidate.
+        if last_physical is not None and np.array_equal(last_physical[0], v):
+            print(
+                "ELASTIC_PHYSICAL_REUSED",
+                dict(label=label, reused=last_physical[1], passed=last_physical[2]),
+                flush=True,
+            )
+            return last_physical[2]
         rows = expand(v).copy()
         vd.qpos[:] = rows[0]
         mujoco.mj_forward(vm, vd)
@@ -632,6 +674,7 @@ def remap_arms(
 
         (out / "latest_scene.xml").write_text(ET.tostring(standalone(spec), encoding="unicode"))
         np.savez_compressed(out / "latest_track.npz", qpos=qq, timestamp=times)
+        last_physical = (v.copy(), label, passed)
         print("ELASTIC_PHYSICAL", record, flush=True)
         return passed
 
@@ -645,11 +688,11 @@ def remap_arms(
         posture_map.T @ sparse.diags(posture_weights) @ posture_map if posture_reference is not None else None
     )
     if workers > 1:
-        global _ELASTIC
         import multiprocessing
 
-        _ELASTIC = evaluate_chunk
-        pool = multiprocessing.get_context("fork").Pool(workers)
+        pool = multiprocessing.get_context("fork").Pool(
+            workers, initializer=_init_elastic_worker, initargs=(evaluate_chunk,)
+        )
     try:
         for iteration in range(max_iterations):
             mid = iteration >= 8
@@ -687,6 +730,9 @@ def remap_arms(
             if locked:
                 trust[: n * mcount].reshape(n, mcount)[locked] = 0.0
                 lh[-(2 * N + 4) :] = np.r_[trust, trust, np.zeros(4)].tolist()
+            if base_layout is not None and bdim:
+                lin.append(side_rows)
+                lh.extend(base_room - base_rows @ x[-bdim:])
             H = sparse.diags(diag, format="csc") + temporal_weight * (smooth.T @ smooth) + jerk_weight * (jerk.T @ jerk)
             gradient = np.asarray(
                 temporal_weight * smooth.T @ (A0 @ qphysical.ravel()) + jerk_weight * jerk.T @ (J0 @ qphysical.ravel())
@@ -707,6 +753,7 @@ def remap_arms(
             settings.max_iter = 120
             settings.tol_feas = 1e-8
             settings.tol_gap_abs = 1e-7
+            solve_start = time.perf_counter()
             solution = clarabel.DefaultSolver(
                 sparse.triu(H, format="csc"),
                 gradient,
@@ -718,12 +765,21 @@ def remap_arms(
             record = dict(
                 iteration=iteration, qp=str(solution.status), merit=merit, violations=maximum.tolist(), radius=radius
             )
+            add("clarabel", time.perf_counter() - solve_start)
+            # Midpoint contacts change the objective starting at iteration 8.
+            # Compare only scores from the same sampling regime.
+            if iteration in (0, 8):
+                reference_score = best_score = score
+                best_iteration = iteration - 1  # -1 denotes the input trajectory
+                no_improvement = 0
+            candidate_score = score
             if str(solution.status) not in ["Solved", "AlmostSolved"]:
                 record["failed_step"] = True
                 radius *= 0.5
             else:
                 step = np.asarray(solution.x)[:N]
                 accepted = False
+                search_start = time.perf_counter()
                 for factor in [1.0, 0.5, 0.25, 0.125, 0.0625]:
                     trial = x + factor * step
                     try:
@@ -742,30 +798,77 @@ def remap_arms(
                         newscore += float(np.sum(posture_weights * (trialq - posture_reference).ravel() ** 2))
                     if newscore < score - max(1e-8, score * 1e-6):
                         x = trial
+                        candidate_score = newscore
                         record.update(merit_after=new, fraction=factor)
                         accepted = True
                         break
+                add("line_search", time.perf_counter() - search_start)
                 if not accepted:
                     radius *= 0.5
                 elif record["fraction"] == 1:
                     radius = min(0.25, radius * 1.15)
+            relative_improvement = (reference_score - candidate_score) / max(abs(reference_score), 1e-12)
+            if candidate_score < best_score:
+                best_score, best_iteration = candidate_score, iteration
+            if relative_improvement > 0 and relative_improvement >= min_relative_improvement:
+                reference_score = candidate_score
+                no_improvement = 0
+            elif not record.get("failed_step"):
+                no_improvement += 1
+            record.update(
+                score_before=score,
+                score_after=candidate_score,
+                midpoints=mid,
+                best_score=best_score,
+                best_iteration=best_iteration,
+                relative_improvement=relative_improvement,
+                no_improvement_count=no_improvement,
+            )
             history.append(record)
             (out / "optimizer.json").write_text(json.dumps(history, indent=2))
             np.savez_compressed(out / "checkpoint.npz", x=x)
             print("ELASTIC_ITER", record, flush=True)
-            if iteration % 3 == 2 or radius < 0.0001:
+            stalled = patience > 0 and no_improvement >= patience and iteration + 1 >= min_iterations
+            if iteration % 3 == 2 or radius < 0.0001 or stalled:
+                phys_ok = physical(x, f"iter_{iteration}")
                 if (
-                    physical(x, f"iter_{iteration}")
+                    phys_ok
                     and iteration + 1 >= min_iterations
                     and (
                         candidate_view_score is None
                         or best[1]["record"].get("search_only_sampled_pixel_score", 2.0) <= 0.95
                     )
                 ):
-                    return best[1]
-            if radius < 1e-5:
+                    stop_reason = "physical_pass"
+                    break
+                if max_physical_failures > 0:
+                    if phys_ok:
+                        consecutive_physical_failures = 0
+                    else:
+                        consecutive_physical_failures += 1
+                        if consecutive_physical_failures >= max_physical_failures:
+                            stop_reason = "physical_failure_limit"
+                            break
+            if stalled:
+                stop_reason = "no_improvement"
                 break
-        physical(x, "end")
+            if radius < 1e-5:
+                stop_reason = "radius_threshold"
+                break
+        if stop_reason not in ("physical_pass", "no_improvement"):
+            physical(x, "end")
+        summary = dict(
+            stop_reason=stop_reason,
+            actual_iterations=len(history),
+            best_iteration=best_iteration,
+            best_score=best_score,
+            no_improvement_count=no_improvement,
+            no_improvement_patience=patience,
+            min_relative_improvement=min_relative_improvement,
+            elastic_workers=workers,
+        )
+        best[1]["record"].update(summary)
+        (out / "best_record.json").write_text(json.dumps(best[1]["record"], indent=2))
         return best[1]
     finally:
         if pool is not None:

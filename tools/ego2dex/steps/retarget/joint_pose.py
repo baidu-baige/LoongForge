@@ -6,8 +6,17 @@ The 180-degree alternative is fixed for each arm over the entire episode.
 Only the Panda's symmetric finger geometry is currently supported.
 """
 
+from collections import deque
+from contextlib import contextmanager, suppress
 from dataclasses import replace
-from itertools import product
+from itertools import islice, product
+from functools import partial
+import multiprocessing
+from multiprocessing.util import register_after_fork
+import os
+import signal
+from os import environ, getpid
+from time import perf_counter
 import numpy as np
 import mujoco
 from scipy.spatial.transform import Rotation
@@ -15,6 +24,205 @@ from .continuity import ContinuousProblem, ContinuityConfig, reconstruct_continu
 from .posture import refine_posture, refine_recovery_stages
 from .rendering import build_dual_model, mat_to_quat
 from .targets import _quat_to_mat
+
+from .candidate_map import bounded_candidates, ordered_candidates, _worker_count, _init_worker, _evaluate
+
+
+class _InitialReady(Exception):
+    """Unwind the current speculative pool before returning the primary result."""
+
+
+@contextmanager
+def _speculative_candidates(evaluate, tasks, check):
+    # Keep the normal ordered, bounded window, but wake up for the primary
+    # result even if the next candidate is still solving. Fork inherits models.
+    workers = _worker_count(tasks, "EGO2ROBOT_CANDIDATE_WORKERS")
+    if not workers:
+        yield iter(())
+        return
+    with multiprocessing.get_context("fork").Pool(workers, initializer=_init_worker, initargs=(evaluate,)) as pool:
+        remaining = iter(tasks)
+        # Pool replaces a crashed worker but leaves its outstanding result pending.
+        initial_workers = tuple(pool._pool)
+        pending = deque(pool.apply_async(_evaluate, (task,)) for task in islice(remaining, workers))
+
+        def results():
+            while pending:
+                item = pending.popleft()
+                while not item.ready():
+                    check()
+                    if any(worker.exitcode is not None for worker in initial_workers):
+                        raise RuntimeError("speculative candidate worker exited before returning its result")
+                    item.wait(0.05)
+                check()
+                yield item.get()
+                for task in islice(remaining, 1):
+                    pending.append(pool.apply_async(_evaluate, (task,)))
+
+        yield results()
+
+
+def _overlap_repair(repair, search):
+    """Run primary repair in one fork. The caller owns all alternate pools."""
+    ctx = multiprocessing.get_context("fork")
+    reader, writer = ctx.Pipe(duplex=False)
+
+    def run():
+        reader.close()
+        # Only this process may keep the result pipe open. A hard exit must
+        # wake the caller even when a frame worker is still computing.
+        register_after_fork(writer, type(writer).close)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        os.setpgid(0, 0)
+        try:
+            writer.send((True, repair()))
+        except BaseException as exc:
+            writer.send((False, exc))
+        finally:
+            writer.close()
+
+    child = ctx.Process(target=run)
+    outcome = None
+    messages = []
+
+    def receive():
+        nonlocal outcome
+        if outcome is None:
+            try:
+                outcome = reader.recv()
+            except EOFError as exc:
+                child.join()
+                raise RuntimeError(f"initial repair exited without a result (exitcode={child.exitcode})") from exc
+        ok, value = outcome
+        if not ok:
+            raise value
+        return value
+
+    def check():
+        if outcome is None and reader.poll():
+            if receive()[0] is not None:
+                raise _InitialReady
+            for message in messages:
+                print(message, flush=True)
+            messages.clear()
+
+    def emit(message):
+        check()
+        if outcome is None:
+            messages.append(message)
+        else:
+            print(message, flush=True)
+
+    def candidates(evaluate, tasks):
+        check()
+        if outcome is not None:
+            return bounded_candidates(evaluate, tasks)
+        return _speculative_candidates(evaluate, tasks, check)
+
+    alternate = None
+    try:
+        child.start()
+        writer.close()  # later candidate forks must not inherit the write end
+        try:
+            alternate = search(candidates, emit)
+        except _InitialReady:
+            pass
+        except Exception:
+            # A speculative failure is observable only if serial execution
+            # would have needed the alternate branch.
+            if receive()[0] is None:
+                raise
+        primary = receive()
+        if primary[0] is None:
+            for message in messages:
+                print(message, flush=True)
+        return primary, alternate
+    finally:
+        writer.close()
+        if child.pid is not None:
+            if outcome is None:
+                # Let Python unwind the solver context and reap frame workers.
+                # A hard exit/native stall still needs group-wide cleanup.
+                if child.is_alive():
+                    with suppress(ProcessLookupError):
+                        if os.getpgid(child.pid) == child.pid:
+                            os.kill(child.pid, signal.SIGINT)
+                        else:
+                            child.terminate()  # still starting, before any nested fork
+                    child.join(1.0)
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                if child.is_alive():  # interrupted before setpgid
+                    child.kill()
+            child.join()
+        reader.close()
+        child.close()
+
+
+def _joint_pose_screen_worker(task, *, context):
+    candidate_id, offset, yaw, flips, noise = task
+    (
+        model,
+        initial,
+        qadr,
+        refs,
+        p,
+        R,
+        masks,
+        fps,
+        spec,
+        base_positions,
+        base_quaternions,
+        cfg,
+        frames,
+        direction,
+        fovy,
+    ) = context
+    positions = np.array(base_positions) + offset * np.array([-direction, direction])
+    quats = []
+    for side, quat in enumerate(base_quaternions):
+        turn = Rotation.from_rotvec([0, 0, np.deg2rad(yaw) * (1 if side == 0 else -1)]).as_matrix()
+        quats.append(mat_to_quat(_quat_to_mat(quat) @ turn))
+    trial = build_dual_model(positions[0], quats[0], positions[1], quats[1], fovy, spec)
+    trial.geom_margin[:] = np.maximum(trial.geom_margin, cfg.clearance)
+    tp, tR = symmetric_targets(p, R, spec, flips)
+    problem = ContinuousProblem(
+        trial, qadr, refs, tp, tR, masks, fps, replace(cfg, orientation_weight=1.0, max_nfev=45)
+    )
+    seeds = np.asarray(initial).copy()
+    losses = []
+    failed = 0
+    for frame_index, frame in enumerate(frames):
+        problem.frame(frame, initial[frame])
+        options = []
+        for seed_index in range(2):
+            seed = initial[frame, qadr].copy()
+            if seed_index:
+                seed = np.clip(seed + noise[frame_index], problem.lower, problem.upper)
+            q = problem.solve(seed, bounded=False)
+            residual, _ = problem.evaluate(q)
+            errors = [
+                np.linalg.norm(residual[s * 6 : s * 6 + 3]) / cfg.position_weight for s in range(2) if masks[frame, s]
+            ]
+            loss = float(np.sum(residual[:12] ** 2) + np.sum(residual[12 + 2 * len(qadr) :] ** 2))
+            options.append((max(errors, default=0) > cfg.position_tolerance, loss, q))
+        bad, loss, q = min(options, key=lambda value: (value[0], value[1]))
+        seeds[frame, qadr] = q
+        losses.append(loss)
+        failed += bad
+    return dict(
+        seeds=seeds,
+        p=tp,
+        R=tR,
+        positions=positions,
+        quaternions=np.array(quats),
+        flips=list(flips),
+        offset=offset,
+        yaw=yaw,
+        screen_failed=int(failed),
+        screen_loss=float(np.mean(losses)),
+        candidate_id=candidate_id,
+    )
 
 
 def jaw_rotation(spec, side):
@@ -115,7 +323,21 @@ def score(report):
 
 
 def joint_pose_search(
-    model, initial, qadr, refs, p, R, masks, fps, spec, base_positions, base_quaternions, config=None, shortlist=4
+    model,
+    initial,
+    qadr,
+    refs,
+    p,
+    R,
+    masks,
+    fps,
+    spec,
+    base_positions,
+    base_quaternions,
+    config=None,
+    shortlist=4,
+    *,
+    defer_recovery=False,
 ):
     """Return a selected model, trajectory, targets, bases, and diagnostics."""
     cfg = config or ContinuityConfig()
@@ -126,23 +348,21 @@ def joint_pose_search(
     angular_guard = dict(targets=R, tcp=[jaw_rotation(spec, s) for s in range(2)], baseline=before)
     recovering = not before["accepted"]
     before.update(flips=[False, False], base_offset_m=0.0, base_yaw_deg=0.0)
-    best = (
-        dict(
-            model=model,
-            qpos=initial.copy(),
-            p=p.copy(),
-            R=R.copy(),
-            positions=np.array(base_positions),
-            quaternions=np.array(base_quaternions),
-            report=before,
+    if recovering and defer_recovery:
+        return None, dict(
+            before=before,
+            after=None,
+            initial_seed_accepted=False,
+            search_exhausted=False,
+            recovery_deferred=True,
+            attempts=[],
+            screen=[],
+            recovery_refinements=[],
         )
-        if not recovering
-        else None
-    )
-    initial_repair = None
-    if recovering and before["position_max_m"] <= 0.03:
-        # Repair the existing branch before paying for alternate-base search.
-        # All fractions must meet the same physical and angular guards.
+
+    def repair_initial():
+        # Only tracks and diagnostics cross the process boundary.
+        started = perf_counter()
         repaired_candidates = []
         _, diagnostics, _, _ = refine_recovery_stages(
             model,
@@ -156,9 +376,11 @@ def joint_pose_search(
             max_nfev=160,
             config=cfg,
             angular_guard=angular_guard,
+            frame_workers=int(environ.get("EGO2ROBOT_INITIAL_REPAIR_FRAME_WORKERS", "1")),
             candidate_callback=lambda q, r: repaired_candidates.append((q, r)),
         )
         repaired_reports = []
+        best_track = best_report = None
         for q, report in repaired_candidates:
             report.update(pose_metrics(original, q, R, spec))
             report.update(
@@ -170,23 +392,56 @@ def joint_pose_search(
             )
             repaired_reports.append(report)
             if report["eligible"] and (
-                best is None or report["acceleration_rms_rad_s2"] < best["report"]["acceleration_rms_rad_s2"]
+                best_report is None or report["acceleration_rms_rad_s2"] < best_report["acceleration_rms_rad_s2"]
             ):
-                best = dict(
-                    model=model,
-                    qpos=q,
-                    p=p.copy(),
-                    R=R.copy(),
-                    positions=np.array(base_positions),
-                    quaternions=np.array(base_quaternions),
-                    report=report,
-                )
-        initial_repair = dict(optimizer=diagnostics, candidates=repaired_reports)
-        if best is not None:
+                best_track, best_report = q, report
+        print(f"joint-pose initial repair elapsed_s={perf_counter() - started:.3f}", flush=True)
+        return best_track, best_report, dict(optimizer=diagnostics, candidates=repaired_reports)
+
+    def search(window=None, emit=partial(print, flush=True)):
+        return _alternate_search(
+            model,
+            initial,
+            qadr,
+            refs,
+            p,
+            R,
+            masks,
+            fps,
+            spec,
+            base_positions,
+            base_quaternions,
+            cfg,
+            shortlist,
+            before,
+            angular_guard,
+            window,
+            emit,
+        )
+
+    alternate = initial_repair = None
+    if recovering and before["position_max_m"] <= 0.03:
+        if (
+            environ.get("EGO2ROBOT_JOINT_POSE_REPAIR_OVERLAP", "0") == "1"
+            and not multiprocessing.current_process().daemon
+        ):
+            (track, report, initial_repair), alternate = _overlap_repair(repair_initial, search)
+        else:
+            track, report, initial_repair = repair_initial()
+        if track is not None:
+            best = dict(
+                model=model,
+                qpos=track,
+                p=p.copy(),
+                R=R.copy(),
+                positions=np.array(base_positions),
+                quaternions=np.array(base_quaternions),
+                report=report,
+            )
             return best, dict(
                 before=before,
-                after=best["report"],
-                attempts=repaired_reports,
+                after=report,
+                attempts=initial_repair["candidates"],
                 initial_repair=initial_repair,
                 recovery_refinements=[],
                 recovered=True,
@@ -196,6 +451,44 @@ def joint_pose_search(
                 screen=[],
                 selection_policy="unchanged absolute physical and angular non-regression guards",
             )
+    best, diagnostics = search() if alternate is None else alternate
+    diagnostics["initial_repair"] = initial_repair
+    return best, diagnostics
+
+
+def _alternate_search(
+    model,
+    initial,
+    qadr,
+    refs,
+    p,
+    R,
+    masks,
+    fps,
+    spec,
+    base_positions,
+    base_quaternions,
+    cfg,
+    shortlist,
+    before,
+    angular_guard,
+    window,
+    emit,
+):
+    recovering = not before["accepted"]
+    best = (
+        dict(
+            model=model,
+            qpos=initial.copy(),
+            p=p.copy(),
+            R=R.copy(),
+            positions=np.array(base_positions),
+            quaternions=np.array(base_quaternions),
+            report=before,
+        )
+        if not recovering
+        else None
+    )
     candidates = []
     attempts = []
     rejected = []
@@ -205,62 +498,44 @@ def joint_pose_search(
     direction = direction / max(np.linalg.norm(direction), 1e-9)
     fovy = float(model.cam_fovy[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "ego")])
     bases = ((0.0, 0.0), (0.05, 0.0), (0.10, 0.0), (0.05, 20.0), (0.05, -20.0))
+    descriptors = []
     rng = np.random.default_rng(20261028)
-    for offset, yaw in bases:
-        positions = np.array(base_positions) + offset * np.array([-direction, direction])
-        quats = []
-        for side, quat in enumerate(base_quaternions):
-            turn = Rotation.from_rotvec([0, 0, np.deg2rad(yaw) * (1 if side == 0 else -1)]).as_matrix()
-            quats.append(mat_to_quat(_quat_to_mat(quat) @ turn))
-        trial = build_dual_model(positions[0], quats[0], positions[1], quats[1], fovy, spec)
-        trial.geom_margin[:] = np.maximum(trial.geom_margin, cfg.clearance)
-        for flips in product((False, True), repeat=2):
-            tp, tR = symmetric_targets(p, R, spec, flips)
-            problem = ContinuousProblem(
-                trial, qadr, refs, tp, tR, masks, fps, replace(cfg, orientation_weight=1.0, max_nfev=45)
-            )
-            seeds = initial.copy()
-            losses = []
-            failed = 0
-            for t in frames:
-                problem.frame(t, initial[t])
-                options = []
-                for k in range(2):
-                    seed = initial[t, qadr].copy()
-                    if k:
-                        seed = np.clip(seed + rng.normal(0, 0.65, len(qadr)), problem.lower, problem.upper)
-                    q = problem.solve(seed, bounded=False)
-                    residual, _ = problem.evaluate(q)
-                    errors = [
-                        np.linalg.norm(residual[s * 6 : s * 6 + 3]) / cfg.position_weight
-                        for s in range(2)
-                        if masks[t, s]
-                    ]
-                    loss = float(np.sum(residual[:12] ** 2) + np.sum(residual[12 + 2 * len(qadr) :] ** 2))
-                    options.append((max(errors, default=0) > cfg.position_tolerance, loss, q))
-                bad, loss, q = min(options, key=lambda v: (v[0], v[1]))
-                seeds[t, qadr] = q
-                losses.append(loss)
-                failed += bad
-            candidates.append(
-                dict(
-                    model=trial,
-                    seeds=seeds,
-                    p=tp,
-                    R=tR,
-                    positions=positions,
-                    quaternions=np.array(quats),
-                    flips=list(flips),
-                    offset=offset,
-                    yaw=yaw,
-                    screen_failed=int(failed),
-                    screen_loss=float(np.mean(losses)),
-                )
-            )
-            print(
-                f"joint-pose screen offset={offset} yaw={yaw} flips={flips} failed={failed} loss={np.mean(losses):.4f}",
-                flush=True,
-            )
+    for candidate_id, ((offset, yaw), flips) in enumerate(product(bases, product((False, True), repeat=2))):
+        noise = rng.normal(0, 0.65, (len(frames), len(qadr)))
+        descriptors.append((candidate_id, offset, yaw, flips, noise))
+    context = (
+        model,
+        initial,
+        qadr,
+        refs,
+        p,
+        R,
+        masks,
+        fps,
+        spec,
+        base_positions,
+        base_quaternions,
+        cfg,
+        frames,
+        direction,
+        fovy,
+    )
+    started = perf_counter()
+    screen_worker = partial(_joint_pose_screen_worker, context=context)
+    if window is None:
+        screened = ordered_candidates(screen_worker, descriptors, "EGO2ROBOT_CANDIDATE_WORKERS")
+        window = bounded_candidates
+    else:
+        with window(screen_worker, descriptors) as results:
+            screened = list(results)
+    emit(f"joint-pose screen elapsed_s={perf_counter() - started:.3f}")
+    for candidate in sorted(screened, key=lambda item: item["candidate_id"]):
+        candidates.append(candidate)
+        emit(
+            f"joint-pose screen offset={candidate['offset']} yaw={candidate['yaw']} "
+            f"flips={candidate['flips']} failed={candidate['screen_failed']} "
+            f"loss={candidate['screen_loss']:.4f}"
+        )
     ordered = sorted(candidates, key=lambda c: (c["screen_failed"], c["screen_loss"]))
     # Include the best fixed-base symmetry alternative as an explicit control.
     chosen = ordered[:shortlist]
@@ -271,31 +546,40 @@ def joint_pose_search(
         # A sparse screen ranks candidates, but cannot establish full-track
         # infeasibility. If the shortlist fails, evaluate the remaining bases.
         chosen += [c for c in ordered if not any(c is x for x in chosen)]
-    for c in chosen:
-        track, report, _, _ = reconstruct_continuous_trajectory(
-            c["model"],
-            c["seeds"],
-            qadr,
-            refs,
-            c["p"],
-            c["R"],
-            masks,
-            fps,
-            replace(cfg, orientation_weight=1.0, max_seeds=3),
+    parent_pid = getpid()
+
+    def candidate_model(c):
+        if "model" in c:
+            return c["model"]  # original seed, or a model built in the serial path
+        trial = build_dual_model(
+            c["positions"][0], c["quaternions"][0], c["positions"][1], c["quaternions"][1], fovy, spec
         )
-        problem = ContinuousProblem(c["model"], qadr, refs, c["p"], c["R"], masks, fps, cfg)
+        trial.geom_margin[:] = np.maximum(trial.geom_margin, cfg.clearance)
+        if getpid() == parent_pid:
+            c["model"] = trial
+        return trial
+
+    # Fork inherits the inputs. Only ranks go into the pool and only tracks
+    # and reports come back. Parent selection consumes the serial prefix.
+    def reconstruct(rank):
+        c = chosen[rank]
+        trial = candidate_model(c)
+        track, report, _, _ = reconstruct_continuous_trajectory(
+            trial, c["seeds"], qadr, refs, c["p"], c["R"], masks, fps, replace(cfg, orientation_weight=1.0, max_seeds=3)
+        )
+        problem = ContinuousProblem(trial, qadr, refs, c["p"], c["R"], masks, fps, cfg)
         report.update(pose_metrics(problem, track, R, spec))
         report.update(flips=c["flips"], base_offset_m=c["offset"], base_yaw_deg=c["yaw"], screen_loss=c["screen_loss"])
         report["eligible"] = eligible(report, before)
-        attempts.append(report)
-        if recovering and not eligible(report, before):
-            rejected.append((c, track.copy(), report))
-        print(f"joint-pose candidate {report}", flush=True)
+        reports = [report]
+        failed_track = track if recovering and not report["eligible"] else None
         # Try whole-track temporal repair on any feasible alternate branch.
         if report["accepted"]:
+            if failed_track is not None:
+                failed_track = track.copy()  # preserve the pre-refinement branch for top3
             refinement_candidates = []
-            refined, refinement, _, _ = refine_posture(
-                c["model"],
+            _, refinement, _, _ = refine_posture(
+                trial,
                 track,
                 qadr,
                 refs,
@@ -314,24 +598,29 @@ def joint_pose_search(
                 r.update(
                     flips=c["flips"], base_offset_m=c["offset"], base_yaw_deg=c["yaw"], eligible=eligible(r, before)
                 )
-                attempts.append(r)
+                reports.append(r)
                 if eligible(r, before) and (not eligible(report, before) or score(r) < score(report)):
                     track, report = refined, r
-        if eligible(report, before) and (best is None or score(report) < score(best["report"]) - 0.05):
-            best = dict(
-                model=c["model"],
-                qpos=track,
-                p=c["p"],
-                R=c["R"],
-                positions=c["positions"],
-                quaternions=c["quaternions"],
-                report=report,
-            )
-        if recovering and best is not None:
-            # First fully validated candidate establishes feasibility. Do not
-            # compare acceleration/pose to an invalid trajectory or silently
-            # spend the full search budget after recovery.
-            break
+        return track, report, reports, failed_track
+
+    def selection(c, track, report):
+        return dict(
+            qpos=track, p=c["p"], R=c["R"], positions=c["positions"], quaternions=c["quaternions"], report=report
+        )
+
+    winner = None
+    started = perf_counter()
+    with window(reconstruct, range(len(chosen))) as results:
+        for c, (track, report, reports, failed_track) in zip(chosen, results):
+            attempts.extend(reports)
+            if failed_track is not None:
+                rejected.append((c, failed_track, reports[0]))
+            emit(f"joint-pose candidate {reports[0]}")
+            if report["eligible"] and (best is None or score(report) < score(best["report"]) - 0.05):
+                winner, best = c, selection(c, track, report)
+            if recovering and best is not None:
+                break
+    emit(f"joint-pose full candidates elapsed_s={perf_counter() - started:.3f}")
     recovery_refinements = []
     if recovering and best is None:
         # Sparse/forward propagation can get trapped around a few difficult
@@ -365,17 +654,17 @@ def joint_pose_search(
                 item[2]["position_failed_frames"],
             ),
         )
-        for c, track, failed in ranked[:3]:
-            # This is a local repair budget, not a relaxed acceptance threshold.
+        ranks = []
+        for rank, (_, _, failed) in enumerate(ranked[:3]):
             if failed["position_max_m"] > 0.03:
                 continue
-            print(
-                f"joint-pose global recovery offset={c['offset']} yaw={c['yaw']} "
-                f"flips={c['flips']} error_mm={failed['position_max_m'] * 1000:.3f}",
-                flush=True,
-            )
+            ranks.append(rank)
+
+        def repair(rank):
+            c, track, _ = ranked[rank]
+            trial = candidate_model(c)
             refined, diagnostics, _, _ = refine_posture(
-                c["model"],
+                trial,
                 track,
                 qadr,
                 refs,
@@ -388,7 +677,7 @@ def joint_pose_search(
                 allow_infeasible=True,
                 angular_guard=angular_guard,
             )
-            problem = ContinuousProblem(c["model"], qadr, refs, c["p"], c["R"], masks, fps, cfg)
+            problem = ContinuousProblem(trial, qadr, refs, c["p"], c["R"], masks, fps, cfg)
             report, _, _ = problem.measure(refined)
             report.update(pose_metrics(problem, refined, R, spec))
             report.update(
@@ -398,19 +687,24 @@ def joint_pose_search(
                 recovery_method="whole_track",
                 eligible=eligible(report, before),
             )
-            recovery_refinements.append(dict(before=failed, after=report, optimizer=diagnostics))
-            print(f"joint-pose global recovery result {report}", flush=True)
-            if eligible(report, before):
-                best = dict(
-                    model=c["model"],
-                    qpos=refined,
-                    p=c["p"],
-                    R=c["R"],
-                    positions=c["positions"],
-                    quaternions=c["quaternions"],
-                    report=report,
+            return refined, report, diagnostics
+
+        started = perf_counter()
+        with window(repair, ranks) as results:
+            for rank, (refined, report, diagnostics) in zip(ranks, results):
+                c, _, failed = ranked[rank]
+                recovery_refinements.append(dict(before=failed, after=report, optimizer=diagnostics))
+                emit(
+                    f"joint-pose global recovery offset={c['offset']} yaw={c['yaw']} "
+                    f"flips={c['flips']} error_mm={failed['position_max_m'] * 1000:.3f}"
                 )
-                break
+                emit(f"joint-pose global recovery result {report}")
+                if report["eligible"]:
+                    winner, best = c, selection(c, refined, report)
+                    break
+        emit(f"joint-pose top3 recovery elapsed_s={perf_counter() - started:.3f}")
+    if winner is not None:
+        best["model"] = candidate_model(winner)
     # Search margins are not physical geometry; restore the original policy.
     if best is not None:
         best["model"].geom_margin[:] = model.geom_margin
@@ -418,7 +712,7 @@ def joint_pose_search(
         before=before,
         after=best["report"] if best else None,
         attempts=attempts,
-        initial_repair=initial_repair,
+        initial_repair=None,
         recovered=bool(recovering and best is not None),
         recovery_refinements=recovery_refinements,
         initial_seed_accepted=bool(before["accepted"]),

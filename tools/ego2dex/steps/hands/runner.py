@@ -21,8 +21,6 @@ def _check(result, hand, cache, reference):
         reference_dir=reference,
         seed_source=cache / "06_retarget" / (ep + "_joint_pose_seed.npz"),
     )
-    if not validation["passed"]:
-        raise RuntimeError("Independent registered-hand acceptance failed")
     return validation
 
 
@@ -31,8 +29,11 @@ def run_cached(args):
 
     os.environ["EGO2ROBOT_END_EFFECTOR"] = args.end_effector
     from .provenance import capture
+    from .ability_scheme import scheme_root
 
-    out = Path(args.output_dir)
+    args = copy(args)
+    out = scheme_root(args.output_dir, args.end_effector)
+    args.output_dir = str(out)
     out.mkdir(exist_ok=True, parents=True)
     capture(
         out,
@@ -68,7 +69,7 @@ def run_cached(args):
     )
     (out / "independent_validation.json").write_text(json.dumps(validation, indent=2))
     (out / "stable_reference_validation.json").write_text(json.dumps(validation, indent=2))
-    report["independent_kinematic_and_video_passed"] = True
+    report["independent_kinematic_and_video_passed"] = bool(validation["passed"])
     report.update(
         independent_validation=validation,
         target_profile=revision["target_profile"],
@@ -77,7 +78,7 @@ def run_cached(args):
     )
     (out / "replacement_report.json").write_text(json.dumps(report, indent=2))
     status = json.loads((out / "status.json").read_text())
-    status["independent_kinematic_and_video_passed"] = True
+    status["independent_kinematic_and_video_passed"] = bool(validation["passed"])
     (out / "status.json").write_text(json.dumps(status, indent=2))
     return report
 
@@ -88,19 +89,24 @@ def replace_pipeline_outputs(args, root, original_retarget):
     os.environ["EGO2ROBOT_END_EFFECTOR"] = args.end_effector
     from .rotation_targets import prepare, acceptance_fields
     from .hand_swap import swap_grippers
-    from .validate_result import validate
+    from .validate_result import validate, precompute
+    from .perf import profile_episode
 
+    @profile_episode
     def replacement(cache, reference, result, **kwargs):
         revision = prepare(
             cache, reference, Path(result) / "_target_reference", getattr(args, "hand_rotation_policy", "original")
         )
-        report = swap_grippers(Path(revision["orientation_cache"]), reference, result, **kwargs)
+        report = swap_grippers(Path(revision["orientation_cache"]), reference, result, output_scoped=True, **kwargs)
+        report["hand"] = args.end_effector
+        pc = precompute(result, args.end_effector, Path(reference).name, reference_dir=Path(reference))
         raw = validate(
             result,
             args.end_effector,
             Path(reference).name,
             reference_dir=Path(reference),
             seed_source=Path(revision["raw_seed"]),
+            _precomputed=pc,
         )
         raw.update(target_profile="original")
         (Path(result) / "original_reference_validation.json").write_text(json.dumps(raw, indent=2))
@@ -110,6 +116,7 @@ def replace_pipeline_outputs(args, root, original_retarget):
             Path(reference).name,
             reference_dir=Path(reference),
             seed_source=Path(revision["seed"]),
+            _precomputed=pc,
         )
         stable.update(
             target_profile=revision["target_profile"],
@@ -118,13 +125,11 @@ def replace_pipeline_outputs(args, root, original_retarget):
         )
         (Path(result) / "independent_validation.json").write_text(json.dumps(stable, indent=2))
         (Path(result) / "stable_reference_validation.json").write_text(json.dumps(stable, indent=2))
-        if not stable["passed"]:
-            raise RuntimeError("Registered hand failed independent final-reference acceptance")
         report.update(
             target_profile=revision["target_profile"],
             source_rotation_revision=revision,
             original_reference_passed=raw["passed"],
-            independent_kinematic_and_video_passed=True,
+            independent_kinematic_and_video_passed=stable["passed"],
         )
         (Path(result) / "replacement_report.json").write_text(json.dumps(report, indent=2))
         return report
@@ -136,9 +141,6 @@ def replace_pipeline_outputs(args, root, original_retarget):
             # Left over from an earlier run with another episode selection.
             continue
         result = output / "_render" / ep
-        reference = output / "_references" / ep
-        stable = json.loads((result / "stable_reference_validation.json").read_text())
-        assert stable["passed"]
         raw = np.load(path)
         metadata = {k: raw[k] for k in raw.files}
         motor = np.load(result / "motor_actions.npz")

@@ -58,6 +58,22 @@ class FinalizeTest(unittest.TestCase):
         self.assertAlmostEqual(float(done["acceptance_original_tcp_rotation_max_deg"]), np.degrees(0.5))
         self.assertNotIn("acceptance_stable_passed", np.load(tmp / "B_ik.npz").files)
 
+    def test_batch_finalizes_rejected_and_accepted_episode_with_same_fields(self):
+        from steps.hands import runner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_result(root, "A", passed=True)
+            write_result(root, "B", passed=False)
+            args = SimpleNamespace(episodes=None, end_effector="allegro")
+            with mock.patch("steps.hands._runner_base.replace_pipeline_outputs", return_value=root):
+                runner.replace_pipeline_outputs(args, root, root)
+            with np.load(root / "A_ik.npz") as accepted, np.load(root / "B_ik.npz") as rejected:
+                self.assertEqual(set(accepted.files), set(rejected.files))
+                self.assertTrue(accepted["acceptance_stable_passed"].item())
+                self.assertFalse(rejected["acceptance_stable_passed"].item())
+                np.testing.assert_array_equal(accepted["state"], rejected["state"])
+
 
 if __name__ == "__main__":
     unittest.main()

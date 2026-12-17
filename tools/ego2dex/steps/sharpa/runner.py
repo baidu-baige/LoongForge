@@ -23,7 +23,7 @@ def _write(path, value):
     tmp.replace(path)
 
 
-def _capture(output, cache, reference, parameters):
+def _capture(output, cache, reference, parameters, *, defer_front=False):
     """Archive actual source bytes and freeze original Orientation provenance."""
     from .backend import upstream_root
     from steps import config
@@ -61,9 +61,14 @@ def _capture(output, cache, reference, parameters):
         seed.with_name(episode + "_joint_pose.json"),
         reference / "manifest.json",
         reference / "hand_reference.npz",
-        cache / "04_inpaint" / episode / "bg.mp4",
-        cache / "03_mask" / episode / "hand_arm_masks.npz",
     ]
+    if not defer_front:
+        inputs.extend(
+            [
+                cache / "04_inpaint" / episode / "bg.mp4",
+                cache / "03_mask" / episode / "hand_arm_masks.npz",
+            ]
+        )
     original_ik = cache / "06_retarget" / (episode + "_ik.npz")
     if original_ik.exists():
         inputs.append(original_ik)
@@ -125,9 +130,10 @@ def _status(output, passed, **fields):
 
 
 def _validate_targets(output, reference, revision, report, provenance):
-    from .validate_result import validate
+    from .validate_result import precompute, validate
 
     output, reference = Path(output), Path(reference)
+    precomputed = precompute(output, reference)
     raw = validate(
         output,
         "sharpa",
@@ -137,6 +143,7 @@ def _validate_targets(output, reference, revision, report, provenance):
         report_path=output / "original_reference_validation.json",
         write_artifacts=False,
         require_goal_match=False,
+        _precomputed=precomputed,
     )
     raw.update(target_profile="original", source_rotation_changed_frames=[])
     _write(output / "original_reference_validation.json", raw)
@@ -148,6 +155,7 @@ def _validate_targets(output, reference, revision, report, provenance):
         seed_source=Path(revision["seed"]),
         require_goal_match=True,
         write_artifacts=True,
+        _precomputed=precomputed,
     )
     active.update(
         target_profile=revision["target_profile"],
@@ -179,10 +187,10 @@ def _validate_targets(output, reference, revision, report, provenance):
         target_profile=revision["target_profile"],
         original_reference_passed=bool(raw["passed"]),
     )
-    if not active["passed"]:
-        failed = ", ".join(key for key, passed in active["checks"].items() if not passed)
-        raise RuntimeError("Independent Sharpa final-reference acceptance failed: " + failed)
-    _write_arm_seed(output)
+    if active["passed"]:
+        _write_arm_seed(output)
+    else:
+        (output / "arm_seed.npz").unlink(missing_ok=True)
     return active
 
 
@@ -261,9 +269,13 @@ def replace_pipeline_outputs(args, root, original_retarget):
     if args.robot_type != "panda" or args.end_effector != "sharpa":
         raise ValueError("Native Sharpa currently supports Panda and the Sharpa hand")
     os.environ["EGO2ROBOT_END_EFFECTOR"] = "sharpa"
+    from steps.front_barrier import input_shape
+    from steps.hands.perf import profile_episode
 
+    @profile_episode
     def replacement(cache, reference, result, **kwargs):
         result, reference = Path(result), Path(reference)
+        defer_front = input_shape() is not None
         provenance = _capture(
             result,
             cache,
@@ -274,11 +286,26 @@ def replace_pipeline_outputs(args, root, original_retarget):
                 reference=str(reference),
                 hand_rotation_policy=getattr(args, "hand_rotation_policy", "stabilize"),
             ),
+            defer_front=defer_front,
         )
         revision = prepare(
             cache, reference, result / "_target_reference", getattr(args, "hand_rotation_policy", "stabilize")
         )
-        report = swap_grippers(Path(revision["orientation_cache"]), reference, result, **kwargs)
+
+        def capture_front():
+            episode = provenance["episode"]
+            for relative in (f"04_inpaint/{episode}/bg.mp4", f"03_mask/{episode}/hand_arm_masks.npz"):
+                path = Path(cache).resolve() / relative
+                provenance["original_input_sha256"][str(path)] = _sha(path)
+            _write(result / "run_provenance.json", provenance)
+
+        report = swap_grippers(
+            Path(revision["orientation_cache"]),
+            reference,
+            result,
+            before_composite=capture_front if defer_front else None,
+            **kwargs,
+        )
         _validate_targets(result, reference, revision, report, provenance)
         _refresh_artifacts(result)
         return report
@@ -291,8 +318,6 @@ def replace_pipeline_outputs(args, root, original_retarget):
             continue
         result = output / "_render" / episode
         validation = json.loads((result / "independent_validation.json").read_text())
-        if not validation["passed"]:
-            raise RuntimeError("Sharpa cannot export a rejected trajectory")
         original = np.load(path)
         metadata = {key: original[key] for key in original.files}
         motor = np.load(result / "motor_actions.npz")
@@ -306,7 +331,7 @@ def replace_pipeline_outputs(args, root, original_retarget):
             physical_from_motor_offset=motor["physical_from_motor_offset"],
             actuator_names=motor["actuator_names"],
             robot_type=np.array("panda_sharpa_independent_commands"),
-            independent_kinematic_and_video_passed=np.array(True),
+            independent_kinematic_and_video_passed=np.array(validation["passed"]),
             **{
                 key: trajectory[key]
                 for key in ("timestamp", "timestamps_ns", "source_frame_indices", "camera_K", "obs_head_pose")

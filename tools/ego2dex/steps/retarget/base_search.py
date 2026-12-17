@@ -3,16 +3,21 @@
 
 """Base-pose search, support-plane estimation, and collision screening."""
 
+import os
 import time
+from functools import partial
 
 import mujoco
 import numpy as np
 
+from .candidate_map import ordered_candidates
 from .ik import (
     DLS_KEYFRAMES,
     DLS_MAX_ITER,
     DLS_POS_FEAS_GATE,
     DLS_POS_TOL,
+    _position_dls_result,
+    _position_mink_result,
     _prewarm,
     _project_qpos_to_limits,
     solve_arm_ik,
@@ -319,7 +324,7 @@ def _print_progress(label, done, total, started, last_print, force=False, width=
     eta = (total - done) / rate if rate > 0 else float("inf")
     eta_text = "--:--" if not np.isfinite(eta) else time.strftime("%H:%M:%S", time.gmtime(max(0, int(eta))))
     print(
-        f"\r    {label} [{bar}] {done}/{total} {fraction:6.1%} {rate:6.1f}/s ETA {eta_text}",
+        f"\r    {label} [{bar}] {done}/{total} {fraction:6.1%} {rate:6.1f}/s elapsed={elapsed:.3f}s ETA {eta_text}",
         end="\n" if force else "",
         flush=True,
     )
@@ -494,6 +499,7 @@ def search_base_pose_original(
     mink_context=None,
     mink_position_context=None,
     support_surface=None,
+    base_layout=None,
 ):
     """Run the previous hand-anchored base search.
 
@@ -516,6 +522,9 @@ def search_base_pose_original(
     anchor = targets_p_world.mean(axis=0)
     fwd = np.asarray(fwd, dtype=float)
     lateral = np.array([-fwd[1], fwd[0], 0.0])
+
+    if base_layout is not None:
+        lateral = base_layout.right
 
     def position_feasibility(base_pos):
         successes = 0
@@ -607,6 +616,8 @@ def search_base_pose_original(
         for lat in DLS_HAND_ANCHOR_LAT:
             for dz in dz_offsets:
                 base_pos = anchor - fwd * back + lateral * (lat * sign) + np.array([0.0, 0.0, dz])
+                if base_layout is not None:
+                    base_pos = base_layout.on_side(base_pos, sign)
                 if support_surface is not None:
                     base_pos, _ = _snap_base_to_support(base_pos, support_surface)
                 position_rate, position_error = position_feasibility(base_pos)
@@ -622,12 +633,38 @@ def search_base_pose_original(
 
     if best_record is None:
         base_pos = anchor + np.array([0.0, 0.0, 0.15])
+        if base_layout is not None:
+            base_pos = base_layout.on_side(base_pos, sign)
         if support_surface is not None:
             base_pos, _ = _snap_base_to_support(base_pos, support_surface)
         position_rate, position_error = position_feasibility(base_pos)
         feasibility, pose_error, rot_error = full_feasibility(base_pos)
         best_record = make_record(base_pos, position_rate, position_error, feasibility, pose_error, rot_error)
     return [best_record], idx
+
+
+def _warm_position_frame(solver, target, seed, nq):
+    """Only carry a successful, finite solve. A rejected warm solve gets one retry."""
+
+    def attempt(q_init):
+        q, ok, error = solver(target, q_init=q_init)
+        if not np.isfinite(error) or error < 0:
+            return None, False, float("inf")
+        if not ok or error >= BASE_FEAS_POS_TOL:
+            return None, False, error
+        if np.shape(q) != (nq,) or not np.isfinite(q).all():
+            return None, False, float("inf")
+        return q, True, error
+
+    if seed is not None:
+        try:
+            q, ok, error = attempt(seed)
+            if ok:
+                return q, ok, error, 0
+        except Exception:
+            # A backend can reject a warm configuration. Cold errors still propagate.
+            pass
+    return (*attempt(None), int(seed is not None))
 
 
 def search_base_pose(
@@ -659,6 +696,7 @@ def search_base_pose(
     mink_projection_context=None,
     projection_planes_world=None,
     projection_directions_world=None,
+    base_layout=None,
 ):
     """Search base poses using the Ego2Robot candidate grid and scoring.
 
@@ -694,6 +732,7 @@ def search_base_pose(
             mink_context=mink_context,
             mink_position_context=mink_position_context,
             support_surface=support_surface,
+            base_layout=base_layout,
         )
     targets_p_world = np.asarray(targets_p_world, dtype=float)
     targets_R_world = np.asarray(targets_R_world, dtype=float)
@@ -717,6 +756,8 @@ def search_base_pose(
     up = np.array([0.0, 0.0, 1.0])
     lateral = np.array([-fwd[1], fwd[0], 0.0])
     lateral /= max(np.linalg.norm(lateral), 1e-8)
+    if base_layout is not None:
+        lateral = base_layout.right
     reach = max(float(reach), 1e-6)
     max_target_distance = BASE_TRAJ_MAX_REACH * reach if max_target_distance is None else float(max_target_distance)
     if not np.isfinite(max_target_distance) or max_target_distance <= 0.0:
@@ -765,7 +806,22 @@ def search_base_pose(
         eval_idx = idx
         eval_max_iter = 100
     use_mink = ik_solver == "mink"
-    position_solver = solve_arm_ik_position_only if use_mink else solve_arm_ik_position_only_dls
+    warm_screen = os.environ.get("EGO2ROBOT_BASE_POSITION_WARM_START", "0") == "1"
+    if warm_screen:
+        position_solver = _position_mink_result if use_mink else _position_dls_result
+    else:
+        position_solver = solve_arm_ik_position_only if use_mink else solve_arm_ik_position_only_dls
+    solve_position = partial(
+        position_solver,
+        model,
+        arm_qadr,
+        arm_vadr,
+        arm_ids,
+        ee_ref,
+        max_iter=BASE_POSITION_SCREEN_MAX_ITER,
+        tol_pos=BASE_FEAS_POS_TOL,
+        mink_context=mink_position_context,
+    )
     pose_solver = solve_arm_ik if use_mink else solve_arm_ik_dls
     projection_search = bool(use_mink and mink_projection_context is not None and projection_planes_world is not None)
 
@@ -812,16 +868,14 @@ def search_base_pose(
     position_records = []
     forward_offsets = BASE_FORWARD if base_forward_offsets is None else tuple(base_forward_offsets)
     vertical_offsets = (0.0,) if support_surface is not None else BASE_VERTICAL
-    screen_total = (
-        len(BASE_LATERAL) * len(forward_offsets) * len(vertical_offsets) * len(screen_orientations) * len(screen_p)
-    )
-    screen_done = 0
     screen_started = time.perf_counter()
-    screen_last_print = screen_started
+    worker_env = "EGO2ROBOT_BASE_SEARCH_WORKERS"
     for lat in BASE_LATERAL:
         for forward in forward_offsets:
             for vertical in vertical_offsets:
                 base_pos = anchor + lateral * (sign * lat * reach) + fwd * (forward * reach) + up * (vertical * reach)
+                if base_layout is not None:
+                    base_pos = base_layout.on_side(base_pos, sign)
                 if support_surface is not None:
                     base_pos, _ = _snap_base_to_support(base_pos, support_surface)
                 camera_dist = float(np.linalg.norm(base_pos - camera_pos))
@@ -832,60 +886,55 @@ def search_base_pose(
                     continue
                 if np.any(traj_dist < BASE_TRAJ_MIN_REACH):
                     continue
-                if search_mode == "slow":
-                    # Geometric filtering above is the inexpensive first
-                    # stage. Every surviving translation remains in the full
-                    # 7x7x5x3x5x3 candidate enumeration below.
-                    best_successes, best_mean_error = len(kf_p), 0.0
-                else:
-                    # Position feasibility depends on base orientation once
-                    # joint limits are present. Use a small orientation cover
-                    # for the non-exact fast screening modes.
-                    screen_results = []
-                    for screen_R, _ in screen_orientations:
-                        errors = []
-                        successes = 0
-                        for p_world in screen_p:
-                            ok, error = position_solver(
-                                model,
-                                arm_qadr,
-                                arm_vadr,
-                                arm_ids,
-                                ee_ref,
-                                screen_R.T @ (p_world - base_pos),
-                                max_iter=BASE_POSITION_SCREEN_MAX_ITER,
-                                tol_pos=BASE_FEAS_POS_TOL,
-                                mink_context=mink_position_context,
-                            )
-                            successes += int(ok)
-                            errors.append(error)
-                            screen_done += 1
-                            screen_last_print = _print_progress(
-                                "base_search position screen",
-                                screen_done,
-                                screen_total,
-                                screen_started,
-                                screen_last_print,
-                            )
-                        screen_results.append((successes, float(np.mean(errors))))
-                    best_successes, best_mean_error = max(screen_results, key=lambda x: (x[0], -x[1]))
                 distances = np.linalg.norm(kf_p - base_pos, axis=1)
                 position_records.append(
                     {
                         "base_pos": base_pos,
-                        "position_rate": best_successes / len(screen_p),
-                        "mean_pos_error": best_mean_error,
+                        # Slow skips position IK and keeps its original coarse score.
+                        "position_rate": len(kf_p) / len(screen_p),
+                        "mean_pos_error": 0.0,
                         "reach_ratio": float(np.mean(distances) / reach),
                     }
                 )
-    if screen_total:
-        _print_progress(
-            "base_search position screen", screen_total, screen_total, screen_started, screen_last_print, force=True
-        )
+
+    def screen_translation(position):
+        retries = 0
+        screen_results = []
+        for screen_R, _ in screen_orientations:
+            seed = None
+            successes = 0
+            errors = []
+            for p_world in screen_p:
+                target = screen_R.T @ (p_world - position["base_pos"])
+                if warm_screen:
+                    seed, ok, error, retry = _warm_position_frame(solve_position, target, seed, model.nq)
+                    retries += retry
+                else:
+                    ok, error = solve_position(target)
+                successes += int(ok)
+                errors.append(error)
+            screen_results.append((successes, float(np.mean(errors))))
+        successes, error = max(screen_results, key=lambda x: (x[0], -x[1]))
+        return successes / len(screen_p), error, retries
+
+    retries = 0
+    if search_mode != "slow" and position_records:
+        results = ordered_candidates(screen_translation, position_records, worker_env)
+        for position, (rate, error, retried) in zip(position_records, results):
+            position.update(position_rate=rate, mean_pos_error=error)
+            retries += retried
+    print(
+        f"    base_search position screen: {len(position_records)} translations, "
+        f"{len(position_records) * len(screen_orientations) * len(screen_p)} frames, "
+        f"cold_retries={retries}, elapsed={time.perf_counter() - screen_started:.3f}s",
+        flush=True,
+    )
 
     if not position_records:
         # Keep the pipeline usable for an unusually short/degenerate trajectory.
         fallback_pos = anchor - 0.3 * fwd * reach + sign * 0.4 * lateral * reach + 0.15 * up * reach
+        if base_layout is not None:
+            fallback_pos = base_layout.on_side(fallback_pos, sign)
         if support_surface is not None:
             fallback_pos, _ = _snap_base_to_support(fallback_pos, support_surface)
         position_records = [
@@ -916,86 +965,58 @@ def search_base_pose(
             f"{len(eval_idx)} keyframes, {eval_max_iter} IK iterations"
         )
 
+    def evaluate(task):
+        position, base_R, euler, eval_idx, eval_max_iter = task
+        base_pos = np.asarray(position["base_pos"])
+        warm = None
+        errors_pos, errors_rot, joint_margins = [], [], []
+        successes = 0
+        for frame_idx in eval_idx:
+            q, _, err_pos, err_rot = solve_pose(frame_idx, base_pos, base_R, warm, eval_max_iter)
+            warm = q
+            errors_pos.append(err_pos)
+            errors_rot.append(err_rot)
+            joint_margins.append(_joint_limit_margin(model, q, arm_ids))
+            successes += int(err_pos < BASE_FEAS_POS_TOL and err_rot < BASE_FEAS_ROT_TOL)
+        record = {
+            "base_pos": base_pos.copy(),
+            "base_R": base_R,
+            "base_quat": mat_to_quat(base_R),
+            "orientation": euler,
+            "position_rate": position["position_rate"],
+            "mean_pos_error": float(np.mean(errors_pos)),
+            "mean_rot_error": float(np.mean(errors_rot)),
+            "p95_rot_error": float(np.quantile(errors_rot, 0.95)),
+            "mean_joint_margin": float(np.mean(joint_margins)),
+            "reach_ratio": position["reach_ratio"],
+            "projection_search": projection_search,
+            "trajectory_orientation_search": bool(trajectory_orientation_search and search_mode == "balanced"),
+            "feasibility_rate": successes / len(eval_idx),
+        }
+        record["score"] = _candidate_score(record)
+        return record
+
     records = []
     coarse_total = len(position_records) * len(all_orientations)
-    coarse_done = 0
     coarse_started = time.perf_counter()
-    coarse_last_print = coarse_started
-    for position in position_records:
-        base_pos = position["base_pos"]
-        for base_R, euler in all_orientations:
-            warm = None
-            errors_pos, errors_rot, joint_margins = [], [], []
-            successes = 0
-            for frame_idx in eval_idx:
-                q, _, err_pos, err_rot = solve_pose(frame_idx, base_pos, base_R, warm, eval_max_iter)
-                warm = q
-                errors_pos.append(err_pos)
-                errors_rot.append(err_rot)
-                joint_margins.append(_joint_limit_margin(model, q, arm_ids))
-                successes += int(err_pos < BASE_FEAS_POS_TOL and err_rot < BASE_FEAS_ROT_TOL)
-            record = {
-                "base_pos": base_pos.copy(),
-                "base_R": base_R,
-                "base_quat": mat_to_quat(base_R),
-                "orientation": euler,
-                "position_rate": position["position_rate"],
-                "feasibility_rate": successes / len(eval_idx),
-                "mean_pos_error": float(np.mean(errors_pos)),
-                "mean_rot_error": float(np.mean(errors_rot)),
-                "p95_rot_error": float(np.quantile(errors_rot, 0.95)),
-                "mean_joint_margin": float(np.mean(joint_margins)),
-                "reach_ratio": position["reach_ratio"],
-                "projection_search": projection_search,
-                "trajectory_orientation_search": bool(trajectory_orientation_search and search_mode == "balanced"),
-            }
-            record["score"] = _candidate_score(record)
-            records.append(record)
-            coarse_done += 1
-            coarse_last_print = _print_progress(
-                "base_search coarse", coarse_done, coarse_total, coarse_started, coarse_last_print
-            )
+    tasks = [
+        (position, base_R, euler, eval_idx, eval_max_iter)
+        for position in position_records
+        for base_R, euler in all_orientations
+    ]
+    records = ordered_candidates(evaluate, tasks, worker_env)
     if coarse_total:
-        _print_progress("base_search coarse", coarse_total, coarse_total, coarse_started, coarse_last_print, force=True)
+        _print_progress("base_search coarse", coarse_total, coarse_total, coarse_started, coarse_started, force=True)
 
     if search_mode == "slow":
         # Refine only the strongest candidates with the full A.4 keyframe set.
         # This preserves the complete candidate grid while avoiding up to 100
         # QP iterations on every keyframe for candidates already far behind.
         coarse_records = _sort_base_records(records)[:BASE_SLOW_REFINE_TOPK]
-        refined = []
-        refine_total = len(coarse_records)
-        refine_started = time.perf_counter()
-        refine_last_print = refine_started
-        for refine_done, coarse in enumerate(coarse_records, 1):
-            base_pos = coarse["base_pos"]
-            base_R = coarse["base_R"]
-            warm = None
-            errors_pos, errors_rot, joint_margins = [], [], []
-            successes = 0
-            for frame_idx in idx:
-                q, _, err_pos, err_rot = solve_pose(frame_idx, base_pos, base_R, warm, 100)
-                warm = q
-                errors_pos.append(err_pos)
-                errors_rot.append(err_rot)
-                joint_margins.append(_joint_limit_margin(model, q, arm_ids))
-                successes += int(err_pos < BASE_FEAS_POS_TOL and err_rot < BASE_FEAS_ROT_TOL)
-            record = dict(coarse)
-            record["feasibility_rate"] = successes / len(kf_p)
-            record["mean_pos_error"] = float(np.mean(errors_pos))
-            record["mean_rot_error"] = float(np.mean(errors_rot))
-            record["p95_rot_error"] = float(np.quantile(errors_rot, 0.95))
-            record["mean_joint_margin"] = float(np.mean(joint_margins))
-            record["score"] = _candidate_score(record)
-            refined.append(record)
-            refine_last_print = _print_progress(
-                "base_search refine", refine_done, refine_total, refine_started, refine_last_print
-            )
-        if refine_total:
-            _print_progress(
-                "base_search refine", refine_total, refine_total, refine_started, refine_last_print, force=True
-            )
-        records = refined
+        tasks = [(r, r["base_R"], r["orientation"], idx, 100) for r in coarse_records]
+        started = time.perf_counter()
+        records = ordered_candidates(evaluate, tasks, worker_env)
+        _print_progress("base_search refine", len(tasks), len(tasks), started, started, force=True)
     records = _sort_base_records(records)
     return records[:BASE_RESULT_TOPK], idx
 
@@ -1278,9 +1299,11 @@ def _evaluate_base_pair_collisions(
     _, right_qadr, _ = name_to_dof(dual, spec.arm_joints, "right_")
     data = mujoco.MjData(dual)
     qpos = dual.qpos0.copy()
-    # Keep the collision screen's initial state aligned with the production
-    # trajectory solver.  Starting from None here can select a different IK
-    # branch from the one used by the final frame-by-frame pass.
+    collision_frames = 0
+    contact_count = 0
+    penetration = 0.0
+    min_distance = float("inf")
+
     if use_robust_ik:
         warm_left = _prewarm(
             single,
@@ -1303,10 +1326,6 @@ def _evaluate_base_pair_collisions(
     else:
         warm_left = None
         warm_right = None
-    collision_frames = 0
-    contact_count = 0
-    penetration = 0.0
-    min_distance = float("inf")
 
     for t in frame_idx:
         left_base_R = left_choice["base_R"]
@@ -1481,8 +1500,9 @@ def select_joint_base_pair(
         return best["left"], best["right"]
 
     started = time.perf_counter()
-    for pair in pairs:
-        pair["collision"] = _evaluate_base_pair_collisions(
+
+    def evaluate_pair(pair):
+        return _evaluate_base_pair_collisions(
             single,
             arm_qadr,
             arm_vadr,
@@ -1502,6 +1522,10 @@ def select_joint_base_pair(
             ik_solver=ik_solver,
             use_robust_ik=use_robust_ik,
         )
+
+    metrics = ordered_candidates(evaluate_pair, pairs, "EGO2ROBOT_BASE_SEARCH_WORKERS")
+    for pair, collision in zip(pairs, metrics):
+        pair["collision"] = collision
     # Collision-free remains a hard preference, but the old ordering compared
     # penetration and distance before IK feasibility.  It could therefore pick
     # a collision-free pair whose right arm was unreachable for much of the

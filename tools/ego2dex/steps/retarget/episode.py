@@ -500,6 +500,10 @@ def process_episode(
     motion_position_tolerance=0.005,
     global_posture=False,
     joint_pose=False,
+    enforce_base_sides=False,
+    defer_recovery=False,
+    parallel_shape=None,
+    before_render=None,
 ):
     """Run one episode for a registered dual-arm morphology."""
     spec = spec or get_robot_spec("panda")
@@ -683,6 +687,9 @@ def process_episode(
 
     # 2. Nominal camera-facing frame; the paper search varies translation and
     # orientation around it independently for both arms.
+    from .base_layout import BaseLayout
+
+    base_layout = BaseLayout.from_head(head) if enforce_base_sides else None
     fwd = head_forward_flat(head)
     _, nominal_R_base = base_frame(fwd)
     camera_pos = np.mean(head[:, :3], axis=0)
@@ -788,12 +795,16 @@ def process_episode(
     def neutral_base_choice(sign):
         lateral = np.array([-fwd[1], fwd[0], 0.0])
         lateral /= max(np.linalg.norm(lateral), 1e-8)
+        if base_layout is not None:
+            lateral = base_layout.right
         base_pos = (
             camera_pos
             + sign * 0.4 * lateral * spec.reach
             - 0.3 * fwd * spec.reach
             + np.array([0.0, 0.0, 0.15 * spec.reach])
         )
+        if base_layout is not None:
+            base_pos = base_layout.on_side(base_pos, sign)
         if support_surface is not None:
             base_pos, _ = _snap_base_to_support(base_pos, support_surface)
         return {
@@ -823,6 +834,7 @@ def process_episode(
             camera_pos=camera_pos,
             search_mode=base_search_mode,
             ik_solver=ik_solver,
+            base_layout=base_layout,
             mink_context=mink_context,
             mink_position_context=mink_position_context,
             base_orientation_mode=spec.base_orientation_mode,
@@ -856,6 +868,7 @@ def process_episode(
             camera_pos=camera_pos,
             search_mode=base_search_mode,
             ik_solver=ik_solver,
+            base_layout=base_layout,
             mink_context=mink_context,
             mink_position_context=mink_position_context,
             base_orientation_mode=spec.base_orientation_mode,
@@ -928,6 +941,9 @@ def process_episode(
         )
         left_base_pos = left_base_pos + pull
         right_base_pos = right_base_pos + pull
+        if base_layout is not None:
+            left_base_pos = base_layout.on_side(left_base_pos, -1)
+            right_base_pos = base_layout.on_side(right_base_pos, 1)
         if support_surface is not None:
             left_base_pos, left_support_gap = _snap_base_to_support(left_base_pos, support_surface)
             right_base_pos, right_support_gap = _snap_base_to_support(right_base_pos, support_surface)
@@ -949,12 +965,15 @@ def process_episode(
     # 3. Build the dual-arm wrapper, deriving fovy from fy. None prefers dataset
     # intrinsics and supports both the legacy front_1 matrix and flat {fl_y, h} format.
     # Use the actual image size, not run-all's legacy 360-pixel assumption.
-    probe = cv2.VideoCapture(str(bg_path))
-    ok, first_bg = probe.read()
-    probe.release()
-    if not ok:
-        raise ValueError(f"Cannot read background camera dimensions: {bg_path}")
-    image_h, image_w = first_bg.shape[:2]
+    if parallel_shape is not None:
+        image_h, image_w = parallel_shape
+    else:
+        probe = cv2.VideoCapture(str(bg_path))
+        ok, first_bg = probe.read()
+        probe.release()
+        if not ok:
+            raise ValueError(f"Cannot read background camera dimensions: {bg_path}")
+        image_h, image_w = first_bg.shape[:2]
     if depth_mode == "depth-aware" and scene_depth_path is not None:
         if scene_depth is None:
             scene_depth, scene_depth_metadata = load_scene_depth(scene_depth_path)
@@ -1822,8 +1841,12 @@ def process_episode(
             np.array([left_base_pos, right_base_pos]),
             np.array([left_base_quat, right_base_quat]),
             config=motion_config,
+            defer_recovery=defer_recovery and not continuity_report["accepted"],
         )
         (out_dir / f"{ep}_joint_pose.json").write_text(json.dumps(joint_pose_report, indent=2, allow_nan=False))
+        if joint_pose_report.get("recovery_deferred"):
+            print("PANDA_RECOVERY_DEFERRED", ep, flush=True)
+            return {"status": "recovery_deferred"}
         if selected is None:
             raise RuntimeError(
                 f"{ep}: joint-pose recovery exhausted all candidates without "
@@ -1937,6 +1960,8 @@ def process_episode(
         )
 
     # 5. Render and composite.
+    if before_render is not None:
+        before_render()
     bg_frames = read_video_frames(bg_path)
     if not bg_frames:
         print("    [SKIP] no bg frames")

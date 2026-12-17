@@ -2,11 +2,85 @@
 # SPDX-License-Identifier: Apache-2.0
 """Joint optimization of pose and temporal residuals over a complete trajectory."""
 
+from contextlib import contextmanager
 from dataclasses import replace
+import multiprocessing
+from multiprocessing.connection import wait
 import numpy as np
 from scipy import sparse
 from scipy.optimize import least_squares
 from .continuity import ContinuousProblem, ContinuityConfig
+
+
+def _frame_worker(problem, lo, hi, conn, parent_ends):
+    for inherited in parent_ends:
+        inherited.close()
+    with conn:
+        while True:
+            try:
+                q = conn.recv()
+            except EOFError:
+                return
+            try:
+                block = problem.frame_block(lo, hi, q)
+            except BaseException as exc:
+                conn.send((False, exc))
+                return
+            conn.send((True, block))
+
+
+@contextmanager
+def _frame_pool(problem, workers):
+    """Fork once per solver phase, after configuring its private geometry."""
+    count = min(problem.n, workers)
+    if count <= 1 or multiprocessing.current_process().daemon:
+        yield
+        return
+    ctx = multiprocessing.get_context("fork")
+    children = []
+    spans = [(i * problem.n // count, (i + 1) * problem.n // count) for i in range(count)]
+    try:
+        for lo, hi in spans:
+            conn, remote = ctx.Pipe()
+            parent_ends = [c for _, c in children] + [conn]
+            process = ctx.Process(target=_frame_worker, daemon=True, args=(problem, lo, hi, remote, parent_ends))
+            children.append((process, conn))
+            with remote:
+                process.start()
+
+        def collect(q):
+            pending = {}
+            blocks = [None] * count
+            try:
+                for i, ((_, conn), (lo, hi)) in enumerate(zip(children, spans)):
+                    conn.send(q[lo : hi + 1])  # right halo for the boundary midpoint
+                    pending[conn] = i
+                while pending:
+                    for conn in wait(pending):
+                        ok, value = conn.recv()
+                        if not ok:
+                            raise value
+                        blocks[pending.pop(conn)] = value
+            except (EOFError, ConnectionError) as exc:
+                raise RuntimeError("initial repair frame worker exited without a result") from exc
+            return blocks
+
+        problem.collect_blocks = collect
+        yield
+    finally:
+        problem.collect_blocks = None
+        for process, conn in children:
+            conn.close()
+            if process.pid is not None:
+                process.terminate()
+        for process, _ in children:
+            if process.pid is not None:
+                process.join()
+            process.close()
+
+
+def _block_diagonal(blocks):
+    return blocks[0] if len(blocks) == 1 else sparse.block_diag(blocks, format="csr")
 
 
 class TrajectoryProblem:
@@ -52,6 +126,7 @@ class TrajectoryProblem:
         self.A = sparse.kron(d2, sparse.eye(self.j), format="csr")
         self.velocity_weight = 0.12 * fps / 30
         self.acceleration_weight = acceleration_weight * (fps / 30) ** 2
+        self.collect_blocks = None
         self.cache = None
         self.calls = 0
         self.midpoint_collisions = midpoint_collisions
@@ -65,23 +140,44 @@ class TrajectoryProblem:
 
             self.angular_guard = AngularGuard(self.problem, **angular_guard)
 
-    def evaluate(self, x):
-        if self.cache is not None and np.array_equal(x, self.cache):
-            return self.values
-        q = x.reshape(self.n, self.j)
+    def frame_block(self, lo, hi, q):
         rs = []
         js = []
         angular_values = []
         angular_jacs = []
-        for t in range(self.n):
+        for i, t in enumerate(range(lo, hi)):
             self.problem.frame(t, self.initial[t])
-            r, j = self.problem.evaluate(q[t])
+            r, j = self.problem.evaluate(q[i])
             rs.append(r[self.keep])
             js.append(sparse.csr_matrix(j[self.keep]))
             if self.angular_guard is not None:
                 av, aj = self.angular_guard.frame(t)
                 angular_values.append(av)
                 angular_jacs.append(aj)
+        mr = []
+        mj = []
+        if self.midpoint_collisions:
+            for i, t in enumerate(range(lo, min(hi, self.n - 1))):
+                rv, jv = self.problem.midpoint_collisions(
+                    0.5 * (self.initial[t] + self.initial[t + 1]), 0.5 * (q[i] + q[i + 1])
+                )
+                mr.append(rv)
+                mj.append(sparse.csr_matrix(jv))
+        return (
+            np.concatenate(rs),
+            sparse.block_diag(js, format="csr"),
+            np.asarray(angular_values),
+            np.asarray(angular_jacs),
+            np.concatenate(mr) if mr else None,
+            sparse.block_diag(mj, format="csr") if mj else None,
+        )
+
+    def evaluate(self, x):
+        if self.cache is not None and np.array_equal(x, self.cache):
+            return self.values
+        q = x.reshape(self.n, self.j)
+        blocks = self.collect_blocks(q) if self.collect_blocks else [self.frame_block(0, self.n, q)]
+        rs, js, angular_values, angular_jacs, mr, mj = zip(*blocks)
         delta = self.D @ x
         # A small interior buffer leaves room for finite solver tolerance.
         buffer = min(1e-3, self.problem.step * 0.01)
@@ -94,29 +190,16 @@ class TrajectoryProblem:
             1000 * np.sign(delta) * excess,
         ]
         jac = sparse.vstack(
-            [
-                sparse.block_diag(js, format="csr"),
-                self.velocity_weight * self.D,
-                self.acceleration_weight * self.A,
-                speed_jac,
-            ],
+            [_block_diagonal(js), self.velocity_weight * self.D, self.acceleration_weight * self.A, speed_jac],
             format="csr",
         )
         if self.angular_guard is not None:
-            ar, aj = self.angular_guard.aggregate(np.asarray(angular_values), np.asarray(angular_jacs))
+            ar, aj = self.angular_guard.aggregate(np.concatenate(angular_values), np.concatenate(angular_jacs))
             r = np.r_[r, ar]
             jac = sparse.vstack([jac, aj], format="csr")
         if self.midpoint_collisions:
-            mr = []
-            mj = []
-            start = 12 + 2 * self.j
-            for t in range(self.n - 1):
-                self.problem.frame(t, 0.5 * (self.initial[t] + self.initial[t + 1]))
-                rv, jv = self.problem.evaluate(0.5 * (q[t] + q[t + 1]))
-                mr.append(rv[start:])
-                mj.append(sparse.csr_matrix(jv[start:]))
-            r = np.r_[r, np.concatenate(mr)]
-            jac = sparse.vstack([jac, sparse.block_diag(mj, format="csr") @ self.M], format="csr")
+            r = np.r_[r, np.concatenate([v for v in mr if v is not None])]
+            jac = sparse.vstack([jac, _block_diagonal([v for v in mj if v is not None]) @ self.M], format="csr")
         self.cache = x.copy()
         self.values = (r, jac)
         self.calls += 1
@@ -141,6 +224,7 @@ def refine_posture(
     angular_guard=None,
     midpoint_collisions=None,
     margin_safe=True,
+    frame_workers=1,
 ):
     original = model.geom_margin.copy()
     try:
@@ -182,21 +266,22 @@ def refine_posture(
                 else {}
             )
         x = np.asarray(initial)[:, qadr].ravel()
-        initial_residual = problem.evaluate(x)[0]
-        initial_cost = float(initial_residual @ initial_residual / 2)
-        result = least_squares(
-            lambda x: problem.evaluate(x)[0],
-            x,
-            jac=lambda x: problem.evaluate(x)[1],
-            bounds=(np.tile(problem.problem.lower, problem.n), np.tile(problem.problem.upper, problem.n)),
-            max_nfev=max_nfev,
-            ftol=1e-9,
-            xtol=1e-9,
-            gtol=1e-7,
-            x_scale=1.0 if allow_infeasible else "jac",
-            tr_solver="lsmr",
-            tr_options={"maxiter": 300, "atol": 1e-8, "btol": 1e-8},
-        )
+        with _frame_pool(problem, frame_workers):
+            initial_residual = problem.evaluate(x)[0]
+            initial_cost = float(initial_residual @ initial_residual / 2)
+            result = least_squares(
+                lambda x: problem.evaluate(x)[0],
+                x,
+                jac=lambda x: problem.evaluate(x)[1],
+                bounds=(np.tile(problem.problem.lower, problem.n), np.tile(problem.problem.upper, problem.n)),
+                max_nfev=max_nfev,
+                ftol=1e-9,
+                xtol=1e-9,
+                gtol=1e-7,
+                x_scale=1.0 if allow_infeasible else "jac",
+                tr_solver="lsmr",
+                tr_options={"maxiter": 300, "atol": 1e-8, "btol": 1e-8},
+            )
         candidate = np.array(initial, copy=True)
         candidate[:, qadr] = result.x.reshape(problem.n, problem.j)
         # Remove residual numerical speed violations before strict FK validation.
@@ -263,7 +348,19 @@ def refine_posture(
 
 
 def refine_recovery_stages(
-    model, initial, qadr, refs, p, R, masks, fps, max_nfev=160, config=None, candidate_callback=None, angular_guard=None
+    model,
+    initial,
+    qadr,
+    refs,
+    p,
+    R,
+    masks,
+    fps,
+    max_nfev=160,
+    config=None,
+    candidate_callback=None,
+    angular_guard=None,
+    frame_workers=1,
 ):
     """Continuation from frame constraints to margin-safe midpoint constraints.
 
@@ -286,6 +383,7 @@ def refine_recovery_stages(
         angular_guard=angular_guard,
         midpoint_collisions=False,
         margin_safe=False,
+        frame_workers=frame_workers,
         candidate_callback=lambda q, r: first.append((q, r)),
     )
     # Full optimized track is a numerical seed, even when its midpoint check fails.
@@ -306,6 +404,7 @@ def refine_recovery_stages(
         candidate_callback=candidate_callback,
         midpoint_collisions=True,
         margin_safe=True,
+        frame_workers=frame_workers,
     )
     phase2["frame_phase"] = phase1
     phase2["total_nfev"] = phase1["nfev"] + phase2["nfev"]

@@ -27,8 +27,15 @@ from .mount_contract import audit_connection
 from .view_constraints import ViewConstraints
 from .acceptance import current
 
+from .perf import timed
 
-def refine(result, times, P, R, masks, head, K, shape, baseline, output):
+
+@timed("conic_finish")
+def refine(result, times, P, R, masks, head, K, shape, baseline, output, *, base_layout=None):
+    if base_layout is None:
+        from steps.retarget.base_layout import BaseLayout
+
+        base_layout = BaseLayout.from_head(head)
     acceptance = current()
     output = Path(output)
     output.mkdir(exist_ok=True, parents=True)
@@ -179,6 +186,10 @@ def refine(result, times, P, R, masks, head, K, shape, baseline, output):
         )
         linear.extend([bounds_map, -bounds_map])
         lh.extend(np.r_[upper, -lower])
+        if base_layout is not None:
+            side_rows, side_room = base_layout.translation_bounds(bases, stride=3)
+            linear.append(sparse.hstack([sparse.csr_matrix((2, n * dcount)), side_rows]))
+            lh.extend(side_room)
         G = sparse.vstack([*linear, *soc], format="csc")
         h = np.r_[lh, sh]
         allcones = [clarabel.NonnegativeConeT(len(lh)), *cones]
