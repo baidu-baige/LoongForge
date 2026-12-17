@@ -1,0 +1,23 @@
+{
+  "pipeline_id": "Ego2Gripper",
+  "runtime_source": "the repository checkout; launchers may freeze a copy under their own output tree",
+  "runtime_output": "a caller-selected output directory",
+  "read_only_frontend_inputs": [
+    "an input directory provided by the caller"
+  ],
+  "model_assets": "model and menagerie assets resolved from the repository or EGO2ROBOT_MENAGERIE_DIR",
+  "forbidden_runtime_mounts": [
+    "/batch",
+    "/regression",
+    "/fix",
+    "/official_sharpa"
+  ],
+  "forbidden_external_pipeline_roots": [
+    "orientation17_hands",
+    "orientation17_sharpa",
+    "ego2robot_blog"
+  ],
+  "local_compatibility_modules": "Any steps.hands or steps.sharpa helpers are frozen files inside this gripper source copy; they must never resolve to another pipeline directory.",
+  "original_hand_pipeline_writes_allowed": false,
+  "rejected_locked_arm_experiment_is_active": false
+}
