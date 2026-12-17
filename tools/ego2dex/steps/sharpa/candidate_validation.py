@@ -181,7 +181,11 @@ def check(candidate, times, P, R, masks, ref, manifest, points, before, output, 
     mounts = backend.audit_connection(model, q)
     contacts = arm_contacts(model, q)
     layout = _view_audit(model, q, head, K, (manifest["height"], manifest["width"]), P, masks)
+    from steps.retarget.base_layout import BaseLayout
+
+    base_report = BaseLayout.from_head(ref["obs_head_pose"]).audit_model(model, q[0])
     checks = dict(
+        base_sides=base_report["passed"],
         task_tcp_position=position <= profile.position_m,
         task_full_rotation=rotation <= profile.rotation_rad,
         original_orientation_angular=angular_ok,
@@ -263,6 +267,7 @@ def check(candidate, times, P, R, masks, ref, manifest, points, before, output, 
     if accepted:
         record["native_and_pixel_acceptance_passed"] = True
     report = dict(
+        base_layout=base_report,
         record=record,
         passed=accepted,
         checks=checks,

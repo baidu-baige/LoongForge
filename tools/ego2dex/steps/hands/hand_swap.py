@@ -129,9 +129,26 @@ def _fingers(model, arm_rows, points, valid, times, output):
     return rows, report
 
 
+from .perf import timed, add
+
+
+@timed("swap_grippers")
 def swap_grippers(
-    orientation_dir, prepared_input, output, stage=None, finger_seed=None, depth_mode="alpha", make_comparison=False
+    orientation_dir,
+    prepared_input,
+    output,
+    stage=None,
+    finger_seed=None,
+    depth_mode="alpha",
+    make_comparison=False,
+    *,
+    output_scoped=False,
 ):
+    from .ability_scheme import scheme_root
+    from .registry import selected as end_effector_name
+
+    if not output_scoped:
+        output = scheme_root(output, end_effector_name())
     from steps.retarget.episode import _estimate_scene_depth_alignment
 
     cache, inp, out = Path(orientation_dir), Path(prepared_input), Path(output)
@@ -205,7 +222,7 @@ def swap_grippers(
     # the palm off the axial couplers and can make it float or intersect link7.
     from .mount_contract import audit_connection
     from .panda_scene import mounting
-    from .registry import selected as end_effector_name, profile
+    from .registry import profile
     from .task_mapping import solve_fixed_tool
 
     mounts = {s: mounting(end_effector_name(), s) for s in ["left", "right"]}
@@ -213,7 +230,7 @@ def swap_grippers(
     if finger_seed is not None:
         raise ValueError("Legacy finger-only cache cannot replace the final joint58 task solution")
     coupled, finger_report = solve_fixed_tool(
-        model, rows, times, points, valid, seed_path, inp / "hand_reference.npz", out, stage
+        model, rows, times, points, valid, seed_path, inp / "hand_reference.npz", out, stage, output_scoped=True
     )
     spec, model, rows = coupled["spec"], coupled["model"], coupled["qpos"]
     bases = coupled["bases"]
@@ -243,6 +260,9 @@ def swap_grippers(
         for side in ["left", "right"]:
             if not valid[side].any() and name.startswith(side + "_"):
                 model.geom_rgba[g, 3] = 0.0
+    from steps.front_barrier import wait_for_front
+
+    wait_for_front()
     bg_path = cache / f"04_inpaint/{episode}/bg.mp4"
     mask_path = cache / f"03_mask/{episode}/hand_arm_masks.npz"
     depth_path = cache / f"05_depth/{episode}/scene_depth.npz"
@@ -303,6 +323,7 @@ def swap_grippers(
             stdin=subprocess.PIPE,
         )
 
+    render_start = time.perf_counter()
     final = encoder(out / "robot_on_bg.mp4", W)
     comparison = encoder(out / "source_comparison.mp4", W * 2) if make_comparison else None
     selected = set(np.linspace(0, n - 1, 6).round().astype(int))
@@ -341,7 +362,9 @@ def swap_grippers(
                 combined[hand_mask] = visible[hand_mask]
                 alpha *= combined[..., None]
             composed = (alpha * cv2.cvtColor(robot, cv2.COLOR_RGB2BGR) + (1 - alpha) * bg).astype(np.uint8)
+            pipe_start = time.perf_counter()
             final.stdin.write(cv2.cvtColor(composed, cv2.COLOR_BGR2RGB).tobytes())
+            add("encoder_write", time.perf_counter() - pipe_start)
             pair = np.concatenate([src, composed], axis=1) if comparison else composed
             if comparison:
                 comparison.stdin.write(cv2.cvtColor(pair, cv2.COLOR_BGR2RGB).tobytes())
@@ -362,7 +385,10 @@ def swap_grippers(
             source.release()
         renderer.close()
         final.stdin.close()
+        flush_start = time.perf_counter()
         assert final.wait() == 0
+        add("encoder_wait", time.perf_counter() - flush_start)
+        add("render_composite_encode", time.perf_counter() - render_start)
         if comparison:
             comparison.stdin.close()
             assert comparison.wait() == 0

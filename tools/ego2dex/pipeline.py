@@ -291,6 +291,32 @@ def build_arg_parser():
             "inconsistent scales (e.g. the monocular Path B pipeline)."
         ),
     )
+    ap.add_argument(
+        "--shared-cache",
+        "--shared_cache",
+        choices=("all", "front", "off"),
+        default=os.getenv("EGO2ROBOT_SHARED_CACHE", "off"),
+        help="Reuse shared preprocessing or Panda results for compatible alpha hand runs.",
+    )
+    ap.add_argument(
+        "--seed-first",
+        action=argparse.BooleanOptionalAction,
+        default=os.getenv("EGO2ROBOT_SEED_FIRST", "0") == "1",
+        help="Try an unaccepted Panda seed for a single Ability episode before recovery",
+    )
+    ap.add_argument("--parallel-front", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument(
+        "--overlap-hand",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Overlap registered-hand geometry solve with the alpha frontend when Panda recovery is deferred",
+    )
+    ap.add_argument(
+        "--reuse-rejected-hand",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Revalidate and reuse an identical rejected hand solve",
+    )
     return ap
 
 
@@ -331,99 +357,98 @@ def run(args):
     dir_demo = root / "08_demo"
     n_steps = 8
 
-    print("=" * 60)
-    print(f"[1/{n_steps}] Load: EgoVerse Loader + Cleaning")
-    print("=" * 60)
-    loader.run(
-        SimpleNamespace(
-            input_dir=args.input_dir,
-            output_dir=str(dir_load),
-            target_fps=pipeline_fps,
-        )
-    )
+    from steps.shared_cache import SharedRun
 
-    print("\n" + "=" * 60)
-    print(f"[2/{n_steps}] Align: Simplified Action Alignment")
-    print("=" * 60)
-    action_alignment.run(
-        SimpleNamespace(
-            input_dir=str(dir_load),
-            output_dir=str(dir_align),
-            skip=args.action_skip,
-            no_smooth=False,
-            smooth_window=11,
-        )
-    )
-
-    print("\n" + "=" * 60)
-    print(f"[3/{n_steps}] Mask: SAM3 Human/Hand/Arm Mask")
-    print("=" * 60)
-    hand_mask.run(
-        SimpleNamespace(
-            zarr_dir=args.input_dir,
-            output_dir=str(dir_mask),
-            sam3_checkpoint=args.sam3_checkpoint,
-            device=args.device,
-            fps=pipeline_fps,
-            dilation_px=0,
-            body_prompt=args.body_prompt,
-            mask_mode=args.mask_mode,
-            no_body=args.no_body,
-            episodes=args.episodes,
-            max_frames=None,
-        )
-    )
-
-    print("\n" + "=" * 60)
-    print(f"[4/{n_steps}] Inpaint: Video Inpainting (ProPainter)")
-    print("=" * 60)
-    inpaint.run(
-        SimpleNamespace(
-            zarr_dir=args.input_dir,
-            mask_dir=str(dir_mask),
-            output_dir=str(dir_inpaint),
-            episodes=args.episodes,
-            mask_dilation=4,
-            fps=pipeline_fps,
-            save_frames=False,
-            max_frames=0,
-            fp16=True,
-            ref_stride=10,
-            neighbor_length=10,
-            subvideo_length=80,
-            raft_iter=20,
-        )
-    )
-
-    if with_depth:
-        print("\n" + "=" * 60)
-        print(f"[5/{n_steps}] Depth: DA3 depth estimation on inpainted bg")
-        print(
-            f"            output -> {dir_depth} (the default model follows "
-            f"EGO2ROBOT_DA3_MODEL_DIR / official DA3-BASE weights; "
-            f"see cli.py depth --help)"
-        )
-        print("=" * 60)
-        depth_estimate.run(
+    shared = SharedRun(args, root, with_depth)
+    upstream = []
+    upstream.append(
+        (
+            "01_load",
+            loader,
             SimpleNamespace(
-                input_dir=str(dir_inpaint),
-                output_dir=str(dir_depth),
-                model_id=None,
-                backend="auto",
+                input_dir=args.input_dir,
+                output_dir=str(dir_load),
+                target_fps=pipeline_fps,
+            ),
+        )
+    )
+    upstream.append(
+        (
+            "02_align",
+            action_alignment,
+            SimpleNamespace(
+                input_dir=str(dir_load),
+                output_dir=str(dir_align),
+                skip=args.action_skip,
+                no_smooth=False,
+                smooth_window=11,
+            ),
+        )
+    )
+    upstream.append(
+        (
+            "03_mask",
+            hand_mask,
+            SimpleNamespace(
+                zarr_dir=args.input_dir,
+                output_dir=str(dir_mask),
+                sam3_checkpoint=args.sam3_checkpoint,
                 device=args.device,
-                batch=4,
-                dtype="fp16",
-                process_res=504,
+                fps=pipeline_fps,
+                dilation_px=0,
+                body_prompt=args.body_prompt,
+                mask_mode=args.mask_mode,
+                no_body=args.no_body,
                 episodes=args.episodes,
+                max_frames=None,
+            ),
+        )
+    )
+    upstream.append(
+        (
+            "04_inpaint",
+            inpaint,
+            SimpleNamespace(
+                zarr_dir=args.input_dir,
+                mask_dir=str(dir_mask),
+                output_dir=str(dir_inpaint),
+                episodes=args.episodes,
+                mask_dilation=4,
+                fps=pipeline_fps,
+                save_frames=False,
+                max_frames=0,
+                fp16=True,
+                ref_stride=10,
+                neighbor_length=10,
+                subvideo_length=80,
+                raft_iter=20,
+            ),
+        )
+    )
+    if with_depth:
+        upstream.append(
+            (
+                "05_depth",
+                depth_estimate,
+                SimpleNamespace(
+                    input_dir=str(dir_inpaint),
+                    output_dir=str(dir_depth),
+                    model_id=None,
+                    backend="auto",
+                    device=args.device,
+                    batch=4,
+                    dtype="fp16",
+                    process_res=504,
+                    episodes=args.episodes,
+                ),
             )
         )
-
-    print("\n" + "=" * 60)
-    print(f"[6/{n_steps}] Retarget: {args.robot_type} dual-arm retargeting + rendering + composite")
-    print("=" * 60)
-    robot_retarget.run(
+    panda_stage = (
+        "06_retarget",
+        robot_retarget,
         SimpleNamespace(
             zarr_dir=args.input_dir,
+            enforce_base_sides=getattr(args, "end_effector", "parallel_gripper") != "parallel_gripper",
             bg_dir=str(dir_inpaint),
             mask_dir=str(dir_mask),
             state_dir=str(dir_align),
@@ -475,31 +500,55 @@ def run(args):
             height=360,
             debug=False,
             episodes=args.episodes,
-        )
+        ),
     )
+    from steps import seed_first
+
+    panda_stage[2].defer_recovery = seed_first.eligible(args, root, with_depth)
+    from steps import parallel_front
+
+    early_output = None
+    if args.end_effector == "sharpa":
+        from steps.sharpa.runner import replace_pipeline_outputs
+    elif args.end_effector != "parallel_gripper":
+        from steps.hands.runner import replace_pipeline_outputs
+
+    def early_hand():
+        nonlocal early_output
+        early_output = seed_first.run_hand(args, root, panda_stage, shared, replace_pipeline_outputs)
+
+    overlap = getattr(args, "overlap_hand", False) and panda_stage[2].defer_recovery
+    if not parallel_front.run(shared, upstream, panda_stage, early_hand if overlap else None):
+        shared.execute(upstream, panda_stage)
 
     print("\n" + "=" * 60)
     if getattr(args, "end_effector", "parallel_gripper") != "parallel_gripper":
         if args.robot_type != "panda":
             raise ValueError("Dexterous hands currently support Panda")
-        if args.end_effector == "sharpa":
-            from steps.sharpa.runner import replace_pipeline_outputs
+        if early_output is not None:
+            dir_retarget = early_output
+        elif panda_stage[2].defer_recovery:
+            dir_retarget = seed_first.run_hand(args, root, panda_stage, shared, replace_pipeline_outputs)
         else:
-            from steps.hands.runner import replace_pipeline_outputs
-        dir_retarget = replace_pipeline_outputs(args, root, dir_retarget)
+            with shared.stage("06_retarget_" + args.end_effector):
+                dir_retarget = replace_pipeline_outputs(args, root, dir_retarget)
+    export_episodes = args.episodes
+    if args.end_effector != "parallel_gripper" and not export_episodes:
+        export_episodes = lerobot_writer.discover_episodes(dir_retarget, dir_align)
     print(f"[7/{n_steps}] LeRobot: LeRobot v3.0 Dataset Writer")
     print("=" * 60)
-    lerobot_writer.run(
-        SimpleNamespace(
-            ik_dir=str(dir_retarget),
-            state_dir=str(dir_align),
-            bg_video_dir=str(dir_retarget),
-            output_dir=str(dir_lerobot),
-            tmp_dir=str(dir_lerobot / "_tmp_av1"),
-            episodes=args.episodes,
-            fps=pipeline_fps,
+    with shared.stage("07_lerobot"):
+        lerobot_writer.run(
+            SimpleNamespace(
+                ik_dir=str(dir_retarget),
+                state_dir=str(dir_align),
+                bg_video_dir=str(dir_retarget),
+                output_dir=str(dir_lerobot),
+                tmp_dir=str(dir_lerobot / "_tmp_av1"),
+                episodes=export_episodes,
+                fps=pipeline_fps,
+            )
         )
-    )
 
     print("\n" + "=" * 60)
     print("Validate: LeRobot dataset (video/data alignment and loader)")
@@ -516,7 +565,10 @@ def run(args):
     )
 
     print("\n" + "=" * 60)
-    if getattr(args, "end_effector", "parallel_gripper") != "parallel_gripper":
+    if args.end_effector != "parallel_gripper":
+        from steps.rejected_trial import write_acceptance_summary
+
+        write_acceptance_summary(root, dir_retarget, export_episodes)
         print(f"Orientation {args.end_effector} result videos: {dir_retarget}")
         return
     print(f"[8/{n_steps}] Demo: 3x3 split-screen video")

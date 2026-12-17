@@ -98,6 +98,7 @@ def remap_arms(
     camera_K=None,
     image_shape=None,
     fixed_frames=None,
+    base_layout=None,
 ):
     acceptance = current()
     started = time.monotonic()
@@ -172,6 +173,7 @@ def remap_arms(
             indent=2,
         )
     )
+    mount_bounds = base_layout.prepare_mount_bounds(bases) if base_layout is not None else None
     vm = virtual_model(bases, wide=initialization in ("wide", "swivelwide", "existing"))
     vd = mujoco.MjData(vm)
     # Alternative narrow phase is confined to the search model. Exported
@@ -204,7 +206,7 @@ def remap_arms(
     from steps.sharpa.coarse_seed_qp import initialize
 
     if warm_seed is None and initialization != "existing":
-        x = initialize(vm, track, arm, base, wristP, wristR, times, output)
+        x = initialize(vm, track, arm, base, wristP, wristR, times, output, mount_bounds=mount_bounds)
     elif warm_seed is None:
         pass
     else:
@@ -238,6 +240,12 @@ def remap_arms(
                 indent=2,
             )
         )
+    if mount_bounds is not None:
+        # Legacy checkpoints store displacements relative to the old anchors.
+        # Drop only a side's infeasible translation, keeping its joint seed.
+        normals, room = mount_bounds
+        for i in np.flatnonzero(normals @ x[-12:] > room + 1e-8):
+            x[-12:].reshape(2, 6)[i, :3] = 0.0
     N = len(x)
     lo = np.r_[np.tile(vm.jnt_range[jids[:jcount], 0] + 1e-7, n), vm.jnt_range[jids[jcount:], 0] + 1e-7]
     hi = np.r_[np.tile(vm.jnt_range[jids[:jcount], 1] - 1e-7, n), vm.jnt_range[jids[jcount:], 1] - 1e-7]
@@ -602,6 +610,7 @@ def remap_arms(
                 D,
                 velocity_caps,
                 caps,
+                mount_bounds=mount_bounds,
                 damping=damping,
                 linear_guard=latest_guard,
                 coordinate_map=coordinate_map,
@@ -609,7 +618,17 @@ def remap_arms(
             if step is None:
                 failed = info
                 step, info = bounded_step(
-                    J, r, x, lo, hi, D, velocity_caps, caps, damping=damping, coordinate_map=coordinate_map
+                    J,
+                    r,
+                    x,
+                    lo,
+                    hi,
+                    D,
+                    velocity_caps,
+                    caps,
+                    mount_bounds=mount_bounds,
+                    damping=damping,
+                    coordinate_map=coordinate_map,
                 )
                 info["hard_guard_attempt"] = failed
             row = dict(phase=phase, iteration=iteration, cost=cost, qp=info, violation_before=violation)

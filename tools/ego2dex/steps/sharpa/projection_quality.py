@@ -19,6 +19,9 @@ from steps.retarget.calibration import covering_focal, warp_camera
 
 def verify(spec, q, head, K, shape, points, masks, output):
     """All-frame raster checks; this does not certify object/scene contact."""
+    from steps.front_barrier import wait_for_front
+
+    wait_for_front()
     H, W = shape
     h, w = H // 2, W // 2
     focal = covering_focal(K, shape)

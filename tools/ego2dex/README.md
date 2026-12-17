@@ -27,10 +27,11 @@ validate  dataset checks
 demo      side-by-side preview video
 ```
 
-For the dexterous hands, `retarget` solves both arms and hands from the
-21-point hand tracks of the episode. Every result goes through an independent
-acceptance check (`independent_validation.json`). If an episode fails it, the
-run stops with an error and the episode is not written to the dataset.
+For dexterous hands, `retarget` writes the same video and trajectory files for
+a completed solve regardless of the quality verdict. `run-all` includes both
+accepted and rejected episodes in the standard `07_lerobot` dataset. Each
+episode keeps its own acceptance fields, and `acceptance.json` summarizes the
+verdicts. Export still requires a complete trajectory and matching video frames.
 
 ## Installation
 
@@ -105,10 +106,9 @@ Main outputs in the result directory:
 | `motor_actions.npz` | per-frame motor commands of the hand |
 
 The example sets `EGO2ROBOT_ARM_INITIALIZER=examples/case_01/arm_seed`, an
-arm trajectory from an accepted Sharpa run of this episode, the one the
-published results were solved from. With it, the 9 hands reproduce the
-reference results bit for bit. Set the variable to an empty string to solve
-the arm from the initial pose instead.
+accepted Sharpa arm trajectory for this episode. The seed is a starting
+point for the current solver. Set the variable to an empty string to solve
+from the initial pose instead.
 
 ## New episodes
 
@@ -145,12 +145,62 @@ policy and both acceptance results in `acceptance/*` columns (for example
 against its original rotations or only after repair.
 
 Useful `run-all` options for the hands: `--acceptance_profile`
-(`mild` default, `strict`, `loose_b`), `--hand_initializer` (`v28-v29`
-default, `v28`, `off`), `--hand_rotation_policy` (`stabilize` default,
+(`mild` default, `strict`, `loose_b`), `--hand_initializer` (`off`,
+`v28`, `v28-v29`), `--hand_rotation_policy` (`stabilize` default,
 `original`), `--hand_depth_mode` (`alpha` default, `depth-aware`).
+
+The hand initializer is an optional recovery used only after the normal hand
+solve is rejected. `v28` keeps the current finger posture and searches a new
+arm/base initialization. `v28-v29` also tries a collision-aware initialization
+of the arm, base and hand motors. Both can add substantial solve time. Neither
+relaxes acceptance checks. The optimized launcher leaves this recovery off by
+default.
 Individual steps can be run with `python cli.py <step> --help`
 (`load`, `align`, `mask`, `inpaint`, `depth`, `retarget`, `lerobot`,
 `validate`, `demo`, `export`).
+
+### Optimized runs
+
+Run this from the LoongForge repository root after installing the dependencies
+and fetching the hand and perception models described above:
+
+```bash
+bash tools/ego2dex/run_optimized.sh \
+  --input_dir /path/to/zarr-episodes --output_dir ./ability-output \
+  --end_effector ability --sam3_checkpoint /path/to/sam3.pt --device cuda:0
+```
+
+The launcher configures Panda and hand solver workers for all nine hand models.
+With one selected episode, Panda arms, alpha compositing, a fresh output folder,
+and shared caching off, it runs SAM3 and ProPainter while Panda IK runs. If the
+first Panda trajectory fails its check, the hand solver can try that trajectory
+while preprocessing finishes. The hand candidate must pass the same final
+acceptance checks. Otherwise the pipeline runs complete Panda recovery.
+
+After Panda runs out of candidates, the pipeline skips a second hand solve
+only if the rebuilt solver inputs and completed rejected result match. It runs
+independent checks again on that result. An incompatible seed or incomplete
+trial triggers another solve. A completed run writes `acceptance.json` with
+`accepted`, `review`, or `rejected` for each exported episode.
+
+The default launcher disables the optional extra hand-pose recovery attempts
+described above. To compare with these pipeline optimizations disabled, pass
+`--no-seed-first --no-parallel-front --no-overlap-hand --no-reuse-rejected-hand`.
+
+For repeated runs on the same input, `--shared-cache front` reuses readout,
+alignment, segmentation and inpainting. `--shared-cache all` also reuses Panda IK.
+Use a fresh output folder per run. `EGO2ROBOT_SHARED_CACHE_DIR` selects an
+independent cache directory, defaulting to `~/.cache/ego2dex`. Shared caching
+and batch runs use the regular stage order and retain solver parallelism.
+Each hand still solves and validates its own trajectory.
+
+Panda base placement observes the same left/right geometry constraints for all
+nine hands. Palm-direction checks use each model's own anatomical frame. A
+new initial pose is evaluated if a majority of the valid sampled frames show a
+reversed palm. Sharpa keeps its native solver and validation and shares geometry and video checks for both
+rotation references. Ordered frame evaluation can use more workers through
+`EGO2ROBOT_SHARPA_FRAME_WORKERS`. It defaults to one because two workers were
+slower on the tested 87-frame episode.
 
 ### Video without hand tracks (Path B)
 
@@ -167,7 +217,7 @@ model (`--mano_dir` or `EGO2ROBOT_MANO_DIR`). See `python cli.py path-b --help`.
 | `EGO2ROBOT_MENAGERIE_DIR` | mujoco_menagerie checkout (default `hand_assets/vendor/mujoco_menagerie`) |
 | `EGO2ROBOT_SHARPA_UPSTREAM` | official Do-As-I-Do checkout for Sharpa |
 | `EGO2ROBOT_ARM_INITIALIZER` | arm seed directory (see above) |
-| `EGO2ROBOT_ELASTIC_WORKERS` | parallel workers for the registered-hand solve, not Sharpa (default 1) |
+| `EGO2ROBOT_ELASTIC_WORKERS` | parallel workers for registered hand frame evaluation (1 for the direct CLI, 2 in the optimized launcher) |
 | `EGO2ROBOT_ACCEPTANCE_PROFILE`, `EGO2ROBOT_HAND_INITIALIZER` | defaults for the options of the same name |
 | `EGO2ROBOT_SAM3_CKPT`, `EGO2ROBOT_PROPAINTER_DIR`, `EGO2ROBOT_PROPAINTER_STAGE_ROOT`, `EGO2ROBOT_DA3_MODEL_DIR` | perception models |
 | `MUJOCO_GL` | `osmesa` (default in the container) or `egl` |

@@ -8,7 +8,18 @@ import clarabel
 
 
 def bounded_step(
-    jac, residual, x, lower, upper, differences, speed_step, caps, damping=1.0, coordinate_map=None, linear_guard=None
+    jac,
+    residual,
+    x,
+    lower,
+    upper,
+    differences,
+    speed_step,
+    caps,
+    damping=1.0,
+    coordinate_map=None,
+    linear_guard=None,
+    mount_bounds=None,
 ):
     mapping = sparse.eye(len(x), format="csc") if coordinate_map is None else sparse.csc_matrix(coordinate_map)
     J = sparse.csr_matrix(jac @ mapping)
@@ -36,6 +47,14 @@ def bounded_step(
         A = sparse.vstack([A, sparse.csc_matrix(G) @ mapping], format="csc")
         L = np.r_[L, GL]
         U = np.r_[U, GU]
+    if mount_bounds is not None:
+        # Mount translation variables are at the tail of x. These bounds also
+        # apply when a retry drops the linearized TCP and contact constraints.
+        sides, room = mount_bounds
+        offset = len(x) - sides.shape[1]
+        A = sparse.vstack([A, sides @ mapping[offset:]], format="csc")
+        L = np.r_[L, np.full(len(room), -np.inf)]
+        U = np.r_[U, room - sides @ x[offset:]]
     if np.any(L > U):
         raise ValueError("Empty step bounds")
     AA = sparse.hstack([A @ S, sparse.csc_matrix((A.shape[0], m))], format="csc")

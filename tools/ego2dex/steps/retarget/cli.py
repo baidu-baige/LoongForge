@@ -330,7 +330,7 @@ def run(args):
     for i, sf in enumerate(state_files):
         ep = Path(sf).stem
         bg = Path(args.bg_dir) / ep / "bg.mp4"
-        if not bg.exists():
+        if not getattr(args, "parallel_shape", None) and not bg.exists():
             print(f"[{i + 1}/{len(state_files)}] {ep} — SKIP (no bg.mp4)")
             continue
         print(f"[{i + 1}/{len(state_files)}] {ep}")
@@ -360,6 +360,7 @@ def run(args):
                 enable_base_orientation_search=getattr(args, "enable_base_orientation_search", False),
                 trajectory_orientation_base_search=getattr(args, "trajectory_orientation_base_search", False),
                 ik_solver=getattr(args, "ik_solver", "mink"),
+                enforce_base_sides=getattr(args, "enforce_base_sides", False),
                 base_pullback=getattr(args, "base_pullback", 0.0),
                 max_jump_rad=getattr(args, "max_jump_rad", 0.0),
                 mink_continuity_max_step=getattr(args, "mink_continuity_max_step", MINK_CONTINUITY_MAX_STEP),
@@ -391,8 +392,15 @@ def run(args):
                 motion_position_tolerance=getattr(args, "motion_position_tolerance", 0.005),
                 global_posture=getattr(args, "global_posture", False),
                 joint_pose=getattr(args, "joint_pose", False),
+                parallel_shape=getattr(args, "parallel_shape", None),
+                before_render=getattr(args, "before_render", None),
+                defer_recovery=getattr(args, "defer_recovery", False),
             )
-            summary.append({"episode": ep, "robot_type": spec.name, "output": res})
+            row = {"episode": ep, "robot_type": spec.name, "output": res}
+            if res == {"status": "recovery_deferred"}:
+                row["output"] = None
+                row["status"] = "recovery_deferred"
+            summary.append(row)
         except Exception as e:
             import traceback
 

@@ -772,6 +772,37 @@ def solve_arm_ik_position_only_dls(
     mink_context=None,
 ):
     """Position-only DLS feasibility check used by the DLS base search."""
+    _, ok, error = _position_dls_result(
+        model,
+        arm_qadr,
+        arm_vadr,
+        arm_ids,
+        ee_ref,
+        target_pos_base,
+        q_init,
+        max_iter,
+        tol_pos,
+        lmbda,
+        step,
+        mink_context,
+    )
+    return ok, error
+
+
+def _position_dls_result(
+    model,
+    arm_qadr,
+    arm_vadr,
+    arm_ids,
+    ee_ref,
+    target_pos_base,
+    q_init=None,
+    max_iter=100,
+    tol_pos=5e-3,
+    lmbda=1e-2,
+    step=0.5,
+    mink_context=None,
+):
     del mink_context
     data = mujoco.MjData(model)
     if q_init is not None:
@@ -792,7 +823,7 @@ def solve_arm_ik_position_only_dls(
         error = target_pos_base - current_pos
         err_pos = float(np.linalg.norm(error))
         if err_pos < tol_pos:
-            return True, err_pos
+            return data.qpos.copy(), True, err_pos
         J = jacp[:, arm_vadr]
         dq_sub = J.T @ np.linalg.solve(J @ J.T + lmbda * np.eye(3), error)
         for i, qa in enumerate(arm_qadr):
@@ -804,7 +835,7 @@ def solve_arm_ik_position_only_dls(
             data.qpos[qa] = new_q
     # Match the legacy function's stale post-loop state (the final update is
     # intentionally not forwarded before measuring the residual).
-    return False, float(np.linalg.norm(target_pos_base - current_pos))
+    return None, False, float(np.linalg.norm(target_pos_base - current_pos))
 
 
 def solve_arm_ik_robust(
@@ -1026,8 +1057,35 @@ def solve_arm_ik_position_only(
 ):
     """Mink position-only QP used by Base Pose Search prefiltering."""
     del lmbda, step
+    _, ok, error = _position_mink_result(
+        model,
+        arm_qadr,
+        arm_vadr,
+        arm_ids,
+        ee_ref,
+        target_pos_base,
+        q_init,
+        max_iter,
+        tol_pos,
+        mink_context=mink_context,
+    )
+    return ok, error
+
+
+def _position_mink_result(
+    model,
+    arm_qadr,
+    arm_vadr,
+    arm_ids,
+    ee_ref,
+    target_pos_base,
+    q_init=None,
+    max_iter=100,
+    tol_pos=5e-3,
+    mink_context=None,
+):
     context = mink_context or MinkIKContext(model, arm_ids, ee_ref, orientation_cost=0.0)
-    _, ok, err_pos, _ = context.solve(
+    q, ok, err_pos, _ = context.solve(
         target_pos_base,
         np.eye(3),
         q_init=q_init,
@@ -1036,7 +1094,7 @@ def solve_arm_ik_position_only(
         tol_pos=tol_pos,
         tol_rot=np.inf,
     )
-    return ok, err_pos
+    return q, ok, err_pos
 
 
 def _prewarm(model, arm_qadr, arm_vadr, arm_ids, ee_ref, target_pos, mink_context=None):

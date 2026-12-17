@@ -8,6 +8,12 @@ import numpy as np
 from scipy.signal import savgol_filter
 
 
+class RejectedScene(RuntimeError):
+    def __init__(self, message, candidate):
+        super().__init__(message)
+        self.candidate = candidate
+
+
 def refine(
     initial,
     times,
@@ -40,6 +46,9 @@ def refine(
         tips = savgol_filter(tips, window, 3, axis=0)
     for side in range(2):
         tips[~masks[:, side], side] = np.nan
+    from steps.retarget.base_layout import BaseLayout
+
+    base_layout = BaseLayout.from_head(head)
     coarse = place(
         initial["model"],
         initial["qpos"][sample],
@@ -54,6 +63,7 @@ def refine(
         palm_reference_rotations=wristR[sample],
         target_masks=masks[sample],
         angular_baseline=angular_baseline,
+        base_layout=base_layout,
         head_poses=head[sample],
         camera_K=K,
         image_shape=shape,
@@ -75,13 +85,14 @@ def refine(
         palm_reference_rotations=wristR,
         target_masks=masks,
         angular_baseline=angular_baseline,
+        base_layout=base_layout,
         head_poses=head,
         camera_K=K,
         image_shape=shape,
     )
     (output / "scene_mapping_result.json").write_text(json.dumps(result["record"], indent=2))
     if not result["record"]["passed"]:
-        raise RuntimeError("Scene/view placement or final task-TCP mapping failed; candidate retained and not rendered")
+        raise RejectedScene("Scene/view placement or final task-TCP mapping failed", result)
     if stage:
         stage("all_frame_calibrated_camera_projection_verification")
     projection = verify(
@@ -89,9 +100,7 @@ def refine(
     )
     result["record"]["projection_quality_passed"] = projection["passed"]
     if not projection["passed"]:
-        raise RuntimeError(
-            "Task kinematics passed but rendered arm occlusion failed; separate projection evidence retained"
-        )
+        raise RejectedScene("Task kinematics passed but rendered arm occlusion failed", result)
     result["record"]["scene_geometry_reconstructed"] = False
     result["record"]["view_scope"] = (
         "Conservative task-workspace and camera avoidance; no reconstructed cloth/object collision claim"

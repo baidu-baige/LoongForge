@@ -15,7 +15,7 @@ from steps.retarget.continuity import _log_jacobian
 from steps.recovery17.bounded_step_lowrank import bounded_step
 
 
-def initialize(vm, initial, arm, base, P, R, times, output):
+def initialize(vm, initial, arm, base, P, R, times, output, mount_bounds=None):
     n = len(initial)
     frames = np.unique(np.linspace(0, n - 1, min(n, 20)).round().astype(int))
     data = mujoco.MjData(vm)
@@ -81,11 +81,17 @@ def initialize(vm, initial, arm, base, P, R, times, output):
 
             x = np.clip(x, lo + 1e-10, hi - 1e-10)
             trace = []
+            side_bounds = None
+            if mount_bounds is not None:
+                normals, room = mount_bounds
+                side_bounds = normals[side : side + 1, side * 6 : side * 6 + 6], room[side : side + 1]
             for it in range(100):
                 rr, J = complete(x)
                 cost = float(rr @ rr) / 2
                 caps = np.r_[np.full(k * 7, 0.2), [0.03, 0.03, 0.03, 0.07, 0.07, 0.07]]
-                delta, diag = bounded_step(J, rr, x, lo, hi, D, step_limit, caps, damping=10.0)
+                delta, diag = bounded_step(
+                    J, rr, x, lo, hi, D, step_limit, caps, damping=10.0, mount_bounds=side_bounds
+                )
                 if delta is None:
                     break
                 found = False

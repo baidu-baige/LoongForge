@@ -69,8 +69,22 @@ def allowed_contact(model, c):
     return True
 
 
+from .solver_performance import frame_blocks, reuse_physical_check, with_frame_workers
+
+
+@with_frame_workers
 def remap_arms(
-    old_scene, old_track, times, output, max_base_candidates=4, target_positions=None, target_rotations=None
+    old_scene,
+    old_track,
+    times,
+    output,
+    max_base_candidates=4,
+    target_positions=None,
+    target_rotations=None,
+    base_layout=None,
+    *,
+    alternate_home=False,
+    observed=None,
 ):
     started = time.monotonic()
     output = Path(output)
@@ -96,14 +110,20 @@ def remap_arms(
     # IK. Start at a well-conditioned Panda posture, and place each *static*
     # base so that the fixed Sharpa palm matches the middle source frame.
     home = np.array([0.0, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8])
+    homes = np.tile(home, (2, 1))
+    if alternate_home:
+        homes[:, 2] = [1.2, -1.2]
     neutral = {s: dict(pos=[0, 0, 0], quat=[1, 0, 0, 0]) for s in ["left", "right"]}
     hm = build(base_poses=neutral, include_floor=False).compile()
     hd = mujoco.MjData(hm)
-    for side in ["left", "right"]:
-        hd.qpos[indices(hm, side)["arm_qadr"]] = home
+    for side, posture in zip(("left", "right"), homes):
+        hd.qpos[indices(hm, side)["arm_qadr"]] = posture
     mujoco.mj_forward(hm, hd)
-    anchor = n // 2
+    anchors = []
     for sideidx, side in enumerate(["left", "right"]):
+        active = np.flatnonzero(observed[:, sideidx]) if observed is not None else ()
+        anchor = int(active[len(active) // 2]) if len(active) else n // 2
+        anchors.append(anchor)
         bid = hm.body(root_name(side)).id
         F = hd.xmat[bid].reshape(3, 3)
         offset = hd.xpos[bid]
@@ -115,13 +135,14 @@ def remap_arms(
         json.dumps(
             dict(
                 method="fixed-base inverse FK at well-conditioned Panda home",
-                anchor_frame=anchor,
-                home_arm_joints=home.tolist(),
+                anchor_frames=anchors,
+                home_arm_joints=homes.tolist(),
                 target_frame="previous delivered palm in original source world",
             ),
             indent=2,
         )
     )
+    mount_bounds = base_layout.prepare_mount_bounds(bases) if base_layout is not None else None
     vm = virtual_model(bases)
     vd = mujoco.MjData(vm)
     # Alternative narrow phase is confined to the search model. Exported
@@ -135,7 +156,7 @@ def remap_arms(
         if name in old_names:
             track[:, int(vm.jnt_qposadr[j])] = old_track[:, int(old_scene.jnt_qposadr[old_scene.joint(name).id])]
     arm = np.r_[indices(vm, "left")["arm_qadr"], indices(vm, "right")["arm_qadr"]]
-    track[:, arm] = np.tile(home, 2)
+    track[:, arm] = homes.ravel()
     base = np.array(
         [
             int(vm.joint(f"{s}_static_{k}{axis}").qposadr[0])
@@ -151,7 +172,7 @@ def remap_arms(
     N = len(x)
     from .coarse_seed_qp import initialize
 
-    x = initialize(vm, track, arm, base, P, R, times, output)
+    x = initialize(vm, track, arm, base, P, R, times, output, mount_bounds=mount_bounds)
     lo = np.r_[np.tile(vm.jnt_range[jids[:14], 0] + 1e-7, n), vm.jnt_range[jids[14:], 0] + 1e-7]
     hi = np.r_[np.tile(vm.jnt_range[jids[:14], 1] - 1e-7, n), vm.jnt_range[jids[14:], 1] - 1e-7]
     D = sparse.hstack(
@@ -184,8 +205,7 @@ def remap_arms(
         full[:, base] = v[-12:]
         return full
 
-    def evaluate(v, midpoint):
-        q = expand(v)
+    def collect(q, midpoint, start, end):
         residual = []
         rowidx = []
         colidx = []
@@ -211,7 +231,7 @@ def remap_arms(
             values.extend(vv[~arm_mask])
             count += len(r)
 
-        for sample in range(2 * n - 1 if midpoint else n):
+        for sample in range(start, end):
             half = bool(sample % 2) if midpoint else False
             t = sample // 2 if midpoint else sample
             row = 0.5 * (q[t] + q[t + 1]) if half else q[t]
@@ -241,12 +261,29 @@ def remap_arms(
                 mujoco.mj_jac(vm, vd, jp, None, p1, int(vm.geom_bodyid[g1]))
                 mujoco.mj_jac(vm, vd, jp2, None, p2, int(vm.geom_bodyid[g2]))
                 block([2000 * (0.003 - float(c.dist))], -2000 * normal @ (jp2 - jp)[:, va], t, half)
+        return residual, rowidx, colidx, values
+
+    def evaluate(v, midpoint):
+        q = expand(v)
+        residual = []
+        rowidx = []
+        colidx = []
+        values = []
+        for chunk in frame_blocks(collect, q, midpoint):
+            offset = len(residual)
+            r_block, row_block, col_block, value_block = chunk[:4]
+            residual.extend(r_block)
+            rowidx.extend(index + offset for index in row_block)
+            colidx.extend(col_block)
+            values.extend(value_block)
+        count = len(residual)
         J = sparse.csr_matrix((values, (rowidx, colidx)), shape=(count, N))
         r = np.asarray(residual)
         prior = np.r_[np.full(n * 14, 0.2), np.tile([0.3, 0.3, 0.3, 0.05, 0.05, 0.05], 2)]
         J = sparse.vstack([J, 0.12 * D, 2 * A, sparse.diags(prior)], format="csr")
         return np.r_[r, 0.12 * (D @ v), 2 * (A @ v), prior * (v - np.r_[track[:, arm].ravel(), np.zeros(12)])], J
 
+    @reuse_physical_check
     def physical(v, label):
         nonlocal best
         q = expand(v).copy()
@@ -313,7 +350,16 @@ def remap_arms(
             cost = float(r @ r) / 2
             caps = np.r_[np.full(n * 14, radius), np.tile([0.02, 0.02, 0.02, 0.06, 0.06, 0.06], 2) * (radius / 0.15)]
             step, info = bounded_step(
-                J, r, x, lo, hi, D, np.repeat(3 * np.diff(times) - 1e-6, 14), caps, damping=damping
+                J,
+                r,
+                x,
+                lo,
+                hi,
+                D,
+                np.repeat(3 * np.diff(times) - 1e-6, 14),
+                caps,
+                mount_bounds=mount_bounds,
+                damping=damping,
             )
             row = dict(phase=phase, iteration=iteration, cost=cost, qp=info)
             if step is None:

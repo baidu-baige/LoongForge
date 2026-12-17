@@ -8,6 +8,7 @@ source camera, clock and cached background. Contact/physics remain separate.
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -71,7 +72,15 @@ def _standalone_xml(spec, source_root, panda_assets):
     # contract through save/reload instead of weakening the seam audit.
     from .mount_contract import canonical_mounts
 
+    compiled = spec.compile()
     for side, mount in canonical_mounts().items():
+        # The virtual slide bounds and the final audit use these same world mounts.
+        # Restore the pose lost to MjSpec.to_xml's shorter numeric representation.
+        name = side + "_link0"
+        base = root.find(f'.//body[@name="{name}"]')
+        if base is not None:
+            base.set("pos", " ".join(format(v, ".17g") for v in compiled.body(name).pos))
+            base.set("quat", " ".join(format(v, ".17g") for v in compiled.body(name).quat))
         body = root.find(f'.//body[@name="{side}_hand_{side}_hand_C_MC"]')
         if body is not None:
             body.set("quat", " ".join(format(v, ".17g") for v in mount["quaternion_link7_wxyz"]))
@@ -161,7 +170,15 @@ def _fingers(model, arm_rows, points, valid, times, output):
 
 
 def swap_grippers(
-    orientation_dir, prepared_input, output, stage=None, finger_seed=None, depth_mode="alpha", make_comparison=False
+    orientation_dir,
+    prepared_input,
+    output,
+    stage=None,
+    finger_seed=None,
+    depth_mode="alpha",
+    make_comparison=False,
+    *,
+    before_composite=None,
 ):
     from .backend import upstream_root
     from steps import config
@@ -243,8 +260,42 @@ def swap_grippers(
     (out / "fixed_mounts.json").write_text(json.dumps(mounts, indent=2))
     if finger_seed is not None:
         raise ValueError("Legacy finger-only cache cannot replace the final joint58 task solution")
+    from steps.rejected_trial import check_retry, receipt_requested
+    from steps.hands.ability_scheme import fingerprint, record_hand_solution
+
+    receipt = None
+    if receipt_requested():
+        before = json.loads(seed_path.with_name(episode + "_joint_pose.json").read_text())["before"]
+        receipt = fingerprint(
+            manifest,
+            episode,
+            "sharpa_retry",
+            "source",
+            os.getenv("EGO2ROBOT_HAND_INITIALIZER", "v28-v29"),
+            0,
+            None,
+            model,
+            rows,
+            times,
+            points,
+            valid,
+            seed_path,
+            inp / "hand_reference.npz",
+            before,
+            [old_path],
+            hand="sharpa",
+        )
+        check_retry("sharpa", receipt, out, inp / "hand_reference.npz", seed_path)
     coupled, finger_report = solve_fixed_tool(
-        model, rows, times, points, valid, seed_path, inp / "hand_reference.npz", out, stage
+        model,
+        rows,
+        times,
+        points,
+        valid,
+        seed_path,
+        inp / "hand_reference.npz",
+        out,
+        stage,
     )
     spec, model, rows = coupled["spec"], coupled["model"], coupled["qpos"]
     bases = coupled["bases"]
@@ -280,6 +331,11 @@ def swap_grippers(
         for side in ["left", "right"]:
             if not valid[side].any() and name.startswith(side + "_"):
                 model.geom_rgba[g, 3] = 0.0
+    from steps.front_barrier import wait_for_front
+
+    wait_for_front()
+    if before_composite is not None:
+        before_composite()
     bg_path = cache / f"04_inpaint/{episode}/bg.mp4"
     mask_path = cache / f"03_mask/{episode}/hand_arm_masks.npz"
     depth_path = cache / f"05_depth/{episode}/scene_depth.npz"
@@ -426,6 +482,8 @@ def swap_grippers(
         obs_head_pose=head,
         robot_type="panda_sharpa_source_video",
     )
+    if receipt is not None:
+        record_hand_solution(out, receipt, hand="sharpa")
     report = dict(
         source_video_replacement_generated=True,
         frames=n,

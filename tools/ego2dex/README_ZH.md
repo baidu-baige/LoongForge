@@ -25,8 +25,9 @@ demo      对比预览视频
 ```
 
 灵巧手模式下，`retarget` 根据 episode 的 21 点手部轨迹同时求解双臂和双手。
-每个结果都要通过独立验收（`independent_validation.json`）。验收失败时运行报错
-停止，该 episode 不会写入数据集。
+只要产出了完整轨迹和帧数匹配的视频，验收通过和拒收都生成同样的结果文件。
+`run-all` 一律写入标准 `07_lerobot` 数据集。每条素材保留实际验收结果，
+可在独立报告、`acceptance.json` 和数据集的 `acceptance/*` 字段查看。
 
 ## 安装
 
@@ -94,9 +95,9 @@ bash tools/ego2dex/examples/run_case_01.sh allegro   # 输出：tools/ego2dex/ex
 | `trajectory.npz`、`scene.xml` | 求解出的关节轨迹和 MuJoCo 场景 |
 | `motor_actions.npz` | 手的逐帧电机指令 |
 
-示例设置了 `EGO2ROBOT_ARM_INITIALIZER=examples/case_01/arm_seed`，这是这条
-episode 一次已通过验收的 Sharpa 运行的手臂轨迹，发布结果就是从它求解的。有了它，
-9 只手的结果与参考结果逐位一致。把该变量设为空字符串，手臂就从初始姿态开始求解。
+示例使用 `EGO2ROBOT_ARM_INITIALIZER=examples/case_01/arm_seed`，把这条素材已通过
+验收的 Sharpa 手臂轨迹作为求解初值。结果以当前求解器的独立验收报告为准。
+将该变量设为空字符串，可从初始姿态开始求解。
 
 ## 新素材
 
@@ -128,11 +129,48 @@ python cli.py run-all --robot_type panda --end_effector allegro \
 还是修复之后才通过。
 
 灵巧手常用的 `run-all` 选项：`--acceptance_profile`（默认 `mild`，可选
-`strict`、`loose_b`）、`--hand_initializer`（默认 `v28-v29`，可选 `v28`、`off`）、
+`strict`、`loose_b`）、`--hand_initializer`（`off`、`v28`、`v28-v29`）、
 `--hand_rotation_policy`（默认 `stabilize`，可选 `original`）、
 `--hand_depth_mode`（默认 `alpha`，可选 `depth-aware`）。单步运行见
 `python cli.py <step> --help`（`load`、`align`、`mask`、`inpaint`、`depth`、
 `retarget`、`lerobot`、`validate`、`demo`、`export`）。
+
+`--hand_initializer` 是初次灵巧手求解被拒收后的额外恢复尝试，不会放宽验收标准。
+`off` 表示跳过额外恢复，也是优化入口的默认设置。`v28` 会保持当前手指姿态，
+尝试新的机械臂和基座初值。`v28-v29` 会接着尝试一次考虑碰撞的机械臂、基座和手指电机初值。
+这些恢复可能明显增加运行时间，默认不开启。
+
+### 运行优化版
+
+在 LoongForge 仓库根目录下运行。依赖、模型与权重仍按本文前面的安装步骤准备。
+
+```bash
+bash tools/ego2dex/run_optimized.sh \
+  --input_dir /path/to/zarr-episodes --output_dir ./ability-output \
+  --end_effector ability --sam3_checkpoint /path/to/sam3.pt --device cuda:0
+```
+
+这个入口为九种手配置 Panda 和手部求解进程。选择一条素材、使用 Panda 和 alpha 合成、
+采用新输出目录且关闭共享缓存时，SAM3 分割和 ProPainter 补背景会和 Panda 求解同时进行。
+如果 Panda 初始轨迹没通过检查，会先用它试求灵巧手。灵巧手结果仍需通过独立验收，
+失败时继续做完整的 Panda 恢复搜索。
+
+Panda 完整搜索耗尽后，如果第二轮的模型、求解输入和已完成的拒收产物都吻合，
+程序会复核第一次结果并跳过重复求解。种子改变或第一次产物不完整时继续重新求解。
+任务完成后，`acceptance.json` 记录每条素材是通过、待复核还是拒收。
+
+优化入口默认关闭可选的额外手部恢复。做运行对照时，可以通过
+`--no-seed-first --no-parallel-front --no-overlap-hand --no-reuse-rejected-hand` 关闭上述流程优化。
+
+同一素材换手型或重复跑时，可用 `--shared-cache front` 复用读取、对齐、分割和补背景，
+或用 `--shared-cache all` 额外复用 Panda 结果。每款手仍独立求解和验收。每次使用新的输出目录，
+缓存可用 `EGO2ROBOT_SHARED_CACHE_DIR` 指向单独目录，默认是 `~/.cache/ego2dex`。
+共享缓存和多素材批处理使用常规执行顺序，求解器自身的并行仍可使用。
+
+九款手都使用左右 Panda 基座约束，并按各自模型的掌部坐标检查方向。只有多数有效采样帧
+掌向反转时才试算新初值。Sharpa 沿用自己的求解器和验收，两套旋转参考可共用运动学和视频检查。可用
+`EGO2ROBOT_SHARPA_FRAME_WORKERS` 开启 Sharpa 的帧分块并行。87 帧对照中两进程较慢，
+因此默认保留单进程。
 
 ### 没有手部轨迹的视频（Path B）
 
@@ -149,7 +187,7 @@ EgoVerse 格式的 episode。需要 WiLoR 源码（`--wilor_repo`）、它的权
 | `EGO2ROBOT_MENAGERIE_DIR` | mujoco_menagerie 目录（默认 `hand_assets/vendor/mujoco_menagerie`） |
 | `EGO2ROBOT_SHARPA_UPSTREAM` | Sharpa 用的官方 Do-As-I-Do 目录 |
 | `EGO2ROBOT_ARM_INITIALIZER` | 手臂种子目录（见上文） |
-| `EGO2ROBOT_ELASTIC_WORKERS` | 注册手求解的并行进程数，不含 Sharpa（默认 1） |
+| `EGO2ROBOT_ELASTIC_WORKERS` | 八种注册手的帧计算进程数（直接运行默认 1，优化脚本默认 2） |
 | `EGO2ROBOT_ACCEPTANCE_PROFILE`、`EGO2ROBOT_HAND_INITIALIZER` | 同名选项的默认值 |
 | `EGO2ROBOT_SAM3_CKPT`、`EGO2ROBOT_PROPAINTER_DIR`、`EGO2ROBOT_PROPAINTER_STAGE_ROOT`、`EGO2ROBOT_DA3_MODEL_DIR` | 感知模型 |
 | `MUJOCO_GL` | `osmesa`（容器默认）或 `egl` |

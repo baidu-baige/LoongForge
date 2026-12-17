@@ -15,7 +15,10 @@ from steps.retarget.continuity import _log_jacobian
 from .panda_scene import indices
 from .registry import affine, project_seed
 
+from .perf import timed
 
+
+@timed("motor_initialization")
 def initialize(
     model, q, P, R, masks, tips, wristP, wristR, times, output, frame_filter=None, neighbor_speed_bounds=False
 ):

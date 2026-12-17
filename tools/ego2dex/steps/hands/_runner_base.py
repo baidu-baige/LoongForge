@@ -54,7 +54,9 @@ def run_cached(args):
         status["stage"] = name
         (out / "status.json").write_text(json.dumps(status, indent=2))
 
-    report = swap_grippers(cache, reference, out, stage, depth_mode=args.hand_depth_mode, make_comparison=False)
+    report = swap_grippers(
+        cache, reference, out, stage, depth_mode=args.hand_depth_mode, make_comparison=False, output_scoped=True
+    )
     report.update(
         original_arm_accepted=status["original_arm_accepted"],
         original_orientation_run_status=original_run.get("status"),
@@ -90,12 +92,11 @@ def replace_pipeline_outputs(args, root, original_retarget, replacement_fn=None)
     os.environ["EGO2ROBOT_END_EFFECTOR"] = args.end_effector
     """Post-process successful native Panda outputs, then feed the normal writer."""
     from steps.loader import process_episode, find_invalid_frames
+    from .ability_scheme import scheme_root
 
-    # The same normalized rate as pipeline.run_all, so the cleaned and resampled
-    # frames below are the ones the earlier stages (and the retarget) used.
     fps = float(max(1, int(round(args.target_fps))))
-    output = Path(root) / ("06_retarget_" + selected())
-    output.mkdir(exist_ok=True)
+    output = scheme_root(root, selected()) / ("06_retarget_" + selected())
+    output.mkdir(exist_ok=True, parents=True)
     episodes = {p.name[: -len("_ik.npz")] for p in Path(original_retarget).glob("*_ik.npz")} | {
         p.name[: -len("_joint_pose_seed.npz")] for p in Path(original_retarget).glob("*_joint_pose_seed.npz")
     }
@@ -124,14 +125,20 @@ def replace_pipeline_outputs(args, root, original_retarget, replacement_fn=None)
                 "timestamps_ns",
             ]
         }
-        # Resolution comes from the existing inpainted video, without resizing.
-        import cv2
+        from steps.front_barrier import input_shape
 
-        cap = cv2.VideoCapture(str(Path(root) / f"04_inpaint/{ep}/bg.mp4"))
-        ok, image = cap.read()
-        cap.release()
-        assert ok
-        H, W = image.shape[:2]
+        shape = input_shape()
+        if shape is not None:
+            H, W = shape
+        else:
+            # Resolution comes from the existing inpainted video, without resizing.
+            import cv2
+
+            cap = cv2.VideoCapture(str(Path(root) / f"04_inpaint/{ep}/bg.mp4"))
+            ok, image = cap.read()
+            cap.release()
+            assert ok
+            H, W = image.shape[:2]
         from steps.config import dataset_intrinsics_k
 
         K = old["camera_K"] if "camera_K" in old else dataset_intrinsics_k(data["attributes"], img_shape=(H, W))
@@ -149,9 +156,10 @@ def replace_pipeline_outputs(args, root, original_retarget, replacement_fn=None)
             json.dumps(dict(episode=ep, frames=n, width=W, height=H, fps=fps), indent=2)
         )
         render = output / "_render" / ep
-        report = (replacement_fn or swap_grippers)(
-            root, reference, render, depth_mode=args.hand_depth_mode, make_comparison=False
-        )
+        kwargs = dict(depth_mode=args.hand_depth_mode, make_comparison=False)
+        if replacement_fn is None:
+            kwargs["output_scoped"] = True
+        (replacement_fn or swap_grippers)(root, reference, render, **kwargs)
         new = np.load(render / "trajectory.npz")
         metadata = {k: old[k] for k in old.files}
         metadata.update(

@@ -91,46 +91,11 @@ def _decode_video(path, width, height, frames):
     return count, bool(dimensions_ok and count == frames)
 
 
-def validate(
-    folder,
-    hand="sharpa",
-    case=None,
-    reference_dir=None,
-    seed_source=None,
-    *,
-    report_path=None,
-    write_artifacts=True,
-    require_goal_match=True,
-):
-    """Recompute raw/stabilized task and exported model/video acceptance.
-
-    Raw-reference comparisons can set require_goal_match=False because the
-    frozen raw target intentionally differs from a stabilized target. Formal
-    active-target validation requires the recorded task goals to match.
-    """
-    if hand != "sharpa":
-        raise ValueError("Sharpa validator cannot validate a different hand")
-    folder = Path(folder)
-    reference = Path(reference_dir)
+def precompute(folder, reference):
+    """Check the exported model, trajectory and video once for both references."""
+    folder, reference = Path(folder), Path(reference)
     manifest = json.loads((reference / "manifest.json").read_text())
-    episode = Path(manifest["episode"]).name
-    case = str(case) if case is not None else reference.name
-    seed_path = Path(seed_source)
-    report_path = Path(report_path) if report_path is not None else folder / "independent_validation.json"
-    pixel_path = (
-        (folder / "projection_verification.json")
-        if report_path.name == "independent_validation.json"
-        else report_path.with_name(report_path.stem + "_projection_verification.json")
-    )
-    acceptance = current()
-    acceptance_record = acceptance.report()
-    acceptance_record.update(
-        native_speed_caps=False,
-        configured_pipeline_speed_caps=True,
-        speed_limit_source="Sharpa configured 3 rad/s; vendor MJCF has no declared velocity rating",
-    )
     ref = np.load(reference / "hand_reference.npz")
-    seed = np.load(seed_path)
     trajectory = np.load(folder / "trajectory.npz")
     q = np.asarray(trajectory["qpos"], dtype=float)
     n = int(manifest["frames"])
@@ -148,16 +113,6 @@ def validate(
     np.testing.assert_allclose(trajectory["timestamp"], times, atol=1e-9, rtol=0)
     if not np.all(np.diff(times) > 0):
         raise ValueError("Source clock is not strictly increasing")
-    P, R, masks = seed["p"], seed["R"], seed["masks"].astype(bool)
-    if P.shape != (n, 2, 3) or R.shape != (n, 2, 3, 3) or masks.shape != (n, 2) or not masks.any():
-        raise ValueError("Source task goals do not match the frozen frame/hand contract")
-    goals = np.load(folder / "task_tcp_goals.npz")
-    goals_match = bool(
-        np.array_equal(goals["positions"], P)
-        and np.array_equal(goals["rotations"], R)
-        and np.array_equal(goals["masks"].astype(bool), masks)
-    )
-    before = json.loads(seed_path.with_name(episode + "_joint_pose.json").read_text())["before"]
     model = mujoco.MjModel.from_xml_path(str(folder / "scene.xml"))
     addresses, matrix, motor_names, actuator_names = motor_mapping(model)
     names = [model.joint(j).name for j in range(model.njnt)]
@@ -172,11 +127,6 @@ def validate(
         connection = audit_connection(model, q)
     finally:
         model.opt.disableflags = flags
-    err_p = np.linalg.norm(actual_p - P, axis=-1)
-    err_r = Rotation.from_matrix((R.transpose(0, 1, 3, 2) @ actual_r).reshape(-1, 3, 3)).magnitude().reshape(n, 2)
-    position, rotation = float(err_p[masks].max()), float(err_r[masks].max())
-    angular = angular_metrics(actual_r, R, masks)
-    angular_ok = bool(angular_eligible(angular, before))
     collision = (
         arm_contacts(model, q)
         if native_contacts_enabled
@@ -215,20 +165,143 @@ def validate(
         if len(controls)
         else 0.0
     )
-    pixels = verify_pixels(
-        mujoco.MjSpec.from_file(str(folder / "scene.xml")),
-        q,
-        ref["obs_head_pose"],
-        ref["intrinsics"],
-        (manifest["height"], manifest["width"]),
-        {s: ref[s + "_obs_keypoints"].reshape(n, 21, 3) for s in ("left", "right")},
-        masks,
-        pixel_path,
-    )
-    pixels["acceptance_profile"] = acceptance_record
-    _write(pixel_path, pixels)
     count, video_ok = _decode_video(folder / "robot_on_bg.mp4", manifest["width"], manifest["height"], n)
+    if not video_ok:
+        raise ValueError("Sharpa output video does not match the source frame count or dimensions")
+    from steps.retarget.base_layout import BaseLayout
+
+    base_report = BaseLayout.from_head(ref["obs_head_pose"]).audit_model(model, q[0])
+
+    geometry = (
+        model,
+        actual_p,
+        actual_r,
+        connection,
+        collision,
+        speed_ratio,
+        limit_error,
+        motors,
+        motor_names,
+        actuator_names,
+        names,
+        ctrl_error,
+        matrix,
+        native_contacts_enabled,
+        count,
+        video_ok,
+        base_report,
+    )
+    return dict(
+        folder=folder,
+        reference=reference,
+        manifest=manifest,
+        ref=ref,
+        trajectory=trajectory,
+        q=q,
+        n=n,
+        times=times,
+        geometry=geometry,
+        pixels={},
+    )
+
+
+def validate(
+    folder,
+    hand="sharpa",
+    case=None,
+    reference_dir=None,
+    seed_source=None,
+    *,
+    report_path=None,
+    write_artifacts=True,
+    require_goal_match=True,
+    _precomputed=None,
+):
+    """Recompute raw/stabilized task and exported model/video acceptance.
+
+    Raw-reference comparisons can set require_goal_match=False because the
+    frozen raw target intentionally differs from a stabilized target. Formal
+    active-target validation requires the recorded task goals to match.
+    """
+    if hand != "sharpa":
+        raise ValueError("Sharpa validator cannot validate a different hand")
+    folder = Path(folder)
+    reference = Path(reference_dir)
+    case = str(case) if case is not None else reference.name
+    seed_path = Path(seed_source)
+    report_path = Path(report_path) if report_path is not None else folder / "independent_validation.json"
+    pixel_path = (
+        (folder / "projection_verification.json")
+        if report_path.name == "independent_validation.json"
+        else report_path.with_name(report_path.stem + "_projection_verification.json")
+    )
+    acceptance = current()
+    acceptance_record = acceptance.report()
+    acceptance_record.update(
+        native_speed_caps=False,
+        configured_pipeline_speed_caps=True,
+        speed_limit_source="Sharpa configured 3 rad/s; vendor MJCF has no declared velocity rating",
+    )
+    common = precompute(folder, reference) if _precomputed is None else _precomputed
+    if common["folder"] != folder or common["reference"] != reference:
+        raise ValueError("Sharpa validation precompute belongs to a different trajectory")
+    ref, trajectory, q, n, times = (common[k] for k in ("ref", "trajectory", "q", "n", "times"))
+    manifest = common["manifest"]
+    episode = Path(manifest["episode"]).name
+    seed = np.load(seed_path)
+    P, R, masks = seed["p"], seed["R"], seed["masks"].astype(bool)
+    if P.shape != (n, 2, 3) or R.shape != (n, 2, 3, 3) or masks.shape != (n, 2) or not masks.any():
+        raise ValueError("Source task goals do not match the frozen frame/hand contract")
+    goals = np.load(folder / "task_tcp_goals.npz")
+    goals_match = bool(
+        np.array_equal(goals["positions"], P)
+        and np.array_equal(goals["rotations"], R)
+        and np.array_equal(goals["masks"].astype(bool), masks)
+    )
+    before = json.loads(seed_path.with_name(episode + "_joint_pose.json").read_text())["before"]
+    (
+        model,
+        actual_p,
+        actual_r,
+        connection,
+        collision,
+        speed_ratio,
+        limit_error,
+        motors,
+        motor_names,
+        actuator_names,
+        names,
+        ctrl_error,
+        matrix,
+        native_contacts_enabled,
+        count,
+        video_ok,
+        base_report,
+    ) = common["geometry"]
+    err_p = np.linalg.norm(actual_p - P, axis=-1)
+    err_r = Rotation.from_matrix((R.transpose(0, 1, 3, 2) @ actual_r).reshape(-1, 3, 3)).magnitude().reshape(n, 2)
+    position, rotation = float(err_p[masks].max()), float(err_r[masks].max())
+    angular = angular_metrics(actual_r, R, masks)
+    angular_ok = bool(angular_eligible(angular, before))
+    # Pixel scoring also depends on the reference mask. A changed mask gets a fresh raster check.
+    mask_key = masks.tobytes()
+    pixels = common["pixels"].get(mask_key)
+    if pixels is None:
+        pixels = verify_pixels(
+            mujoco.MjSpec.from_file(str(folder / "scene.xml")),
+            q,
+            ref["obs_head_pose"],
+            ref["intrinsics"],
+            (manifest["height"], manifest["width"]),
+            {s: ref[s + "_obs_keypoints"].reshape(n, 21, 3) for s in ("left", "right")},
+            masks,
+            pixel_path,
+        )
+        common["pixels"][mask_key] = pixels
+    pixels = dict(pixels, acceptance_profile=acceptance_record)
+    _write(pixel_path, pixels)
     checks = dict(
+        base_sides=base_report["passed"],
         task_tcp_position=position <= acceptance.position_m,
         task_full_rotation=rotation <= acceptance.rotation_rad,
         original_orientation_angular=angular_ok,
@@ -245,6 +318,9 @@ def validate(
         source_clock_camera_frames_preserved=True,
         active_target_goals_recorded=goals_match if require_goal_match else True,
     )
+    mapping_path = folder / "task_tcp_mapping_result.json"
+    if mapping_path.is_file() and json.loads(mapping_path.read_text()).get("diagnostic_rejection"):
+        checks["completed_task_mapping"] = False
     if write_artifacts:
         np.savez_compressed(
             folder / "ik_quality.npz",
@@ -268,6 +344,7 @@ def validate(
             hardware_execution_validated=False,
         )
     report = dict(
+        base_layout=base_report,
         hand=hand,
         case=case,
         episode=episode,
