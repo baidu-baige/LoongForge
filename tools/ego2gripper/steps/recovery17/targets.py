@@ -10,14 +10,13 @@ from scipy.spatial.transform import Rotation
 
 
 # Fixed permutation from the Eq.2 EEF frame to the common parallel-gripper TCP frame.
-R_EQ2_TO_HAND = np.array([[0.0, 0.0, 1.0],
-                          [1.0, 0.0, 0.0],
-                          [0.0, 1.0, 0.0]])
+R_EQ2_TO_HAND = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 
 # MANO keypoint indices (matching step2_path_b.py).
 WRIST_IDX, THUMB_TIP_IDX, INDEX_TIP_IDX, MIDDLE_TIP_IDX = 0, 4, 8, 12
 
 # ============ Eq.1/2 retargeting (world frame) ============
+
 
 def _camera_poses(head_pose, count):
     """Return camera-to-world rotations and camera origins."""
@@ -34,8 +33,7 @@ def _camera_poses(head_pose, count):
     return rotations, origins
 
 
-def align_tcp_opening_to_2d(positions, orientations, keypoints_2d,
-                            hand_sign, head_pose=None, focal_xy=None):
+def align_tcp_opening_to_2d(positions, orientations, keypoints_2d, hand_sign, head_pose=None, focal_xy=None):
     """Make the TCP opening axis project onto the observed 2D opening line.
 
     The TCP y axis is the parallel gripper's opening axis. Merely copying the
@@ -49,25 +47,24 @@ def align_tcp_opening_to_2d(positions, orientations, keypoints_2d,
     count = len(result)
     kp2d = np.asarray(keypoints_2d, dtype=float).reshape(count, 21, 2)
     camera_R, camera_p = _camera_poses(head_pose, count)
-    p_camera = np.einsum(
-        "nji,nj->ni", camera_R, p_world - camera_p)
-    opening_camera = np.einsum(
-        "nji,nj->ni", camera_R, result[:, :, 1])
+    p_camera = np.einsum("nji,nj->ni", camera_R, p_world - camera_p)
+    opening_camera = np.einsum("nji,nj->ni", camera_R, result[:, :, 1])
 
     thumb2d = kp2d[:, THUMB_TIP_IDX]
-    virtual2d = (0.7 * kp2d[:, INDEX_TIP_IDX] +
-                 0.3 * kp2d[:, MIDDLE_TIP_IDX])
+    virtual2d = 0.7 * kp2d[:, INDEX_TIP_IDX] + 0.3 * kp2d[:, MIDDLE_TIP_IDX]
     opening2d = float(hand_sign) * (thumb2d - virtual2d)
-    focal = (np.ones(2, dtype=float) if focal_xy is None else
-             np.asarray(focal_xy, dtype=float).reshape(2))
+    focal = np.ones(2, dtype=float) if focal_xy is None else np.asarray(focal_xy, dtype=float).reshape(2)
     if not np.isfinite(focal).all() or np.any(focal <= 0.0):
         raise ValueError("focal_xy must contain two finite positive values")
     opening_normalized = opening2d / focal
     opening_norm = np.linalg.norm(opening_normalized, axis=1)
     relevant = kp2d[:, [THUMB_TIP_IDX, INDEX_TIP_IDX, MIDDLE_TIP_IDX]]
-    valid = (np.isfinite(relevant).all(axis=(1, 2)) &
-             (opening_norm > 1e-8) & np.isfinite(p_camera).all(axis=1) &
-             (p_camera[:, 2] > 1e-6))
+    valid = (
+        np.isfinite(relevant).all(axis=(1, 2))
+        & (opening_norm > 1e-8)
+        & np.isfinite(p_camera).all(axis=1)
+        & (p_camera[:, 2] > 1e-6)
+    )
 
     for i in np.flatnonzero(valid):
         direction = opening_normalized[i] / opening_norm[i]
@@ -80,23 +77,22 @@ def align_tcp_opening_to_2d(positions, orientations, keypoints_2d,
         #   delta_uv = (axis_xy * p_z - p_xy * axis_z) / p_z^2.
         # Set delta_uv=lambda*direction and solve ||axis||=1 for lambda.
         a = 1.0 / (depth * depth)
-        b = (2.0 * axis_z * np.dot(direction, position[:2]) /
-             (depth * depth))
-        c = axis_z * axis_z * (
-            1.0 + np.dot(position[:2], position[:2]) / (depth * depth)) - 1.0
+        b = 2.0 * axis_z * np.dot(direction, position[:2]) / (depth * depth)
+        c = axis_z * axis_z * (1.0 + np.dot(position[:2], position[:2]) / (depth * depth)) - 1.0
         discriminant = b * b - 4.0 * a * c
         candidates = []
         if discriminant >= 0.0:
             root = np.sqrt(discriminant)
-            for scale in ((-b + root) / (2.0 * a),
-                          (-b - root) / (2.0 * a)):
+            for scale in ((-b + root) / (2.0 * a), (-b - root) / (2.0 * a)):
                 if scale <= 1e-10:
                     continue
-                axis = np.array([
-                    (scale * direction[0] + position[0] * axis_z) / depth,
-                    (scale * direction[1] + position[1] * axis_z) / depth,
-                    axis_z,
-                ])
+                axis = np.array(
+                    [
+                        (scale * direction[0] + position[0] * axis_z) / depth,
+                        (scale * direction[1] + position[1] * axis_z) / depth,
+                        axis_z,
+                    ]
+                )
                 axis /= max(np.linalg.norm(axis), 1e-12)
                 candidates.append(axis)
         # Some near-view-axis poses cannot retain the original depth component
@@ -122,8 +118,7 @@ def align_tcp_opening_to_2d(positions, orientations, keypoints_2d,
     return result
 
 
-def opening_projection_plane_normals(positions, keypoints_2d, hand_sign,
-                                     head_pose=None, focal_xy=None):
+def opening_projection_plane_normals(positions, keypoints_2d, hand_sign, head_pose=None, focal_xy=None):
     """Return world normals of planes producing the observed opening line.
 
     For a TCP at camera point ``(x, y, z)``, every 3D opening axis whose
@@ -138,38 +133,40 @@ def opening_projection_plane_normals(positions, keypoints_2d, hand_sign,
     camera_R, camera_p = _camera_poses(head_pose, count)
     p_camera = np.einsum("nji,nj->ni", camera_R, p_world - camera_p)
     thumb2d = kp2d[:, THUMB_TIP_IDX]
-    virtual2d = (0.7 * kp2d[:, INDEX_TIP_IDX] +
-                 0.3 * kp2d[:, MIDDLE_TIP_IDX])
+    virtual2d = 0.7 * kp2d[:, INDEX_TIP_IDX] + 0.3 * kp2d[:, MIDDLE_TIP_IDX]
     opening2d = float(hand_sign) * (thumb2d - virtual2d)
-    focal = (np.ones(2, dtype=float) if focal_xy is None else
-             np.asarray(focal_xy, dtype=float).reshape(2))
+    focal = np.ones(2, dtype=float) if focal_xy is None else np.asarray(focal_xy, dtype=float).reshape(2)
     if not np.isfinite(focal).all() or np.any(focal <= 0.0):
         raise ValueError("focal_xy must contain two finite positive values")
     direction = opening2d / focal
     direction_norm = np.linalg.norm(direction, axis=1)
-    valid = (np.isfinite(direction).all(axis=1) &
-             (direction_norm > 1e-8) & np.isfinite(p_camera).all(axis=1) &
-             (p_camera[:, 2] > 1e-6))
+    valid = (
+        np.isfinite(direction).all(axis=1)
+        & (direction_norm > 1e-8)
+        & np.isfinite(p_camera).all(axis=1)
+        & (p_camera[:, 2] > 1e-6)
+    )
     normals_world = np.full((count, 3), np.nan, dtype=float)
     if not np.any(valid):
         return normals_world
     direction[valid] /= direction_norm[valid, None]
     perpendicular = np.stack([-direction[:, 1], direction[:, 0]], axis=1)
-    normals_camera = np.stack([
-        perpendicular[:, 0] * p_camera[:, 2],
-        perpendicular[:, 1] * p_camera[:, 2],
-        -np.einsum("ij,ij->i", perpendicular, p_camera[:, :2]),
-    ], axis=1)
+    normals_camera = np.stack(
+        [
+            perpendicular[:, 0] * p_camera[:, 2],
+            perpendicular[:, 1] * p_camera[:, 2],
+            -np.einsum("ij,ij->i", perpendicular, p_camera[:, :2]),
+        ],
+        axis=1,
+    )
     normal_norm = np.linalg.norm(normals_camera, axis=1)
     valid &= normal_norm > 1e-8
     normals_camera[valid] /= normal_norm[valid, None]
-    normals_world[valid] = np.einsum(
-        "nij,nj->ni", camera_R[valid], normals_camera[valid])
+    normals_world[valid] = np.einsum("nij,nj->ni", camera_R[valid], normals_camera[valid])
     return normals_world
 
 
-def target_axis_projection_plane_normals(positions, orientations, axis,
-                                         head_pose=None):
+def target_axis_projection_plane_normals(positions, orientations, axis, head_pose=None):
     """Return camera-ray plane normals for a target-frame local axis.
 
     Unlike the observed opening line above, the second visible gripper axis
@@ -185,19 +182,20 @@ def target_axis_projection_plane_normals(positions, orientations, axis,
         raise ValueError("axis must be finite and non-zero")
     local_axis /= axis_norm
     camera_R, camera_p = _camera_poses(head_pose, len(p_world))
-    ray_camera = np.einsum(
-        "nji,nj->ni", camera_R, p_world - camera_p)
+    ray_camera = np.einsum("nji,nj->ni", camera_R, p_world - camera_p)
     axis_world = np.einsum("nij,j->ni", R_world, local_axis)
     axis_camera = np.einsum("nji,nj->ni", camera_R, axis_world)
     normals_camera = np.cross(ray_camera, axis_camera)
     normal_norm = np.linalg.norm(normals_camera, axis=1)
-    valid = (np.isfinite(normals_camera).all(axis=1) &
-             np.isfinite(ray_camera).all(axis=1) &
-             (ray_camera[:, 2] > 1e-6) & (normal_norm > 1e-8))
+    valid = (
+        np.isfinite(normals_camera).all(axis=1)
+        & np.isfinite(ray_camera).all(axis=1)
+        & (ray_camera[:, 2] > 1e-6)
+        & (normal_norm > 1e-8)
+    )
     normals_world = np.full((len(p_world), 3), np.nan, dtype=float)
     normals_camera[valid] /= normal_norm[valid, None]
-    normals_world[valid] = np.einsum(
-        "nij,nj->ni", camera_R[valid], normals_camera[valid])
+    normals_world[valid] = np.einsum("nij,nj->ni", camera_R[valid], normals_camera[valid])
     return normals_world
 
 
@@ -215,11 +213,11 @@ def projection_plane_directions(positions, plane_normals, head_pose=None):
     ray_world = p_world - camera_p
     directions_world = np.cross(normals_world, ray_world)
     direction_norm = np.linalg.norm(directions_world, axis=1)
-    valid = (np.isfinite(directions_world).all(axis=1) &
-             (direction_norm > 1e-8))
+    valid = np.isfinite(directions_world).all(axis=1) & (direction_norm > 1e-8)
     result = np.full_like(directions_world, np.nan)
     result[valid] = directions_world[valid] / direction_norm[valid, None]
     return result
+
 
 def eq12_pose_world(kp_seq, hand_sign, keypoints_2d=None, head_pose=None):
     """MANO 21 keypoints -> common parallel-gripper TCP pose in world frame.
@@ -253,11 +251,10 @@ def eq12_pose_world(kp_seq, hand_sign, keypoints_2d=None, head_pose=None):
         zxd_norm = np.linalg.norm(zxd, axis=1)
     y = zxd / np.maximum(zxd_norm, 1e-8)[:, None]
     x = np.cross(y, z)
-    R_eq2 = np.stack([x, y, z], axis=2)          # (N,3,3)
+    R_eq2 = np.stack([x, y, z], axis=2)  # (N,3,3)
     R_tcp = R_eq2 @ R_EQ2_TO_HAND
     if keypoints_2d is not None:
-        R_tcp = align_tcp_opening_to_2d(
-            p, R_tcp, keypoints_2d, hand_sign, head_pose=head_pose)
+        R_tcp = align_tcp_opening_to_2d(p, R_tcp, keypoints_2d, hand_sign, head_pose=head_pose)
     return p, R_tcp, w, p
 
 
@@ -319,15 +316,22 @@ def _smooth_rotations(rotations, sigma=2.0):
     return Rotation.from_quat(smoothed).as_matrix()
 
 
-def smooth_retarget_targets(positions, orientations, widths,
-                            window=11, polyorder=3,
-                            orientation_sigma=2.0, width_max=None,
-                            keypoints_2d=None, hand_sign=None, head_pose=None):
+def smooth_retarget_targets(
+    positions,
+    orientations,
+    widths,
+    window=11,
+    polyorder=3,
+    orientation_sigma=2.0,
+    width_max=None,
+    keypoints_2d=None,
+    hand_sign=None,
+    head_pose=None,
+):
     """Temporally smooth Eq.1/Eq.2 targets before base search and IK."""
     positions = _fill_invalid_keypoints(np.asarray(positions, dtype=float))
     orientations = np.asarray(orientations, dtype=float)
-    widths = _fill_invalid_keypoints(
-        np.asarray(widths, dtype=float).reshape(-1, 1)).reshape(-1)
+    widths = _fill_invalid_keypoints(np.asarray(widths, dtype=float).reshape(-1, 1)).reshape(-1)
     win = _savgol_window(len(positions), window, polyorder)
     if win is not None:
         positions = savgol_filter(positions, win, polyorder, axis=0)
@@ -339,9 +343,7 @@ def smooth_retarget_targets(positions, orientations, widths,
     if keypoints_2d is not None:
         if hand_sign is None:
             raise ValueError("hand_sign is required with keypoints_2d")
-        orientations = align_tcp_opening_to_2d(
-            positions, orientations, keypoints_2d, hand_sign,
-            head_pose=head_pose)
+        orientations = align_tcp_opening_to_2d(positions, orientations, keypoints_2d, hand_sign, head_pose=head_pose)
     return positions, orientations, widths
 
 
@@ -351,16 +353,14 @@ def _quat_to_mat(quat):
     return out.reshape(3, 3)
 
 
-def target_ref_pose(spec, p_tcp_world, R_tcp_world, tcp_rot_override=None,
-                    opening_width=None):
+def target_ref_pose(spec, p_tcp_world, R_tcp_world, tcp_rot_override=None, opening_width=None):
     """Convert common TCP targets to the model's IK reference frame."""
     if spec.ee_site:
         # Some source XMLs place the named site at the gripper rail rather
         # than at the physical finger contact center.  Track the site at the
         # inverse of this calibrated offset so the visible pads meet the
         # human TCP.
-        tcp_rot = _quat_to_mat(
-            spec.tcp_rot_site if tcp_rot_override is None else tcp_rot_override)
+        tcp_rot = _quat_to_mat(spec.tcp_rot_site if tcp_rot_override is None else tcp_rot_override)
         R_site = R_tcp_world @ tcp_rot.T
         offset = np.broadcast_to(
             np.asarray(spec.tcp_pos_site, dtype=float),
@@ -369,13 +369,13 @@ def target_ref_pose(spec, p_tcp_world, R_tcp_world, tcp_rot_override=None,
         width_gain = np.asarray(spec.tcp_pos_site_width_gain, dtype=float)
         if opening_width is not None and np.any(width_gain):
             width = np.clip(
-                np.asarray(opening_width, dtype=float), 0.0,
+                np.asarray(opening_width, dtype=float),
+                0.0,
                 float(spec.gripper_max),
             )
             offset += width[..., None] * width_gain
         if np.any(offset):
-            p_site = p_tcp_world - np.einsum(
-                "nij,nj->ni", R_site, offset)
+            p_site = p_tcp_world - np.einsum("nij,nj->ni", R_site, offset)
         else:
             p_site = p_tcp_world
         return p_site, R_site

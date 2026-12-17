@@ -1,4 +1,8 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 """CPU-only native evaluations. Workers inherit independent MuJoCo scratch state."""
+
 from collections import deque
 from contextlib import contextmanager
 from itertools import islice
@@ -28,7 +32,7 @@ def cpu_pool(fn, count):
     if count <= 1:
         yield None
         return
-    with mp.get_context('fork').Pool(count, initializer=_initialize, initargs=(fn,)) as pool:
+    with mp.get_context("fork").Pool(count, initializer=_initialize, initargs=(fn,)) as pool:
         yield pool
 
 
@@ -44,8 +48,8 @@ def ordered_results(pool, fn, tasks, count):
         result = pending.popleft()
         while not result.ready():
             if any(p.exitcode is not None for p in workers):
-                raise RuntimeError('Native evaluation worker exited before returning a result')
-            result.wait(.1)
+                raise RuntimeError("Native evaluation worker exited before returning a result")
+            result.wait(0.1)
         yield result.get()
         for task in islice(remaining, 1):
             pending.append(pool.apply_async(_run, (task,)))

@@ -25,8 +25,8 @@ class Similarity:
     """Similarity transform ``dst = scale * R @ src + t`` (column vectors)."""
 
     scale: float
-    R: np.ndarray        # (3, 3)
-    t: np.ndarray        # (3,)
+    R: np.ndarray  # (3, 3)
+    t: np.ndarray  # (3,)
 
     def apply_pts(self, pts: np.ndarray) -> np.ndarray:
         """Apply to (M, 3) row-vector points."""
@@ -40,10 +40,10 @@ class Similarity:
 class AlignStats:
     scale: float = 1.0
     rot_err_deg: float = np.nan
-    rmse: float = np.nan          # meters, after alignment
+    rmse: float = np.nan  # meters, after alignment
     reflected: bool = False
     n_pairs: int = 0
-    origin_std: float = np.nan    # m; tiny values mean a degenerate (static) camera
+    origin_std: float = np.nan  # m; tiny values mean a degenerate (static) camera
     detail: Dict = field(default_factory=dict)
 
     def as_dict(self) -> Dict:
@@ -83,8 +83,7 @@ def umeyama(src: np.ndarray, dst: np.ndarray) -> Similarity:
     if np.linalg.norm(src_c) < 1e-12:
         scale = 1.0
     else:
-        scale = float(np.sum(d * np.array([1.0, 1.0, sign])) /
-                      np.sum(src_c ** 2))
+        scale = float(np.sum(d * np.array([1.0, 1.0, sign])) / np.sum(src_c**2))
     t = mu_dst - scale * R @ mu_src
     return Similarity(scale=scale, R=R, t=t)
 
@@ -94,16 +93,18 @@ def _quat_to_mat(q: np.ndarray) -> np.ndarray:
     q = np.asarray(q, dtype=np.float64)
     q = q / (np.linalg.norm(q) + 1e-12)
     w, x, y, z = q
-    return np.array([
-        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
-        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
-        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
-    ])
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+        ]
+    )
 
 
-def align_pose_sequences(dvlt_poses7: np.ndarray,
-                         slam_poses7: np.ndarray,
-                         sample_indices: np.ndarray) -> Tuple[Similarity, AlignStats]:
+def align_pose_sequences(
+    dvlt_poses7: np.ndarray, slam_poses7: np.ndarray, sample_indices: np.ndarray
+) -> Tuple[Similarity, AlignStats]:
     """Register DVLT camera poses to SLAM poses via camera-center Umeyama.
 
     Args:
@@ -139,14 +140,15 @@ def align_pose_sequences(dvlt_poses7: np.ndarray,
     stats = AlignStats(
         scale=float(sim.scale),
         rot_err_deg=rot_err,
-        rmse=float(np.sqrt(np.mean(resid ** 2))),
+        rmse=float(np.sqrt(np.mean(resid**2))),
         reflected=bool(np.linalg.det(sim.R) < 0),
         n_pairs=len(dvlt),
         origin_std=origin_std,
         detail={
             "rot_err_max_deg": float(np.max(angles)) if angles else None,
             "sample_indices": np.asarray(sample_indices, dtype=np.int64).tolist()
-            if len(sample_indices) < 4096 else "truncated",
+            if len(sample_indices) < 4096
+            else "truncated",
             "n_samples": int(len(sample_indices)),
         },
     )
@@ -157,9 +159,10 @@ def align_pose_sequences(dvlt_poses7: np.ndarray,
 # Rasterization
 # ---------------------------------------------------------------------------
 
-def project_points_to_depth(points_w: np.ndarray, c2w_t: np.ndarray, K: np.ndarray,
-                            height: int, width: int,
-                            max_pts: int = 4_000_000) -> Tuple[np.ndarray, np.ndarray]:
+
+def project_points_to_depth(
+    points_w: np.ndarray, c2w_t: np.ndarray, K: np.ndarray, height: int, width: int, max_pts: int = 4_000_000
+) -> Tuple[np.ndarray, np.ndarray]:
     """Project world points into one camera and rasterize a depth map.
 
     Args:
@@ -173,8 +176,7 @@ def project_points_to_depth(points_w: np.ndarray, c2w_t: np.ndarray, K: np.ndarr
     """
     pts = np.asarray(points_w, dtype=np.float64)
     if len(pts) == 0:
-        return (np.full((height, width), np.nan, np.float32),
-                np.zeros((height, width), dtype=bool))
+        return (np.full((height, width), np.nan, np.float32), np.zeros((height, width), dtype=bool))
     if len(pts) > max_pts:
         sel = np.random.default_rng(0).choice(len(pts), size=max_pts, replace=False)
         pts = pts[sel]
@@ -186,8 +188,7 @@ def project_points_to_depth(points_w: np.ndarray, c2w_t: np.ndarray, K: np.ndarr
     z = cam[:, 2]
     keep = z > 0.05  # meters; drop points behind / too close to the camera
     if not np.any(keep):
-        return (np.full((height, width), np.nan, np.float32),
-                np.zeros((height, width), dtype=bool))
+        return (np.full((height, width), np.nan, np.float32), np.zeros((height, width), dtype=bool))
     cam = cam[keep]
     z = z[keep]
     fx, fy = K[0, 0], K[1, 1]
@@ -210,8 +211,7 @@ def project_points_to_depth(points_w: np.ndarray, c2w_t: np.ndarray, K: np.ndarr
     return depth, valid
 
 
-def unproject_slam_world(depth: np.ndarray, K: np.ndarray,
-                         slam_poses7: np.ndarray, scale: float = 1.0) -> np.ndarray:
+def unproject_slam_world(depth: np.ndarray, K: np.ndarray, slam_poses7: np.ndarray, scale: float = 1.0) -> np.ndarray:
     """Unproject per-view camera depth into the metric SLAM world frame.
 
     DVLT's *own* camera poses carry an unobservable gauge (overall rotation
@@ -269,9 +269,9 @@ def trajectory_scale(dvlt_poses7: np.ndarray, slam_poses7: np.ndarray) -> float:
     return float(d_slam / d_dvlt)
 
 
-def estimate_scale_from_hand_keypoints(dvlt_depth: np.ndarray, dvlt_K: np.ndarray,
-                                       slam_poses7: np.ndarray,
-                                       kp_world: np.ndarray) -> Dict:
+def estimate_scale_from_hand_keypoints(
+    dvlt_depth: np.ndarray, dvlt_K: np.ndarray, slam_poses7: np.ndarray, kp_world: np.ndarray
+) -> Dict:
     """Fit ``z_slam_metric = scale * z_dvlt`` from hand keypoints (pure ratio).
 
     The zarr hand keypoints live in the SLAM world frame, so projecting them
@@ -320,8 +320,7 @@ def estimate_scale_from_hand_keypoints(dvlt_depth: np.ndarray, dvlt_K: np.ndarra
             ratios.append(zc / d)
     n = len(ratios)
     if n < 8:
-        return {"mode": "degenerate", "scale": 1.0, "n_pairs": n,
-                "resid_ratio": None}
+        return {"mode": "degenerate", "scale": 1.0, "n_pairs": n, "resid_ratio": None}
     ratios = np.asarray(ratios)
     med = float(np.median(ratios))
     mad = float(np.median(np.abs(ratios - med)))
@@ -329,10 +328,8 @@ def estimate_scale_from_hand_keypoints(dvlt_depth: np.ndarray, dvlt_K: np.ndarra
     scale = float(np.median(ratios[keep])) if keep.any() else med
     resid = float(np.median(np.abs(ratios[keep] / scale - 1.0))) if keep.any() else None
     if not (0.001 < abs(scale) < 1000.0):
-        return {"mode": "degenerate", "scale": 1.0, "n_pairs": n,
-                "resid_ratio": resid}
-    return {"mode": "keypoints", "scale": scale, "n_pairs": n,
-            "resid_ratio": resid}
+        return {"mode": "degenerate", "scale": 1.0, "n_pairs": n, "resid_ratio": resid}
+    return {"mode": "keypoints", "scale": scale, "n_pairs": n, "resid_ratio": resid}
 
 
 def fill_depth_holes(depth: np.ndarray, iterations: int = 4) -> np.ndarray:
@@ -345,14 +342,14 @@ def fill_depth_holes(depth: np.ndarray, iterations: int = 4) -> np.ndarray:
     treats as "no occluder" (alpha=1).
     """
     from scipy import ndimage
+
     d = np.asarray(depth, dtype=np.float32)
     valid = ~np.isnan(d)
     if valid.all() or not valid.any():
         return d
     iters = max(1, int(iterations))
     # Distance (in pixels) to the nearest valid pixel and its index.
-    dist, (iy, ix) = ndimage.distance_transform_edt(
-        ~valid, return_distances=True, return_indices=True)
+    dist, (iy, ix) = ndimage.distance_transform_edt(~valid, return_distances=True, return_indices=True)
     within = dist <= iters
     if not within.any():
         return d

@@ -27,8 +27,9 @@ from steps import dynhamr_official as bridge
 from tests.test_dynhamr_bridge import prediction_fields
 
 
-@unittest.skipUnless(os.environ.get("EGO2ROBOT_DYNHAMR_REPO"),
-                     "set EGO2ROBOT_DYNHAMR_REPO to test the actual upstream loader")
+@unittest.skipUnless(
+    os.environ.get("EGO2ROBOT_DYNHAMR_REPO"), "set EGO2ROBOT_DYNHAMR_REPO to test the actual upstream loader"
+)
 class DynhamrLoaderIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,15 +38,14 @@ class DynhamrLoaderIntegration(unittest.TestCase):
         root = Path(cls.temporary.name)
         repo = os.environ["EGO2ROBOT_DYNHAMR_REPO"]
         compatibility = Path(bridge.__file__).with_name("dynhamr_compat.patch")
-        paths = [line.split(" b/", 1)[1]
-                 for line in compatibility.read_text().splitlines()
-                 if line.startswith("diff --git ")]
+        paths = [
+            line.split(" b/", 1)[1] for line in compatibility.read_text().splitlines() if line.startswith("diff --git ")
+        ]
         paths.append("dyn-hamr/data/tools.py")
         for path in paths:
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(subprocess.check_output(
-                ["git", "-C", repo, "show", f"fa9cd74:{path}"]))
+            target.write_bytes(subprocess.check_output(["git", "-C", repo, "show", f"fa9cd74:{path}"]))
         subprocess.run(["git", "apply", "--check", str(compatibility)], cwd=root, check=True)
         subprocess.run(["git", "apply", str(compatibility)], cwd=root, check=True)
 
@@ -65,15 +65,16 @@ class DynhamrLoaderIntegration(unittest.TestCase):
         for name in ("preprocess_cameras", "preprocess_frames", "preprocess_tracks"):
             setattr(vidproc, name, None)
         modules = {
-            "body_model": body_model, "util.logger": logger,
-            "geometry.camera": camera, package_name: package,
+            "body_model": body_model,
+            "util.logger": logger,
+            "geometry.camera": camera,
+            package_name: package,
             f"{package_name}.vidproc": vidproc,
         }
         previous = {name: sys.modules.get(name) for name in modules}
         sys.modules.update(modules)
         try:
-            spec = importlib.util.spec_from_file_location(
-                f"{package_name}.dataset", root / "dyn-hamr/data/dataset.py")
+            spec = importlib.util.spec_from_file_location(f"{package_name}.dataset", root / "dyn-hamr/data/dataset.py")
             cls.dataset_module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cls.dataset_module)
         finally:
@@ -100,8 +101,7 @@ class DynhamrLoaderIntegration(unittest.TestCase):
         raw["keypoints_2d"][1] += 10
         np.savez(root / "predictions.npz", **raw)
         output = root / "inputs"
-        bridge._write_dynhamr_inputs(
-            output, video, "seq", root / "predictions.npz")
+        bridge._write_dynhamr_inputs(output, video, "seq", root / "predictions.npz")
         return output
 
     def load_dataset(self, output, track_ids="000-001", interp=True):
@@ -112,8 +112,7 @@ class DynhamrLoaderIntegration(unittest.TestCase):
             "cameras": str(output / "dynhamr/cameras/seq/shot-0"),
         }
         with contextlib.redirect_stdout(io.StringIO()):
-            dataset = self.dataset_module.MultiPeopleDataset(
-                sources, "seq", tid_spec=track_ids, is_static=True)
+            dataset = self.dataset_module.MultiPeopleDataset(sources, "seq", tid_spec=track_ids, is_static=True)
             dataset.load_data(interp_input=interp)
         return dataset
 
@@ -124,18 +123,18 @@ class DynhamrLoaderIntegration(unittest.TestCase):
                 dataset = self.load_dataset(output, interp=interp)
                 self.assertEqual((dataset.start_idx, dataset.end_idx), (0, 7))
                 np.testing.assert_array_equal(
-                    dataset.track_vis_masks[0], [False, True, False, False, False, True, False])
+                    dataset.track_vis_masks[0], [False, True, False, False, False, True, False]
+                )
                 np.testing.assert_array_equal(
-                    dataset.track_vis_masks[1], [False, False, True, False, True, False, False])
-                expected_visibility = (
-                    [-1, 1, 0, 0, 0, 1, -1], [-1, -1, 1, 0, 1, -1, -1])
+                    dataset.track_vis_masks[1], [False, False, True, False, True, False, False]
+                )
+                expected_visibility = ([-1, 1, 0, 0, 0, 1, -1], [-1, -1, 1, 0, 1, -1, -1])
                 for side, expected in enumerate(expected_visibility):
                     observed = np.asarray(expected) > 0
                     joints = dataset.data_dict["joints2d"][side]
-                    np.testing.assert_array_equal(
-                        dataset.data_dict["vis_mask"][side], expected)
+                    np.testing.assert_array_equal(dataset.data_dict["vis_mask"][side], expected)
                     np.testing.assert_array_equal(joints[~observed], 0)
-                    np.testing.assert_allclose(joints[observed, :, 2], .8 if side == 0 else .9)
+                    np.testing.assert_allclose(joints[observed, :, 2], 0.8 if side == 0 else 0.9)
                     self.assertTrue(np.isfinite(dataset.data_dict["init_trans"][side]).all())
                 self.assertEqual(len(dataset.get_camera_data()["cam_R"]), 7)
 
@@ -143,12 +142,14 @@ class DynhamrLoaderIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "keypoints.json"
             for confidence, coordinate, visible in (
-                    (0., 20., False), (.2, 20., False), (.8, float("nan"), False),
-                    (.8, 20., True)):
+                (0.0, 20.0, False),
+                (0.2, 20.0, False),
+                (0.8, float("nan"), False),
+                (0.8, 20.0, True),
+            ):
                 with self.subTest(confidence=confidence, coordinate=coordinate):
-                    body = np.tile([coordinate, 20., confidence], (21, 1))
-                    file.write_text(json.dumps({
-                        "people": [{"pose_keypoints_2d": body.reshape(-1).tolist()}]}))
+                    body = np.tile([coordinate, 20.0, confidence], (21, 1))
+                    file.write_text(json.dumps({"people": [{"pose_keypoints_2d": body.reshape(-1).tolist()}]}))
                     self.assertEqual(self.dataset_module.keypoints_visible(file), visible)
 
     def test_track_selection_counts_observations_instead_of_placeholder_files(self):
@@ -156,10 +157,11 @@ class DynhamrLoaderIntegration(unittest.TestCase):
             output = self.make_inputs(Path(tmp))
             empty = output / "dynhamr/track_preds/seq/002"
             empty.mkdir()
-            body = np.tile([20., 20., 0.], (21, 1))
+            body = np.tile([20.0, 20.0, 0.0], (21, 1))
             for frame in range(7):
-                (empty / f"{frame:06d}_keypoints.json").write_text(json.dumps({
-                    "people": [{"pose_keypoints_2d": body.reshape(-1).tolist()}]}))
+                (empty / f"{frame:06d}_keypoints.json").write_text(
+                    json.dumps({"people": [{"pose_keypoints_2d": body.reshape(-1).tolist()}]})
+                )
             with patch.object(self.dataset_module, "MIN_TRACK_LEN", 0):
                 dataset = self.load_dataset(output, track_ids="all")
             self.assertEqual(dataset.track_ids, ["000", "001"])

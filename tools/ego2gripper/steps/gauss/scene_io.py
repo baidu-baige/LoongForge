@@ -45,6 +45,7 @@ def resolve_n_frames(state_dir: Optional[str], zarr_dir: str, ep: str) -> int:
                     if arr.ndim >= 1 and arr.shape[0] > 0:
                         return int(arr.shape[0])
     import zarr
+
     z = zarr.open_group(str(Path(zarr_dir) / ep), mode="r")
     n_img = int(z["images.front_1"].shape[0])
     n_pose = int(z["obs_head_pose"].shape[0]) if "obs_head_pose" in z else n_img
@@ -57,6 +58,7 @@ def read_head_poses(zarr_dir: str, ep: str, n: int) -> np.ndarray:
     Same source and indexing as retarget's ``load_episode_world``.
     """
     import zarr
+
     z = zarr.open_group(str(Path(zarr_dir) / ep), mode="r")
     return np.asarray(z["obs_head_pose"][:n], dtype=np.float64)
 
@@ -133,7 +135,7 @@ def read_vlen_frames(ep_dir: str, arr_name: str, indices) -> List[bytes]:
             cache[shard_i] = (raw, idx)
         raw, idx = cache[shard_i]
         off, ln = int(idx[inner][0]), int(idx[inner][1])
-        decoded = zstandard.decompress(raw[off:off + ln])
+        decoded = zstandard.decompress(raw[off : off + ln])
         objs = vlen.decode(decoded)
         out[pos[frame_i]] = bytes(objs[0]) if len(objs) else b""
     return out
@@ -142,12 +144,14 @@ def read_vlen_frames(ep_dir: str, arr_name: str, indices) -> List[bytes]:
 def _decode_jpeg(blob: bytes) -> np.ndarray:
     """Decode a JPEG blob to RGB (simplejpeg -> OpenCV -> PIL)."""
     import simplejpeg
+
     try:
         return simplejpeg.decode_jpeg(blob, colorspace="RGB")
     except Exception:
         pass
     try:
         import cv2
+
         arr = np.frombuffer(blob, dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is not None:
@@ -156,6 +160,7 @@ def _decode_jpeg(blob: bytes) -> np.ndarray:
         pass
     from io import BytesIO
     from PIL import Image
+
     return np.asarray(Image.open(BytesIO(blob)).convert("RGB"))
 
 
@@ -171,6 +176,7 @@ def resolve_fy(zarr_dir: str, ep: str, n: int, fy_cli: Optional[float]) -> float
     if fy_cli is not None and float(fy_cli) > 0:
         return float(fy_cli)
     from .. import config
+
     ep_attrs, _ = config.fallback_episode_attrs(str(Path(zarr_dir) / ep))
     fy = config.dataset_fy_for_height(ep_attrs or {}, SCENE_H)
     return float(fy) if fy is not None else DEFAULT_FY
@@ -183,9 +189,7 @@ def bg_effective_size(bg_path: str) -> Tuple[int, int, int, int]:
     4 px of H.264 padding top and bottom, so its effective scene is 360x640.
     Every other source (e.g. 640x480 Path B) is used at native resolution.
     """
-    probe = sp.run(
-        ["ffmpeg", "-hide_banner", "-i", str(bg_path), "-f", "null", "-"],
-        capture_output=True, text=True)
+    probe = sp.run(["ffmpeg", "-hide_banner", "-i", str(bg_path), "-f", "null", "-"], capture_output=True, text=True)
     m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", probe.stderr or "")
     if m:
         v_w, v_h = int(m.group(1)), int(m.group(2))
@@ -204,6 +208,4 @@ def make_k(fy: float, width: int, height: int) -> np.ndarray:
     ``fovy = 2*atan((h/2)/fy)`` (episode.py).  Rendering the gauss depth with
     this K makes the depth grid pixel-identical to the robot depth grid.
     """
-    return np.array([[fy, 0.0, width / 2.0],
-                     [0.0, fy, height / 2.0],
-                     [0.0, 0.0, 1.0]], dtype=np.float64)
+    return np.array([[fy, 0.0, width / 2.0], [0.0, fy, height / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
