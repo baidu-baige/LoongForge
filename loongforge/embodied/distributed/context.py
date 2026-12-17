@@ -9,6 +9,22 @@ import torch
 import torch.distributed as dist
 
 
+def bound_rank_device() -> torch.device | None:
+    """Device known during eager construction, before the trainer supplies its context."""
+    if dist.is_available() and dist.is_initialized():
+        return dist.group.WORLD.bound_device_id
+    return None
+
+
+def resolve_loss_group(group: dist.ProcessGroup | None, *, training: bool) -> dist.ProcessGroup | None:
+    """Keep evaluation local. Standalone training uses the default group until a trainer binds one."""
+    if not training:
+        return None
+    if group is None and dist.is_available() and dist.is_initialized():
+        return dist.group.WORLD
+    return group
+
+
 class DistributedContext:
     """Global distributed context — single instance throughout training lifetime."""
 
@@ -18,6 +34,7 @@ class DistributedContext:
         self.local_rank: int = 0
         self.world_size: int = 1
         self.device: torch.device = torch.device("cpu")
+        self.data_parallel_group: dist.ProcessGroup | None = None
         self.stage_timing_group = None
         self._initialized: bool = False
 
@@ -41,6 +58,9 @@ class DistributedContext:
         except Exception:
             dist.destroy_process_group()
             raise
+        # Both axes of the current HSDP mesh consume distinct samples.
+        # A parallel wrapper may supply a narrower data-parallel group.
+        self.data_parallel_group = dist.group.WORLD
         self._initialized = True
 
     @property
@@ -60,6 +80,8 @@ class DistributedContext:
 
     def destroy(self):
         """Clean up distributed process groups."""
+        # Borrowed from the default process group or the parallel wrapper.
+        self.data_parallel_group = None
         if self._initialized:
             if self.stage_timing_group is not None:
                 dist.destroy_process_group(self.stage_timing_group)

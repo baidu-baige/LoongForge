@@ -27,6 +27,7 @@ CPU, and the seven-step orchestration is width independent.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
 
 import pytest
@@ -35,13 +36,16 @@ import torch
 from loongforge.embodied.model.arch.builder import (
     STEP_HOOK_EVENTS, DiffusionDraw, DiffusionRuntime, WorldModel)
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
-from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
+from loongforge.embodied.model.arch.diffusion.loss import Bsmntw, FrameDeltaTarget
 from loongforge.embodied.model.arch.diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
+from loongforge.embodied.model.arch.diffusion.spec import DiffusionSpec, StreamNoising
 from loongforge.embodied.model.arch.diffusion.timesteps import RngPolicy, TimestepSampler
 from loongforge.embodied.model.arch.pairs import pairs
+from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
-from loongforge.embodied.model.arch.streams.conditions import InjectionKind
-from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
+from loongforge.embodied.model.arch.streams.conditions import ConditionSpec, InjectionKind
+from loongforge.embodied.model.arch.streams.engine import AttentionGroup, JointAttentionEngine
+from loongforge.embodied.model.arch.visibility.mask import pack_key_masks
 
 from test_arch_blocks import BATCH, CONTEXT_LEN, tiny_spec
 
@@ -115,6 +119,19 @@ def with_losses(spec: WorldModelSpec, *losses: LossSpec) -> WorldModelSpec:
 # ---- 1. it runs ----
 
 
+@pytest.mark.parametrize("width", [2, 4])
+def test_narrow_rope_heads_can_use_temporal_pairs_only(width):
+    base = tiny_spec("fastwam")
+    group, = base.attention_groups
+    streams = tuple(replace(stream, head_dim=width) for stream in group.streams)
+    spec = replace(base, attention_groups=(replace(group, streams=streams),))
+    model = world(spec)
+    loss, _ = model(fake_batch(spec))
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.blocks["video"]._freqs.shape[-1] == width // 2
+
+
 def test_forward_returns_a_scalar_loss_and_one_metric_per_term(spec):
     """I4's signature: ``(loss, metrics)`` with a 0-dim loss, not [B], not a dict.
 
@@ -185,6 +202,84 @@ def test_condition_encoders_are_the_third_parameter_namespace(spec):
     # the host slot's width
     assert tuple(model.condition_encoders["proprio"].weight.shape) == \
         (spec.condition("text").width, spec.condition("proprio").source_width)
+
+
+def test_head_without_declared_conditions_receives_an_empty_read_only_mapping():
+    class UnconditionalHead(torch.nn.Module):
+        def __init__(self, *, spec, geometry, world):
+            super().__init__()
+            self.output_width = spec.output_width
+
+        def forward(self, hidden, *, timestep_embedding, conditions):
+            assert dict(conditions) == {}
+            with pytest.raises(TypeError):
+                conditions["text"] = None
+            return hidden[..., :self.output_width]
+
+    base = tiny_spec("fastwam")
+    action = replace(base.head("action_flow"), impl=Spec(UnconditionalHead))
+    spec = replace(base, heads=(base.head("video_flow"), action))
+    world(spec)(fake_batch(spec))
+
+
+def test_head_reads_only_declared_conditions_with_masks_and_gradients():
+    class TextHead(torch.nn.Module):
+        def __init__(self, *, spec, geometry, world):
+            super().__init__()
+            self.output_width = spec.output_width
+
+        def forward(self, hidden, *, timestep_embedding, conditions):
+            assert tuple(conditions) == ("text",)
+            text = conditions["text"]
+            with pytest.raises(TypeError):
+                conditions["other"] = text
+            value = (text.value[:, :, 0] * text.key_valid).sum(dim=1)
+            return value[:, None, None].expand(-1, hidden.shape[1], self.output_width)
+
+    base = tiny_spec("fastwam")
+    text = replace(base.condition("text"), mask_key="context_mask")
+    action = replace(base.head("action_flow"), impl=Spec(TextHead), conditions=("text",))
+    loss = LossSpec(name="action", head=action.name, target_key="teacher")
+    spec = replace(base, heads=(action,), conditions=(text, base.condition("proprio")), losses=(loss,))
+    batch = fake_batch(spec)
+    batch["teacher"] = torch.zeros_like(batch["action"])
+    batch["context"] = torch.ones_like(batch["context"], requires_grad=True)
+    batch["context_mask"] = torch.zeros(BATCH, CONTEXT_LEN, dtype=torch.bool)
+    batch["context_mask"][:, 0] = True
+    value, _ = world(spec)(batch)
+    torch.testing.assert_close(value, torch.tensor(1.0))
+    value.backward()
+    grad = batch["context"].grad
+    assert (grad[:, 0, 0] > 0).all()
+    assert torch.count_nonzero(grad[:, 1:]) == 0
+
+
+def test_head_condition_names_are_validated_at_construction():
+    base = tiny_spec("fastwam")
+    head = base.head("action_flow")
+    with pytest.raises(TypeError, match="conditions"):
+        replace(head, conditions="text")
+    with pytest.raises(ValueError, match="duplicates"):
+        replace(head, conditions=("text", "text"))
+    with pytest.raises(ValueError, match="does not consume conditions"):
+        world(replace(base, heads=(base.head("video_flow"), replace(head, conditions=("text",)))))
+    for name in ("missing", "proprio"):
+        conditions = tuple(replace(cond, enabled=False) if cond.name == name else cond for cond in base.conditions)
+        heads = (base.head("video_flow"), replace(head, conditions=(name,)))
+        with pytest.raises(ValueError, match=f"HeadSpec.*{name}"):
+            replace(base, heads=heads, conditions=conditions)
+
+
+def test_loss_override_receives_runtime_and_head_outputs():
+    class CustomModel(WorldModel):
+        def compute_losses(self, runtime, outputs, *, step, batch=None):
+            assert set(outputs) == {"video_flow", "action_flow"}
+            return super().compute_losses(runtime, outputs, step=step, batch=batch)
+
+    spec = tiny_spec("fastwam")
+    model = CustomModel(spec, engine=JointAttentionEngine(backend="dense"), layout=spec.build_layout())
+    loss, _ = model(fake_batch(spec))
+    assert torch.isfinite(loss)
 
 
 def test_head_outputs_have_the_shape_of_the_raw_tensor(spec):
@@ -351,6 +446,12 @@ def test_stream_names_come_from_the_spec_not_the_batch(spec):
 # ---- 6. the three paths that raise on purpose ----
 
 
+def _unweighted_fastwam_spec():
+    # Sampler and layout checks should exercise their own contracts independently of timestep weights.
+    spec = tiny_spec("fastwam")
+    return replace(spec, losses=tuple(replace(loss, weight_of=None) for loss in spec.losses))
+
+
 def test_per_axis_noising_raises_instead_of_broadcasting():
     """A per-frame timestep *raises* in the default ``add_noise``.
 
@@ -360,7 +461,7 @@ def test_per_axis_noising_raises_instead_of_broadcasting():
     up, yet ``[B, 1, 1]`` multiplies a 5-D tensor just fine, which would
     silently downgrade per-frame noise to per-sample noise.
     """
-    base = tiny_spec("fastwam")
+    base = _unweighted_fastwam_spec()
     per_frame = TimestepSampler(
         distribution=base.diffusion.sampler_for("video").distribution,
         broadcast=BroadcastSpec(axes=("frame",)))
@@ -518,13 +619,13 @@ def test_timestep_weight_on_a_stream_without_timesteps_is_rejected():
     group = base.attention_groups[0]
     streams = tuple(replace(stream, needs_timestep=False, timestep_embed_width=None)
                     if stream.name == "action" else stream for stream in group.streams)
-    timesteps = tuple((name, sampler) for name, sampler in base.diffusion.timesteps
-                      if name != "action")
+    timesteps = {name: sampler for name, sampler in base.diffusion.timesteps
+                 if name != "action"}
     losses = tuple(replace(loss, weight_of=Bsmntw()) if loss.head == "action_flow" else loss
                    for loss in base.losses)
     with pytest.raises(ValueError, match="draws none"):
         replace(base, attention_groups=(replace(group, streams=streams),),
-                diffusion=replace(base.diffusion, timesteps=timesteps),
+                diffusion=replace(base.diffusion, timesteps=pairs(timesteps)),
                 losses=losses)
 
 
@@ -637,11 +738,9 @@ def test_all_padded_action_steps_give_a_zero_action_loss():
     assert metrics["loss_action_flow"].item() == 0.0
 
 
-def test_video_frame_padding_folds_onto_full_length_latent_frames():
-    """``image_is_pad`` folds onto latent frames. ``runtime.loss_valid_mask`` keeps
-    the full length; the clean first frame's column is dropped only in
-    ``_loss_value``, together with prediction and target, as fastwam's video
-    loss does (``mot/fastwam.py:487-499``).
+def test_video_frame_padding_drops_the_clean_prefix_column():
+    """``image_is_pad`` folds onto latent frames, then the clean first frame's
+    column goes, as fastwam's video loss does (``mot/fastwam.py:487-499``).
 
     13 pixel frames make 4 latent frames: the first alone, then 4 pixel frames
     each. Padding pixel frames 7-12 pads only latent frame 3, since latent
@@ -655,12 +754,466 @@ def test_video_frame_padding_folds_onto_full_length_latent_frames():
     pad = torch.zeros(BATCH, spec.geometry.num_frames, dtype=torch.bool)
     pad[1, 7:] = True
     batch = fake_batch(spec, image_is_pad=pad)
+    full = spec.loss_mask_of("video").valid(
+        batch, model._raw_tensor(batch, spec.stream("video")), stream="video",
+        temporal_stride=spec.geometry.vae_temporal_stride)
+    assert full.tolist() == [[True] * 4, [True, True, True, False]]
     runtime = model.add_noise(batch, model.draw(batch))
-    assert runtime.loss_valid_mask["video"].tolist() == [[True, True, True, True],
-                                                    [True, True, True, False]]
+    assert runtime.loss_valid_mask["video"].tolist() == [[True, True, True], [True, True, False]]
 
 
 def test_loss_mask_on_an_unknown_stream_is_rejected():
     base = tiny_spec("vpp2")
     with pytest.raises(ValueError, match="loss_masks names unknown streams"):
         replace(base, loss_masks=(("text", LossMaskSpec("context_mask")),))
+
+
+@pytest.mark.parametrize("bad", [
+    {"video": StreamNoising()},
+    [("video", StreamNoising())],
+    (["video", StreamNoising()],),
+    (("video",),),
+    ((1, StreamNoising()),),
+    (("video", object()),),
+])
+def test_stream_noising_rejects_invalid_declarations(bad):
+    with pytest.raises(TypeError, match="stream_noising"):
+        DiffusionSpec(timesteps=(), stream_noising=bad)
+
+
+def test_stream_noising_rejects_duplicate_and_unknown_streams():
+    base = tiny_spec("fastwam")
+    with pytest.raises(ValueError, match="stream_noising.*duplicate.*video"):
+        replace(base.diffusion, stream_noising=(
+            ("video", StreamNoising()), ("video", StreamNoising(frame_start=1)),
+        ))
+    with pytest.raises(ValueError, match="stream_noising.*unknown.*timesteps"):
+        replace(base, diffusion=replace(base.diffusion, stream_noising=(("unknown", StreamNoising()),)))
+
+
+def test_stream_noising_preserves_declaration_order_and_default_policy():
+    base = tiny_spec("fastwam").diffusion
+    video = StreamNoising(frame_start=1)
+    action = StreamNoising()
+    policies = (("action", action), ("video", video))
+    spec = replace(base, stream_noising=policies)
+    assert spec.stream_noising == policies
+    assert spec.noising_for("video") is video
+    assert spec.noising_for("action") is action
+    assert base.stream_noising == ()
+    assert base.noising_for("video") == StreamNoising()
+
+
+@pytest.mark.parametrize("policy", (StreamNoising(), StreamNoising(value_mask=lambda batch, raw: None)))
+def test_empty_noising_policy_preserves_noncontiguous_draws(policy):
+    spec = tiny_spec("vpp2")
+    batch = fake_batch(spec)
+    batch["action"] = batch["action"].transpose(0, 1).contiguous().transpose(0, 1)
+    assert not batch["action"].is_contiguous()
+    plain = world(spec)
+    # Policy lookup must not change the sampler's draw order.
+    policies = (("action", policy), ("video", StreamNoising()))
+    scoped = world(replace(spec, diffusion=replace(spec.diffusion, stream_noising=policies)))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        expected = plain.draw(batch)
+        rng = torch.get_rng_state()
+        torch.manual_seed(17)
+        actual = scoped.draw(batch)
+        assert torch.equal(torch.get_rng_state(), rng)
+    torch.testing.assert_close(actual.noise["action"], expected.noise["action"], rtol=0, atol=0, check_stride=True)
+    assert torch.equal(actual.model_timesteps["action"], expected.model_timesteps["action"])
+
+
+@pytest.mark.parametrize("stream", ("video", "action"))
+def test_add_noise_rejects_broadcastable_epsilon(stream):
+    base = tiny_spec("fastwam")
+    spec = replace(base, diffusion=replace(
+        base.diffusion, stream_noising=(("video", StreamNoising(frame_start=1)),)))
+    model = world(spec)
+    batch = fake_batch(spec)
+    draw = model.draw(batch)
+    eps = draw.noise[stream]
+    # After slicing off frame zero, one remaining frame would broadcast to the window.
+    short = eps[:, :, :2] if stream == "video" else eps[:1]
+    with pytest.raises(ValueError, match=rf"{stream}.*DiffusionDraw.noise.*shape"):
+        model.add_noise(batch, replace(draw, noise={**draw.noise, stream: short}))
+
+
+def test_external_draw_zeros_memory_and_preserves_the_callers_noise():
+    base = tiny_spec("fastwam")
+    calls = []
+
+    def all_valid(batch, raw):
+        calls.append(None)
+        return None
+
+    policy = StreamNoising(frame_start=1, value_mask=all_valid)
+    spec = replace(base, diffusion=replace(base.diffusion, stream_noising=(("video", policy),)))
+    model = world(spec)
+    batch = fake_batch(spec)
+    draw = model.draw(batch)
+    model.add_noise(batch, draw)
+    assert len(calls) == 1
+    eps = torch.ones_like(batch["video"])
+    manual = DiffusionDraw({**draw.noise, "video": eps}, draw.sigma, draw.model_timesteps)
+    rng = torch.get_rng_state()
+    runtime = model.add_noise(batch, manual)
+    assert len(calls) == 2
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert eps.eq(1).all()
+    assert not runtime.noise["video"][:, :, :1].any()
+    assert runtime.noise["video"][:, :, 1:].eq(1).all()
+    assert not runtime.targets["video"][:, :, :1].any()
+
+
+@pytest.mark.parametrize("bad", [True, torch.tensor([float("nan")])])
+def test_value_mask_requires_bool_tensor_or_none(bad):
+    base = tiny_spec("fastwam")
+    policy = StreamNoising(value_mask=lambda batch, raw: bad)
+    spec = replace(base, diffusion=replace(base.diffusion, stream_noising=(("action", policy),)))
+    with pytest.raises(TypeError, match="action.*value_mask.*bool"):
+        world(spec).draw(fake_batch(spec))
+
+
+def test_frame_operations_reject_incompatible_streams_at_construction():
+    spec = tiny_spec("vpp2")
+    with pytest.raises(ValueError, match="action.*frame_start.*5-D"):
+        policy = StreamNoising(frame_start=1)
+        replace(spec, diffusion=replace(spec.diffusion, stream_noising=(("action", policy),)))
+    with pytest.raises(ValueError, match="video.*frame_start.*must leave"):
+        policy = StreamNoising(frame_start=spec.geometry.latent_grid[0])
+        replace(spec, diffusion=replace(spec.diffusion, stream_noising=(("video", policy),)))
+    with pytest.raises(ValueError, match="FrameDeltaTarget.*5-D.*action"):
+        replace(spec, losses=(replace(spec.losses[0], target_fn=FrameDeltaTarget(stream="action")),))
+
+
+def test_stream_noising_window_and_value_mask_preserve_clean_prefix_and_rng():
+    """``StreamNoising`` draws window-only noise, zeros invalid cells and keeps prefix clean."""
+    base = tiny_spec("fastwam")
+    diffusion = replace(
+        base.diffusion,
+        stream_noising=(
+            ("video", StreamNoising(frame_start=1, value_mask=lambda batch, raw: batch["video_valid"])),
+            ("action", StreamNoising(value_mask=lambda batch, raw: batch["action_valid"])),
+        ),
+    )
+    spec = replace(base, diffusion=diffusion)
+    model = world(spec)
+    batch = fake_batch(spec)
+    video_valid = torch.ones((BATCH, 1, 1, *batch["video"].shape[-2:]), dtype=torch.bool)
+    video_valid[:, :, :, -1:, :] = False
+    action_valid = torch.ones_like(batch["action"], dtype=torch.bool)
+    action_valid[:, -1:, :] = False
+    batch["video_valid"] = video_valid
+    batch["action_valid"] = action_valid
+
+    torch.manual_seed(0)
+    draw = model.draw(batch)
+    runtime = model.add_noise(batch, draw)
+    assert torch.equal(draw.noise["video"][:, :, :1], torch.zeros_like(batch["video"][:, :, :1]))
+    assert torch.equal(runtime.targets["video"][:, :, :1], torch.zeros_like(batch["video"][:, :, :1]))
+    expected_prefix = batch["video"][:, :, :1].masked_fill(~video_valid, 0.0)
+    assert torch.equal(runtime.noised["video"][:, :, :1], expected_prefix)
+    assert (runtime.noised["video"][:, :, :, -1:, :] == 0).all()
+    assert (runtime.targets["video"][:, :, :, -1:, :] == 0).all()
+    assert (runtime.noised["action"][:, -1:, :] == 0).all()
+    assert (runtime.targets["action"][:, -1:, :] == 0).all()
+
+    with pytest.raises(ValueError, match="frame_start=2 exceeds TokenTimestep.clean_prefix=1"):
+        bad_diffusion = replace(
+            base.diffusion,
+            stream_noising=(("video", StreamNoising(frame_start=2)),),
+        )
+        replace(base, diffusion=bad_diffusion)
+
+
+def test_noising_window_without_clean_prefix_cannot_create_zero_supervision():
+    base = tiny_spec("vpp2")
+    with pytest.raises(ValueError, match="frame_start.*requires TokenTimestep.clean_prefix"):
+        policy = StreamNoising(frame_start=1)
+        replace(base, diffusion=replace(base.diffusion, stream_noising=(("video", policy),)))
+
+
+def test_invalid_layout_and_attention_results_name_the_hook():
+    base = tiny_spec("fastwam")
+    with pytest.raises(ValueError, match="layout_transform must return TokenLayout"):
+        replace(base, layout_transform=lambda layout: None)
+    spec = replace(base, attention_masks=lambda *args: None)
+    model = world(spec)
+    batch = fake_batch(spec)
+    with pytest.raises(TypeError, match="attention_masks must return.*key_valid.*query_valid"):
+        model.add_noise(batch, model.draw(batch))
+
+
+def test_layout_transform_must_preserve_the_declared_stream_order():
+    def swap_names(layout):
+        first, second = layout.segments
+        return replace(layout, segments=(
+            replace(first, stream=second.stream), replace(second, stream=first.stream),
+        ))
+
+    with pytest.raises(ValueError, match="layout_transform.*stream order"):
+        replace(tiny_spec("fastwam"), layout_transform=swap_names)
+
+
+def test_sampler_axes_are_checked_against_the_final_layout_at_construction():
+    base = _unweighted_fastwam_spec()
+    samplers = dict(base.diffusion.timesteps)
+    samplers["video"] = replace(samplers["video"], broadcast=BroadcastSpec(("extra",)))
+    diffusion = replace(base.diffusion, timesteps=pairs(samplers))
+    with pytest.raises(ValueError, match="extra"):
+        replace(base, diffusion=diffusion)
+
+    def add_label(layout):
+        return layout.with_labels(extra=torch.arange(layout.total))
+
+    with torch.device("meta"):
+        spec = replace(base, diffusion=diffusion, layout_transform=add_label)
+    layout = spec.build_layout()
+    assert layout.labels_of("extra").device.type == "cpu"
+    assert not base.build_layout().has_label("extra")
+    with pytest.raises(ValueError, match="extra"):
+        replace(spec, layout_transform=None)
+
+
+def test_stream_loss_masks_reject_mutable_or_duplicate_declarations():
+    base = tiny_spec("vpp2")
+    with pytest.raises(TypeError, match="loss_masks.*tuple"):
+        replace(base, loss_masks=dict(base.loss_masks))
+    with pytest.raises(ValueError, match="loss_masks.*duplicate"):
+        replace(base, loss_masks=base.loss_masks * 2)
+    assert base.loss_mask_of("video") is None
+
+
+def test_invalid_stream_loss_mask_is_a_spec_error():
+    with pytest.raises(ValueError, match="loss_masks.*action.*LossMaskBuilder"):
+        replace(tiny_spec("vpp2"), loss_masks=(("action", object()),))
+
+
+@pytest.mark.parametrize("bad", ("short_batch", "wrong_length", "key_dtype", "query_dtype", "query_batch", "unknown"))
+def test_attention_masks_are_validated_before_group_slicing(bad):
+    base = tiny_spec("fastwam")
+    layout = base.build_layout()
+    if bad == "short_batch":
+        keys = pack_key_masks(layout, {s.stream: torch.ones(1, s.length, dtype=torch.bool) for s in layout.segments})
+        masks = keys, {}
+    elif bad == "wrong_length":
+        masks = torch.ones(BATCH, layout.total + 1, dtype=torch.bool), {}
+    elif bad == "key_dtype":
+        masks = torch.ones(BATCH, layout.total), {}
+    elif bad == "query_batch":
+        masks = None, {"video": torch.ones(1, layout.range_of("video").length, dtype=torch.bool)}
+    else:
+        name = "video" if bad == "query_dtype" else "unknown"
+        masks = None, {name: torch.ones(BATCH, layout.range_of("video").length)}
+    spec = replace(base, attention_masks=lambda *args: masks)
+    model = world(spec)
+    batch = fake_batch(spec)
+    with pytest.raises((ValueError, KeyError), match="key_valid|query_valid|unknown"):
+        model.add_noise(batch, model.draw(batch))
+
+
+@pytest.mark.parametrize("bad", [(None,), (None, None), (None, []), (None, {}, {})])
+def test_attention_masks_require_a_pair_with_a_query_mapping(bad):
+    spec = replace(tiny_spec("fastwam"), attention_masks=lambda *args: bad)
+    model = world(spec)
+    batch = fake_batch(spec)
+    with pytest.raises(TypeError, match="attention_masks.*query_valid"):
+        model.add_noise(batch, model.draw(batch))
+
+
+def test_query_only_attention_masks_snapshot_the_hook_mapping():
+    base = tiny_spec("fastwam")
+    valid = torch.ones(BATCH, base.geometry.action_horizon, dtype=torch.bool)
+    source = {"action": valid}
+    spec = replace(base, attention_masks=lambda *args: (None, source))
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    source.clear()
+    assert runtime.key_valid is None
+    assert runtime.query_valid["action"] is valid
+
+
+def test_world_model_attention_masks_populates_runtime_masks():
+    """Attention masks populate key and query validity independently of the loss mask."""
+    base = tiny_spec("vpp2")
+
+    def build_masks(batch, model_spec, layout, clean_streams):
+        del batch, model_spec
+        bsz = clean_streams["video"].shape[0]
+        return (
+            torch.ones(bsz, layout.total, dtype=torch.bool),
+            {"video": torch.ones(bsz, layout.range_of("video").length, dtype=torch.bool)},
+        )
+
+    spec = replace(base, attention_masks=build_masks)
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    assert runtime.key_valid is not None and runtime.key_valid.shape == (BATCH, model.layout.total)
+    assert "video" in runtime.query_valid
+    assert runtime.loss_valid_mask == {}
+
+
+def test_attention_groups_slice_static_and_runtime_masks_in_layout_order(monkeypatch):
+    base = tiny_spec("fastwam")
+    groups = tuple(AttentionGroup((stream,), num_layers=stream.num_layers) for stream in base.streams)
+    layout = base.build_layout()
+    keys = torch.ones(BATCH, layout.total, dtype=torch.bool)
+    keys[0, 1] = False
+    keys[1, -1] = False
+    queries = torch.ones(BATCH, layout.range_of("action").length, dtype=torch.bool)
+    queries[0, -1] = False
+    spec = replace(base, attention_groups=groups,
+                   attention_masks=lambda *args: (keys, {"action": queries}))
+    model = world(spec)
+    reference = world(base).plans[0]
+    seen = []
+    run = model.engine.run
+
+    def check_run(group, inputs, modules, plan, group_layout, **kwargs):
+        name, = group.stream_names
+        segment = layout.range_of(name)
+        region = slice(segment.start, segment.stop)
+        assert group_layout.stream_names == (name,) and group_layout is plan.layout
+        assert torch.equal(plan.structural, reference.structural[region, region])
+        assert torch.equal(plan.key_valid, keys[:, region])
+        assert kwargs.get("query_valid") == ({"action": queries} if name == "action" else None)
+        seen.append(name)
+        return run(group, inputs, modules, plan, group_layout, **kwargs)
+
+    monkeypatch.setattr(model.engine, "run", check_run)
+    loss, _ = model(fake_batch(spec))
+    assert loss.isfinite() and seen == ["video", "action"]
+    loss.backward()
+    assert all(plan.key_valid is None for plan in model.plans.values())
+
+
+def test_diffusion_spec_validates_samplers_freezes_snapshot_and_preserves_order():
+    """``DiffusionSpec`` validates ``TimestepSampler`` values, freezes maps and preserves RNG order."""
+    base = tiny_spec("fastwam")
+    with pytest.raises(TypeError, match=r"DiffusionSpec\.timesteps\['video'\] must be a TimestepSampler"):
+        DiffusionSpec(timesteps=(("video", "not-a-sampler"),))  # type: ignore[arg-type]
+
+    source = dict(base.diffusion.timesteps)
+    with pytest.raises(TypeError, match="tuple"):
+        replace(base.diffusion, timesteps=source)
+    diff = replace(base.diffusion, timesteps=pairs(source))
+    source["extra"] = source["video"]
+    assert "extra" not in diff.timestep_streams
+    with pytest.raises(TypeError):
+        diff.timesteps["extra"] = source["video"]  # type: ignore[index]
+
+    reversed_samplers = tuple(reversed(base.diffusion.timesteps))
+    rev_spec = replace(base, diffusion=replace(base.diffusion, timesteps=reversed_samplers))
+    model = world(rev_spec)
+    batch = fake_batch(rev_spec)
+    torch.manual_seed(17)
+    draw = model.draw(batch)
+    torch.manual_seed(17)
+    manual = _replay(model, batch, ("noise", "timestep"))
+    steps = rev_spec.diffusion.schedule.num_train_timesteps
+    for name, _ in reversed_samplers:
+        sigma, t = rev_spec.diffusion.sampler_for(name).rng.quantize(
+            manual[name, "timestep"], num_train_timesteps=steps, sample_dtype=batch[name].dtype,
+        )
+        assert torch.equal(draw.noise[name], manual[name, "noise"])
+        assert torch.equal(draw.sigma[name], sigma)
+        assert torch.equal(draw.model_timesteps[name], t)
+
+
+def test_existing_positional_spec_arguments_retain_their_meaning():
+    cond = ConditionSpec("text", InjectionKind.CROSS_ATTENTION, ("video",), 16, None, None,
+                         "context", None, None, "text_mask", False, 0.25)
+    assert not cond.enabled and cond.dropout_prob == 0.25 and not cond.require_mask
+
+    base = tiny_spec("fastwam")
+    original = base.losses[0]
+    mask = LossMaskSpec("term_pad", unit="video_frame")
+    loss = LossSpec(original.name, None, original.head, original.objective, original.weight,
+                    original.ramp, original.broadcast, True, original.weight_of, None, mask)
+    assert loss.loss_mask is mask and loss.target_ref is None
+    spec = WorldModelSpec(base.model_type, base.geometry, base.attention_groups,
+                          base.diffusion, base.heads, (loss,), base.conditions, base.visibility,
+                          base.loss_masks, base.token_labels, "sdpa", None)
+    assert spec.attention_backend == "sdpa" and spec.layout_transform is None
+
+
+def test_missing_optional_masks_do_not_insert_batch_fields():
+    base = tiny_spec("fastwam")
+    model = world(base)
+    batch = defaultdict(lambda: torch.ones(1, 1, dtype=torch.bool), fake_batch(base))
+    keys = tuple(batch)
+    loss, _ = model(batch)
+    assert torch.isfinite(loss)
+    assert tuple(batch) == keys
+
+
+def test_forward_and_direct_hooks_receive_the_same_encoded_batch():
+    base = tiny_spec("vpp2")
+    seen = []
+
+    def value_mask(batch, raw):
+        seen.append(batch)
+        return None
+
+    def target(batch, clean, spec):
+        seen.append(batch)
+        return clean["action"]
+
+    def attention(batch, spec, layout, clean):
+        seen.append(batch)
+        return None, {}
+
+    policy = StreamNoising(value_mask=value_mask)
+    spec = replace(base, attention_masks=attention,
+                   diffusion=replace(base.diffusion, stream_noising=(("action", policy),)),
+                   losses=(LossSpec("action", head="action_flow", target_fn=target),))
+    model = world(spec)
+    batch = fake_batch(spec)
+    model.add_noise(batch, model.draw(batch))
+    model(batch)
+    assert len(seen) == 6 and all(value is batch for value in seen)
+
+
+def test_noising_policy_owns_window_draw_and_schedule_application():
+    spec = tiny_spec("fastwam")
+    raw = torch.arange(2 * 3 * 5 * 4 * 2, dtype=torch.float32).reshape(2, 3, 5, 4, 2)
+    valid = torch.ones(2, 1, 3, 1, 1, dtype=torch.bool)
+    valid[0, :, 1] = False
+    policy = StreamNoising(frame_start=2)
+    sigma = torch.tensor([0.25, 0.75])
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(581)
+        eps = torch.randn_like(raw[:, :, 2:].contiguous()).masked_fill(~valid, 0)
+        after_draw = torch.get_rng_state()
+        torch.manual_seed(581)
+        noise = policy.draw_noise(raw, stream="video", valid_mask=valid)
+        clean, noised, effective_eps, target = policy.add_noise(
+            raw, noise, sigma, stream="video", schedule=spec.diffusion.schedule, clean_prefix=3, valid_mask=valid,
+        )
+        assert torch.equal(after_draw, torch.get_rng_state())
+    assert torch.equal(noise, effective_eps)
+    assert torch.equal(noise[:, :, 2:], eps)
+    assert not noise[:, :, :2].any() and not target[:, :, :2].any()
+    assert torch.equal(clean[:, :, :2], raw[:, :, :2])
+    assert torch.equal(noised[:, :, :3], clean[:, :, :3])
+    assert not noised[0, :, 3].any() and not target[0, :, 3].any()
+    torch.testing.assert_close(target[:, :, 2:], eps - clean[:, :, 2:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape,start,prefix", [
+    ((1, 2, 3), None, 1),
+    ((1, 2, 3, 4, 4), 2, 1),
+    ((1, 2, 3, 4, 4), 0, 3),
+    ((1, 2, 3, 4, 4), None, -1),
+    ((1, 2, 3, 4, 4), None, True),
+])
+def test_noising_policy_rejects_invalid_clean_prefix(shape, start, prefix):
+    raw = torch.ones(shape)
+    policy = StreamNoising(frame_start=start)
+    with pytest.raises(ValueError, match="clean_prefix"):
+        policy.add_noise(raw, torch.zeros_like(raw), torch.tensor([0.5]), stream="sensor",
+                         schedule=tiny_spec("fastwam").diffusion.schedule, clean_prefix=prefix)

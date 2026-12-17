@@ -22,16 +22,40 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from torch import Tensor
 
 if TYPE_CHECKING:
+    import torch.distributed as dist
+
+    from .diffusion.loss import LossSpec
     from .diffusion.timesteps import TimestepSampler
     from .layout import TokenLayout
+    from .spec.world import WorldModelSpec
 
-__all__ = ["GateInputs", "LossGate", "LossObjective", "ReduceInputs", "Reducer",
-           "TimestepWeight", "WeightInputs"]
+__all__ = [
+    "GateInputs", "LossGate", "LossMaskBuilder", "LossObjective",
+    "ReduceInputs", "Reducer", "ReducerContext", "SpecCheckable", "StreamWindowMask",
+    "TargetBuilder", "TimestepWeight", "TypedLossMask", "WeightInputs",
+]
+
+
+@runtime_checkable
+class SpecCheckable(Protocol):
+    """Optional construction-time spec check implemented by targets or gates."""
+
+    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+        ...
+
+
+@runtime_checkable
+class TypedLossMask(Protocol):
+    """Optional mask-granularity declaration on a ``LossMaskBuilder``."""
+
+    @property
+    def mask_kind(self) -> Literal["unit", "element"]:
+        ...
 
 
 @dataclass(frozen=True)
@@ -49,6 +73,14 @@ class GateInputs:
 
 
 @dataclass(frozen=True)
+class ReducerContext:
+    """Per-step DP group and encoded batch forwarded uniformly to every ``Reducer``."""
+
+    group: dist.ProcessGroup | None = None
+    batch: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class ReduceInputs:
     """One loss term before reduction, as a ``Reducer`` receives it.
 
@@ -61,11 +93,13 @@ class ReduceInputs:
         target: Regression target, same shape as ``prediction``.
         weight: Timestep weight from ``LossSpec.weight_of``, ``[B]`` or
             ``[B, units]``; None for no weighting.
-        valid_mask: bool ``[B, T]`` over the objective's token axis, True
+        valid_mask: bool over the objective's units or elements, True
             where the unit counts; None when every unit counts.
         active: bool ``[B]`` from ``LossSpec.gate``, True where the sample
             counts; None when every sample counts.
         layout: The model's ``TokenLayout``, for per-token reductions.
+        context: Shared per-step batch and data-parallel group.
+        weight_axes: Named non-batch axes for broadcasting timestep weights.
     """
 
     prediction: Tensor
@@ -74,6 +108,8 @@ class ReduceInputs:
     valid_mask: Tensor | None = None
     active: Tensor | None = None
     layout: TokenLayout | None = None
+    context: ReducerContext = ReducerContext()
+    weight_axes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,24 +144,28 @@ class LossObjective(ABC):
     elementwise error.
     """
 
+    # True only when unreduced errors retain all prediction axes.
+    elementwise = False
+
+    @property
+    def unit_axis(self) -> int | None:
+        """Input axis retained in a [B, units] error, if the objective guarantees that form."""
+        return None
+
+    def check_mask(self, mask: LossMaskBuilder, *, loss: str, stream: str) -> None:
+        """Reject known incompatible masks when the reducer delegates masking to this objective."""
+
     @abstractmethod
     def unreduced(self, prediction: Tensor, target: Tensor) -> Tensor:
-        """``[B, ...]`` x ``[B, ...]`` -> ``[B, ...]`` elementwise error, no reduction.
-
-        Implementations define the pointwise objective (squared error, cosine
-        distance, etc.) without collapsing any axis. Used by ``Reducer`` to
-        apply per-frame or per-token weighting before reduction.
-        """
+        """Return errors with the token, frame or element axes needed for weighting."""
         ...
 
     @abstractmethod
     def __call__(self, prediction: Tensor, target: Tensor, *,
                  valid_mask: Tensor | None = None) -> Tensor:
-        """``[B, ...]`` x ``[B, ...]`` -> ``[B]`` per-sample loss.
+        """Return [B] errors, counting only True positions in an optional [B, T] mask.
 
-        ``valid_mask`` is a bool ``[B, T]`` over the objective's token axis
-        (True counts); an objective without a masked reduction raises when
-        given one.
+        Objectives without masked reduction must reject a supplied mask.
         """
         ...
 
@@ -143,6 +183,15 @@ class Reducer(ABC):
     applying weights and collapsing.
     """
 
+    def check(self, loss: LossSpec) -> None:
+        """Check local constraints when the loss term is declared."""
+
+    def check_mask(self, loss: LossSpec, mask: LossMaskBuilder | None, *, stream: str) -> None:
+        """Check the effective mask once the source stream and inherited masks are known."""
+
+    def check_raw_mask(self, loss: LossSpec, mask: LossMaskBuilder, *, raw_ndim: int) -> None:
+        """Check known raw stream shapes. Auxiliary projections may have a different rank."""
+
     @abstractmethod
     def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
         """Compute one loss term from ``objective``, returning a 0-D scalar tensor.
@@ -151,6 +200,54 @@ class Reducer(ABC):
         ``inputs.active`` is set and this reducer does not implement it.
         """
         ...
+
+
+@runtime_checkable
+class LossMaskBuilder(Protocol):
+    """Build a validity mask for a stream or an individual loss term.
+
+    ``valid()`` returns a bool tensor aligned with the loss target or error
+    (True counts), or ``None`` when every unit in the batch is valid.
+    """
+
+    @property
+    def batch_keys(self) -> tuple[str, ...]:
+        """Batch keys the shell should forward into ``WorldModel`` when present."""
+        ...
+
+    def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
+              temporal_stride: int = 1) -> Tensor | None:
+        """Compute a bool validity mask aligned with ``raw`` (True counts), or ``None`` when unmasked.
+
+        Only reads batch mask flags and aligns them to ``raw``'s shape/device; shape checks
+        prevent silent broadcasting and never inspect tensor values or mutate inputs.
+        """
+        ...
+
+
+@runtime_checkable
+class StreamWindowMask(LossMaskBuilder, Protocol):
+    """A video mask that declares whether it covers the clean prefix as well as the target."""
+
+    def covers_stream(self, batch: Mapping[str, Any], *, frames: int, temporal_stride: int) -> bool:
+        """Return True to align the mask before slicing off the clean prefix."""
+        ...
+
+
+def _check_loss_mask(mask: object, owner: str) -> None:
+    """Validate structural conformance to the ``LossMaskBuilder`` protocol."""
+    if not (
+        isinstance(mask, LossMaskBuilder)
+        and callable(mask.valid)
+        and isinstance(mask.batch_keys, tuple)
+        and all(isinstance(key, str) for key in mask.batch_keys)
+    ):
+        raise TypeError(
+            f"{owner} must implement LossMaskBuilder (e.g. LossMaskSpec) with valid() and tuple[str, ...] batch_keys, "
+            f"got {type(mask).__name__}"
+        )
+    if isinstance(mask, StreamWindowMask) and not callable(mask.covers_stream):
+        raise TypeError(f"{owner}.covers_stream must be callable")
 
 
 class LossGate(ABC):
@@ -186,6 +283,9 @@ class TimestepWeight(ABC):
     returns None.
     """
 
+    # Pointwise weights inherit the sampler's axes. Other weights can construct per-unit values.
+    preserves_timestep_axes: ClassVar[bool] = False
+
     def check(self, sampler: TimestepSampler, *, loss: str) -> None:
         """Construction-time check against the source stream's sampler.
 
@@ -196,4 +296,19 @@ class TimestepWeight(ABC):
     @abstractmethod
     def __call__(self, inputs: WeightInputs) -> Tensor:
         """Training timesteps -> weights, ``[B]`` or ``[B, units]``."""
+        ...
+
+
+class TargetBuilder(Protocol):
+    """Builds a derived supervision target from clean stream tensors (Lane C).
+
+    Called by ``WorldModel.add_noise`` with the batch, the (value-masked) clean
+    stream tensors, and the active ``WorldModelSpec`` so derived targets such as
+    inter-frame deltas live on ``LossSpec.target_fn`` rather than in a
+    ``WorldModel`` subclass.
+    """
+
+    def __call__(self, batch: Mapping[str, Any], clean_streams: Mapping[str, Tensor],
+                 spec: WorldModelSpec) -> Tensor:
+        """Return the supervision target tensor for one ``LossSpec``."""
         ...
