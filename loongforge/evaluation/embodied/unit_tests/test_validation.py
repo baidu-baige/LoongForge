@@ -89,3 +89,76 @@ def test_an_empty_shard_is_not_masked_by_another_shard_over_producing() -> None:
     assert report["unexpected"] == 0
     # But shard "b" produced nothing, so the run is not covered.
     assert not report["ok"]
+
+
+def test_validate_plan_robodojo_offline_checks_launched_and_artifacts(monkeypatch, tmp_path) -> None:
+    """Offline RoboDojo validation checks plan['launched'] order and validates worker artifacts."""
+    import json
+    import sys
+    import pytest
+
+    from loongforge.evaluation.embodied.orchestrator import validation as val_mod
+
+    shard = {
+        "id": "t/custom/seed17/eps=0-0",
+        "overrides": {
+            "benchmark": {
+                "task_name": "t",
+                "env_cfg_type": "custom",
+                "seed": 17,
+                "episode_offset": 0,
+                "layout_ids": [4],
+            }
+        },
+        "expected": 1,
+    }
+    plan = {
+        "family": "robodojo",
+        "shards": [shard],
+        "launched": [shard["id"]],
+    }
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+
+    # Incomplete worker -> strict CLI exits 1
+    monkeypatch.setattr(
+        sys, "argv", ["validation", "--output-dir", str(tmp_path), "--plan", str(plan_path), "--strict"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        val_mod.main()
+    assert excinfo.value.code == 1
+
+    # Complete worker artifacts -> strict CLI succeeds with ok=True
+    worker = tmp_path / "worker_0"
+    worker.mkdir(parents=True, exist_ok=True)
+    (worker / "results.jsonl").write_text(
+        json.dumps({
+            "benchmark": "robodojo",
+            "task_suite": "t",
+            "env_cfg_type": "custom",
+            "seed": 17,
+            "episode_id": "t/custom/seed17/episode0",
+            "episode_idx": 0,
+            "layout_id": 4,
+            "planned_layout_id": 4,
+            "success": 1,
+            "skipped": False,
+            "run_id": "offline_ok",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (worker / "robodojo_summary.json").write_text(
+        json.dumps({"completed": True, "returncode": 0, "run_id": "offline_ok"}),
+        encoding="utf-8",
+    )
+    val_mod.main()
+    report = val_mod.validate_plan(tmp_path, plan)
+    assert report["ok"] is True
+    assert report["evaluated"] == 1
+    assert report["successes"] == 1
+
+    # Mismatched launched list (truncated, reordered, or extra) must be rejected
+    for bad_launched in ([], ["other/id"], [shard["id"], shard["id"]]):
+        bad_plan = {**plan, "launched": bad_launched}
+        with pytest.raises(ValueError, match="launched"):
+            val_mod.validate_plan(tmp_path, bad_plan)

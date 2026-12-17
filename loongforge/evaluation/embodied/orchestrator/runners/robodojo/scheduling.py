@@ -163,7 +163,9 @@ def report(output_dir: Path, shards: list[Shard]) -> tuple[dict[str, Any], dict[
 def run_resident_batch(
     config: dict[str, Any], shards: list[Shard], indices: list[int],
     slots: list[tuple[str, int]], output_dir: Path,
-    timeout_sec: float = 0.0, stagger_sec: float = 0.0, *, max_attempts: int | None = None,
+    timeout_sec: float = 0.0, stagger_sec: float = 0.0, *,
+    max_attempts: int | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[dict[int, int], list[int]]:
     """Keep one resident per slot; push retries ahead of untouched transactions."""
     from loongforge.evaluation.embodied.orchestrator.runners import robodojo_runner as runner
@@ -248,21 +250,41 @@ def run_resident_batch(
         executor.shutdown(wait=True, cancel_futures=True)
         for session in sessions:
             session.close()
+    if stats_out is not None:
+        total_attempts = sum(attempts.values())
+        total_retries = sum(max(0, count - 1) for count in attempts.values())
+        repair_rounds_used = max(
+            (max(0, count - coordinator.MAX_ATTEMPTS) for count in attempts.values()),
+            default=0,
+        )
+        stats_out.update(
+            resident_unit_attempts=total_attempts,
+            resident_retries=total_retries,
+            repair_rounds=repair_rounds_used,
+        )
     return returncodes, sorted(index for index, rc in returncodes.items() if rc)
 
 
 def run_shards(
     config: dict[str, Any], shards: list[Shard], slots: list[tuple[str, int]], output_dir: Path,
     dispatch: Callable, *, timeout_sec: float, stagger_sec: float, max_repair_rounds: int,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[list[int], int]:
     """Execute the original plan. The worker index is reused, including for repair."""
     indices = list(range(len(shards)))
     if kit_group_units(config) > 1:
+        resident_stats: dict[str, Any] = {}
         _, failed = run_resident_batch(
             config, shards, indices, slots, output_dir, timeout_sec, stagger_sec,
             max_attempts=coordinator.MAX_ATTEMPTS + max_repair_rounds,
+            stats_out=resident_stats,
         )
-        return failed, 0
+        if stats_out is not None:
+            stats_out.update(
+                resident_retries=int(resident_stats.get("resident_retries", 0)),
+                resident_unit_attempts=int(resident_stats.get("resident_unit_attempts", 0)),
+            )
+        return failed, int(resident_stats.get("repair_rounds", 0))
 
     def launch_config(config, shard, url, worker, **placement):
         # Resume from official artifacts, never from a previous worker verdict.

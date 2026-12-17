@@ -369,10 +369,10 @@ def _launch_unit(
     gpu: int | None = None,
     pin_gpu: bool = False,
     sim_gpu: int | None = None,
-    build_config: Callable[..., Dict[str, Any]] = _shard_config,
+    build_config: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> subprocess.Popen:
     """Launch one unit as an ``orchestrator.run`` subprocess pointed at its server."""
-    shard_cfg = build_config(
+    shard_cfg = (build_config or _shard_config)(
         config, shard, external_url, str(output_dir / f"worker_{index}"),
         gpu=gpu, pin_gpu=pin_gpu, worker_index=index,
     )
@@ -1049,6 +1049,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             # One counter per unit slot: the worker turns it into a candidate-seed
             # salt, so a retry walks seeds the previous launch never tried.
             launch_attempts: Dict[Tuple[Any, str, int], int] = {}
+            scheduler_stats: Dict[str, Any] = {}
             if family_scheduler is not None:
                 def dispatch(shards, indices, **worker_hooks):
                     return _run_batch(
@@ -1060,6 +1061,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 failed_units, repair_rounds = family_scheduler.run_shards(
                     config, plan, slots, output_dir, dispatch, timeout_sec=unit_timeout,
                     stagger_sec=stagger_sec, max_repair_rounds=max_repair_rounds,
+                    stats_out=scheduler_stats,
                 )
             else:
                 _, failed_units = _run_batch(
@@ -1127,8 +1129,13 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             flush=True,
         )
     if not validation["ok"]:
+        retry_detail = (
+            f" ({scheduler_stats['resident_retries']} resident retry attempt(s))"
+            if "resident_retries" in scheduler_stats
+            else ""
+        )
         print(
-            f"[coordinator] WARNING: coverage still incomplete after {repair_rounds} repair round(s) "
+            f"[coordinator] WARNING: coverage still incomplete after {repair_rounds} repair round(s){retry_detail} "
             "-- this run needs a human; the score is partial",
             file=sys.stderr,
             flush=True,
@@ -1156,6 +1163,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "n_sims_per_server": n_per_server,
         "concurrency": concurrency,
         "n_units": len(plan),
+        # Distinct worker_i unit directories; in-place resident retries do not
+        # allocate new worker directories and are reported separately below.
         "n_units_launched": len(all_shards),
         "repair_rounds": repair_rounds,
         "unit_timeout_sec": unit_timeout,
@@ -1167,5 +1176,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "validation": validation,
         "summary": summary,
     }
+    if "resident_retries" in scheduler_stats:
+        result["resident_retries"] = int(scheduler_stats["resident_retries"])
+        result["resident_unit_attempts"] = int(scheduler_stats["resident_unit_attempts"])
     (output_dir / "coordinator_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
