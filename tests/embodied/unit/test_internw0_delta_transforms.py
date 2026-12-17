@@ -71,6 +71,33 @@ def _image_sample(images):
     )
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_custom_text_template_keeps_the_original_vlm_instruction(defer):
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import DEFAULT_ROBOT_PROMPT
+
+    seen = []
+
+    def encode(*, frames, prompts, **kwargs):
+        seen.extend(prompts)
+        return torch.ones(1, 2, 4), torch.ones(1, 2, dtype=torch.bool)
+
+    config = InternW0DataConfig(prompt_template="Task: {task}", require_text_embedding_cache=False,
+                                require_vlm_cache=False)
+    transform = InternW0KeyMappingTransform(
+        InternW0DeltaConfig(action_vlm_context_width=4), config,
+        vlm_online_encoder=encode, defer_vlm_online_encoding=defer,
+    )
+    sample = _image_sample(torch.zeros(11, 3, 32, 48))
+    sample["task"] = "pick cup."
+    result = transform(sample)
+    assert result["prompt"] == "Task: pick cup."
+    assert (result["vlm_prompt"] if defer else seen[0]) == DEFAULT_ROBOT_PROMPT.format(task="pick cup.")
+    sample["prompt"] = result["prompt"]
+    del sample["task"]
+    with pytest.raises(ValueError, match="task"):
+        transform(sample)
+
+
 def test_libero_training_augmentation_replays_and_preserves_padded_state():
     raw = torch.rand(11, 3, 32, 48, generator=torch.Generator().manual_seed(3))
     sample = _image_sample(raw)

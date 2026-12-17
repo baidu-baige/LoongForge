@@ -15,7 +15,6 @@ from typing import Any, Dict, List
 
 import torch
 import torch.nn.functional as F
-from torchvision.transforms.functional import to_tensor
 
 from loongforge.embodied.data.datasets.transforms.base import BaseTransform
 
@@ -23,6 +22,7 @@ from loongforge.embodied.data.datasets.transforms.base import BaseTransform
 # ═══════════════════════════════════════════════════════════════
 # Image resize utilities (formerly image_utils.py)
 # ═══════════════════════════════════════════════════════════════
+
 
 def resize_with_pad(
     images: torch.Tensor,
@@ -253,6 +253,8 @@ class ImageTransform(BaseTransform):
     def _to_tensor(self, img) -> torch.Tensor:
         """Convert input (PIL/ndarray/tensor) to [C, H, W] float in [0, 1]."""
         if not isinstance(img, torch.Tensor):
+            from torchvision.transforms.functional import to_tensor
+
             return to_tensor(img)  # PIL/ndarray → (C, H, W) float [0, 1]
         t = img.float()
         if t.max() > 1.0:

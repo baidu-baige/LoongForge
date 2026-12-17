@@ -178,7 +178,7 @@ class InternW0KeyMappingTransform(BaseTransform):
 
     def _prompt(self, data: dict[str, Any]) -> str:
         task = str(data.get("prompt", data.get("task", "")))
-        return format_robot_prompt(task, DEFAULT_PROMPT)
+        return format_robot_prompt(task, self.data_cfg.prompt_template)
 
     def _action(self, data: dict[str, Any]) -> dict[str, torch.Tensor]:
         return encode_action_fields(
@@ -210,6 +210,12 @@ class InternW0KeyMappingTransform(BaseTransform):
         if context is None or mask is None:
             if self.data_cfg.require_vlm_cache:
                 raise FileNotFoundError("InternW0 requires a complete VLM cache context/mask pair for this sample")
+            # Keep the VLM instruction independent of custom T5 wrappers. The
+            # default wrapper also preserves the community punctuation policy.
+            if self.data_cfg.native_pretrain or self.data_cfg.prompt_template != DEFAULT_PROMPT:
+                if data.get("task") is None:
+                    raise ValueError("Online VLM requires the raw task when using a custom text template")
+                prompt = DEFAULT_PROMPT.format(task=data["task"])
             if self._defer_vlm_online_encoding:
                 images = vlm_current_frames(data, augmentation).squeeze(0).squeeze(0)
                 views = images.shape[0]

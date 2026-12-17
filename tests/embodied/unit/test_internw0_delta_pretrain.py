@@ -153,6 +153,42 @@ def _source_config(tmp_path):
     )
 
 
+@pytest.mark.parametrize("template", [
+    "plain", "{{task}}", "{task}{task}", "{other}", "{task.x}", "{task[0]}",
+    "{task!r}", "{task:>5}", "{task", "{task}}",
+])
+def test_invalid_prompt_template_rejected_before_processing(tmp_path, template):
+    with pytest.raises(ValueError, match="source.*prompt_template"):
+        replace(_source_config(tmp_path), prompt_template=template)
+    with pytest.raises(ValueError, match="prompt_template"):
+        InternW0DataConfig(prompt_template=template)
+
+
+def test_manifest_t5_and_online_vlm_use_the_same_raw_task(tmp_path):
+    from dataclasses import asdict
+
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import DEFAULT_ROBOT_PROMPT
+    from tools.embodied.precompute_text_embeds import _source_prompts
+
+    source = replace(_source_config(tmp_path), prompt_template="Scene: {task}")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(json.dumps({"sources": [asdict(source)]}))
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    task = "Scene: pick cup."
+    (meta / "tasks.jsonl").write_text(json.dumps({"task_index": 0, "task": "  " + task + " "}))
+    (text, _, _), = _source_prompts(SimpleNamespace(manifest=manifest))
+    transform = pretrain_dataset.InternW0PretrainTransform(
+        InternW0DeltaConfig(action_vlm_context_width=4),
+        InternW0DataConfig(native_pretrain=True, require_vlm_cache=False),
+        fields=None, source=source,
+    )
+    sample = {"task": task, "vlm_current_images": torch.zeros(1, 3, 8, 8)}
+    assert transform._prompt(sample) == text == "Scene: Scene: pick cup."
+    online = transform._vlm_inputs(sample, text, None)
+    assert online["vlm_prompt"] == DEFAULT_ROBOT_PROMPT.format(task=task)
+
+
 def test_manifest_loader_rejects_duplicate_source_names(tmp_path):
     from dataclasses import asdict
 

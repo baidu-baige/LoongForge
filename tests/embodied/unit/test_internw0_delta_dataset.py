@@ -655,6 +655,31 @@ def test_text_precompute_requires_the_exact_destination_tag(tmp_path, monkeypatc
     assert old.read_bytes() == b"previous encoder"
 
 
+def test_custom_posttrain_prompt_matches_offline_cache_key(tmp_path):
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_transform import (
+        InternW0KeyMappingTransform,
+    )
+    from tools.embodied.precompute_text_embeds import _source_prompts, cache_path
+
+    _v2(tmp_path, 0)
+    template = "{{robot}} Task: {task}."
+    args = SimpleNamespace(manifest=None, dataset_root=[tmp_path], prompt_template=template,
+                           output_dir=tmp_path, cache_tag="tag")
+    prompt, directory, tag = next(_source_prompts(args))
+    model = InternW0DeltaConfig()
+    cfg = InternW0DataConfig(prompt_template=template, text_embedding_cache_dir=str(directory),
+                            text_embedding_cache_tag=tag)
+    transform = InternW0KeyMappingTransform(model, cfg)
+    task = LeRobotV2Dataset(tmp_path, action_horizon=1)[0]["task"]
+    assert transform._prompt({"task": task}) == prompt == "{robot} Task: task 0."
+    path = cache_path(directory, prompt, 128, tag)
+    torch.save({"context": torch.ones(128, 4096), "mask": torch.ones(128, dtype=torch.bool)}, path)
+    context, mask = transform._feature_cache.load_text(
+        transform._prompt({"task": task}), length=128, width=4096, encoder_id="other",
+    )
+    assert mask.all() and context.eq(1).all()
+
+
 def test_posttrain_text_cache_hashes_the_same_untrimmed_prompt_as_the_reader(tmp_path):
     from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_transform import FastWAMKeyMappingTransform
     from loongforge.embodied.data.datasets.fastwam.transforms.precompute_text_embeds import (

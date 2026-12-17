@@ -13,11 +13,15 @@ it only cost a backward pass nobody reads.
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
+import sys
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
+import pytest
 import torch
 
 from loongforge.embodied.data.datasets.fastwam.transforms.fastwam_collator import (
@@ -170,7 +174,7 @@ def test_wan_text_cache_formats_prompt_and_extracts_payload():
 
 
 def test_wan_text_precompute_returns_regular_cpu_tensors():
-    from loongforge.embodied.data.datasets.fastwam.transforms.precompute_text_embeds import encode_batch
+    from loongforge.embodied.model.fastwam.wan.text_encoder import encode_batch
 
     weight = torch.nn.Parameter(torch.ones(3, 4))
 
@@ -206,3 +210,49 @@ def test_compute_linear_norm_params_shared_primitives():
     z_scale, z_offset = compute_linear_norm_params({"mean": [2.0], "std": [4.0]}, mode="mean_std")
     torch.testing.assert_close(z_scale, torch.tensor([1.0 / (4.0 + 1e-8)]))
     torch.testing.assert_close(z_offset, torch.tensor([-2.0 / (4.0 + 1e-8)]))
+
+
+@pytest.mark.parametrize(("template", "text", "expected"), [
+    ("Task: {task}", "Task: pick", "Task: pick"),
+    ("ab{task}bc", "abc", "ababcbc"),
+    ("ab{task}bc", "abpickbc", "abpickbc"),
+    ("{{task}} {task} {{ok}}", "pick", "{task} pick {ok}"),
+    ("{task}", "  pick  ", "  pick  "),
+])
+def test_wan_prompt_uses_the_selected_template(template, text, expected):
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import format_robot_prompt
+
+    assert format_robot_prompt(text, template) == expected
+    assert format_robot_prompt(expected, template) == expected
+
+
+def test_video_description_is_not_necessarily_a_rendered_task():
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+        DEFAULT_ROBOT_PROMPT, format_robot_prompt,
+    )
+
+    task = "A video recorded yesterday shows a robot."
+    assert format_robot_prompt(task) == DEFAULT_ROBOT_PROMPT.format(task=task)
+
+
+@pytest.mark.parametrize("as_module", [False, True])
+def test_fastwam_cache_hit_needs_no_reader_or_image_packages(tmp_path, as_module):
+    from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import cache_path, format_robot_prompt
+
+    root = Path(__file__).resolve().parents[3]
+    module = "loongforge.embodied.data.datasets.fastwam.transforms.precompute_text_embeds"
+    path = root.joinpath(*module.split(".")).with_suffix(".py")
+    entry = ["-m", module] if as_module else [str(path)]
+    cache_path(tmp_path, format_robot_prompt(PROMPT), 128, "wan22ti2v5b").touch()
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys\n"
+        "for name in ('lerobot', 'torchdata', 'torchvision', 'PIL', 'cv2', 'albumentations', "
+        "'loongforge.embodied.model'):\n    sys.modules[name] = None\n"
+    )
+    result = subprocess.run(
+        [sys.executable, *entry, "--prompt", PROMPT, "--output-dir", str(tmp_path)],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(root)))},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "0 need encoding" in result.stderr

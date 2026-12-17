@@ -133,3 +133,18 @@ def test_lambda_linear_does_not_require_train_or_decay_steps():
     )
     optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
     assert build_scheduler(optimizer, args) is not None
+
+
+@pytest.mark.parametrize("decay, expected", [(0, 0.2), (-1, None)])
+def test_direct_warmup_factor_uses_effective_steps(decay, expected):
+    args = SimpleNamespace(
+        lr_decay_style="linear_warmup_cosine_annealing", lr_warmup_iters=5, lr_warmup_start_factor=0.2,
+        lr_decay_iters=decay, train_iters=50, min_lr=MIN_LR,
+    )
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=PEAK_LR)
+    if expected is None:
+        with pytest.raises(ValueError, match="effective warmup steps"):
+            build_scheduler(optimizer, args)
+        assert optimizer.param_groups[0]["lr"] == PEAK_LR
+    else:
+        assert build_scheduler(optimizer, args).get_last_lr()[0] == pytest.approx(PEAK_LR * expected)

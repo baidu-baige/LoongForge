@@ -3,7 +3,6 @@
 
 """FastWAM collator for LoongForge embodied dataloaders."""
 
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -16,18 +15,6 @@ from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
     extract_cached_text_payload,
     model_id_to_enc_id,
 )
-
-
-def _ensure_fastwam_on_path() -> None:
-    """Insert the FastWAM ``src`` directory into ``sys.path`` if present."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidate = parent / "FastWAM" / "src"
-        if candidate.is_dir():
-            path = str(candidate)
-            if path not in sys.path:
-                sys.path.insert(0, path)
-            return
 
 
 @dataclass

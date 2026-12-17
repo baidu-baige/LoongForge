@@ -7,7 +7,6 @@ import json
 from typing import Any, Dict, List, Optional
 
 import torch
-import torchvision.transforms.functional as TF
 
 from loongforge.embodied.data.datasets.transforms.base import BaseTransform
 from loongforge.embodied.data.datasets.transforms.registry import (
@@ -65,6 +64,8 @@ class FastWAMKeyMappingTransform(BaseTransform):
             #   1. per-camera bilinear resize to [image_size, image_size]
             #   2. horizontal concat → [T, C, image_size, image_size*n_cam]
             #   3. normalize(0.5, 0.5) → [-1, 1]
+            import torchvision.transforms.functional as TF
+
             resized = [
                 TF.resize(img, [self.image_size, self.image_size],
                           interpolation=TF.InterpolationMode.BILINEAR, antialias=True)

@@ -36,20 +36,8 @@ from typing import Iterable
 
 import torch
 
-if __package__:
-    from loongforge.embodied.data.datasets import lerobot_metadata
-    from loongforge.embodied.data.datasets.transforms.utils import wan_text_cache
-else:
-    # Direct script execution must also work without importing the dataset package or LeRobot.
-    import sys
-
-    datasets_dir = Path(__file__).resolve().parents[2]
-    sys.path[:0] = [str(datasets_dir), str(datasets_dir / "transforms" / "utils")]
-    try:
-        import lerobot_metadata
-        import wan_text_cache
-    finally:
-        del sys.path[:2]
+from loongforge.embodied.data.datasets import lerobot_metadata
+from loongforge.embodied.data.datasets.transforms.utils import wan_text_cache
 
 
 DEFAULT_MODEL_ID = "Wan-AI/Wan2.2-TI2V-5B"
@@ -210,7 +198,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-else:
-    # Keep the original module exports without loading the model package for standalone cache hits.
-    from loongforge.embodied.model.fastwam.wan.text_encoder import encode_batch as encode_batch
-    from loongforge.embodied.model.fastwam.wan.text_encoder import resolve_dtype as resolve_dtype

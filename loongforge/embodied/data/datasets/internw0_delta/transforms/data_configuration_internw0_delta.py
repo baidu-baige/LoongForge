@@ -9,6 +9,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
+    validate_prompt_template,
+)
+
 if TYPE_CHECKING:
     from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
     from loongforge.embodied.train.training_args import TrainingArgs
@@ -75,10 +80,16 @@ class InternW0DataConfig:
     cache_validation_require_checksums: bool = True
     cache_max_cached_shards: int = 8
 
+    # Posttraining T5 only. Pretraining uses the template in each source manifest.
+    prompt_template: str = DEFAULT_ROBOT_PROMPT
+
     # Reference only. The parser does not serialize this field.
     model_cfg: Any = field(default=None, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
+        validate_prompt_template(self.prompt_template, field="data.prompt_template")
+        if self.native_pretrain and self.prompt_template != DEFAULT_ROBOT_PROMPT:
+            raise ValueError("Set prompt_template on each pretraining source in the manifest")
         if self.native_posttrain_recipe not in {None, "libero", "robotwin", "robodojo", "ebench", "ebench_joint_ee"}:
             raise ValueError(f"Unsupported InternW0 native posttrain recipe: {self.native_posttrain_recipe!r}")
         if self.native_pretrain and self.native_posttrain_recipe:

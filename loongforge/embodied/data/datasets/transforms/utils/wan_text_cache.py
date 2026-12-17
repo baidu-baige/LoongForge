@@ -8,20 +8,54 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
+from string import Formatter
 from typing import Any
 
 import torch
 
+# FastWAM, VPP2 and InternW0-Delta share DEFAULT_PROMPT in datasets/lerobot/robot_video_dataset.py.
+# The rendered UTF-8 bytes also identify precomputed T5 cache entries.
 DEFAULT_ROBOT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
 
 
+@lru_cache(maxsize=64)
+def _prompt_parts(template: str) -> tuple[str, str]:
+    """Parse one plain task slot, preserving literal braces and whitespace."""
+    prefix = suffix = ""
+    found = False
+    for literal, name, spec, conversion in Formatter().parse(template):
+        if found:
+            suffix += literal
+        else:
+            prefix += literal
+        if name is not None:
+            if found or name != "task" or spec or conversion is not None:
+                raise ValueError("expected exactly one plain {task} field")
+            found = True
+    if not found:
+        raise ValueError("missing {task} field")
+    return prefix, suffix
+
+
+def validate_prompt_template(template: str, *, field: str) -> None:
+    """Reject malformed templates before reading data or loading an encoder."""
+    if not isinstance(template, str):
+        raise ValueError(f"{field} must be a string")
+    try:
+        _prompt_parts(template)
+    except ValueError as error:
+        raise ValueError(f"{field}: {error}") from error
+
+
 def format_robot_prompt(task: str, template: str = DEFAULT_ROBOT_PROMPT) -> str:
-    """Apply the shared robot prompt template unless the prompt is already formatted."""
+    """Accept raw tasks and already rendered prompts from legacy mixed inputs."""
     text = str(task)
-    if text.startswith("A video recorded"):
+    prefix, suffix = _prompt_parts(template)
+    if len(text) >= len(prefix) + len(suffix) and text.startswith(prefix) and text.endswith(suffix):
         return text
-    return template.format(task=text)
+    return prefix + text + suffix
 
 
 def extract_cached_text_payload(

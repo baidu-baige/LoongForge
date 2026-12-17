@@ -20,7 +20,10 @@ from loongforge.embodied.data.datasets.lerobot_dataset import (
     LeRobotV3Dataset,
 )
 from loongforge.embodied.data.datasets.lerobot_metadata import read_source_tasks
-from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import DEFAULT_ROBOT_PROMPT
+from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
+    DEFAULT_ROBOT_PROMPT,
+    validate_prompt_template,
+)
 from loongforge.embodied.data.datasets.video_backends import decode_video_frames_by_timestamps
 
 from .capabilities import InternW0DatasetCapabilities
@@ -60,6 +63,7 @@ class PretrainSourceConfig:
     sampling_group: str | None = None
 
     def __post_init__(self):
+        validate_prompt_template(self.prompt_template, field=f"source {self.name!r}.prompt_template")
         if self.version not in {"v2.0", "v2.1", "v3.0"}:
             raise ValueError(f"Unsupported InternW0 pretrain LeRobot version: {self.version}")
         object.__setattr__(self, "camera_keys", tuple(self.camera_keys))

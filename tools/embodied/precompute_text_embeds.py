@@ -20,6 +20,7 @@ from loongforge.embodied.data.datasets.transforms.utils.wan_text_cache import (
     format_robot_prompt,
     model_id_to_enc_id,
     text_cache_payload,
+    validate_prompt_template,
 )
 
 DEFAULT_PROMPT = DEFAULT_ROBOT_PROMPT
@@ -69,6 +70,9 @@ def main():
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
+    if args.manifest and args.prompt_template != DEFAULT_PROMPT:
+        parser.error("--manifest uses each source's prompt_template, omit --prompt-template")
+    validate_prompt_template(args.prompt_template, field="--prompt-template")
     if args.cache_tag is None:
         args.cache_tag = model_id_to_enc_id(args.model_id)
     if args.dataset_root and not args.output_dir:

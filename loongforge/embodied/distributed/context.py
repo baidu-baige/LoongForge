@@ -17,7 +17,11 @@ def bound_rank_device() -> torch.device | None:
 
 
 def resolve_loss_group(group: dist.ProcessGroup | None, *, training: bool) -> dist.ProcessGroup | None:
-    """Keep evaluation local. Standalone training uses the default group until a trainer binds one."""
+    """Use the same group for loss reduction and preprocessing pool alignment.
+
+    Training uses the bound data-parallel group, falling back to WORLD for
+    standalone distributed callers. Evaluation always stays rank-local.
+    """
     if not training:
         return None
     if group is None and dist.is_available() and dist.is_initialized():

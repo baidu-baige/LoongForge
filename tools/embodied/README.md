@@ -34,6 +34,16 @@ Without that flag, the tool writes missing entries. Add `--overwrite` to
 replace existing entries. The FastWAM command also supports prompt files
 and uses the same Wan encoder and cache format.
 
+Use the same `--prompt-template` for posttraining cache generation and
+`data.prompt_template` for InternW0 training. Templates take one plain
+`{task}` field. Double literal braces to escape them. Preserve task whitespace
+when computing cache keys. Pretraining takes each template from the manifest.
+For custom T5 templates, provide the raw task for online VLM encoding.
+
+The FastWAM launcher sets `PYTHONPATH` to the checkout root. To run the
+Python entry point directly, install the package or set `PYTHONPATH` to the
+same root. An existing cache hit does not require the model or video reader.
+
 ## `arch_probe` — read a spec out loud
 
 The providers are real, with their widths and geometry shrunk, so a probe runs
