@@ -66,8 +66,8 @@ Because official `per_task` evaluation creates one environment per task and call
 
 ```bash
 # Generate 50-task scene RNG snapshots once per seed (parallel across GPUs)
-/path/to/envs/robocasa365_sim/bin/python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
-  --benchmark robocasa365 --tasks target50 --split pretrain --seed 7 \
+/path/to/envs/robocasa365_sim/bin/python -m loongforge.evaluation.embodied.orchestrator.runners.robocasa365.scene_snapshots \
+  --tasks target50 --split pretrain --seed 7 \
   --episodes 50 --jobs 48 --gpus 0,1,2,3,4,5,6,7 \
   --out /path/to/robocasa365_snapshots/seed7
 ```

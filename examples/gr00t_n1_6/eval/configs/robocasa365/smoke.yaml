@@ -11,7 +11,7 @@ benchmark:
   episodes_per_task: 5
   num_envs: 1
   max_steps: 0
-  terminate_on_success: false
+  terminate_on_success: true
   return_action_chunk: true
 
 model:

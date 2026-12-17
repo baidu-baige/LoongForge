@@ -318,7 +318,7 @@ def test_write_standard_outputs_incremental_no_duplicates(tmp_path):
 def test_robocasa365_scene_snapshots_roundtrip(tmp_path):
     import random
 
-    from loongforge.evaluation.embodied.orchestrator import scene_snapshots
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import scene_snapshots
 
     class _FakeKitchen:
         def __init__(self, seed: int) -> None:
@@ -364,7 +364,10 @@ def test_robocasa365_scene_snapshots_roundtrip(tmp_path):
 
 
 def test_robocasa365_planning_episode_sharding_and_lpt_long(tmp_path):
-    from loongforge.evaluation.embodied.orchestrator import coordinator, planning
+    from loongforge.evaluation.embodied.orchestrator import coordinator
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import (
+        planning as robocasa365_planning,
+    )
 
     # Without scene_snapshot_dir under per_task -> 1 shard per task (50 shards)
     unsharded_cfg = {
@@ -388,7 +391,7 @@ def test_robocasa365_planning_episode_sharding_and_lpt_long(tmp_path):
         {"id": "OpenDrawer/eps=5-9", "overrides": {"benchmark": {"task_name": "OpenDrawer", "episode_offset": 5, "episodes_per_task": 5}}, "expected": 5},
     ]
     with pytest.raises(ValueError, match="per_task"):
-        planning._assert_per_task_not_split(unsharded_cfg, bad_shards)
+        robocasa365_planning.assert_per_task_not_split(unsharded_cfg, bad_shards)
 
     # With scene_snapshot_dir + lpt_long + long_task_episodes_per_chunk -> exact 2,500 episodes
     sharded_cfg = {
@@ -425,13 +428,14 @@ def test_robocasa365_calibrate_is_gpu_sim():
     from loongforge.evaluation.embodied.orchestrator.calibration.calibrate import is_gpu_sim
 
     assert is_gpu_sim({"benchmark": {"name": "robocasa365"}}) is True
+    assert is_gpu_sim({"benchmark": {"name": "robolab"}}) is False
 
 
 def test_robocasa365_runner_skip_intra_chunk_obs_and_offset(tmp_path, monkeypatch):
     import os
     import random
 
-    from loongforge.evaluation.embodied.orchestrator import scene_snapshots
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import scene_snapshots
     from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
 
     class _FakeObservable:
@@ -586,3 +590,91 @@ def test_robocasa365_runner_skip_intra_chunk_obs_and_offset(tmp_path, monkeypatc
     written = [json.loads(line) for line in (tmp_path / "out" / "results.jsonl").read_text().splitlines()]
     assert [w["task_description"] for w in written] == [ref_descs[2], ref_descs[3]]
     assert all(w["scene_snapshot"] == str(snap_path) for w in written)
+
+
+def test_robocasa365_apply_config_parses_external_url():
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    args = robocasa365_runner.build_argparser().parse_args([])
+    cfg = {
+        "benchmark": {"name": "robocasa365", "task_name": "OpenDrawer"},
+        "server": {"host": "127.0.0.1", "port": 61220, "external_url": "ws://policy-a.example.com:7777"},
+        "run": {"seed": 7},
+    }
+    applied = robocasa365_runner._apply_config(args, cfg)
+    assert applied.host == "policy-a.example.com"
+    assert applied.port == 7777
+
+    args2 = robocasa365_runner.build_argparser().parse_args([])
+    cfg2 = {
+        "benchmark": {"name": "robocasa365", "task_name": "OpenDrawer"},
+        "server": {"external_urls": ["ws://policy-b.example.com:8888", "ws://policy-c.example.com:8889"]},
+        "run": {"seed": 7},
+    }
+    applied2 = robocasa365_runner._apply_config(args2, cfg2)
+    assert applied2.host == "policy-b.example.com"
+    assert applied2.port == 8888
+
+
+def test_run_robocasa365_once_supports_benchmark_tasks_list(tmp_path, monkeypatch):
+    from loongforge.evaluation.embodied.metrics.results import append_jsonl
+    from loongforge.evaluation.embodied.orchestrator import run as orchestrator_run
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    class _FakeServer:
+        def __init__(self, _args):
+            self.started = False
+            self.stopped = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+    seen_tasks = []
+
+    def _fake_run_eval(args):
+        seen_tasks.append(args.task_name)
+        rec = {
+            "benchmark": "robocasa365",
+            "task_suite": "atomic_seen",
+            "task_id": 0,
+            "episode_idx": 0,
+            "episode_id": f"robocasa365/pretrain/{args.task_name}/ep=0",
+            "env_name": args.task_name,
+            "success": 1 if args.task_name == "OpenDrawer" else 0,
+            "steps": 10,
+            "episode_time_sec": 1.0,
+        }
+        append_jsonl(tmp_path / "results.jsonl", rec)
+        robocasa365_runner._write_standard_outputs(str(tmp_path), [rec], append_results=False)
+        return {
+            "benchmark": "robocasa365",
+            "task_name": args.task_name,
+            "episodes": 1,
+            "successes": rec["success"],
+            "success_rate": float(rec["success"]),
+        }
+
+    monkeypatch.setattr(orchestrator_run, "ManagedServer", _FakeServer)
+    monkeypatch.setattr(robocasa365_runner, "run_evaluation", _fake_run_eval)
+
+    cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer", "CloseFridge"],
+            "episodes_per_task": 1,
+        },
+        "server": {"host": "127.0.0.1", "port": 61220},
+        "run": {"seed": 7, "output_dir": str(tmp_path)},
+    }
+    res = orchestrator_run._run_robocasa365_once(cfg)
+    assert seen_tasks == ["OpenDrawer", "CloseFridge"]
+    assert res["episodes"] == 2
+    assert res["successes"] == 1
+    assert res["success_rate"] == pytest.approx(0.5)
+    results_text = (tmp_path / "results.jsonl").read_text(encoding="utf-8")
+    assert "OpenDrawer" in results_text and "CloseFridge" in results_text
+    summary_text = (tmp_path / "summary.csv").read_text(encoding="utf-8")
+    assert ",2,2,1,0.5," in summary_text

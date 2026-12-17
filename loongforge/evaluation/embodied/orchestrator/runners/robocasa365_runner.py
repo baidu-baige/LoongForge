@@ -45,8 +45,13 @@ from loongforge.evaluation.embodied.metrics.results import (
     write_suite_summary_csv,
     write_summary_csv,
 )
-from loongforge.evaluation.embodied.orchestrator import scene_snapshots
-from loongforge.evaluation.embodied.orchestrator.config import build_rpc_payload, load_config
+from loongforge.evaluation.embodied.orchestrator.config import (
+    build_rpc_payload,
+    load_config,
+    normalise_external_urls,
+    parse_external_url,
+)
+from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import scene_snapshots
 from loongforge.evaluation.embodied.orchestrator.runners import _common
 from loongforge.evaluation.embodied.orchestrator.runners.robocasa365.runtime_patches import (
     apply_robocasa365_runtime_patches,
@@ -157,8 +162,8 @@ def _scene_snapshot_states(
         if not path.is_file():
             raise FileNotFoundError(
                 f"scene snapshot {path} is missing. Generate it with "
-                "`python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots "
-                f"--benchmark robocasa365 --tasks {task_name} --split {split} "
+                "`python -m loongforge.evaluation.embodied.orchestrator.runners.robocasa365.scene_snapshots "
+                f"--tasks {task_name} --split {split} "
                 f"--seed {seed} --episodes <E> --out {directory}` "
                 "-- the --seed must match this run's seed."
             )
@@ -599,6 +604,9 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
             setattr(args, attr, value)
     if benchmark.get("seed") is not None:
         args.seed = int(benchmark["seed"])
+    external_urls = normalise_external_urls(config)
+    if external_urls:
+        args.host, args.port = parse_external_url(external_urls[0])
     return args
 
 

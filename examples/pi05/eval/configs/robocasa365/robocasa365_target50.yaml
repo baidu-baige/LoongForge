@@ -8,8 +8,8 @@
 # Overall 16.9% (Atomic-Seen 39.6% / Composite-Seen 7.1% / Composite-Unseen 1.2%).
 #
 # Generate scene RNG snapshots once before running:
-#   python -m loongforge.evaluation.embodied.orchestrator.scene_snapshots \
-#     --benchmark robocasa365 --tasks target50 --split pretrain --seed 7 \
+#   python -m loongforge.evaluation.embodied.orchestrator.runners.robocasa365.scene_snapshots \
+#     --tasks target50 --split pretrain --seed 7 \
 #     --episodes 50 --jobs 48 --gpus 0,1,2,3,4,5,6,7 --out /path/to/robocasa365_snapshots/seed7
 #
 # Replace every /path/to/... placeholder before use.
