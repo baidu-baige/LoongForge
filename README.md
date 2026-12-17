@@ -125,7 +125,7 @@ Since optimal training strategies differ across model families and scales, Loong
 <a id="embodied"></a>
 ## 🤖 Embodied Models
 
-**Data processing, training, and evaluation** for Vision-Language-Action (VLA) and World-Action (WAM) models, with **1.79×–4.38×** training throughput over open-source baselines across benchmarked models. [[Docs](https://loongforge.readthedocs.io/en/latest/embodied_tutorial/quick_start_index.html)] (Paper coming soon)
+**Data processing, training, and evaluation** for Vision-Language-Action (VLA) and World-Action (WAM) models — **1.79×–4.38×** training throughput over open-source baselines and **4.1×–23.2×** end-to-end evaluation speedup over the benchmark baselines below. [[Docs](https://loongforge.readthedocs.io/en/latest/embodied_tutorial/quick_start_index.html)] [[Technical report](https://arxiv.org/abs/2611.25460)]
 
 <p align="center">
   <picture>
@@ -165,7 +165,34 @@ Since optimal training strategies differ across model families and scales, Loong
 
 ### Evaluation
 
-* **Unified Evaluation** — Closed-loop evaluation of trained policies in the **LIBERO / CALVIN / SimplerEnv / RoboTwin / ManiSkill** simulators; coverage is expanding continuously. [[README](./loongforge/evaluation/embodied)]
+* **Unified Evaluation** — Closed-loop evaluation of trained policies in the **LIBERO / CALVIN / SimplerEnv / RoboTwin / RoboDojo / ManiSkill** simulators; coverage is expanding continuously. [[README](./loongforge/evaluation/embodied)]
+
+* **Accelerated Evaluation** — Parallel evaluation (one inference service per GPU + N sim workers per GPU behind a global queue) delivers a **4.1×–23.2×** end-to-end speedup with comparable success rates:
+
+<table width="100%">
+<thead>
+<tr>
+  <th align="left" rowspan="2">Model</th>
+  <th align="left" rowspan="2">Benchmark</th>
+  <th align="left" rowspan="2">Scope</th>
+  <th style="text-align:center" colspan="2">Time</th>
+  <th align="left" rowspan="2">Speedup</th>
+</tr>
+<tr>
+  <th align="left">Before</th><th align="left">After</th>
+</tr>
+</thead>
+<tbody>
+<tr><td rowspan="2">Pi0.5</td><td>LIBERO (EGL)</td><td>4 suites, 50 ep/task</td><td>80.24 min</td><td>16.28 min</td><td>4.9×</td></tr>
+<tr><td>RoboTwin</td><td>Easy, 100 ep/task</td><td>41.03 h</td><td>1.77 h</td><td>23.2×</td></tr>
+<tr><td rowspan="4">FastWAM</td><td>LIBERO (OSMesa)</td><td>4 suites, 50 ep/task</td><td>173.7 min</td><td>20.32 min</td><td>8.5×</td></tr>
+<tr><td>LIBERO (EGL)</td><td>4 suites, 50 ep/task</td><td>73.9 min</td><td>18.02 min</td><td>4.1×</td></tr>
+<tr><td>RoboTwin</td><td>Easy, 100 ep/task</td><td>28.6 h</td><td>1.93 h</td><td>14.8×</td></tr>
+<tr><td>RoboTwin</td><td>Hard, 100 ep/task</td><td>32.0 h</td><td>2.36 h</td><td>13.5×</td></tr>
+</tbody>
+</table>
+
+Before: the official LIBERO script with the same rendering backend, or the original RoboTwin setup for each model. After: LoongForge parallel evaluation. Both columns show end-to-end time on 8×A800-80GB. [[Parallel evaluation](./docs/source/embodied_tutorial/eval_docs/parallel_eval.md)] [[eval README](./loongforge/evaluation/embodied)]
 
 * **Evaluation Results** — Success rates on par with the corresponding open-source baselines, measured per model across **LIBERO / RoboTwin / SimplerEnv**:
 
@@ -185,16 +212,20 @@ Since optimal training strategies differ across model families and scales, Loong
 <tr><td>Avg.</td><td>96.99%</td><td>97.13%</td></tr>
 <tr><td rowspan="2">SimplerEnv</td><td>Bridge</td><td>62.3%</td><td>62.6%</td></tr>
 <tr><td>Fractal</td><td>72.5%</td><td>72.1%</td></tr>
-<tr><td rowspan="5">FastWAM</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>98.2%</td><td>97.0%</td></tr>
+<tr><td rowspan="7">FastWAM</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>98.2%</td><td>97.0%</td></tr>
 <tr><td>Object</td><td>99.2%</td><td>99.6%</td></tr>
 <tr><td>Goal</td><td>97.8%</td><td>97.2%</td></tr>
 <tr><td>Long</td><td>95.8%</td><td>94.2%</td></tr>
 <tr><td>Avg.</td><td>97.75%</td><td>97.00%</td></tr>
-<tr><td rowspan="3">LingBot-VA</td><td>LIBERO</td><td>Long</td><td>78.8%</td><td>84.6%</td></tr>
+<tr><td rowspan="2">RoboTwin</td><td>Easy</td><td>91.88%</td><td>92.10%</td></tr>
+<tr><td>Hard</td><td>91.78%</td><td>92.12%</td></tr>
+<tr><td rowspan="3">LingBot-VA<sup>1</sup></td><td>LIBERO</td><td>Long</td><td>77.8%</td><td>84.6%</td></tr>
 <tr><td rowspan="2">RoboTwin</td><td>Easy</td><td>86.1%</td><td>87.6%</td></tr>
 <tr><td>Hard</td><td>85.1%</td><td>85.7%</td></tr>
 </tbody>
 </table>
+
+<sup>1</sup> The LingBot-VA baselines come from [training with the community code](./docs/source/embodied_tutorial/quick_start_lingbot_va.md) using the same configuration, public shared-backbone weights and publicly available data.
 
 <a id="llm-vlm"></a>
 ## 🚀 LLM · VLM · Diffusion

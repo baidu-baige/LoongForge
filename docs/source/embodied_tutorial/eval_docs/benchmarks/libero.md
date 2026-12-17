@@ -266,13 +266,15 @@ comparable with the wall-clock figures below, which also include ramp-up and dra
 Full-suite comparison against the official evaluation script (2000 episodes, 8 GPUs,
 `per_task` + scene snapshots, `chunk_execute_steps=10`, `episodes_per_chunk=4`,
 `skip_intra_chunk_obs=true`, batching on, `N=24` → 192 slots). Same-backend pairing:
-FastWAM is OSMesa↔OSMesa, π0.5 is EGL↔EGL.
+FastWAM uses OSMesa or EGL and π0.5 uses EGL. Each run uses the same backend as its baseline.
 
-| Model (backend) | Official baseline | Parallel (worker) | Parallel (end-to-end) | Speedup (E2E / steady) |
+| Model (backend) | Official baseline | Parallel (worker) | Parallel (end-to-end) | Speedup (E2E / worker) |
 |---|---|---|---|---|
-| FastWAM (OSMesa) | 173.7 min | 16.80 min (1008 s) | **20.32 min** (1219 s) | **8.5× / 10.1×** |
+| FastWAM (OSMesa) | 173.7 min | 16.80 min (1008 s) | **20.32 min** (1219 s) | **8.5× / 10.3×** |
 | FastWAM (EGL) | 73.9 min | 14.57 min (874 s) | **18.02 min** (1081 s) | **4.1× / 5.1×** |
-| π0.5 (EGL) | 80.24 min | 12.6 min (753 s) | **16.28 min** (977 s) | **4.9× / 6.1×** |
+| π0.5 (EGL) | 80.24 min | 12.55 min (753 s) | **16.28 min** (977 s) | **4.9× / 6.4×** |
+
+Both ratios divide the official baseline time by the parallel time shown for the corresponding phase. Only the parallel worker time excludes service startup.
 
 End-to-end is the number to quote: 1219 s (FastWAM OSMesa) / 1081 s (FastWAM EGL) /
 977 s (π0.5 EGL) from coordinator start to the last record, of which 1008 s / 874 s /
