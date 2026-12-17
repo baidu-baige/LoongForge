@@ -9,6 +9,16 @@ missing VLM features run through the encoder. The encoder weights stay out of
 training checkpoints. For recipes that support cached features exclusively,
 set `data.require_vlm_cache=true` to skip loading the encoder.
 
+## Window geometry
+
+`model.geometry.num_frames` counts RGB frames in the VAE window. For the
+Base recipe set it to 9, matching `data.num_video_frames`. Migrate earlier
+InternW0 configs that used the equivalent aggregate count of 17. The two
+independently encoded memory frames are supplied by the provider and must
+not be added to the window length. The VAE cache still holds one anchor,
+one recent frame and a three-frame latent window. The full video stream
+still contains five latent frames.
+
 ## Prepare pretraining data
 
 The source manifest contains the local LeRobot roots, physical camera order,

@@ -36,6 +36,29 @@ def small_geometry(**extra) -> GeometrySpec:
     return GeometrySpec(**kwargs)
 
 
+@pytest.mark.parametrize("bad", [-1, True, False, 2.0, "2"])
+def test_prefix_latent_frames_requires_a_nonnegative_integer(bad):
+    with pytest.raises(ValueError, match="prefix_latent_frames"):
+        small_geometry(prefix_latent_frames=bad)
+
+
+def test_boolean_is_not_a_vae_clip_length():
+    with pytest.raises(ValueError, match="frame"):
+        small_geometry().latent_frames_for(True)
+
+
+def test_only_the_pixel_window_is_compressed_before_prefix_and_patch():
+    geo = small_geometry(num_frames=9, prefix_latent_frames=2)
+    assert geo.window_latent_frames == 3
+    assert geo.latent_grid == (5, 2, 2) and geo.video_seq_len == 20
+    assert geo.latent_frames_for(1) == 1
+    assert small_geometry(num_frames=9).latent_grid == (3, 2, 2)
+    with pytest.raises(ValueError, match="num_frames"):
+        small_geometry(num_frames=8, prefix_latent_frames=2)
+    with pytest.raises(ValueError, match="latent_grid"):
+        small_geometry(num_frames=9, prefix_latent_frames=2, patch_size=(2, 1, 1))
+
+
 def small_layout() -> TokenLayout:
     """The video+action layout built from :func:`small_geometry`."""
     return TokenLayout.from_geometry(small_geometry(),

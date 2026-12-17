@@ -104,7 +104,7 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
             frame_height=4 * geo.vae_spatial_stride,
             frame_width=4 * geo.vae_spatial_stride,
             num_views=1,
-            num_frames=1 + 3 * geo.vae_temporal_stride,
+            num_frames=1 + (3 - geo.prefix_latent_frames) * geo.vae_temporal_stride,
             action_horizon=4,
             action_video_freq_ratio=2,
             action_dim=ACTION_DIM,

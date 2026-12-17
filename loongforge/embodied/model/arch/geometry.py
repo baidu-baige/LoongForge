@@ -11,7 +11,7 @@ already been reconciled).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from torch import Tensor
@@ -72,8 +72,7 @@ class GeometrySpec:
     frame_width: int                    # Pixel frame width (kept separate
                                         # from height: inputs may be
                                         # non-square).
-    num_frames: int                     # Video frame count (time axis,
-                                        # before compression).
+    num_frames: int                     # RGB frames in one causal VAE window.
     num_views: int = 1                  # Number of cameras. VPP2's
                                         # concat_multi_camera=horizontal => 2
     vae_spatial_stride: int = 16        # VAE spatial compression ratio; must
@@ -117,6 +116,9 @@ class GeometrySpec:
                                         # granularity (ownership still
                                         # undecided, master plan §10-1)
 
+    # Independently encoded latent frames prepended by the provider.
+    prefix_latent_frames: int = field(default=0, kw_only=True, metadata={"yaml_overridable": False})
+
     def __post_init__(self) -> None:
         positive = (
             "frame_height", "frame_width", "num_frames", "num_views",
@@ -129,6 +131,8 @@ class GeometrySpec:
                 raise ValueError(
                     f"GeometrySpec.{field_name} must be positive, got {value}"
                 )
+        if type(self.prefix_latent_frames) is not int or self.prefix_latent_frames < 0:
+            raise ValueError("GeometrySpec.prefix_latent_frames must be a non-negative integer")
         if self.action_horizon < 0:
             raise ValueError(
                 f"GeometrySpec.action_horizon must not be negative, got "
@@ -161,21 +165,25 @@ class GeometrySpec:
 
     # ---- Derived quantities: all properties, never recomputed elsewhere ----
 
+    def latent_frames_for(self, num_frames: int) -> int:
+        """Count latent frames for one causal VAE call, excluding any prefix.
+
+        The first frame is encoded on its own. Each subsequent group of
+        ``vae_temporal_stride`` frames contributes one latent frame.
+        """
+        if type(num_frames) is not int or num_frames < 1:
+            raise ValueError("VAE clip frame count must be a positive integer")
+        return 1 + _exact_div(num_frames - 1, self.vae_temporal_stride,
+                              what="(num_frames - 1) / vae_temporal_stride")
+
+    @property
+    def window_latent_frames(self) -> int:
+        """Latent frames from the window alone, excluding any separately encoded prefix."""
+        return self.latent_frames_for(self.num_frames)
+
     @property
     def latent_grid(self) -> tuple[int, int, int]:
-        """The latent grid (t, h, w) after VAE compression.
-
-        The time axis is compressed the **causal VAE** way:
-        ``1 + (num_frames - 1) / stride``. The first frame becomes a latent
-        frame on its own, then every ``stride`` frames collapse into one. The
-        current code writes the same formula in five places
-        (``model/fastwam/mot/fastwam.py:873``, ``mot/idm.py:353``,
-        ``mot/joint.py:155``, ``wan/core.py:358``, ``wan/vae.py:1141``); this
-        property is where they converge.
-
-        A plain division would reject 21 frames with stride 4, yet that is the
-        actual setting of VPP2 and EWAM (21 => 6 latent frames). With
-        ``stride=1`` the two formulas agree.
+        """Full video grid (t, h, w) after the provider joins the prefix and window.
 
         ``num_views`` acts on the width axis: multiple cameras are
         concatenated along width (VPP2's ``concat_multi_camera: horizontal``).
@@ -184,8 +192,7 @@ class GeometrySpec:
             The (t, h, w) latent grid sizes.
         """
         return (
-            1 + _exact_div(self.num_frames - 1, self.vae_temporal_stride,
-                           what="(num_frames - 1) / vae_temporal_stride"),
+            self.prefix_latent_frames + self.window_latent_frames,
             _exact_div(self.frame_height, self.vae_spatial_stride,
                        what="frame_height / vae_spatial_stride"),
             _exact_div(self.frame_width * self.num_views, self.vae_spatial_stride,

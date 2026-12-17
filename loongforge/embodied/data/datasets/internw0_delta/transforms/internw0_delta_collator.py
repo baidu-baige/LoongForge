@@ -79,7 +79,9 @@ class InternW0PreparedBatch(PreparedBatch):
         }
 
 
-def _attention_keys_valid(values: dict[str, Any], temporal_stride: int | None) -> bool | None:
+def _attention_keys_valid(
+    values: dict[str, Any], temporal_stride: int | None, window_frames: int | None,
+) -> bool | None:
     """Resolve whether any attention keys are padded before the device transfer."""
     for name in ("memory_video_anchor_is_pad", "memory_video_recent_is_pad", "action_is_pad"):
         padded = values.get(name)
@@ -97,11 +99,11 @@ def _attention_keys_valid(values: dict[str, Any], temporal_stride: int | None) -
             return False
     frames = values.get("image_is_pad")
     if frames is not None and frames.any():
-        if temporal_stride is None:
+        if temporal_stride is None or window_frames is None:
             return None
         pad = fold_causal_frame_padding(
             frames, frames, key="image_is_pad", stream="video",
-            latent_frames=1 + (frames.shape[1] - 1) // temporal_stride, temporal_stride=temporal_stride,
+            latent_frames=window_frames, temporal_stride=temporal_stride,
         )
         return not bool(pad.any())
     return True
@@ -274,13 +276,18 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
         dataset=None,
     ) -> "InternW0DeltaPreprocessor":
         del training_args, dataset_stats, dataset
-        stride = model_cfg.input_geometry.vae_temporal_stride if model_cfg is not None else None
-        return cls(model_cfg, data_cfg, temporal_stride=stride)
+        if model_cfg is None:
+            return cls(model_cfg, data_cfg)
+        geometry = model_cfg.input_geometry
+        return cls(model_cfg, data_cfg, temporal_stride=geometry.vae_temporal_stride,
+                   window_frames=geometry.window_latent_frames)
 
-    def __init__(self, model_cfg: Any, data_cfg: Any, *, temporal_stride: int | None = None) -> None:
+    def __init__(self, model_cfg: Any, data_cfg: Any, *, temporal_stride: int | None = None,
+                 window_frames: int | None = None) -> None:
         self.model_cfg = model_cfg
         self.data_cfg = data_cfg
         self.temporal_stride = temporal_stride
+        self.window_frames = window_frames
         self.vlm_width = model_cfg.action_vlm_context_width if model_cfg is not None else None
         self._action_pool_columns = (
             {family: column for column, family in enumerate(data_cfg.action_loss_pool_order)}
@@ -305,7 +312,7 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
         weights = values.get("action_loss_weight")
         if weights is not None and not (torch.isfinite(weights) & (weights > 0)).all():
             raise ValueError("action_loss_weight must be finite and positive")
-        values["attention_keys_valid"] = _attention_keys_valid(values, self.temporal_stride)
+        values["attention_keys_valid"] = _attention_keys_valid(values, self.temporal_stride, self.window_frames)
         require_vae_cache = self.data_cfg is not None and self.data_cfg.require_vae_cache
         values.update(_stack_video_inputs(examples, require_vae_cache=require_vae_cache))
         values.update(_stack_vlm_cache(examples, self.vlm_width))

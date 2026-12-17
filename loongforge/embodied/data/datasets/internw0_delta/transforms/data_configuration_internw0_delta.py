@@ -213,12 +213,11 @@ def validate_internw0_runtime_config(
                 f"Got last video offset {last_offset} and action_horizon {geometry.action_horizon}."
             )
 
-    # The aggregate geometry includes two separately encoded one-latent memories.
-    window_frames = geometry.num_frames - 2 * geometry.vae_temporal_stride
-    if (data_cfg.native_pretrain or data_cfg.native_posttrain_recipe) and data_cfg.num_video_frames != window_frames:
+    if data_cfg.num_video_frames != geometry.num_frames:
         raise ValueError(
-            f"InternW0 requires data.num_video_frames={window_frames} for this geometry, "
-            f"got {data_cfg.num_video_frames}"
+            f"model.geometry.num_frames={geometry.num_frames} must match "
+            f"data.num_video_frames={data_cfg.num_video_frames}. Count only window RGB frames, "
+            "excluding the separately encoded anchor and recent frames."
         )
     if data_cfg.native_pretrain:
         if geometry.action_horizon // ratio + 1 != data_cfg.num_video_frames:

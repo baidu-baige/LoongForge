@@ -116,7 +116,7 @@ def _tiny_spec(*, steps=None, depth=21, clean_prefix=3, action_horizon=3,
         geometry=dict(
             frame_height=64,
             frame_width=96,
-            num_frames=17,
+            num_frames=9,
             num_views=1,
             latent_channels=2,
             align_to=align_to,

@@ -159,6 +159,8 @@ def test_reader_reuses_resolved_geometry_and_rechecks_changed_inputs(roots, monk
     config = resolve_internw0_model_config(args, InternW0DeltaConfig(), data)
     build_internw0_delta_dataset(config, data, args)
     assert calls == [config]
+    with pytest.raises(ValueError, match="num_video_frames"):
+        build_internw0_delta_dataset(config, replace(data, num_video_frames=5), args)
     changed = replace(config, geometry={"frame_height": 192})
     assert changed.input_geometry.frame_height == 192
     assert config.input_geometry.frame_height == 384
@@ -411,6 +413,17 @@ def test_libero_v2_requires_external_vlm_cache_for_cache_only_inputs(version):
     assert resolve_internw0_model_config(args, cfg, replace(data, require_vlm_cache=False)).has_online_vlm
     args.lerobotdataset_version = "v3.0"
     resolve_internw0_model_config(args, cfg, data)
+
+
+@pytest.mark.parametrize("recipe", [None, "libero"])
+def test_legacy_aggregate_frame_count_fails_before_dataset_access(recipe):
+    from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configuration_internw0_delta import (
+        validate_internw0_runtime_config,
+    )
+
+    cfg = InternW0DeltaConfig(geometry={"num_frames": 17})
+    with pytest.raises(ValueError, match=r"num_frames.*17.*num_video_frames.*9"):
+        validate_internw0_runtime_config(None, cfg, InternW0DataConfig(native_posttrain_recipe=recipe))
 
 
 def test_lightweight_read_source_tasks_and_pure_runtime_validator(roots):

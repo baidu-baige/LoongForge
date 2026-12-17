@@ -59,7 +59,8 @@ from . import preprocess
 __all__ = ["INTERNW0_CONDITION_FRAMES", "SEMANTIC_TEACHER_LAYER", "delta_token_slice",
            "validate_internw0_layout", "validate_internw0_spec"]
 
-INTERNW0_CONDITION_FRAMES = 3
+_MEMORY_FRAMES = 2  # One anchor and one recent frame, each encoded independently.
+INTERNW0_CONDITION_FRAMES = _MEMORY_FRAMES + 1
 SEMANTIC_TEACHER_LAYER = 20
 
 _INTERNW0_DELTA_STREAM_SCALARS: dict[str, int] = {}
@@ -80,6 +81,8 @@ class _AppendDeltaTokens:
 def validate_internw0_spec(spec: WorldModelSpec) -> None:
     """Check stream, condition and auxiliary supervision contracts before allocating the core."""
     video = spec.stream("video")
+    if spec.geometry.prefix_latent_frames != _MEMORY_FRAMES:
+        raise ValueError("InternW0 requires one anchor and one recent latent frame")
     scope = video.token_timestep
     if scope is None or scope.clean_prefix != INTERNW0_CONDITION_FRAMES:
         raise ValueError(
@@ -87,8 +90,8 @@ def validate_internw0_spec(spec: WorldModelSpec) -> None:
         )
     # The shared padding field covers the current frame and the future, excluding memory.
     frames = spec.geometry.latent_grid[0]
-    future_frames = frames - scope.clean_prefix
-    window = future_frames + 1
+    window = spec.geometry.window_latent_frames
+    future_frames = window - 1
     term_masks = ((term.name, term.loss_mask) for term in spec.losses)
     for name, mask in chain(spec.loss_masks, term_masks):
         if (isinstance(mask, VideoLossMask) and mask.frame_pad_key == preprocess.VIDEO_FRAME_PAD_KEY
@@ -253,6 +256,19 @@ def _internw0_delta(config: Any = None, *,
     if use_vlm and (type(action_vlm_context_width) is not int or action_vlm_context_width <= 0):
         raise ValueError("action_vlm_context_width must be a positive integer")
 
+    geometry = resolve_geometry("internw0_delta", dict(
+        frame_height=384,
+        frame_width=256,
+        num_frames=9,
+        prefix_latent_frames=_MEMORY_FRAMES,
+        num_views=1,
+        latent_channels=48,
+        action_horizon=32,
+        action_video_freq_ratio=4,
+        action_dim=action_width,
+    ), geometry)
+
+    current_frame = geometry.prefix_latent_frames
     scalars = resolve_scalars("internw0_delta",
                               _INTERNW0_DELTA_STREAM_SCALARS, stream_scalars,
                               STREAM_SCALAR_KEYS)
@@ -284,22 +300,8 @@ def _internw0_delta(config: Any = None, *,
     group = AttentionGroup(streams=(video, action),
                            num_layers=video.num_layers)
 
-    # num_frames=17 yields 5 latent frames (anchor 1 + recent 1 + window 3)
-    # under Wan2.2 VAE temporal stride 4, matching 5 x 96 = 480 video tokens.
-    geometry = resolve_geometry("internw0_delta", dict(
-        frame_height=384,
-        frame_width=256,
-        num_frames=17,
-        num_views=1,
-        latent_channels=48,
-        action_horizon=32,
-        action_video_freq_ratio=4,
-        action_dim=action_width,
-    ), geometry)
-
     diffusion_values = resolve_diffusion(
         "internw0_delta", _InternW0DeltaDiffusion(), diffusion)
-    current_frame = condition_frames - 1
     diffusion = DiffusionSpec(
         timesteps=pairs({
             "video": TimestepSampler(UniformShift(shift=diffusion_values.video.shift)),
@@ -320,7 +322,7 @@ def _internw0_delta(config: Any = None, *,
     future_frames, delta_patch_width = _delta_projection_shape(geometry, current_frame)
     if geometry.patch_size[0] != 1 or future_frames <= 0:
         raise ValueError("future_delta requires spatial patches and future latent frames")
-    window_frames = future_frames + 1
+    window_frames = geometry.window_latent_frames
 
     # Flow targets use the stream masks. The two auxiliary targets have their own patch windows.
     loss_masks = (

@@ -20,11 +20,10 @@ model:
   tokenizer_max_len: 128
 
   geometry:
-    # Aggregate latent geometry: anchor 1 + recent 1 + window 3 = 5.
-    # 17 is its equivalent pre-compression count, not the VAE window length.
+    # Window RGB frames only. The provider prepends anchor and recent latents.
     frame_height: 384
     frame_width: 256
-    num_frames: 17
+    num_frames: 9
     num_views: 1
     # VAE temporal compression. This is distinct from action sampling cadence
     # below even though both are four in the base recipe.

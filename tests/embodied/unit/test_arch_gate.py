@@ -156,7 +156,9 @@ def test_geometry_frame_count_matches_the_dataloader(model_name):
         assert isinstance(data_cfg, InternW0DataConfig)
         assert "action_video_freq_ratio" not in yaml_cfg.data
         assert (data_cfg.num_video_frames - 1) * geometry.action_video_freq_ratio == geometry.action_horizon
-        assert geometry.num_frames == data_cfg.num_video_frames + 2 * geometry.vae_temporal_stride
+        assert geometry.num_frames == data_cfg.num_video_frames == 9
+        assert (geometry.prefix_latent_frames, geometry.window_latent_frames) == (2, 3)
+        assert geometry.latent_grid == (5, 24, 16)
 
 
 # ---- 3. the registries ----
@@ -1856,6 +1858,57 @@ def test_internw0_rejects_invalid_vae_options_before_building(field, value):
     spec = replace_video_stream(tiny_spec("internw0_delta"), source_encoder=Spec(unexpected_vae))
     with pytest.raises(ValueError, match=field):
         InternW0DeltaArchModel.build_towers(cfg, spec)
+
+
+@pytest.mark.parametrize("model_name", ["internw0_delta", "vpp2", "fastwam"])
+def test_latent_prefix_belongs_to_provider_only(model_name):
+    from loongforge.embodied.model.arch.spec.core import get_provider
+
+    provider = get_provider(model_name)
+    assert provider().geometry.prefix_latent_frames == (2 if model_name == "internw0_delta" else 0)
+    with pytest.raises(ValueError, match="prefix_latent_frames"):
+        provider(geometry={"prefix_latent_frames": 0})
+
+
+def test_internw0_window_and_memories_have_distinct_vae_contracts():
+    cfg = InternW0DeltaConfig(dtype="float32")
+    spec = tiny_spec("internw0_delta")
+    geo = spec.geometry
+    vae = StubVAE(spec)
+    shell = InternW0DeltaArchModel(cfg, InternW0DeltaArchModel.build_core(spec, config=cfg), vae=vae)
+    video = torch.zeros(1, 3, geo.num_frames, geo.frame_height, geo.frame_width)
+    for frames in (video, video[:, :, :1].expand(-1, -1, 17, -1, -1)):
+        with pytest.raises(ValueError, match="target_latents"):
+            shell.encode_video(frames)
+    assert not vae.calls
+    sample = {"video": video, "memory_video_anchor": video[:, :, 0] + 1, "memory_video_recent": video[:, :, 0] + 2}
+    latents = shell.target_latents(sample, video)
+    assert [shape[2] for shape, *_ in vae.calls] == [geo.num_frames, 1, 1]
+    assert latents.shape[2:] == geo.latent_grid
+    anchor, recent, window = latents.split((1, 1, geo.window_latent_frames), dim=2)
+    assert anchor.eq(1).all() and recent.eq(2).all() and window.eq(0).all()
+    cached = {"memory_video_anchor_latents": anchor, "memory_video_recent_latents": recent, "video_latents": window}
+    assert torch.equal(shell.target_latents(cached, None), latents)
+    assert len(vae.calls) == 3
+    with pytest.raises(ValueError, match="video latents"):
+        shell.target_latents({**cached, "video_latents": latents}, None)
+    with pytest.raises(ValueError, match="memory_video_recent_latents"):
+        shell.target_latents({**cached, "memory_video_recent_latents": window}, None)
+
+
+def test_latent_prefix_requires_a_segment_assembly_hook():
+    spec = tiny_spec("internw0_delta")
+    with pytest.raises(ValueError, match="requires target_latents"):
+        DualStreamWanBase(InternW0DeltaConfig(), InternW0DeltaArchModel.build_core(spec))
+
+
+def test_internw0_nondefault_window_controls_noising_and_supervision():
+    spec = InternW0DeltaConfig(geometry={"num_frames": 13}).build_spec()
+    assert spec.geometry.window_latent_frames == 4 and spec.geometry.latent_grid[0] == 6
+    assert spec.diffusion.noising_for("video").frame_start == 2
+    assert spec.stream("video").token_timestep.clean_prefix == 3
+    assert spec.loss_mask_of("video").resolved_frame_range == (1, 4)
+    assert spec.head("future_delta").impl.params["output_groups"] == 3
 
 
 def test_pixel_encoding_reports_absent_vae():

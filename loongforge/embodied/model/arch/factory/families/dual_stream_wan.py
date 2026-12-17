@@ -97,6 +97,8 @@ class DualStreamWanBase(ArchModelBase):
 
     @classmethod
     def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
+        if spec.geometry.prefix_latent_frames and cls.target_latents is None:
+            raise ValueError("A video stream with a latent prefix requires target_latents")
         sources = dict(cls.tower_sources)
         if cls.allow_latent_video and spec.stream("video").source_encoder is None:
             sources["vae"] = replace(sources["vae"], required=False)
@@ -266,17 +268,13 @@ class DualStreamWanBase(ArchModelBase):
         if self.vae is None:
             raise RuntimeError("Pixel video encoding requires a VAE")
         geometry = self.spec.geometry
-        if (video.shape[2] - 1) % geometry.vae_temporal_stride:
-            raise ValueError("pixel transitions must divide by VAE temporal stride")
+        clip_frames = geometry.latent_frames_for(video.shape[2])
         vae_dtype = (self.tower_dtypes or {}).get("vae")
         vae_input = (video if vae_dtype is None
                      else video.to(dtype=self._dtype).to(dtype=vae_dtype))
         video_latents = self.vae(vae_input, tiled=False).to(
             dtype=self._dtype)
-        expected_grid = (
-            (video.shape[2] - 1) // geometry.vae_temporal_stride + 1,
-            *geometry.latent_grid[1:],
-        )
+        expected_grid = (clip_frames, *geometry.latent_grid[1:])
         if (video_latents.shape[1] != geometry.latent_channels
                 or tuple(video_latents.shape[2:]) != expected_grid):
             raise ValueError(
@@ -292,7 +290,8 @@ class DualStreamWanBase(ArchModelBase):
         """VAE-encode a full-length pixel video into the stream's latents.
 
         Reuses the pixel encoder's dtype and shape checks, then requires the
-        full latent grid declared by the geometry.
+        full latent grid declared by the geometry. Models with a separately
+        encoded prefix must supply the complete sequence via target_latents.
 
         Args:
             video: ``[B, 3, T, H, W]`` in ``[-1, 1]``.
@@ -300,6 +299,8 @@ class DualStreamWanBase(ArchModelBase):
         Returns:
             ``[B, latent_channels, f, h, w]`` matching ``geometry.latent_grid``.
         """
+        if self.spec.geometry.prefix_latent_frames and self.vae is not None:
+            raise ValueError("encode_video cannot supply a latent prefix. Use target_latents to join the segments.")
         video_latents = self._encode_pixels(video)
         expected_grid = self.spec.geometry.latent_grid
         if tuple(video_latents.shape[2:]) != expected_grid:

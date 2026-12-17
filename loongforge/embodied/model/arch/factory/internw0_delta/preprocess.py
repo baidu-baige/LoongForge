@@ -174,7 +174,7 @@ def _internw0_attention_masks(
         if pad is not None and (not isinstance(pad, Tensor) or pad.shape != (size, 1)):
             raise ValueError(f"{name} must have shape [B] or [B,1]")
         memory_valid.append(ones if pad is None else ~pad.to(ones))
-    window_frames = video.shape[2] - len(memory_valid)
+    window_frames = geometry.window_latent_frames
     window_pad = masks.frame_padding(
         VIDEO_FRAME_PAD_KEY, video,
         stream="video",
@@ -484,13 +484,15 @@ def internw0_target_latents(
         )
 
     geometry = model.spec.geometry
-    frames, height, width = geometry.latent_grid
-    if (window.ndim != 5
-            or tuple(window.shape[1:]) != (geometry.latent_channels, frames - 2, height, width)):
+    _, height, width = geometry.latent_grid
+    expected = (geometry.latent_channels, geometry.window_latent_frames, height, width)
+    if window.ndim != 5 or tuple(window.shape[1:]) != expected:
         raise ValueError("video latents must contain the window, excluding anchor/recent")
     for key, value in zip(_LATENT_SEGMENT_KEYS[1:], memories):
         if tuple(value.shape) != (window.shape[0], geometry.latent_channels, 1, height, width):
             raise ValueError(f"{key} must have shape [B,C,1,H,W] matching the window")
+    if len(memories) != geometry.prefix_latent_frames:
+        raise ValueError("InternW0 memory segments must match the declared latent prefix")
     return torch.cat((*memories, window), dim=2)
 
 
