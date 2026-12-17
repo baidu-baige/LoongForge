@@ -94,29 +94,54 @@ def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
     return torch.cat([sinusoid.cos(), sinusoid.sin()], dim=1).to(dtype)
 
 
-def rope_freqs_1d(dim: int, end: int, theta: float = 10000.0) -> Tensor:
+def _rope_axis(dim: int, positions: Tensor, theta: float, base_dtype: torch.dtype) -> Tensor:
+    """Quantize the inverse frequencies before computing the phase in float64."""
+    if not base_dtype.is_floating_point:
+        raise ValueError(f"RoPE base_dtype must be floating point, got {base_dtype}")
+    if dim == 0:
+        # Narrow heads allocate all pairs to the temporal axis.
+        return positions.new_empty((positions.shape[0], 0), dtype=torch.complex128)
+    exponents = torch.arange(0, dim, 2, dtype=torch.float64, device="cpu") / dim
+    bases = 1.0 / (theta ** exponents)
+    phase = torch.outer(positions.double(), bases.to(dtype=base_dtype, device=positions.device))
+    return torch.polar(torch.ones_like(phase), phase)
+
+
+def rope_freqs_1d(
+    dim: int,
+    end: int,
+    theta: float = 10000.0,
+    *,
+    base_dtype: torch.dtype = torch.float64,
+) -> Tensor:
     """Build a 1-D RoPE frequency table.
 
     Args:
-        dim: Width of the rotated axis. Must be even.
-        end: Number of positions to tabulate.
+        dim: Width of the rotated axis. Must be positive and even.
+        end: Number of integer positions ``[0, end)``.
         theta: Base of the geometric frequency progression.
+        base_dtype: Quantization dtype for the frequency bases before phase
+            multiplication (default ``float64``).
 
     Returns:
-        ``[end, dim/2]`` complex tensor. The action stream uses it directly.
+        ``[end, dim/2]`` complex tensor.
 
     Raises:
-        ValueError: If ``dim`` is odd.
+        ValueError: If ``dim`` is not positive and even.
     """
-    if dim % 2 != 0:
-        raise ValueError(f"rope_freqs_1d: dim must be even, got {dim}")
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).double()[:dim // 2] / dim))
-    return torch.polar(torch.ones_like(freqs),
-                       torch.outer(torch.arange(end).double(), freqs))
+    if dim <= 0 or dim % 2 != 0:
+        raise ValueError(f"rope_freqs_1d: dim must be positive and even, got {dim}")
+    return _rope_axis(dim, torch.arange(end, dtype=torch.float64), theta, base_dtype)
 
 
-def rope_freqs_3d(dim: int, end: int = 1024,
-                  theta: float = 10000.0) -> tuple[Tensor, Tensor, Tensor]:
+def rope_freqs_3d(
+    dim: int,
+    end: int = 1024,
+    theta: float = 10000.0,
+    *,
+    base_dtype: torch.dtype = torch.float64,
+    temporal_positions: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
     """Build the three RoPE frequency tables (t, h, w) for 3-D positions.
 
     The split is kept from the existing code:
@@ -127,16 +152,27 @@ def rope_freqs_3d(dim: int, end: int = 1024,
 
     Args:
         dim: Total width, equal to the sum of the three table widths.
-        end: Number of positions to tabulate per axis.
+        end: Number of integer positions per spatial axis and, by default, time.
         theta: Base of the geometric frequency progression.
+        base_dtype: Dtype used to quantize the inverse-frequency base.
+        temporal_positions: Optional 1-D time coordinates. All three tables
+            are built on the device of these coordinates when supplied.
 
     Returns:
         The ``(t, h, w)`` tables, each complex.
     """
-    sixth = dim // 6
-    return (rope_freqs_1d(dim - 4 * sixth, end, theta),
-            rope_freqs_1d(2 * sixth, end, theta),
-            rope_freqs_1d(2 * sixth, end, theta))
+    if dim <= 0 or dim % 2:
+        raise ValueError(f"rope_freqs_3d: dim must be positive and even, got {dim}")
+    if temporal_positions is not None and temporal_positions.ndim != 1:
+        raise ValueError(f"temporal_positions must be 1-D, got {tuple(temporal_positions.shape)}")
+    device = None if temporal_positions is None else temporal_positions.device
+    spatial = torch.arange(end, dtype=torch.float64, device=device)
+    time = spatial if temporal_positions is None else temporal_positions
+    spatial_dim = 2 * (dim // 6)
+    temporal = _rope_axis(dim - 2 * spatial_dim, time, theta, base_dtype)
+    rows = _rope_axis(spatial_dim, spatial, theta, base_dtype)
+    # Keep the public row and column tables independently writable.
+    return temporal, rows, rows.clone()
 
 
 def assemble_freqs_3d(parts: Sequence[Tensor],
@@ -248,12 +284,10 @@ class RMSNorm(nn.Module):
 
 
 class FP32LayerNorm(nn.LayerNorm):
-    """LayerNorm computed in float32; the caller chooses affine or not.
+    """Apply the VPP2 LayerNorm precision policy.
 
-    In bf16 the LayerNorm variance swallows small activations, so the
-    existing code uniformly upcasts. Keeping the same behaviour matters:
-    otherwise the numeric gap against the existing weights accumulates to
-    several percent.
+    Compute in float32 with float32 affine parameters when provided, then
+    cast the result back to the input dtype.
     """
 
     def __init__(self, width: int, *, eps: float = 1e-6,
@@ -363,19 +397,19 @@ class _CrossKV(nn.Module):
     i2v ``k_img`` simply becomes "the slot named clip_image".
     """
 
-    def __init__(self, *, residual_width: int, attn_width: int,
+    def __init__(self, *, context_width: int, attn_width: int,
                  eps: float, qk_norm: bool) -> None:
         """Build the k/v projections and the optional key norm.
 
         Args:
-            residual_width: Width of the condition context tensor.
+            context_width: Width of the condition context tensor.
             attn_width: num_heads * head_dim.
             eps: Epsilon for ``norm_k``.
             qk_norm: When False, ``norm_k`` is Identity.
         """
         super().__init__()
-        self.k = nn.Linear(residual_width, attn_width)
-        self.v = nn.Linear(residual_width, attn_width)
+        self.k = nn.Linear(context_width, attn_width)
+        self.v = nn.Linear(context_width, attn_width)
         self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
 
 
@@ -403,7 +437,8 @@ class SlottedCrossAttention(nn.Module):
 
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
                  slots: Sequence[str], eps: float = 1e-6,
-                 qk_norm: bool = True) -> None:
+                 qk_norm: bool = True,
+                 context_widths: Mapping[str, int] | None = None) -> None:
         """Build the query side and one KV group per slot.
 
         Args:
@@ -413,11 +448,11 @@ class SlottedCrossAttention(nn.Module):
             slots: Slot names; must be non-empty.
             eps: Epsilon for the RMSNorms.
             qk_norm: When False, the q/k norms are Identity.
+            context_widths: Per-slot input widths, defaulting to residual_width.
 
         Raises:
-            ValueError: If ``slots`` is empty. A stream with no
-                cross-attention should leave ``StreamSpec.cross_kv_slots``
-                empty and have the caller skip building this module.
+            ValueError: If there are no slots, or a width override names
+                an undeclared slot or is not a positive integer.
         """
         super().__init__()
         if not slots:
@@ -428,6 +463,12 @@ class SlottedCrossAttention(nn.Module):
                 "build this module"
             )
         self.slots = tuple(slots)
+        widths = context_widths or {}
+        unknown = set(widths) - set(self.slots)
+        if unknown:
+            raise ValueError(f"cross-attention input widths refer to undeclared slots {sorted(unknown)}")
+        if any(type(width) is not int or width <= 0 for width in widths.values()):
+            raise ValueError(f"cross-attention input widths must be positive integers, got {widths}")
         self.num_heads = num_heads
         self.head_dim = head_dim
         attn_width = num_heads * head_dim
@@ -435,7 +476,7 @@ class SlottedCrossAttention(nn.Module):
         self.o = nn.Linear(attn_width, residual_width)
         self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
         self.kv = nn.ModuleDict({
-            slot: _CrossKV(residual_width=residual_width,
+            slot: _CrossKV(context_width=widths.get(slot, residual_width),
                            attn_width=attn_width, eps=eps, qk_norm=qk_norm)
             for slot in self.slots
         })
@@ -446,13 +487,13 @@ class SlottedCrossAttention(nn.Module):
 
         Args:
             x: ``[B, L, W]`` residual providing the queries.
-            context: Slot name to ``[B, Lc, W]`` condition tensor. The key
+            context: Slot name to ``[B, Lc, slot_width]`` condition tensor. The key
                 set must equal the slot set exactly: a missing slot means one
                 weight group was not called this step (the loss still goes
                 down and its grads are None), an extra key means a condition
                 has nowhere to land.
-            key_valid: Optional slot name to ``[B, Lc]`` bool key padding
-                mask, True where the key is real. A slot absent from this
+            key_valid: Optional per-slot bool mask, shared ``[B, Lc]`` or
+                per-query ``[B, L, Lc]``. True keeps a key. A slot absent from this
                 mapping is attended without a mask, which is not the same as
                 a mask of all True: the maskless call is the one the existing
                 code makes, and keeping it maskless is what makes the
@@ -465,7 +506,7 @@ class SlottedCrossAttention(nn.Module):
             KeyError: If a slot has no context, or if context has a slot this
                 layer does not declare, or if ``key_valid`` names a slot this
                 layer does not declare.
-            ValueError: If a mask's shape does not match its slot's context.
+            ValueError: If a mask has the wrong dtype or shape.
         """
         missing = [slot for slot in self.slots if slot not in context]
         if missing:
@@ -495,39 +536,27 @@ class SlottedCrossAttention(nn.Module):
             ctx = context[slot]
             k = kv.norm_k(kv.k(ctx)).unflatten(-1, shape).transpose(1, 2)
             v = kv.v(ctx).unflatten(-1, shape).transpose(1, 2)
-            out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=self._slot_mask(slot, masks.get(slot), ctx))
+            mask = self._slot_mask(slot, masks.get(slot), ctx, q.shape[-2])
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
             total = out if total is None else total + out
         assert total is not None            # slots non-empty per __init__
         return self.o(total.transpose(1, 2).flatten(2))
 
     @staticmethod
-    def _slot_mask(slot: str, mask: Tensor | None,
-                   ctx: Tensor) -> Tensor | None:
-        """Reshape one slot's key padding mask for ``attn_mask``.
-
-        Args:
-            slot: Slot name, for the error message.
-            mask: ``[B, Lc]`` bool, or None for the maskless call.
-            ctx: ``[B, Lc, W]`` context of that slot.
-
-        Returns:
-            ``[B, 1, 1, Lc]`` bool broadcastable over heads and queries, or
-            None.
-
-        Raises:
-            ValueError: If the mask does not have the context's ``[B, Lc]``.
-        """
+    def _slot_mask(slot: str, mask: Tensor | None, ctx: Tensor, queries: int) -> Tensor | None:
+        """View a slot's key mask with broadcast axes for SDPA."""
         if mask is None:
             return None
-        want = tuple(ctx.shape[:2])
-        if tuple(mask.shape) != want:
-            raise ValueError(
-                f"SlottedCrossAttention: key_valid[{slot!r}] has shape "
-                f"{tuple(mask.shape)}, expected the context's "
-                f"[B, Lc]={list(want)}"
-            )
-        return mask[:, None, None, :]
+        batch, length = ctx.shape[:2]
+        if mask.dtype != torch.bool:
+            raise ValueError(f"SlottedCrossAttention: key_valid[{slot!r}] must be bool")
+        if mask.shape == (batch, length):
+            return mask[:, None, None, :]
+        if mask.shape == (batch, queries, length):
+            return mask[:, None, :, :]
+        raise ValueError(
+            f"SlottedCrossAttention: key_valid[{slot!r}] has shape {tuple(mask.shape)}, "
+            f"expected the context's [{batch}, {length}] or [{batch}, {queries}, {length}]")
 
 
 class WanDiTBlock(nn.Module):
@@ -549,19 +578,23 @@ class WanDiTBlock(nn.Module):
                  ffn_width: int, num_modulation_slots: int,
                  cross_kv_slots: Sequence[str] = (),
                  eps: float = 1e-6, qk_norm: bool = True,
-                 cross_attn_norm: bool = True) -> None:
+                 cross_attn_norm: bool = True, cross_kv_widths: Mapping[str, int] | None = None,
+                 norm_cls: type[nn.LayerNorm] | None = None) -> None:
         super().__init__()
+        if cross_kv_widths and not cross_kv_slots:
+            raise ValueError("WanDiTBlock received cross_kv_widths without cross_kv_slots")
+        norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
         self.self_attn = SelfAttentionIO(
             residual_width=residual_width, num_heads=num_heads,
             head_dim=head_dim, eps=eps, qk_norm=qk_norm)
-        self.norm1 = FP32LayerNorm(residual_width, eps=eps)
-        self.norm2 = FP32LayerNorm(residual_width, eps=eps)
+        self.norm1 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
+        self.norm2 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
             self.cross_attn = SlottedCrossAttention(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
-                qk_norm=qk_norm)
-            self.norm3 = FP32LayerNorm(
+                qk_norm=qk_norm, context_widths=cross_kv_widths)
+            self.norm3 = norm_cls(
                 residual_width, eps=eps, elementwise_affine=cross_attn_norm)
         else:
             self.cross_attn = None
@@ -642,8 +675,7 @@ class WanDiTBlock(nn.Module):
             scale_mlp: Multiplicative modulation for the FFN branch.
             gate_mlp: Gate on the FFN branch.
             context: Slot name to condition tensor for cross-attention.
-            context_key_valid: Optional slot name to ``[B, Lc]`` bool key
-                padding mask, forwarded to the cross-attention unchanged.
+            context_key_valid: Optional per-slot compact or prepared attention masks.
 
         Returns:
             ``[B, L, W]`` updated residual.

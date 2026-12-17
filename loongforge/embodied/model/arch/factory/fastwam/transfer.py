@@ -1,28 +1,24 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""fastwam's checkpoint rename table.
-
-No ``modeling.py`` and no ``config.py`` here, unlike the other two packages in
-``factory/``: the registry key ``fastwam`` already belongs to
-``FastWAMPolicy``, and two classes claiming one key would make the winner
-depend on import order. fastwam reaches the arch stack through a parity test
-that builds the spec directly, so what it needs from this package is the
-checkpoint translation and nothing else.
-"""
+"""FastWAM's checkpoint rename table for the shared Wan shell."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from ..base import (DUAL_STREAM_WAN_RENAME_RULES, attach_proprio,
                     remap_state_dict)
+
+if TYPE_CHECKING:
+    from ...spec.world import WorldModelSpec
 
 __all__ = ["fastwam_to_arch"]
 
 
 def fastwam_to_arch(payload: Mapping[str, Any], *,
+                    target_spec: WorldModelSpec | None = None,
                     drop: Iterable[str] = ()) -> dict[str, Any]:
     """Map a fastwam checkpoint onto ``WorldModel.state_dict()`` keys.
 

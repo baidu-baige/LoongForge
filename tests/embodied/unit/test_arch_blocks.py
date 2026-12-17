@@ -35,6 +35,7 @@ from loongforge.embodied.model.arch.spec.core import build, get_provider
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.arch.streams.blocks import (
     ActionStream, WanVideoStream, build_context_projector)
+from loongforge.embodied.model.arch.streams.blocks.wan_dit import FP32LayerNorm
 from loongforge.embodied.model.arch.streams.conditions import (
     ConditionBus, InjectionKind)
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
@@ -50,9 +51,7 @@ MODEL_TYPES = ("vpp2", "fastwam", "internw0_delta")
 # ``residual_width`` is deliberately unequal, and 32 != 2 * 8 is deliberate too:
 # "residual width != attention width" is the normal case for the action stream,
 # so the tests have to exercise that path.
-# The layer count is 16 rather than 2 because the two intermediate-layer heads of
-# InternW0-Δ read layer 8 and layer 14; a smaller stack would be rejected at
-# construction time instead of reaching the forward pass this file tests.
+# InternW0-Delta needs more layers in the fixture to capture its semantic teacher.
 TINY_SCALARS = dict(
     video_residual_width=32, video_num_heads=2, video_head_dim=8,
     video_num_layers=16, video_ffn_width=32,
@@ -84,7 +83,10 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
     Returns:
         The shrunken spec.
     """
-    probe = get_provider(model_type)(action_width=ACTION_DIM, **TINY_SCALARS)
+    scalars = TINY_SCALARS
+    if model_type == "internw0_delta":
+        scalars = dict(TINY_SCALARS, video_num_layers=21, action_num_layers=21)
+    probe = get_provider(model_type)(action_width=ACTION_DIM, **scalars)
     geo = probe.geometry
     # latent grid (4, 4, 4) / patch (1, 2, 2) => patch grid (4, 2, 2) = 16
     # tokens. The three models use different VAE strides (8 for vpp2, 16 for
@@ -102,12 +104,12 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
             frame_height=4 * geo.vae_spatial_stride,
             frame_width=4 * geo.vae_spatial_stride,
             num_views=1,
-            num_frames=1 + 3 * geo.vae_temporal_stride,
+            num_frames=1 + (3 - geo.prefix_latent_frames) * geo.vae_temporal_stride,
             action_horizon=4,
             action_video_freq_ratio=2,
             action_dim=ACTION_DIM,
         ),
-        **TINY_SCALARS, **overrides)
+        **scalars, **overrides)
 
 
 @pytest.fixture(params=MODEL_TYPES)
@@ -314,6 +316,30 @@ def test_rope_meta_materialization_dtype_and_device_migration(spec, name):
         again.extras["freqs"], real._freqs[:again.num_tokens], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dim", [4, 128])
+@pytest.mark.parametrize("device", ["cpu", "meta"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_spatial_rope_follows_temporal_positions(dim, device):
+    from loongforge.embodied.model.arch.streams.blocks import assemble_freqs_3d, rope_freqs_3d
+
+    time = torch.tensor([0.0, 1.0, 0.5], device=device)
+    parts = rope_freqs_3d(dim, end=4, temporal_positions=time)
+    assert all(table.device == time.device for table in parts)
+    table = assemble_freqs_3d(parts, (3, 2, 4))
+    assert table.shape == (24, 1, dim // 2)
+    if not table.is_meta:
+        phase = time.double().repeat_interleave(8)
+        torch.testing.assert_close(table[:, 0, 0], torch.polar(torch.ones_like(phase), phase), rtol=0, atol=0)
+
+
+def test_rope_rejects_invalid_positions_and_nonfloating_bases():
+    from loongforge.embodied.model.arch.streams.blocks import rope_freqs_1d, rope_freqs_3d
+
+    with pytest.raises(ValueError, match="temporal_positions must be 1-D"):
+        rope_freqs_3d(12, temporal_positions=torch.zeros(3, 2))
+    with pytest.raises(ValueError, match="base_dtype"):
+        rope_freqs_1d(8, 4, base_dtype=torch.int32)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prepared_rope_matches_rotation_and_input_gradient(dtype):
     from loongforge.embodied.model.arch.streams.blocks.wan_dit import (
@@ -406,6 +432,59 @@ def test_context_projector_form_follows_the_params(spec):
         assert clip == {f"context_embedding.clip_image.proj.{i}.{suffix}"
                         for i in (0, 1, 3, 4)
                         for suffix in ("weight", "bias")}
+
+
+def test_identity_and_projected_slots_reach_the_same_attention_block():
+    spec = tiny_spec("vpp2")
+    video = spec.stream("video")
+    impl = replace(video.impl, params={**video.impl.params, "context_proj": {"clip_image": "identity"}})
+    stream = build(impl, spec=video, geometry=spec.geometry, world=spec)
+    bus = fake_bus(spec)
+    image = bus.require("clip_image").value.requires_grad_()
+    state = stream.prepare(fake_inputs(spec)["video"], timestep=torch.rand(BATCH), conditions=bus)
+    context = state.extras["cross_kv"]
+    assert context["clip_image"] is image
+    assert context["text"].shape[-1] == video.residual_width != image.shape[-1]
+    attention = torch.zeros_like(stream.pre_attn(state, local_layer_id=0).q)
+    stream.post_attn(state, attention, local_layer_id=0).hidden.square().mean().backward()
+    assert image.grad is not None and image.grad.abs().sum() > 0
+    for slot in video.cross_kv_slots:
+        kv = stream.blocks[0].cross_attn.kv[slot]
+        assert kv.k.weight.grad is not None and kv.v.weight.grad is not None
+
+
+def test_stream_blocks_use_the_provider_layer_norm(spec):
+    expected = torch.nn.LayerNorm if spec.model_type == "internw0_delta" else FP32LayerNorm
+    for stream in build_streams(spec).values():
+        block = stream.blocks[0]
+        assert type(block.norm1) is type(block.norm2) is type(block.norm3) is expected
+
+
+@pytest.mark.parametrize("name", ("video", "action"))
+def test_cross_attention_mask_layout_follows_the_provider(spec, monkeypatch, name):
+    stream = build_streams(spec)[name]
+    bus = fake_bus(spec)
+    valid = torch.ones(BATCH, CONTEXT_LEN, dtype=torch.bool)
+    valid[0, -1] = False
+    bus.conditions["text"] = replace(bus.require("text"), key_valid=valid)
+    state = stream.prepare(fake_inputs(spec)[name], timestep=torch.rand(BATCH), conditions=bus)
+    masks = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def record_mask(q, k, v, *, attn_mask):
+        if attn_mask is not None:
+            masks.append(attn_mask)
+        return sdpa(q, k, v, attn_mask=attn_mask)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record_mask)
+    attention = torch.zeros_like(stream.pre_attn(state, local_layer_id=0).q)
+    for layer in (0, 1):
+        state = stream.post_attn(state, attention, local_layer_id=layer)
+    first, second = masks
+    rows = state.num_tokens if spec.model_type == "internw0_delta" else 1
+    expected = torch.cat([valid, torch.ones(BATCH, 1, dtype=torch.bool)], dim=1)
+    torch.testing.assert_close(first, expected[:, None, None, :].expand(-1, 1, rows, -1))
+    assert first.is_contiguous() and first.data_ptr() == second.data_ptr()
 
 
 # ---- 3. entry-stage and condition shape checks ----
@@ -541,8 +620,9 @@ def test_token_timestep_reproduces_the_legacy_token_timesteps(spec):
     if video.token_timestep is None:
         assert torch.equal(got, timestep)
         return
-    assert torch.equal(got, _legacy_token_timesteps(
-        spec.geometry, timestep, video.token_timestep.clean_prefix))
+    expected = _legacy_token_timesteps(
+        spec.geometry, timestep, video.token_timestep.clean_prefix)
+    assert torch.equal(got, expected)
     assert got.shape == (BATCH, spec.geometry.padded_seq_len)
 
 
@@ -591,8 +671,10 @@ def test_token_timestep_gives_every_token_its_own_modulation(spec):
         assert state.modulation.shape == (BATCH, slot_count,
                                           video.residual_width)
     else:
-        assert state.extras["t_embed"].shape == (BATCH, tokens,
-                                                 video.residual_width)
+        # InternW0 keeps head embeddings for real video only; query modulation
+        # is projected independently, matching the community pre_dit contract.
+        assert state.extras["t_embed"].shape == (
+            BATCH, spec.geometry.padded_seq_len, video.residual_width)
         assert state.modulation.shape == (BATCH, tokens, slot_count,
                                           video.residual_width)
     slots = module._modulation(module.blocks[0], state)
@@ -602,7 +684,8 @@ def test_token_timestep_gives_every_token_its_own_modulation(spec):
     if scope is not None:
         per_frame = spec.geometry.tokens_per_frame
         clean = slots["shift_msa"][:, :per_frame]
-        noised = slots["shift_msa"][:, -per_frame:]
+        end = spec.geometry.video_seq_len
+        noised = slots["shift_msa"][:, end - per_frame:end]
         assert not torch.allclose(clean, noised)
 
 
@@ -735,3 +818,36 @@ def test_disabled_appended_condition_leaves_the_slot_alone(spec):
     state = module.prepare(fake_inputs(off)["video"],
                            timestep=torch.rand(BATCH), conditions=fake_bus(off))
     assert state.extras["cross_kv"]["text"].shape[1] == CONTEXT_LEN
+
+
+def test_stream_query_valid_masks_invalid_rows_and_rejects_wrong_shapes():
+    """Engine-level ``query_valid`` masks invalid rows (including delta tail) and guards ``[B, L]``."""
+    spec = tiny_spec("internw0_delta")
+    modules = build_streams(spec)
+    inputs = fake_inputs(spec)
+    bus = fake_bus(spec)
+    timesteps = {name: torch.rand(BATCH) for name in spec.stream_names}
+    layout = spec.build_layout()
+    length = layout.range_of("video").length
+    engine = JointAttentionEngine(backend="dense")
+    group = spec.attention_groups[0]
+
+    unmasked = engine.run(
+        group, inputs, modules, AttentionPlan(layout=layout), layout,
+        conditions=bus, timesteps=timesteps,
+    ).require("video")
+    assert unmasked.hidden[0, 0].abs().sum() > 0
+
+    valid = torch.ones(BATCH, length, dtype=torch.bool)
+    valid[0, 0] = False
+    valid[1, -1] = False  # inside appended delta query tail
+    plan = AttentionPlan(layout=layout)
+    masked = engine.run(
+        group, inputs, modules, plan, layout, conditions=bus, timesteps=timesteps, query_valid={"video": valid},
+    ).require("video")
+    assert not masked.hidden[0, 0].any() and not masked.hidden[1, -1].any()
+
+    for bad in (valid[:1], valid[:, :-spec.geometry.tokens_per_frame]):
+        with pytest.raises(ValueError, match="query_valid must have shape"):
+            engine.run(group, inputs, modules, plan, layout, conditions=bus, timesteps=timesteps,
+                       query_valid={"video": bad})

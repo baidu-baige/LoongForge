@@ -22,7 +22,6 @@ import string
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoTokenizer
 
 try:
     import ftfy
@@ -40,6 +39,38 @@ try:
     import regex as re
 except ModuleNotFoundError:
     import re
+
+
+def resolve_dtype(dtype: str) -> torch.dtype:
+    """Map a dtype string (bf16/fp16/fp32 and aliases) to a torch.dtype."""
+    normalized = dtype.lower()
+    if normalized in {"bf16", "bfloat16"}:
+        return torch.bfloat16
+    if normalized in {"fp16", "float16", "half"}:
+        return torch.float16
+    if normalized in {"fp32", "float32"}:
+        return torch.float32
+    raise ValueError(f"Unsupported dtype: {dtype}")
+
+
+def encode_batch(text_encoder, tokenizer, prompts: list[str], device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode a batch of prompts and zero-pad positions beyond each sequence's true length.
+
+    Runs the encoder under ``torch.inference_mode()`` and clones the CPU outputs
+    outside inference mode so callers receive normal tensors safe for autograd
+    or in-place mutation as well as ``torch.save``.
+    """
+    with torch.inference_mode():
+        ids, mask = tokenizer(prompts, return_mask=True, add_special_tokens=True)
+        ids = ids.to(device)
+        mask = mask.to(device, dtype=torch.bool)
+        context = text_encoder(ids, mask)
+        seq_lens = mask.gt(0).sum(dim=1).long()
+        for index, seq_len in enumerate(seq_lens):
+            context[index, seq_len:] = 0
+        context_cpu = context.detach().cpu()
+        mask_cpu = mask.cpu()
+    return context_cpu.clone(), mask_cpu.clone()
 
 
 def fp16_clamp(x):
@@ -330,6 +361,8 @@ class HuggingfaceTokenizer(object):
         self.name = name
         self.seq_len = seq_len
         self.clean = clean
+        from transformers import AutoTokenizer
+
         self.tokenizer = AutoTokenizer.from_pretrained(name, **kwargs)
         self.vocab_size = self.tokenizer.vocab_size
 

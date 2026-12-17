@@ -84,12 +84,11 @@ def resolve_scalars(model_type: str, defaults: dict[str, int],
 
 
 _GEOMETRY_KEYS: frozenset[str] = frozenset(
-    field.name for field in fields(GeometrySpec))
-"""Field names of ``GeometrySpec``, i.e. the keys a YAML ``geometry:`` section
-may carry. Derived from the dataclass instead of being listed by hand: every
-name here is a constructor argument, so reflection cannot pull in anything a
-caller is not allowed to set (contrast ``STREAM_SCALAR_KEYS``, where the
-signature also holds non-overridable arguments such as ``video_impl``)."""
+    field.name for field in fields(GeometrySpec)
+    if field.init and field.metadata.get("yaml_overridable", True)
+)
+"""Constructor fields accepted in YAML. Provider-owned topology fields
+opt out at their declaration via ``yaml_overridable=False``."""
 
 
 def resolve_geometry(model_type: str, defaults: dict[str, Any],
@@ -115,7 +114,7 @@ def resolve_geometry(model_type: str, defaults: dict[str, Any],
         chain fails here rather than at the first forward pass.
 
     Raises:
-        ValueError: An override key is not a ``GeometrySpec`` field. Unknown
+        ValueError: An override key is not a configurable ``GeometrySpec`` field. Unknown
             keys are rejected rather than ignored, because a silently dropped
             key reads exactly like a key that had no effect.
     """
@@ -124,7 +123,7 @@ def resolve_geometry(model_type: str, defaults: dict[str, Any],
     stray = sorted(set(overrides) - _GEOMETRY_KEYS)
     if stray:
         raise ValueError(
-            f"provider({model_type!r}) got geometry keys that do not exist: "
+            f"provider({model_type!r}) got unknown or provider-owned geometry keys: "
             f"{stray}; legal geometry fields are {sorted(_GEOMETRY_KEYS)}"
         )
     return GeometrySpec(**{**defaults, **dict(overrides)})

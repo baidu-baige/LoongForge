@@ -221,6 +221,53 @@ class TokenLayout:
         return TokenLayout(segments=self.segments,
                            labels=self.labels + pairs(extra))
 
+    def append_stream_tokens(
+        self,
+        stream: str,
+        count: int,
+        *,
+        label_overrides: Mapping[str, int | bool] | None = None,
+    ) -> TokenLayout:
+        """Append ``count`` static tokens to ``stream`` and shift later segments.
+
+        Copy the first ``count`` labels of the target stream, then replace the
+        explicitly overridden labels. This preserves spatial coordinates for
+        learned queries even when the original stream ends with padding.
+        """
+        if type(count) is not int or count <= 0:
+            raise ValueError(f"TokenLayout.append_stream_tokens: count must be a positive integer, got {count!r}")
+        target = self.range_of(stream)
+        overrides = dict(label_overrides or {})
+        unknown = sorted(set(overrides) - set(self.label_names))
+        if unknown:
+            raise KeyError(
+                f"TokenLayout.append_stream_tokens: unknown label_overrides {unknown}; "
+                f"known labels are {sorted(self.label_names)}"
+            )
+        if target.length < count:
+            raise ValueError(
+                f"TokenLayout.append_stream_tokens: stream {stream!r} has length "
+                f"{target.length} < count {count}"
+            )
+        new_segments: list[SegmentRange] = []
+        shifted = False
+        for seg in self.segments:
+            if seg.stream == stream:
+                new_segments.append(SegmentRange(stream=seg.stream, start=seg.start, stop=seg.stop + count))
+                shifted = True
+            elif shifted:
+                new_segments.append(SegmentRange(stream=seg.stream, start=seg.start + count, stop=seg.stop + count))
+            else:
+                new_segments.append(seg)
+        new_labels: dict[str, Tensor] = {}
+        for name, values in self.labels:
+            if name in overrides:
+                extra = torch.full((count,), overrides[name], dtype=values.dtype, device=values.device)
+            else:
+                extra = values[target.start:target.start + count]
+            new_labels[name] = torch.cat((values[:target.stop], extra, values[target.stop:]))
+        return TokenLayout(segments=tuple(new_segments), labels=pairs(new_labels))
+
     def label_views(self) -> tuple[LabelView, LabelView]:
         """Return the (query side, key side) label views handed to ``Predicate``."""
         return LabelView(self, "query"), LabelView(self, "key")

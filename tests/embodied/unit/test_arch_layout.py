@@ -36,10 +36,72 @@ def small_geometry(**extra) -> GeometrySpec:
     return GeometrySpec(**kwargs)
 
 
+@pytest.mark.parametrize("bad", [-1, True, False, 2.0, "2"])
+def test_prefix_latent_frames_requires_a_nonnegative_integer(bad):
+    with pytest.raises(ValueError, match="prefix_latent_frames"):
+        small_geometry(prefix_latent_frames=bad)
+
+
+def test_boolean_is_not_a_vae_clip_length():
+    with pytest.raises(ValueError, match="frame"):
+        small_geometry().latent_frames_for(True)
+
+
+def test_only_the_pixel_window_is_compressed_before_prefix_and_patch():
+    geo = small_geometry(num_frames=9, prefix_latent_frames=2)
+    assert geo.window_latent_frames == 3
+    assert geo.latent_grid == (5, 2, 2) and geo.video_seq_len == 20
+    assert geo.latent_frames_for(1) == 1
+    assert small_geometry(num_frames=9).latent_grid == (3, 2, 2)
+    with pytest.raises(ValueError, match="num_frames"):
+        small_geometry(num_frames=8, prefix_latent_frames=2)
+    with pytest.raises(ValueError, match="latent_grid"):
+        small_geometry(num_frames=9, prefix_latent_frames=2, patch_size=(2, 1, 1))
+
+
 def small_layout() -> TokenLayout:
     """The video+action layout built from :func:`small_geometry`."""
     return TokenLayout.from_geometry(small_geometry(),
                                      [_Stream("video"), _Stream("action")])
+
+
+def test_append_keeps_patch_coordinates_and_moves_the_following_stream():
+    base = TokenLayout.from_geometry(small_geometry(align_to=16), [_Stream("video"), _Stream("action")])
+    result = base.append_stream_tokens("video", 4, label_overrides={"frame": -1})
+    assert base.total == 20 and base.range_of("video").stop == 16
+    assert result.total == 24 and result.range_of("action") == SegmentRange("action", 20, 24)
+    assert result.labels_of("is_padding")[8:16].all()
+    assert not result.labels_of("is_padding")[16:20].any()
+    assert result.labels_of("frame")[16:20].tolist() == [-1] * 4
+    for name, original in base.labels:
+        labels = result.labels_of(name)
+        assert torch.equal(labels[:16], original[:16])
+        assert torch.equal(labels[20:], original[16:])
+        if name != "frame":
+            assert torch.equal(labels[16:20], original[:4])
+
+
+def test_append_preserves_an_empty_label_table():
+    base = TokenLayout(segments=(SegmentRange("video", 0, 2),), labels=())
+    result = base.append_stream_tokens("video", 1)
+    assert result.labels == () and result.total == 3
+    with pytest.raises(KeyError, match="unknown label_overrides"):
+        base.append_stream_tokens("video", 1, label_overrides={"frame": -1})
+    with pytest.raises(ValueError, match="count"):
+        base.append_stream_tokens("video", True)
+
+
+def test_append_copies_only_the_selected_stream_prefix():
+    base = TokenLayout(
+        segments=(SegmentRange("a", 0, 2), SegmentRange("b", 2, 5), SegmentRange("c", 5, 6)),
+        labels=pairs({"tag": torch.arange(6)}),
+    )
+    result = base.append_stream_tokens("b", 2)
+    assert result.labels_of("tag").tolist() == [0, 1, 2, 3, 4, 2, 3, 5]
+    assert result.range_of("a") == base.range_of("a")
+    assert result.range_of("c") == SegmentRange("c", 7, 8)
+    with pytest.raises(ValueError, match="length 3 < count 4"):
+        base.append_stream_tokens("b", 4)
 
 
 def test_segments_cover_and_order():

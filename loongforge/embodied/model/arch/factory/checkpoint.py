@@ -62,8 +62,7 @@ class SplitCheckpointMixin:
     def from_pretrained(cls, cfg: SplitCheckpointConfig):
         """Build, then load the split pair when the config names any file."""
         model = super().from_pretrained(cfg)
-        if (any(model._config_paths().values())
-                or cfg.preserved_checkpoint()):
+        if any(model._config_paths().values()) or cfg.preserved_checkpoint():
             model.load_pretrained()
         return model
 
@@ -103,7 +102,7 @@ class SplitCheckpointMixin:
                 f"Split initialization requires a checkpoint for every "
                 f"stream; missing {missing} (see "
                 f"{type(self.config).__name__}.split_checkpoint_paths)")
-        return {s: paths[s] for s in self.split_sources}
+        return {s: paths[s] for s in self.split_sources if paths[s] is not None}
 
     def _preserved_state(self) -> Dict[str, Any]:
         """Tensors under ``preserved_module_paths``, from file or constructor."""
@@ -126,7 +125,7 @@ class SplitCheckpointMixin:
         ================  ==========================  ======================
         ``None``          ``config`` (all of them)    split
         one split file    ``config``                  split
-        full checkpoint   --                          ``transfer(payload)``
+        full checkpoint   --                          ``transfer`` with target spec
         ================  ==========================  ======================
 
         The trainer's ``load_pretrained(path, device)`` call is unchanged.
@@ -139,14 +138,14 @@ class SplitCheckpointMixin:
             path, map_location="cpu", mmap=True, weights_only=True)
         stream = self._detect_split(payload)
         if path is not None and stream is None:
-            self.core.load_state_dict(self.transfer(payload), strict=True)
+            self.core.load_state_dict(self.transfer(payload, target_spec=self.spec), strict=True)
             step = payload.get("step") if isinstance(payload, dict) else None
         else:
             states = {}
             for name, file in self._resolve_paths(path, stream).items():
                 subkey = self.split_sources[name]
-                states[name] = torch.load(
-                    file, map_location="cpu", weights_only=True)[subkey]
+                part = payload if name == stream else torch.load(file, map_location="cpu", weights_only=True)
+                states[name] = part[subkey]
             state = self.split_transfer(*states.values())
             state.update(self._preserved_state())
             self.core.load_state_dict(state, strict=True)

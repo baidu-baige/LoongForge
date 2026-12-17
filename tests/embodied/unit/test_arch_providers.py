@@ -14,6 +14,7 @@ against what capability negotiation concludes.
 from __future__ import annotations
 
 import copy
+import pickle
 import re
 from dataclasses import replace
 
@@ -75,6 +76,19 @@ def test_the_spec_deep_copies_to_an_equal_spec(model_spec):
     clone = copy.deepcopy(model_spec)
     assert clone == model_spec
     assert clone.diffusion.timesteps == model_spec.diffusion.timesteps
+
+
+def test_production_loss_and_layout_declarations_round_trip(model_spec):
+    # Full specs may contain local visibility predicates. Persist only the data declarations.
+    for declaration in (model_spec.diffusion, model_spec.losses, model_spec.loss_masks):
+        assert pickle.loads(pickle.dumps(declaration)) == declaration
+    layout = model_spec.build_layout()
+    restored = pickle.loads(pickle.dumps(layout))
+    assert restored.segments == layout.segments
+    assert restored.label_names == layout.label_names
+    for key in layout.label_names:
+        assert torch.equal(restored.labels_of(key), layout.labels_of(key))
+    assert copy.deepcopy(model_spec) == model_spec
 
 
 def test_unknown_stream_scalar_is_rejected(model_spec):
@@ -239,17 +253,20 @@ def test_every_head_sources_a_real_stream_and_layer(model_spec):
 
 
 def test_captures_are_derived_from_the_head_table(model_spec):
-    """``captures()`` is derived from the head table, not declared a second time.
+    """``captures()`` is derived from heads and self-distill teachers, not declared twice.
 
-    It must be exactly the heads whose ``source.layer`` is not None. Two
-    independent declarations fail either way: the engine captures a layer
-    nobody reads (wasted memory), or a head asks for a layer nobody captured
-    (``KeyError`` only at forward time).
+    It must be exactly the heads whose ``source.layer`` is not None plus any
+    ``LossSpec.target_ref`` layer. Two independent declarations fail
+    either way: the engine captures a layer nobody reads (wasted memory), or a
+    head/loss asks for a layer nobody captured (``KeyError`` only at forward time).
     """
     want: dict[str, list[int]] = {}
     for head in model_spec.heads:
         if head.source.layer is not None:
             want.setdefault(head.source.stream, []).append(head.source.layer)
+    for loss in model_spec.losses:
+        if loss.target_ref is not None and loss.target_ref.layer is not None:
+            want.setdefault(loss.target_ref.stream, []).append(loss.target_ref.layer)
     assert model_spec.captures() == {
         stream: tuple(sorted(set(layers))) for stream, layers in want.items()}
     # Heads that consume the final output (layer=None) stay out of the capture
@@ -389,7 +406,7 @@ def test_timestep_embed_width_is_declared_exactly_when_consumed(model_spec):
         assert stream.timestep_embed_width == 256, stream.name
 
 
-@pytest.mark.parametrize("model_type", ["vpp2", "fastwam"])
+@pytest.mark.parametrize("model_type", MODEL_TYPES)
 def test_wan_providers_feed_the_1000_step_training_timestep(model_type):
     """Master's Wan schedulers hand ``sigma * 1000`` to the time embeddings."""
     assert get_provider(model_type)().diffusion.schedule.num_train_timesteps == 1000
@@ -666,3 +683,13 @@ def test_disabled_appended_condition_drops_out_of_the_order():
     off = tuple(replace(cond, enabled=False) if cond.name == "proprio"
                 else cond for cond in spec.conditions)
     assert replace(spec, conditions=off).appended_to("text", "video") == ()
+
+
+@pytest.mark.parametrize("kwargs,message", (
+    ({"video_num_layers": 20, "action_num_layers": 20}, "layer 20"),
+    ({"condition_frames": 1}, "clean_prefix=3"),
+    ({"condition_frames": 2}, "clean_prefix=3"),
+))
+def test_internw0_provider_requires_its_teacher_layer_and_clean_prefix(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        get_provider("internw0_delta")(**kwargs)

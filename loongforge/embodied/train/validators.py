@@ -12,6 +12,7 @@ data_cfg (DataConfig).
 import logging
 import os
 
+from loongforge.embodied.optimizer.lr_scheduler import resolve_warmup_start_factor
 from loongforge.embodied.optimizer.tensor_wise_optimizer.validation import validate_tensor_wise_args
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,7 @@ def validate(training_args, model_cfg, data_cfg):
                 "--lr-decay-start-iters must be at least --lr-warmup-iters "
                 "and less than the scheduler steps"
             )
+    resolve_warmup_start_factor(training_args)
     if training_args.lr_warmup_iters >= lr_schedule_steps:
         logger.warning(
             f"--lr-warmup-iters ({training_args.lr_warmup_iters}) >= scheduler steps ({lr_schedule_steps})"
