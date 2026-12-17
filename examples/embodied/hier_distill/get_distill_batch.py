@@ -1,3 +1,6 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Read the insert_tubes export through two CPU DataLoaders; no model weights."""
 import argparse
 import json
@@ -10,10 +13,33 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoImageProcessor, AutoProcessor, AutoTokenizer
 
 
+def limit_observations(row, limit):
+    """Keep the first observation and recent complete user-to-user interaction blocks."""
+    if limit < 2:
+        raise ValueError("At least two observation blocks are needed")
+    messages = row["messages"]
+    starts = [i for i, m in enumerate(messages) if m["role"] == "user"]
+    if len(starts) <= limit:
+        return row
+    paths = [p["image"] for m in messages if isinstance(m["content"], list)
+             for p in m["content"] if p["type"] == "image"]
+    if paths != row["images"]:
+        raise ValueError(f"Malformed image sequence: {row['id']}")
+    kept = messages[:starts[1]] + messages[starts[1-limit]:]
+    images = [p["image"] for m in kept if isinstance(m["content"], list)
+              for p in m["content"] if p["type"] == "image"]
+    return dict(row, messages=kept, images=images)
+
+
 class Decisions(Dataset):
-    def __init__(self, path):
+    def __init__(self, path, history_observations=None):
         self.root = path.parent
         self.rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        if history_observations is not None:
+            self.rows = [limit_observations(row, history_observations) for row in self.rows]
+
+    def supervised_indices(self):
+        return [i for i, row in enumerate(self.rows) if not row.get("meta", {}).get("skip_sys2")]
 
     def __len__(self):
         return len(self.rows)

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 # Run inside a LoongForge GPU training environment. Relative paths are resolved from the caller's directory.
 set -euo pipefail
 repo=${1:?LoongForge checkout}

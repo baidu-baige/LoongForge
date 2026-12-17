@@ -61,3 +61,19 @@ class TestRoboDojoReplay(TestCase):
         self.index.write_text(json.dumps([episode, episode]))
         with self.assertRaisesRegex(ValueError, "Duplicate exported episode"):
             build_manifest(self.index, self.output, val_fraction=0.5, seed=42)
+
+    def test_external_validation_is_held_out_even_with_matching_directory_names(self):
+        a = export_episode(self.root, "a", 10)
+        b = export_episode(self.root / "heldout", "a", 100)
+        self.index.write_text(json.dumps([a]))
+        validation = self.root / "heldout/index.json"
+        validation.write_text(json.dumps([b]))
+        build_manifest(self.index, self.output, 0.2, 42, val_index=validation)
+        for split, value in (("train", 10), ("val", 100)):
+            data = RoboDojoReplayDataset(self.output, split)
+            self.assertEqual(len(data), 1)
+            np.testing.assert_array_equal(data[0]["action"], value)
+            np.testing.assert_array_equal(data.meta.stats["action"]["q99"], 10)
+        validation.write_text(json.dumps([dict(b, source=a["source"])]))
+        with self.assertRaisesRegex(ValueError, "Duplicate exported episode"):
+            build_manifest(self.index, self.output, 0.2, 42, val_index=validation)
