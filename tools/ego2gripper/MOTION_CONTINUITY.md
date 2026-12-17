@@ -7,7 +7,7 @@
 宿主机无需安装 Python 依赖：
 
 ```bash
-bash /home/ego2robot/run-calib.sh run-all \
+bash /path/to/ego2gripper/run-calib.sh run-all \
   --input_dir /data/your_input \
   --output_dir /data/your_new_output \
   --robot_type panda --with_depth --device cuda:0
