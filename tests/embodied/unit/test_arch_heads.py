@@ -38,6 +38,7 @@ from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 
 from test_arch_blocks import (BATCH, MODEL_TYPES, build_streams, fake_bus,
                               run_engine, tiny_spec)
+from test_arch_world_model import fake_batch, world
 
 # The head table of each provider. The form names are an implementation detail,
 # but "which head is which form" is the criterion this file checks.
@@ -84,7 +85,8 @@ def run_heads(spec: WorldModelSpec):
             out.require(head.source_stream).extras["t_embed"]
             if head.needs_timestep_embedding else None)
         results[head.name] = heads[head.name](
-            head.source.resolve(out), timestep_embedding=timestep_embedding)
+            head.source.resolve(out), timestep_embedding=timestep_embedding,
+            conditions={})
     return layout, heads, results
 
 
@@ -228,10 +230,10 @@ def test_timestep_declaration_is_checked_both_ways(spec):
     video_width = spec.stream("video").residual_width
     hidden = torch.randn(BATCH, 4, video_width)
     with pytest.raises(ValueError, match="needs_timestep_embedding=True"):
-        video(hidden, timestep_embedding=None)
+        video(hidden, timestep_embedding=None, conditions={})
     with pytest.raises(ValueError, match="needs_timestep_embedding=False"):
         action(torch.randn(BATCH, 4, spec.stream("action").residual_width),
-               timestep_embedding=torch.randn(BATCH, 16))
+               timestep_embedding=torch.randn(BATCH, 16), conditions={})
 
 
 def test_head_rejects_the_raw_timestep_scalar(spec):
@@ -246,9 +248,9 @@ def test_head_rejects_the_raw_timestep_scalar(spec):
     width = spec.stream("video").residual_width
     hidden = torch.randn(BATCH, 4, width)
     with pytest.raises(ValueError, match="consumes the timestep"):
-        video(hidden, timestep_embedding=torch.rand(BATCH))
+        video(hidden, timestep_embedding=torch.rand(BATCH), conditions={})
     with pytest.raises(ValueError, match="consumes the timestep"):
-        video(hidden, timestep_embedding=torch.randn(BATCH, width + 1))
+        video(hidden, timestep_embedding=torch.randn(BATCH, width + 1), conditions={})
 
 
 def test_head_rejects_hidden_of_the_wrong_width(spec):
@@ -257,9 +259,9 @@ def test_head_rejects_hidden_of_the_wrong_width(spec):
     action = build_heads(spec)["action_flow"]
     width = spec.stream("action").residual_width
     with pytest.raises(ValueError, match="consumes the hidden state of source stream"):
-        action(torch.randn(BATCH, 4, width + 1))
+        action(torch.randn(BATCH, 4, width + 1), conditions={})
     with pytest.raises(ValueError, match="consumes the hidden state of source stream"):
-        action(torch.randn(BATCH, width))
+        action(torch.randn(BATCH, width), conditions={})
 
 
 # ---- 4. a wrong declaration shows up at construction time ----
@@ -318,3 +320,59 @@ def test_head_impl_params_carry_only_the_form(spec):
             assert set(head.impl.params) == {"form"}, head.name
         else:
             assert isinstance(head.impl, Spec)
+
+
+def _with_head_conditions(base: WorldModelSpec, head: str,
+                          names: tuple[str, ...]) -> WorldModelSpec:
+    return replace(base, heads=tuple(
+        replace(spec, conditions=names) if spec.name == head else spec
+        for spec in base.heads))
+
+
+def test_a_head_receives_exactly_the_conditions_it_declares(monkeypatch):
+    """``HeadSpec.conditions`` is the whole of what a head sees.
+
+    The declared head gets the step's ``Condition`` objects (value and
+    ``key_valid``) for its names only; a head that declares none gets an
+    empty mapping rather than None.
+    """
+    spec = _with_head_conditions(tiny_spec("vpp2"), "action_flow",
+                                 ("text", "proprio"))
+    model = world(spec)
+    seen: dict[str, dict] = {}
+    for name, module in model.heads.items():
+        def record(hidden, *, timestep_embedding=None, conditions,
+                   _name=name, _forward=module.forward):
+            seen[_name] = dict(conditions)
+            return _forward(hidden, timestep_embedding=timestep_embedding,
+                            conditions=conditions)
+        monkeypatch.setattr(module, "forward", record)
+    batch = fake_batch(spec)
+    model(batch)
+    assert seen["video_flow"] == {}
+    assert sorted(seen["action_flow"]) == ["proprio", "text"]
+    expected = model.build_conditions(batch)
+    for name, condition in seen["action_flow"].items():
+        want = expected.require(name)
+        assert condition.name == name
+        assert torch.equal(condition.value, want.value)
+        assert (condition.key_valid is None) == (want.key_valid is None)
+        if want.key_valid is not None:
+            assert torch.equal(condition.key_valid, want.key_valid)
+
+
+def test_head_conditions_are_checked_at_declaration():
+    """Unknown, disabled and repeated names fail when the spec is built."""
+    base = tiny_spec("vpp2")
+    with pytest.raises(ValueError, match="not enabled conditions"):
+        _with_head_conditions(base, "action_flow", ("missing",))
+    disabled = replace(base, conditions=tuple(
+        replace(cond, enabled=False) if cond.name == "proprio" else cond
+        for cond in base.conditions))
+    with pytest.raises(ValueError, match="not enabled conditions"):
+        _with_head_conditions(disabled, "action_flow", ("proprio",))
+    head = base.head("action_flow")
+    with pytest.raises(ValueError, match="duplicates"):
+        replace(head, conditions=("text", "text"))
+    with pytest.raises(TypeError, match="tuple of non-empty condition names"):
+        replace(head, conditions=["text"])

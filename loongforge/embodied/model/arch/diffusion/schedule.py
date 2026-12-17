@@ -82,7 +82,7 @@ class RectifiedFlow:
         return (1.0 - t) * clean + t * noise
 
     def target(self, clean: Tensor, noise: Tensor, t: Tensor) -> Tensor:
-        del t                      # target is t-independent under rectified flow
+        """The velocity ``noise - clean``; independent of ``t`` under rectified flow."""
         return noise - clean
 
     def sigma(self, t: Tensor) -> Tensor:
@@ -115,13 +115,13 @@ class ConstantSigma:
         _check_num_train_timesteps("ConstantSigma", self.num_train_timesteps)
 
     def add_noise(self, clean: Tensor, noise: Tensor, t: Tensor) -> Tensor:
-        del t
+        """``clean + sigma_value * noise``; ``t`` is unused, the scale is fixed."""
         if self.sigma_value == 0.0:
             return clean
         return clean + self.sigma_value * noise
 
     def target(self, clean: Tensor, noise: Tensor, t: Tensor) -> Tensor:
-        del clean, t
+        """The noise itself; ``clean`` and ``t`` are unused."""
         return noise
 
     def sigma(self, t: Tensor) -> Tensor:

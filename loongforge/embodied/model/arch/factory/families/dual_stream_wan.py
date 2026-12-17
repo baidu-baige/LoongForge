@@ -141,7 +141,7 @@ class DualStreamWanBase(ArchModelBase):
             raise ValueError("video must be [B,3,T,H,W] with at least one frame")
         video_latents = (self.encode_video(video) if self.target_latents is None
                          else self.target_latents(sample, video))
-        clips = (self._default_condition_clips(sample, video)
+        clips = (self._default_condition_clips(video)
                  if self.condition_clips is None
                  else self.condition_clips(sample, video))
         encoded_batch: Dict[str, Any] = {}
@@ -239,10 +239,8 @@ class DualStreamWanBase(ArchModelBase):
                 "not the VAE")
         return video_latents
 
-    def _default_condition_clips(self, sample: Mapping[str, Any],
-                                 video: Tensor) -> Dict[str, Tensor]:
+    def _default_condition_clips(self, video: Tensor) -> Dict[str, Tensor]:
         """Every tower-encoded condition reads the first pixel frame."""
-        del sample
         return {cond.source_key: video[:, :, :1]
                 for cond in self.spec.conditions
                 if cond.enabled and cond.source_encoder is not None}
@@ -306,8 +304,9 @@ class DualStreamWanBase(ArchModelBase):
         has to be handed ``[B, 1, 3, H, W]`` — one ``[1, 3, H, W]`` image per
         sample — and not a ``[B, 3, T, H, W]`` video.
 
-        A pinned CLIP dtype is also the dtype its input is fed in. Model-specific
-        encoder contracts are applied by subclasses through ``bind_image_encoder``.
+        A pinned CLIP dtype is also the dtype its input is fed in. The encoding
+        contract is the tower's own, chosen by the ``source_encoder`` the spec
+        declares (``towers.build_wan_clip``).
 
         Args:
             video: ``[B, 3, T, H, W]`` in ``[-1, 1]``.
@@ -325,13 +324,7 @@ class DualStreamWanBase(ArchModelBase):
                 "was built without an image encoder")
         encoder_dtype = (self.tower_dtypes or {}).get("image_encoder")
         first_frame = video[:, :, :1].transpose(1, 2).to(dtype=self._dtype)
-        if encoder_dtype is None:
-            return self.image_encoder.encode_image(first_frame).to(
-                dtype=self._dtype)
-        bound_encoder = self.bind_image_encoder(self.image_encoder)
-        return bound_encoder.encode_image(
-            first_frame.to(dtype=encoder_dtype)).to(dtype=self._dtype)
-
-    def bind_image_encoder(self, encoder):
-        """Return the image encoder with any model-specific contract applied."""
-        return encoder
+        if encoder_dtype is not None:
+            first_frame = first_frame.to(dtype=encoder_dtype)
+        return self.image_encoder.encode_image(first_frame).to(
+            dtype=self._dtype)

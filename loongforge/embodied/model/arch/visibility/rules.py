@@ -186,7 +186,7 @@ def label_edge(label: str, src: Sequence[int],
         if not q.has(label):
             raise KeyError(
                 f"visibility.rules.label_edge: layout has no label {label!r}; "
-                f"existing labels are {sorted(q.layout.labels)}. Unlike the "
+                f"existing labels are {sorted(q.layout.label_names)}. Unlike the "
                 f"other rules this one does not degrade to all True, because "
                 f"a selector that degrades opens the mask silently"
             )
@@ -279,7 +279,7 @@ def prefix_only(n: int) -> Visibility:
 
     @from_predicate(f"prefix_only({n})")
     def rule(q: LabelView, k: LabelView) -> Tensor:
-        del q
+        """Depends on the key only: every query sees the same prefix."""
         return (k.positions() < n).expand(k.layout.total, k.layout.total)
 
     return rule
@@ -384,7 +384,7 @@ def history(policy: str) -> Visibility:
             raise KeyError(
                 "history('last_only') also reads the frame label, but this "
                 "layout only has role; "
-                f"existing labels are {sorted(k.layout.labels)}"
+                f"existing labels are {sorted(k.layout.label_names)}"
             )
         # Taking a max over the **labels** is a construction-time scalar,
         # not a reduction operator over [Q, K]

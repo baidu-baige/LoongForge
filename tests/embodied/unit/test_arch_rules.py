@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from loongforge.embodied.model.arch.layout import SegmentRange, TokenLayout
+from loongforge.embodied.model.arch.pairs import pairs
 from loongforge.embodied.model.arch.visibility.rules import (
     block_coupling, chunk_causal, frame_causal, history, label_edge,
     noise_gate, prefix_only, same_sample, same_stream, stream_edge)
@@ -30,7 +31,7 @@ def layout_with(**labels: torch.Tensor) -> TokenLayout:
     """A six-token layout of two 3-token segments; the caller supplies labels."""
     return TokenLayout(
         segments=(SegmentRange("video", 0, 3), SegmentRange("action", 3, 6)),
-        labels=labels)
+        labels=pairs(labels))
 
 
 def bare() -> TokenLayout:

@@ -29,6 +29,7 @@ from torch.nn import functional as F
 
 from loongforge.embodied.model.arch.builder import WorldModel
 from loongforge.embodied.model.arch.diffusion.loss import Bsmntw
+from loongforge.embodied.model.arch.loss_proto import WeightInputs
 from loongforge.embodied.model.arch.diffusion.timesteps import TimestepSampler, UniformShift
 from loongforge.embodied.model.arch.streams.engine import JointAttentionEngine
 from loongforge.embodied.model.fastwam.action.schedulers import WanContinuousFlowMatchScheduler
@@ -147,7 +148,7 @@ def run_arch(case, device) -> dict:
     runtime = model.add_noise(batch, model.draw(batch))
     rng_next = torch.rand(4, device=device)
     loss, metrics = model.compute_losses(
-        None, runtime, {"video_flow": pred_video, "action_flow": pred_action}, step=0)
+        runtime, {"video_flow": pred_video, "action_flow": pred_action}, step=0)
     return {"video x_t": runtime.noised["video"], "video t": runtime.model_timesteps["video"],
             "action x_t": runtime.noised["action"], "action t": runtime.model_timesteps["action"],
             "video target": runtime.targets["video"], "action target": runtime.targets["action"],
@@ -198,5 +199,5 @@ def test_bsmntw_matches_the_legacy_training_weight(stream, dtype):
     torch.manual_seed(7)
     t = torch.cat([torch.tensor([0.0, 1.0, 499.0, 500.0, 999.0, 1000.0]),
                    torch.rand(64) * 1000]).to(DTYPES[dtype])
-    _exact("bsmntw", Bsmntw()(t, sampler=sampler, num_train_timesteps=1000),
+    _exact("bsmntw", Bsmntw()(WeightInputs(t=t, sampler=sampler, num_train_timesteps=1000)),
            legacy.training_weight(t))

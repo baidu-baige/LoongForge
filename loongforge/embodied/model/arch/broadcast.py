@@ -71,7 +71,7 @@ class BroadcastSpec:
         if missing:
             raise ValueError(
                 f"BroadcastSpec.axes labels {missing} are not in the layout; "
-                f"the layout provides labels {sorted(layout.labels)}. "
+                f"the layout provides labels {sorted(layout.label_names)}. "
                 "A missing label does not degrade to per-sample, that is "
                 "exactly the ndim-guessing path this replaces"
             )

@@ -106,7 +106,6 @@ def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
         ValueError: If ``source_width`` is missing, or if the host slot
             declares no ``width``.
     """
-    del geometry
     if spec.append_to is None:
         raise NotImplementedError(
             f"condition {spec.name!r} has an encoder but is not "
@@ -181,9 +180,9 @@ def i2v_channel_block(*, spec: ConditionSpec, geometry: GeometrySpec,
     """Build the parameter-free i2v block encoder for a CHANNEL_CONCAT slot.
 
     The target frame count is ``geometry.latent_grid[0]`` and the channel
-    count is ``spec.width``, so neither is restated anywhere.
+    count is ``spec.width``, so neither is restated anywhere. ``world`` is
+    unused; encoder builders share the stream and head builders' signature.
     """
-    del world
     if spec.kind is not InjectionKind.CHANNEL_CONCAT:
         raise NotImplementedError(
             f"condition {spec.name!r}: i2v_channel_block only builds "

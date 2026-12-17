@@ -173,7 +173,7 @@ def run_engine(spec: WorldModelSpec, modules, bus: ConditionBus):
     group = spec.attention_groups[0]
     layout = spec.build_layout()
     plan = AttentionPlan.from_visibility(
-        join_stream_visibility(spec.visibility), layout)
+        join_stream_visibility(dict(spec.visibility)), layout)
     engine = JointAttentionEngine(backend="dense")
     timesteps = {name: torch.rand(BATCH) for name in group.stream_names}
     return layout, engine.run(

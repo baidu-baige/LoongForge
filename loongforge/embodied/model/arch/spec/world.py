@@ -22,9 +22,8 @@ needs most.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, replace
-from types import MappingProxyType
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Protocol
 
 from torch import Tensor
 
@@ -32,14 +31,15 @@ from ..diffusion.spec import DiffusionSpec
 from ..geometry import GeometrySpec
 from ..heads.spec import HeadSpec
 from ..layout import TokenLayout
-from ..diffusion.loss import LossMaskSpec, LossSpec, UniformWeight, WeightRamp
+from ..pairs import check_pairs, keys_of, value_of
+from ..diffusion.loss import LossMaskSpec, LossSpec, WeightRamp
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility
 from .core import get_provider
 
-__all__ = ["WorldModelSpec", "build_world_model_spec"]
+__all__ = ["WorldModelConfig", "WorldModelSpec", "build_world_model_spec"]
 
 LabelProducer = Callable[[TokenLayout], Mapping[str, Tensor]]
 """Builds extra per-token labels from the geometry-derived layout."""
@@ -66,10 +66,12 @@ class WorldModelSpec:
         heads: Output head declarations.
         conditions: Condition declarations (channel concat, cross-attention,
             append-to-slot).
-        visibility: Keyed by **stream name**, the visibility on that stream's
-            query side. A missing key means fully bidirectional
-            (``structural=None``), which is what monolithic models and the
-            existing motus code do.
+        visibility: ``(stream name, visibility)`` pairs, the visibility on
+            that stream's query side; read through ``visibility_of``. A stream
+            with no pair is fully bidirectional (``structural=None``), which
+            is what monolithic models and the existing motus code do.
+        loss_masks: ``(stream name, LossMaskSpec)`` pairs; read through
+            ``loss_mask_of``.
         token_labels: Optional producer of extra per-token labels, called with
             the layout built from ``geometry`` and merged into it by
             ``build_layout``. Labels a provider's visibility needs but
@@ -88,10 +90,10 @@ class WorldModelSpec:
     heads: tuple[HeadSpec, ...] = ()
     losses: tuple[LossSpec, ...] = ()
     conditions: tuple[ConditionSpec, ...] = ()
-    visibility: Mapping[str, Visibility] = field(default_factory=dict)
+    visibility: tuple[tuple[str, Visibility], ...] = ()
     # Keyed by **stream name**; value is that stream's query-side visibility.
     # Missing key => fully bidirectional (structural=None).
-    loss_masks: Mapping[str, LossMaskSpec] = field(default_factory=dict)
+    loss_masks: tuple[tuple[str, LossMaskSpec], ...] = ()
     # Keyed by stream name; excludes dataset-padded steps/frames from loss
     # reduction without changing static tensor shapes.
     token_labels: LabelProducer | None = None
@@ -100,28 +102,29 @@ class WorldModelSpec:
     # Only meaningful for backend="flex"; must match Scenario.block_size.
 
     def __post_init__(self) -> None:
+        check_pairs("WorldModelSpec.visibility", self.visibility, Visibility)
+        check_pairs("WorldModelSpec.loss_masks", self.loss_masks, LossMaskSpec)
         self._validate_stream_layer()
         self._validate_diffusion_layer()
         self._validate_head_layer()
         self._validate_loss_layer()
         self._validate_visibility_layer()
         known_streams = set(self.stream_names)
-        unknown_masks = sorted(set(self.loss_masks) - known_streams)
+        unknown_masks = sorted(set(keys_of(self.loss_masks)) - known_streams)
         if unknown_masks:
             raise ValueError(
                 f"loss_masks names unknown streams {unknown_masks}; "
                 f"streams are {sorted(known_streams)}")
-        for stream, mask_spec in self.loss_masks.items():
-            if not isinstance(mask_spec, LossMaskSpec):
-                raise TypeError(
-                    f"loss_masks[{stream!r}] must be a LossMaskSpec, "
-                    f"got {type(mask_spec).__name__}")
-        object.__setattr__(self, "loss_masks",
-                           MappingProxyType(dict(self.loss_masks)))
-        object.__setattr__(self, "visibility",
-                           MappingProxyType(dict(self.visibility)))
 
     # ---- queries ----
+
+    def visibility_of(self, stream: str) -> Visibility | None:
+        """``stream``'s query-side visibility; ``None`` means bidirectional."""
+        return value_of(self.visibility, stream)
+
+    def loss_mask_of(self, stream: str) -> LossMaskSpec | None:
+        """``stream``'s padding mask; ``None`` when it declares none."""
+        return value_of(self.loss_masks, stream)
 
     @property
     def streams(self) -> tuple[StreamSpec, ...]:
@@ -576,7 +579,8 @@ class WorldModelSpec:
         known_streams = {spec.name for spec in self.streams}
         head_names = {spec.name for spec in self.heads}
         sources = {spec.name: spec.source_stream for spec in self.heads}
-        timesteps = self.diffusion.timesteps if self.diffusion is not None else {}
+        timesteps = (self.diffusion.timestep_streams
+                     if self.diffusion is not None else ())
         for loss in self.losses:
             if loss.stream is not None and loss.stream not in known_streams:
                 raise ValueError(
@@ -591,21 +595,24 @@ class WorldModelSpec:
                     f"{sorted(head_names)} (L3/V6)"
                 )
             stream = loss.stream if loss.stream is not None else sources[loss.head]
+            if loss.weight_of is None:
+                continue
             if stream in timesteps and self.diffusion is not None:
                 loss.weight_of.check(self.diffusion.sampler_for(stream), loss=loss.name)
-            elif not isinstance(loss.weight_of, UniformWeight):
+            else:
                 raise ValueError(
                     f"LossSpec({loss.name!r}).weight_of={type(loss.weight_of).__name__} "
                     f"weights by the source stream's timestep, but stream {stream!r} "
-                    "draws none; use UniformWeight (L3/V6)")
+                    "draws none; leave weight_of as None (L3/V6)")
 
     def _validate_head_layer(self) -> None:
         """L4: head names are unique and every head's source is reachable.
 
-        Four checks: unique head names, ``HeadSpec.weight`` is 1.0 (the
-        coefficient lives on ``LossSpec``), the source stream exists, and when
-        a head reads an intermediate layer, that joint layer id is one the
-        stream actually participates in.
+        Five checks: unique head names, ``HeadSpec.weight`` is 1.0 (the
+        coefficient lives on ``LossSpec``), the source stream exists, every
+        name in ``HeadSpec.conditions`` is an enabled condition (only enabled
+        ones reach the bus), and when a head reads an intermediate layer, that
+        joint layer id is one the stream actually participates in.
 
         The last one is the easiest to get wrong today: intermediate layers
         are taken with a hook, the layer id is written at the call site, and
@@ -615,7 +622,8 @@ class WorldModelSpec:
 
         Raises:
             ValueError: Duplicate head names, a ``HeadSpec.weight`` other than
-                1.0, an unknown ``source_stream``, or a capture layer the
+                1.0, an unknown ``source_stream``, an unknown or disabled
+                condition in ``HeadSpec.conditions``, or a capture layer the
                 stream does not participate in.
         """
         names = [spec.name for spec in self.heads]
@@ -639,6 +647,14 @@ class WorldModelSpec:
                     f"HeadSpec({spec.name!r}).source points at stream "
                     f"{spec.source_stream!r}, which is not a stream of this "
                     f"model; its streams are {sorted(known)} (L4/V8)"
+                )
+            enabled = {cond.name for cond in self.conditions if cond.enabled}
+            unknown = [name for name in spec.conditions if name not in enabled]
+            if unknown:
+                raise ValueError(
+                    f"HeadSpec({spec.name!r}).conditions names {unknown}, which "
+                    f"are not enabled conditions of this model; enabled "
+                    f"conditions are {sorted(enabled)} (L4/V8)"
                 )
             key = spec.capture_key
             if key is None:
@@ -704,16 +720,26 @@ class WorldModelSpec:
             )
 
 
-_SECTION_KEYS: tuple[str, ...] = (
-    "geometry", "streams", "diffusion", "heads",
-    "attention_backend", "attention_block_size",
-)
-"""The config fields ``build_world_model_spec`` reads, besides ``model_type``.
+class WorldModelConfig(Protocol):
+    """What ``build_world_model_spec`` reads off a model config.
 
-Every arch model shares these; nothing here names a model or a topology (rule
-R5). A per-model config subclass adds only *provider keyword arguments* on top,
-which is what ``provider_kwargs()`` returns.
-"""
+    Every arch model shares these; nothing here names a model or a topology
+    (rule R5). A per-model config adds only *provider keyword arguments* on
+    top, which is what ``provider_kwargs()`` returns. ``ArchModelConfig``
+    satisfies this protocol; it is declared here because the spec layer must
+    not import the shell layer that defines it.
+    """
+
+    model_type: str
+    geometry: Mapping[str, Any]
+    streams: Mapping[str, Any]
+    diffusion: Mapping[str, Any]
+    heads: Mapping[str, Any]
+    attention_backend: str | None
+    attention_block_size: int | None
+
+    def provider_kwargs(self) -> dict[str, Any]:
+        """The per-model provider keyword arguments."""
 
 _HEAD_KNOBS: frozenset[str] = frozenset({"weight", "warmup_steps", "enabled"})
 """Keys a YAML ``heads.<name>:`` block may carry.
@@ -917,7 +943,7 @@ def _apply_backend(spec: WorldModelSpec, backend: str | None,
                    attention_block_size=block_size)
 
 
-def build_world_model_spec(config: Any) -> WorldModelSpec:
+def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
     """Turn one model config into a ``WorldModelSpec``.
 
     The four steps are ordered and the order is load-bearing:
@@ -943,9 +969,9 @@ def build_world_model_spec(config: Any) -> WorldModelSpec:
        derived from it (see ``_resolve_geometry``).
 
     Args:
-        config: A model config instance. Required: ``model_type``. Optional:
-            the six names in ``_SECTION_KEYS`` plus a ``provider_kwargs()``
-            method returning the per-model extras (absent ⇒ no extras).
+        config: A model config (``WorldModelConfig``): ``model_type``, the six
+            shared sections, and ``provider_kwargs()`` for the per-model
+            extras.
 
     Returns:
         A validated ``WorldModelSpec``. The four layer checks run inside
@@ -958,7 +984,7 @@ def build_world_model_spec(config: Any) -> WorldModelSpec:
         TypeError: The provider returned something other than a
             ``WorldModelSpec``, or a section has the wrong Python type.
     """
-    model_type = getattr(config, "model_type", None)
+    model_type = config.model_type
     if not model_type:
         raise ValueError(
             "the config has no model_type; it is the provider registry key. "
@@ -968,15 +994,12 @@ def build_world_model_spec(config: Any) -> WorldModelSpec:
     provider = get_provider(model_type)
 
     kwargs: dict[str, Any] = {}
-    geometry = _plain(getattr(config, "geometry", None))
+    geometry = _plain(config.geometry)
     if geometry:
         kwargs["geometry"] = geometry
-    _flatten_per_stream("streams", _plain(getattr(config, "streams", None)),
-                        kwargs)
-    extras = getattr(config, "provider_kwargs", None)
-    if callable(extras):
-        kwargs.update(extras())
-    diffusion = _plain(getattr(config, "diffusion", None))
+    _flatten_per_stream("streams", _plain(config.streams), kwargs)
+    kwargs.update(config.provider_kwargs())
+    diffusion = _plain(config.diffusion)
     if diffusion:
         kwargs["diffusion"] = diffusion
 
@@ -986,9 +1009,9 @@ def build_world_model_spec(config: Any) -> WorldModelSpec:
             f"provider(model_type={model_type!r}) returned "
             f"{type(spec).__name__}, it must return a WorldModelSpec"
         )
-    spec = _apply_heads(spec, _plain(getattr(config, "heads", None)))
-    return _apply_backend(spec, getattr(config, "attention_backend", None),
-                          getattr(config, "attention_block_size", None))
+    spec = _apply_heads(spec, _plain(config.heads))
+    return _apply_backend(spec, config.attention_backend,
+                          config.attention_block_size)
 
 
 

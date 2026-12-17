@@ -13,6 +13,7 @@ against what capability negotiation concludes.
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import replace
 
@@ -64,6 +65,16 @@ def test_provider_rejects_non_none_config(model_spec):
     provider = get_provider(model_spec.model_type)
     with pytest.raises(NotImplementedError):
         provider({"geometry": {"num_frames": 9}})
+
+
+def test_the_spec_deep_copies_to_an_equal_spec(model_spec):
+    """Keyed fields are tuples of pairs, so the whole spec deep-copies.
+
+    A ``MappingProxyType`` field made ``copy.deepcopy`` raise ``TypeError``.
+    """
+    clone = copy.deepcopy(model_spec)
+    assert clone == model_spec
+    assert clone.diffusion.timesteps == model_spec.diffusion.timesteps
 
 
 def test_unknown_stream_scalar_is_rejected(model_spec):
@@ -137,7 +148,7 @@ def layout(model_spec):
 
 def test_visibility_keys_are_stream_names(model_spec):
     """Visibility is keyed by stream name, so every key must be a real stream."""
-    assert set(model_spec.visibility) <= set(model_spec.stream_names)
+    assert set(dict(model_spec.visibility)) <= set(model_spec.stream_names)
 
 
 def test_each_declared_rule_actually_hides_something(model_spec, layout):
@@ -146,7 +157,7 @@ def test_each_declared_rule_actually_hides_something(model_spec, layout):
     A rule that evaluates to all True is indistinguishable from not declaring
     it, which is the typical symptom of a dropped configuration value.
     """
-    for name, vis in model_spec.visibility.items():
+    for name, vis in model_spec.visibility:
         out = vis.evaluate(layout)
         assert out.shape == (layout.total, layout.total), name
         assert out.dtype == torch.bool, name
@@ -163,15 +174,15 @@ def test_cross_stream_edge_is_one_way(model_spec, layout):
     geo = model_spec.geometry
     video = slice(0, geo.padded_seq_len)
     action = slice(geo.padded_seq_len, layout.total)
-    on_action = model_spec.visibility["action"].evaluate(layout)
+    on_action = model_spec.visibility_of("action").evaluate(layout)
     assert bool(on_action[action, video].any())
     # Not fully open, otherwise the prefix_only / frame_causal term was written
     # for nothing
     assert not bool(on_action[action, video].all())
     # No video query row may open an action column
-    on_video = model_spec.visibility["video"].evaluate(layout)
+    on_video = model_spec.visibility_of("video").evaluate(layout)
     assert not bool(on_video[video, action].any()), \
-        model_spec.visibility["video"].expr
+        model_spec.visibility_of("video").expr
 
 
 def test_block_size_is_given_exactly_when_backend_is_flex(model_spec):
@@ -194,7 +205,7 @@ def test_declared_backend_negotiates_exact(model_spec):
     scenario = Scenario(phase="train",
                         backend=model_spec.attention_backend,
                         block_size=model_spec.attention_block_size)
-    for name, vis in model_spec.visibility.items():
+    for name, vis in model_spec.visibility:
         assert CompiledMask.negotiate_capability(vis, scenario) is Capability.EXACT, \
             (name, vis.expr)
 
@@ -205,7 +216,7 @@ def test_plan_materializes_on_the_declared_backend(model_spec, layout):
     dense is the reference form; the provider's own backend must produce the
     same shape, so the engine can swap backends without reshaping anything.
     """
-    plan = AttentionPlan.from_visibility(model_spec.visibility["action"],
+    plan = AttentionPlan.from_visibility(model_spec.visibility_of("action"),
                                          layout)
     shape = (1, 1, layout.total, layout.total)
     assert plan.materialize("dense").shape == shape
@@ -260,8 +271,8 @@ def test_joint_mask_gives_each_stream_its_own_rows(model_spec, layout):
     implementation using ``&`` is caught here: the video rows would also be
     masked by the action rule, with the shape still exactly right.
     """
-    joint = join_stream_visibility(model_spec.visibility).evaluate(layout)
-    for name, vis in model_spec.visibility.items():
+    joint = join_stream_visibility(dict(model_spec.visibility)).evaluate(layout)
+    for name, vis in model_spec.visibility:
         rows = layout.range_of(name)
         own = vis.evaluate(layout)[rows.start:rows.stop]
         assert torch.equal(joint[rows.start:rows.stop], own), name
@@ -396,9 +407,9 @@ def test_each_provider_takes_these_diffusion_keys(model_type, shifts):
     no key, vpp2's constant video timestep included.
     """
     provider = get_provider(model_type)
-    timesteps = provider().diffusion.timesteps
+    timesteps = dict(provider().diffusion.timesteps)
     assert {name: timesteps[name].distribution.shift for name in shifts} == shifts
-    moved = provider(diffusion={name: {"shift": 2.5} for name in shifts}).diffusion.timesteps
+    moved = dict(provider(diffusion={name: {"shift": 2.5} for name in shifts}).diffusion.timesteps)
     assert {name: moved[name].distribution.shift for name in shifts} == dict.fromkeys(shifts, 2.5)
     for name in set(timesteps) - set(shifts):
         with pytest.raises(ValueError, match=re.escape(f"stream {name!r} has no diffusion keys")):

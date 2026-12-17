@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ..families import DualStreamWanConfig
 
@@ -29,3 +29,15 @@ class InternW0DeltaConfig(DualStreamWanConfig):
     condition_frames: Optional[int] = None
     inference_steps: Optional[int] = None
     proprio_dim: Optional[int] = None
+
+    def provider_kwargs(self) -> Dict[str, Any]:
+        """The three provider arguments, each left out while unset.
+
+        A ``None`` is dropped so the provider's own default stays the single
+        source for that argument.
+        """
+        kwargs = {"condition_frames": self.condition_frames,
+                  "inference_steps": self.inference_steps,
+                  "proprio_dim": self.proprio_dim}
+        return {name: value for name, value in kwargs.items()
+                if value is not None}

@@ -3,108 +3,73 @@
 
 """Wan CLIP tower component: the image-encoder contract used by the Wan family.
 
-A frozen tower is built by the family shell and handed to this component, which
-implements the upstream Wan ``encode_image`` contract without importing the tower
-implementation: bicubic resize to the tower's image size, ``[-1, 1]`` to ``[0, 1]``
-mapping, the tower's own normalization, FP32 LayerNorm, and the visual trunk that
-keeps the class token. The component owns no parameters and registers no
-submodules, so the tower's checkpoint namespace is unchanged.
+``towers.build_wan_clip`` builds this component around the CLIP trunk, so the
+spec's ``source_encoder`` is what selects the contract: bicubic resize to the
+tower's image size, ``[-1, 1]`` to ``[0, 1]`` mapping, the tower's own
+normalization, FP32 LayerNorm, and the visual trunk that keeps the class token.
+The trunk is held under ``model`` exactly as ``WanImageEncoder`` holds it, so
+the tower's checkpoint namespace is unchanged.
+
+The tower implementation is being deprecated, so this module does not import
+it: the builder hands in the trunk and the LayerNorm class to replace.
 """
 
 from __future__ import annotations
 
-from types import MethodType
+from typing import Callable
 
 import torch
+from torch import nn
 from torch.nn import functional as F
 
-__all__ = ["WanClipEncoderComponent", "bind_wan_clip_contract"]
+from .wan_dit import FP32LayerNorm
+
+__all__ = ["WanClipEncoderComponent"]
 
 
-def _fp32_layer_norm(self, x):
-    """``nn.LayerNorm`` computed in FP32, cast back to the input dtype."""
-    weight = None if self.weight is None else self.weight.float()
-    bias = None if self.bias is None else self.bias.float()
-    return F.layer_norm(x.float(), self.normalized_shape, weight, bias,
-                        self.eps).type_as(x)
+def _fp32_sharing(norm: nn.LayerNorm) -> FP32LayerNorm:
+    """An ``FP32LayerNorm`` that takes over ``norm``'s own parameters."""
+    (width,) = norm.normalized_shape
+    out = FP32LayerNorm(width, eps=norm.eps,
+                        elementwise_affine=norm.elementwise_affine)
+    if norm.elementwise_affine:
+        out.weight = norm.weight
+        out.bias = norm.bias
+    return out
 
 
-def _is_wan_layer_norm(module):
-    """Whether ``module`` is the tower's own LayerNorm subclass.
+class WanClipEncoderComponent(nn.Module):
+    """The Wan CLIP trunk with the upstream ``encode_image`` contract.
 
-    The tower declares a ``LayerNorm`` subclass for the norms the Wan contract
-    computes in FP32, while its attention blocks use plain ``nn.LayerNorm``.
-    Only the subclass is rebound: matching every ``nn.LayerNorm`` would change
-    the numbers of layers the contract leaves alone. The tower implementation is
-    being deprecated, so the subclass is recognised without importing it.
-    """
-    return (isinstance(module, torch.nn.LayerNorm)
-            and type(module) is not torch.nn.LayerNorm)
-
-
-class WanClipEncoderComponent:
-    """Adapter that gives a built image tower the Wan encoding contract.
-
-    The adapter is not an ``nn.Module``: the family shell owns and casts the
-    tower itself, and registering it here would rename its parameters.
+    Args:
+        model: The CLIP trunk (``WanImageEncoder.model``); its ``visual``
+            tower is what ``encode_image`` runs.
+        normalize: The tower's own pixel normalization, applied after the
+            ``[0, 1]`` mapping. It owns no parameters.
+        fp32_norm: The tower's ``LayerNorm`` subclass. Every instance of it in
+            ``model.visual`` is replaced by an ``FP32LayerNorm``; the plain
+            ``nn.LayerNorm`` layers the contract leaves alone keep their type.
     """
 
-    def __init__(self, encoder):
-        self.encoder = encoder
-        self._bind_fp32_layer_norm()
-
-    def _bind_fp32_layer_norm(self):
-        visual = getattr(getattr(self.encoder, "model", None), "visual", None)
-        if visual is None:
-            return
-        for module in visual.modules():
-            if (_is_wan_layer_norm(module)
-                    and not getattr(module, "_wan_fp32_layer_norm", False)):
-                module.forward = MethodType(_fp32_layer_norm, module)
-                module._wan_fp32_layer_norm = True
+    def __init__(self, model: nn.Module, normalize: Callable,
+                 fp32_norm: type[nn.LayerNorm]):
+        super().__init__()
+        self.model = model
+        self.normalize = normalize
+        for name, module in list(model.visual.named_modules()):
+            if type(module) is fp32_norm:
+                model.visual.set_submodule(name, _fp32_sharing(module))
 
     @torch.no_grad()
     def encode_image(self, videos):
         """Encode ``[B, 1, 3, H, W]`` frames into the tower's feature tokens."""
-        model = self.encoder.model
-        size = (model.image_size,) * 2
+        size = (self.model.image_size,) * 2
         pixels = torch.cat([
             F.interpolate(frame, size=size, mode="bicubic", align_corners=False)
             for frame in videos
         ])
-        normalize = self.encoder.transforms.transforms[-1]
-        pixels = normalize(pixels.mul(0.5).add(0.5))
-        dtype = next(model.visual.parameters()).dtype
-        out = model.visual(pixels.to(dtype), use_31_block=True)
+        pixels = self.normalize(pixels.mul(0.5).add(0.5))
+        dtype = next(self.model.visual.parameters()).dtype
+        out = self.model.visual(pixels.to(dtype), use_31_block=True)
         # torch.compile output must be cloned before it is consumed.
         return out.clone()
-
-
-def _is_wan_tower(encoder):
-    """Whether ``encoder`` exposes the Wan tower layout this component drives.
-
-    Duck-typed on purpose: the tower implementation is being deprecated, so the
-    component must not import it, and a stub or unknown encoder keeps its own
-    ``encode_image``.
-    """
-    model = getattr(encoder, "model", None)
-    return (model is not None and getattr(model, "visual", None) is not None
-            and getattr(encoder, "transforms", None) is not None)
-
-
-def bind_wan_clip_contract(encoder):
-    """Return ``encoder`` wrapped once in the Wan CLIP component.
-
-    The component is cached on the tower and returned on every later call: the
-    first step must not run a different encoder than the rest of training.
-    """
-    if isinstance(encoder, WanClipEncoderComponent):
-        return encoder
-    if not _is_wan_tower(encoder):
-        return encoder
-    cached = getattr(encoder, "wan_clip_component", None)
-    if isinstance(cached, WanClipEncoderComponent):
-        return cached
-    component = WanClipEncoderComponent(encoder)
-    encoder.wan_clip_component = component
-    return component

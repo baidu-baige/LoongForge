@@ -37,13 +37,13 @@ from .broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
 from .geometry import GeometrySpec
 from .layout import LabelView, SegmentRange, TokenLayout
 from .diffusion.loss import (BatchGate, CosineDistance, LossMaskSpec, LossSpec,
-                             MeanSquaredError, TokenMeanSquaredError,
-                             UniformWeight, WeightRamp)
-from .loss_proto import LossGate, LossObjective, Reducer, TimestepWeight
+                             MeanSquaredError, TokenMeanSquaredError, WeightRamp)
+from .loss_proto import (GateInputs, LossGate, LossObjective, ReduceInputs, Reducer,
+                         TimestepWeight, WeightInputs)
 
 __all__ = [
     "BroadcastSpec", "DEFAULT_PER_SAMPLE", "GeometrySpec", "TokenLayout", "SegmentRange", "LabelView",
-    "BatchGate", "LossMaskSpec", "CosineDistance", "LossGate",
-    "LossObjective", "LossSpec", "MeanSquaredError", "Reducer",
-    "TimestepWeight", "TokenMeanSquaredError", "UniformWeight", "WeightRamp",
+    "BatchGate", "LossMaskSpec", "CosineDistance", "GateInputs", "LossGate",
+    "LossObjective", "LossSpec", "MeanSquaredError", "ReduceInputs", "Reducer",
+    "TimestepWeight", "TokenMeanSquaredError", "WeightInputs", "WeightRamp",
 ]

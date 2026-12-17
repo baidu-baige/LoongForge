@@ -24,6 +24,7 @@ from ...heads.flow import build_flow_head
 from ...diffusion.loss import CosineDistance, LossSpec, WeightRamp
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
+from ...pairs import pairs
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import linear_token_encoder
@@ -70,7 +71,6 @@ def track_query_head(*, spec: HeadSpec, geometry: GeometrySpec,
         NotImplementedError: Always. The specialized track head is not
             implemented in this provider yet.
     """
-    del geometry, world, params
     raise NotImplementedError(
         f"head {spec.name!r} (track_align, output_width={spec.output_width}) "
         "is a student decoder with learned queries, not a flow head; "
@@ -280,10 +280,10 @@ def _internw0_delta(config: Any = None, *,
     diffusion_values = resolve_diffusion(
         "internw0_delta", _InternW0DeltaDiffusion(), diffusion)
     diffusion = DiffusionSpec(
-        timesteps={
+        timesteps=pairs({
             "video": TimestepSampler(UniformShift(shift=diffusion_values.video.shift)),
             "action": TimestepSampler(UniformShift(shift=diffusion_values.action.shift)),
-        },
+        }),
         schedule=RectifiedFlow(),
         sampling_gate=UniformSteps(num_steps=inference_steps,
                           skip=frozenset({"video"})),
@@ -409,7 +409,7 @@ def _internw0_delta(config: Any = None, *,
                           encoder=Spec(linear_token_encoder),
                           source_key="proprio"),
         ),
-        visibility=_internw0_delta_visibility(),
+        visibility=pairs(_internw0_delta_visibility()),
         # ``anchor_frames`` is deliberately left at 0. The model forces
         # exactly one anchor frame (``world_action_model.py:302-305``), but
         # every rule above reads the whole ``CONDITION`` set, so the

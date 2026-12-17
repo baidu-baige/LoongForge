@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ..families import DualStreamWanConfig
 
@@ -39,10 +39,23 @@ class Vpp2Config(DualStreamWanConfig):
     action_dit_pretrained_path: Optional[str] = None
     projection_init_checkpoint: Optional[str] = None
 
-    def provider_kwargs(self):
-        """Keep runtime and initialization options out of the topology provider."""
-        return {
-            name: getattr(self, name)
-            for name in ("video_prefix_frames", "inference_steps", "proprio_dim")
-            if getattr(self, name) is not None
-        }
+    def provider_kwargs(self) -> Dict[str, Any]:
+        """The three topology arguments; runtime and checkpoint fields stay out.
+
+        An unset (``None``) argument is left out so the provider's own default
+        stays the single source for it.
+        """
+        kwargs = {"video_prefix_frames": self.video_prefix_frames,
+                  "inference_steps": self.inference_steps,
+                  "proprio_dim": self.proprio_dim}
+        return {name: value for name, value in kwargs.items()
+                if value is not None}
+
+    def split_checkpoint_paths(self) -> Dict[str, Optional[str]]:
+        """Per-stream warm-start files, keyed like ``Vpp2ArchModel.split_sources``."""
+        return {"video": self.video_checkpoint_path,
+                "action": self.action_dit_pretrained_path}
+
+    def preserved_checkpoint(self) -> Optional[str]:
+        """The file holding the projection tensors no split file carries."""
+        return self.projection_init_checkpoint

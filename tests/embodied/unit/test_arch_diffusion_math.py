@@ -430,22 +430,22 @@ def test_token_mse_means_features_then_the_valid_tokens():
     torch.manual_seed(0)
     prediction, target = torch.randn(2, 4, 3), torch.randn(2, 4, 3)
     token = (prediction - target).square().mean(dim=2)
-    valid = torch.tensor([[True, True, False, False], [False] * 4])
-    out = TokenMeanSquaredError()(prediction, target, valid=valid)
+    valid_mask = torch.tensor([[True, True, False, False], [False] * 4])
+    out = TokenMeanSquaredError()(prediction, target, valid_mask=valid_mask)
     assert out.shape == (2,)
     assert torch.allclose(out[0], token[0, :2].mean())
-    assert out[1].item() == 0.0          # no valid token: 0, not NaN
+    assert out[1].item() == 0.0          # no valid_mask token: 0, not NaN
     assert torch.allclose(TokenMeanSquaredError()(prediction, target), token.mean(dim=1))
     with pytest.raises(ValueError, match=r"\[B, T\]"):
-        TokenMeanSquaredError()(prediction, target, valid=valid[:, :3])
+        TokenMeanSquaredError()(prediction, target, valid_mask=valid_mask[:, :3])
 
 
 def test_objectives_without_masking_reject_a_valid_mask():
     prediction = torch.randn(2, 4, 3)
-    valid = torch.ones(2, 4, dtype=torch.bool)
+    valid_mask = torch.ones(2, 4, dtype=torch.bool)
     for objective in (MeanSquaredError(), CosineDistance()):
         with pytest.raises(ValueError, match="TokenMeanSquaredError"):
-            objective(prediction, prediction, valid=valid)
+            objective(prediction, prediction, valid_mask=valid_mask)
 
 
 def test_token_mse_on_the_frame_axis_is_the_fastwam_video_reduction():
@@ -454,10 +454,10 @@ def test_token_mse_on_the_frame_axis_is_the_fastwam_video_reduction():
     prediction, target = torch.randn(2, 3, 4, 2, 2), torch.randn(2, 3, 4, 2, 2)
     frame = torch.nn.functional.mse_loss(prediction, target, reduction="none").mean(dim=(1, 3, 4))
     assert torch.equal(TokenMeanSquaredError(axis=2)(prediction, target), frame.mean(dim=1))
-    valid = torch.tensor([[True, True, True, False], [True, False, False, False]])
-    counted = valid.to(frame.dtype)
+    valid_mask = torch.tensor([[True, True, True, False], [True, False, False, False]])
+    counted = valid_mask.to(frame.dtype)
     expected = (frame * counted).sum(dim=1) / counted.sum(dim=1).clamp(min=1.0)
-    assert torch.equal(TokenMeanSquaredError(axis=2)(prediction, target, valid=valid), expected)
+    assert torch.equal(TokenMeanSquaredError(axis=2)(prediction, target, valid_mask=valid_mask), expected)
 
 
 def test_token_mse_axis_is_validated():

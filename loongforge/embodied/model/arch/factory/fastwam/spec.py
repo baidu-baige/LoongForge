@@ -23,6 +23,7 @@ from ...heads.flow import build_flow_head
 from ...diffusion.loss import LossMaskSpec, LossSpec, TokenMeanSquaredError
 from ...heads.hidden_ref import HiddenStateRef
 from ...heads.spec import HeadSpec
+from ...pairs import pairs
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import linear_token_encoder
@@ -221,10 +222,10 @@ def _fastwam(config: Any = None, *,
     # key raises (§1.15).
     diffusion_values = resolve_diffusion("fastwam", _FastWamDiffusion(), diffusion)
     diffusion = DiffusionSpec(
-        timesteps={
+        timesteps=pairs({
             "video": TimestepSampler(UniformShift(shift=diffusion_values.video.shift)),
             "action": TimestepSampler(UniformShift(shift=diffusion_values.action.shift)),
-        },
+        }),
         # Both master schedulers use the 1000-step training timestep
         # (``video/action_num_train_timesteps``, ``mot/fastwam.py:53-56``), and
         # ``pre_dit`` receives ``sigma * 1000`` (``action/schedulers.py:51-58``).
@@ -292,7 +293,7 @@ def _fastwam(config: Any = None, *,
         diffusion=diffusion,
         heads=heads,
         losses=losses,
-        loss_masks=loss_masks,
+        loss_masks=pairs(loss_masks),
         # Same shape as vpp2: one text cross-attention slot per layer, fed to
         # both streams.
         # ``width=4096`` is the ``text_dim`` at
@@ -320,8 +321,8 @@ def _fastwam(config: Any = None, *,
                           encoder=Spec(linear_token_encoder),
                           source_key="proprio"),
         ) if proprio_dim is not None else ()),
-        visibility=_fastwam_visibility(geometry.tokens_per_frame,
-                                        geometry.latent_grid[0]),
+        visibility=pairs(_fastwam_visibility(geometry.tokens_per_frame,
+                                              geometry.latent_grid[0])),
         # ``mot/fastwam.py:433-456`` produces a dense ``[S, S]`` bool mask.
         attention_backend="dense",
     )

@@ -10,12 +10,19 @@ and the ``LossSpec`` declaration live in ``diffusion/loss.py``.
 
 This module imports no other arch module at runtime, so any package can
 implement a protocol without an import cycle.
+
+``LossGate``, ``Reducer`` and ``TimestepWeight`` each take one frozen inputs
+object (``GateInputs``, ``ReduceInputs``, ``WeightInputs``) instead of a
+keyword list. An implementation reads the fields it needs, so a field that
+only another implementation uses never appears in its signature.
 """
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from torch import Tensor
 
@@ -23,10 +30,69 @@ if TYPE_CHECKING:
     from .diffusion.timesteps import TimestepSampler
     from .layout import TokenLayout
 
-__all__ = ["LossGate", "LossObjective", "Reducer", "TimestepWeight"]
+__all__ = ["GateInputs", "LossGate", "LossObjective", "ReduceInputs", "Reducer",
+           "TimestepWeight", "WeightInputs"]
 
 
-class LossObjective(Protocol):
+@dataclass(frozen=True)
+class GateInputs:
+    """What a ``LossGate`` may read.
+
+    Attributes:
+        batch: The training batch; empty when ``compute_losses`` got none.
+        timesteps: Stream name to the training timestep
+            (``DiffusionRuntime.model_timesteps``).
+    """
+
+    batch: Mapping[str, Any]
+    timesteps: Mapping[str, Tensor]
+
+
+@dataclass(frozen=True)
+class ReduceInputs:
+    """One loss term before reduction, as a ``Reducer`` receives it.
+
+    ``weight``, ``valid_mask`` and ``active`` change the number. A reducer that
+    does not implement one of them must raise when it is not None; ignoring
+    it would silently drop a timestep weight, the padding or a gate.
+
+    Attributes:
+        prediction: Head output ``[B, ...]``.
+        target: Regression target, same shape as ``prediction``.
+        weight: Timestep weight from ``LossSpec.weight_of``, ``[B]`` or
+            ``[B, units]``; None for no weighting.
+        valid_mask: bool ``[B, T]`` over the objective's token axis, True
+            where the unit counts; None when every unit counts.
+        active: bool ``[B]`` from ``LossSpec.gate``, True where the sample
+            counts; None when every sample counts.
+        layout: The model's ``TokenLayout``, for per-token reductions.
+    """
+
+    prediction: Tensor
+    target: Tensor
+    weight: Tensor | None = None
+    valid_mask: Tensor | None = None
+    active: Tensor | None = None
+    layout: TokenLayout | None = None
+
+
+@dataclass(frozen=True)
+class WeightInputs:
+    """What a ``TimestepWeight`` may read.
+
+    Attributes:
+        t: Training timesteps of the source stream
+            (``DiffusionRuntime.model_timesteps``).
+        sampler: The source stream's ``TimestepSampler``.
+        num_train_timesteps: ``FlowSchedule.num_train_timesteps``.
+    """
+
+    t: Tensor
+    sampler: TimestepSampler
+    num_train_timesteps: int
+
+
+class LossObjective(ABC):
     """What is computed between prediction and target, producing ``[B]``.
 
     Why not a ``"mse"`` / ``"cosine"`` string: in the existing code that shows
@@ -38,38 +104,56 @@ class LossObjective(Protocol):
     there is per-sample weighting (``LossSpec.weight_of``) and gating
     (``LossSpec.gate``), and applying either after the batch mean is not
     equivalent. Models whose timestep weight varies per frame or token pass a
-    ``Reducer`` on ``LossSpec.reducer``, which receives the unreduced error via
-    ``unreduced`` when implemented.
+    ``Reducer`` on ``LossSpec.reducer``, which receives the unreduced
+    elementwise error.
     """
 
-    def __call__(self, prediction: Tensor, target: Tensor, *,
-                 valid: Tensor | None = None) -> Tensor:
-        """``[B, ...]`` x ``[B, ...]`` -> ``[B]``.
+    @abstractmethod
+    def unreduced(self, prediction: Tensor, target: Tensor) -> Tensor:
+        """``[B, ...]`` x ``[B, ...]`` -> ``[B, ...]`` elementwise error, no reduction.
 
-        ``valid`` is a bool ``[B, T]`` over the objective's token axis (True
-        counts); an objective without a masked reduction raises when given one.
+        Implementations define the pointwise objective (squared error, cosine
+        distance, etc.) without collapsing any axis. Used by ``Reducer`` to
+        apply per-frame or per-token weighting before reduction.
+        """
+        ...
+
+    @abstractmethod
+    def __call__(self, prediction: Tensor, target: Tensor, *,
+                 valid_mask: Tensor | None = None) -> Tensor:
+        """``[B, ...]`` x ``[B, ...]`` -> ``[B]`` per-sample loss.
+
+        ``valid_mask`` is a bool ``[B, T]`` over the objective's token axis
+        (True counts); an objective without a masked reduction raises when
+        given one.
         """
         ...
 
 
-class Reducer(Protocol):
+class Reducer(ABC):
     """Reduces an uncollapsed error tensor to a 0-D scalar term (Lane C v2 §1.5).
 
     Used when weighting or masking must happen *before* collapsing intra-sample
     axes (e.g. per-frame ``bsmntw`` in DreamZero / LingBot-VA, whole-batch
     masked token means in GR00T, or DP-collective reductions in InternW0-Delta).
+
+    The reducer receives the ``objective`` and the term's ``ReduceInputs``,
+    and can choose whether to call ``objective(prediction, target,
+    valid_mask=...)`` or ``objective.unreduced(prediction, target)`` before
+    applying weights and collapsing.
     """
 
-    def __call__(self, error: Tensor, *,
-                 weight: Tensor | None = None,
-                 valid: Tensor | None = None,
-                 active: Tensor | None = None,
-                 layout: TokenLayout | None = None) -> Tensor:
-        """Reduce ``error`` ``[B, ...]`` to a 0-D scalar tensor."""
+    @abstractmethod
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        """Compute one loss term from ``objective``, returning a 0-D scalar tensor.
+
+        Raises when ``inputs.weight``, ``inputs.valid_mask`` or
+        ``inputs.active`` is set and this reducer does not implement it.
+        """
         ...
 
 
-class LossGate(Protocol):
+class LossGate(ABC):
     """Per-sample runtime gate for a loss term (Lane C v2 §1.9, §1.17).
 
     Returns a bool ``[B]`` tensor (True counts) or ``None`` when every sample in
@@ -79,30 +163,37 @@ class LossGate(Protocol):
     """
 
     @property
+    @abstractmethod
     def batch_keys(self) -> tuple[str, ...]:
         """Batch keys the shell should forward into ``WorldModel`` when present."""
         ...
 
-    def __call__(self, batch: Mapping[str, Any], *,
-                 timesteps: Mapping[str, Tensor]) -> Tensor | None:
+    @abstractmethod
+    def __call__(self, inputs: GateInputs) -> Tensor | None:
         """Return bool ``[B]`` active mask, or ``None`` for all active."""
         ...
 
 
-class TimestepWeight(Protocol):
+class TimestepWeight(ABC):
     """Timestep-dimension loss weight: per-sample or per-unit weight from ``t``.
 
     The input is the training timestep ``DiffusionRuntime.model_timesteps``
     (already cast per ``RngPolicy``), not sigma: the Wan family computes its
     weight from the cast t in float32, and multiplying sigma back by
     ``num_train_timesteps`` misses by one bf16 step (Lane C v2 §1.4).
+
+    No weighting is ``LossSpec.weight_of=None``, not an implementation that
+    returns None.
     """
 
     def check(self, sampler: TimestepSampler, *, loss: str) -> None:
-        """Construction-time check against the source stream's sampler."""
-        ...
+        """Construction-time check against the source stream's sampler.
 
-    def __call__(self, t: Tensor, *, sampler: TimestepSampler,
-                 num_train_timesteps: int) -> Tensor | None:
-        """Training timesteps -> weights, or ``None`` for no weighting."""
+        The default accepts every sampler; override it when the weight is
+        only defined for some distributions.
+        """
+
+    @abstractmethod
+    def __call__(self, inputs: WeightInputs) -> Tensor:
+        """Training timesteps -> weights, ``[B]`` or ``[B, units]``."""
         ...

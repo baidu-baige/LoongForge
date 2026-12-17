@@ -24,7 +24,8 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
-from ..loss_proto import LossGate, LossObjective, Reducer, TimestepWeight
+from ..loss_proto import (GateInputs, LossGate, LossObjective, ReduceInputs, Reducer,
+                          TimestepWeight, WeightInputs)
 from .timesteps import Constant, TimestepSampler, UniformShift
 
 __all__ = [
@@ -34,14 +35,14 @@ __all__ = [
     "LossMaskSpec",
     "LossSpec",
     "MeanSquaredError",
+    "SampleMean",
     "TokenMeanSquaredError",
-    "UniformWeight",
     "WeightRamp",
 ]
 
 
 @dataclass(frozen=True)
-class BatchGate:
+class BatchGate(LossGate):
     """Gate a loss term by a bool ``[B]`` mask stored in ``batch[key]``.
 
     Covers datasets where only a subset of samples carry supervision for a head
@@ -62,10 +63,8 @@ class BatchGate:
     def batch_keys(self) -> tuple[str, ...]:
         return (self.key,)
 
-    def __call__(self, batch: Mapping[str, Any], *,
-                 timesteps: Mapping[str, Tensor]) -> Tensor | None:
-        del timesteps
-        mask = batch.get(self.key)
+    def __call__(self, inputs: GateInputs) -> Tensor | None:
+        mask = inputs.batch.get(self.key)
         if mask is None:
             return None
         if not isinstance(mask, Tensor) or mask.ndim != 1:
@@ -74,11 +73,35 @@ class BatchGate:
         return mask.to(dtype=torch.bool)
 
 
-def _reject_valid(valid: Tensor | None, *, objective: str) -> None:
-    if valid is not None:
+@dataclass(frozen=True)
+class SampleMean(Reducer):
+    """Default reducer: mean over samples, applying per-sample weights and gates.
+
+    Calls ``objective(prediction, target, valid_mask=valid_mask)`` to get
+    ``[B]`` per-sample losses, multiplies by ``weight`` if present, then
+    computes the mean over ``active`` samples (clamped denominator when all are
+    gated off). This is the per-sample reduction used by 12 of the 13 models
+    without per-frame / per-token weighting.
+    """
+
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        """``objective(prediction, target, valid_mask=...) -> [B]``, then weighted mean."""
+        per_sample = objective(inputs.prediction, inputs.target,
+                               valid_mask=inputs.valid_mask)
+        if inputs.weight is not None:
+            per_sample = per_sample * inputs.weight.to(
+                device=per_sample.device, dtype=per_sample.dtype).reshape(-1)
+        if inputs.active is None:
+            return per_sample.mean()
+        counted = inputs.active.to(dtype=per_sample.dtype)
+        return (per_sample * counted).sum() / counted.sum().clamp(min=1.0)
+
+
+def _reject_valid_mask(valid_mask: Tensor | None, *, objective: str) -> None:
+    if valid_mask is not None:
         raise ValueError(
             f"{objective} has no masked reduction, but this loss has a "
-            "loss_valid mask; use TokenMeanSquaredError or a Reducer")
+            "loss_valid_mask; use TokenMeanSquaredError or a Reducer")
 
 
 def _check_same_shape(prediction: Tensor, target: Tensor, *,
@@ -99,7 +122,7 @@ def _check_same_shape(prediction: Tensor, target: Tensor, *,
 
 
 @dataclass(frozen=True)
-class MeanSquaredError:
+class MeanSquaredError(LossObjective):
     """Elementwise squared error averaged over every non-batch axis -> ``[B]``.
 
     **12 of the 13 models use MSE**, so it is the default. It does not sum first
@@ -114,19 +137,19 @@ class MeanSquaredError:
         return (prediction.float() - target.float()).square()
 
     def __call__(self, prediction: Tensor, target: Tensor, *,
-                 valid: Tensor | None = None) -> Tensor:
-        _reject_valid(valid, objective="MeanSquaredError")
+                 valid_mask: Tensor | None = None) -> Tensor:
+        _reject_valid_mask(valid_mask, objective="MeanSquaredError")
         return self.unreduced(prediction, target).flatten(1).mean(dim=1)
 
 
 @dataclass(frozen=True)
-class TokenMeanSquaredError:
+class TokenMeanSquaredError(LossObjective):
     """Per-token MSE, then the mean over each sample's valid tokens. ``[B]``.
 
     The tokens lie on ``axis``: float32 squared error, mean over every other
     non-batch axis, then the mean over ``axis`` counting only ``valid``
     positions (denominator clamped at 1, so a sample with no valid token
-    contributes 0, not NaN). Without ``valid`` every token counts.
+    contributes 0, not NaN). Without ``valid_mask`` every token counts.
 
     The order of the two means is part of the number: averaging all ``T * D``
     elements at once (``MeanSquaredError``) rounds differently. This is the
@@ -160,15 +183,15 @@ class TokenMeanSquaredError:
             dim=features)
 
     def __call__(self, prediction: Tensor, target: Tensor, *,
-                 valid: Tensor | None = None) -> Tensor:
+                 valid_mask: Tensor | None = None) -> Tensor:
         token_loss = self.unreduced(prediction, target)
-        if valid is None:
+        if valid_mask is None:
             return token_loss.mean(dim=1)
-        if tuple(valid.shape) != tuple(token_loss.shape):
+        if tuple(valid_mask.shape) != tuple(token_loss.shape):
             raise ValueError(
-                f"TokenMeanSquaredError: valid {tuple(valid.shape)} must be "
+                f"TokenMeanSquaredError: valid_mask {tuple(valid_mask.shape)} must be "
                 f"[B, T] = {tuple(token_loss.shape)}")
-        counted = valid.to(device=token_loss.device, dtype=torch.bool).to(dtype=token_loss.dtype)
+        counted = valid_mask.to(device=token_loss.device, dtype=torch.bool).to(dtype=token_loss.dtype)
         return (token_loss * counted).sum(dim=1) / counted.sum(dim=1).clamp(min=1.0)
 
 
@@ -285,7 +308,7 @@ class LossMaskSpec:
 
 
 @dataclass(frozen=True)
-class CosineDistance:
+class CosineDistance(LossObjective):
     """``1 - cos``, taken along the **last dimension**. Used by the
     self-distillation alignment family (InternW0-Delta ``semantic_future``).
 
@@ -308,8 +331,8 @@ class CosineDistance:
         return 1.0 - cos
 
     def __call__(self, prediction: Tensor, target: Tensor, *,
-                 valid: Tensor | None = None) -> Tensor:
-        _reject_valid(valid, objective="CosineDistance")
+                 valid_mask: Tensor | None = None) -> Tensor:
+        _reject_valid_mask(valid_mask, objective="CosineDistance")
         distance = self.unreduced(prediction, target)
         if distance.ndim == 1:
             return distance
@@ -331,7 +354,7 @@ def _bsmntw_stats(shift: float, steps: int) -> tuple[float, float]:
 
 
 @dataclass(frozen=True)
-class Bsmntw:
+class Bsmntw(TimestepWeight):
     """Bell-shaped, mean-normalized timestep weight (DiffSynth ``bsmntw``).
 
     ``exp(-2 * ((t - T/2) / T)^2)``, shifted so its minimum on the training
@@ -352,32 +375,20 @@ class Bsmntw:
             # weight 0 forever: a silently dead loss term (v2 T24).
             raise ValueError(
                 f"LossSpec({loss!r}) weights a Constant timestep stream with Bsmntw, "
-                "whose weight at sigma=1 is exactly 0; use UniformWeight")
+                "whose weight at sigma=1 is exactly 0; leave weight_of as None")
         if not isinstance(sampler.distribution, UniformShift):
             raise ValueError(
                 f"LossSpec({loss!r}): Bsmntw normalizes on the UniformShift training "
                 f"grid, but the source stream draws from {type(sampler.distribution).__name__}")
 
-    def __call__(self, t: Tensor, *, sampler: TimestepSampler,
-                 num_train_timesteps: int) -> Tensor:
-        y_min, norm = _bsmntw_stats(float(sampler.distribution.shift), int(num_train_timesteps))
-        t = t.to(dtype=torch.float32)
-        steps = float(num_train_timesteps)
+    def __call__(self, inputs: WeightInputs) -> Tensor:
+        y_min, norm = _bsmntw_stats(float(inputs.sampler.distribution.shift),
+                                    int(inputs.num_train_timesteps))
+        t = inputs.t.to(dtype=torch.float32)
+        steps = float(inputs.num_train_timesteps)
         y = torch.exp(-2.0 * ((t - (steps / 2.0)) / steps) ** 2)
         weight = (y - y_min) / (norm + self.eps)
         return weight.reshape(()) if weight.numel() == 1 else weight
-
-
-@dataclass(frozen=True)
-class UniformWeight:
-    """No timestep-dimension weighting. The default."""
-
-    def check(self, sampler: TimestepSampler, *, loss: str) -> None:
-        del sampler, loss
-
-    def __call__(self, t: Tensor, *, sampler: TimestepSampler,
-                 num_train_timesteps: int) -> None:
-        del t, sampler, num_train_timesteps
 
 
 @dataclass(frozen=True)
@@ -446,15 +457,19 @@ class LossSpec:
         ramp: Step-dependent weight; overrides ``weight`` when not None.
         broadcast: Which label axes the timestep weighting varies along.
         enabled: False forces the weight to 0 without removing the term.
-        weight_of: Timestep-dimension weight (``UniformWeight`` means none).
+        weight_of: Timestep-dimension weight; None weights every timestep
+            equally.
         target_key: Optional batch key holding the supervision target directly
             (offline teacher features, autoregressive labels, auxiliary heads).
-        loss_mask: Optional per-term ``LossMaskSpec`` read from the batch to
-            exclude padded steps/frames from loss reduction.
+        loss_mask: Optional per-term ``LossMaskSpec`` read from the batch, for
+            explicit (``target_key`` / head) targets only. Flow targets take
+            ``WorldModelSpec.loss_masks[stream]`` instead, sliced with the
+            clean prefix.
         gate: Optional ``LossGate`` for per-sample runtime gating; logs
             ``loss_<name>_active`` when set.
-        reducer: Optional ``Reducer`` taking unreduced error, timestep weights,
-            ``valid``, ``active`` and ``layout`` before collapsing to a scalar.
+        reducer: ``Reducer`` that turns ``objective``, prediction and target
+            into the scalar term. ``SampleMean`` (default) reduces per sample;
+            per-frame / per-token weighting needs a custom one.
     """
 
     name: str
@@ -465,11 +480,11 @@ class LossSpec:
     ramp: WeightRamp | None = None
     broadcast: BroadcastSpec = DEFAULT_PER_SAMPLE
     enabled: bool = True
-    weight_of: TimestepWeight = UniformWeight()
+    weight_of: TimestepWeight | None = None
     target_key: str | None = None
     loss_mask: LossMaskSpec | None = None
     gate: LossGate | None = None
-    reducer: Reducer | None = None
+    reducer: Reducer = SampleMean()
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -493,6 +508,35 @@ class LossSpec:
             raise TypeError(
                 f"LossSpec({self.name!r}).loss_mask must be a LossMaskSpec, "
                 f"got {type(self.loss_mask).__name__}"
+            )
+        # Flow targets have per-stream loss_masks; declaring a per-term loss_mask
+        # would create ambiguity and would skip clean_prefix slicing.
+        if self.stream is not None and self.loss_mask is not None:
+            raise ValueError(
+                f"LossSpec({self.name!r}): stream losses take their valid_mask from "
+                f"WorldModelSpec.loss_masks[{self.stream!r}], not LossSpec.loss_mask; "
+                f"declaring both is ambiguous"
+            )
+        # isinstance checks for the four abstract base classes.
+        if not isinstance(self.objective, LossObjective):
+            raise TypeError(
+                f"LossSpec({self.name!r}).objective must implement LossObjective, "
+                f"got {type(self.objective).__name__}"
+            )
+        if self.weight_of is not None and not isinstance(self.weight_of, TimestepWeight):
+            raise TypeError(
+                f"LossSpec({self.name!r}).weight_of must implement TimestepWeight, "
+                f"got {type(self.weight_of).__name__}"
+            )
+        if self.gate is not None and not isinstance(self.gate, LossGate):
+            raise TypeError(
+                f"LossSpec({self.name!r}).gate must implement LossGate, "
+                f"got {type(self.gate).__name__}"
+            )
+        if not isinstance(self.reducer, Reducer):
+            raise TypeError(
+                f"LossSpec({self.name!r}).reducer must implement Reducer, "
+                f"got {type(self.reducer).__name__}"
             )
 
     @property

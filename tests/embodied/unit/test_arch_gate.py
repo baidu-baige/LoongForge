@@ -41,6 +41,7 @@ from loongforge.embodied.model.arch.factory import (ArchModelConfig,
                                                     InternW0DeltaArchModel,
                                                     Vpp2ArchModel, Vpp2Config)
 from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
+from loongforge.embodied.model.arch.loss_proto import WeightInputs
 from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion
@@ -611,10 +612,8 @@ def test_the_shared_config_carries_no_weight_path():
 def test_provider_kwargs_stops_at_the_family_fields(model_name):
     """Only a *model* config's own fields are provider arguments.
 
-    The exclusion set is the union over every dataclass ancestor rather than
-    the shared base alone: with a family config in between, hardcoding the
-    base would start forwarding ``model_id`` to a provider whose signature has
-    no such parameter.
+    Each model lists its arguments by hand; none may be a family field such as
+    ``model_id``, which no provider signature accepts.
     """
     cfg = load_config(model_name)
     kwargs = cfg.provider_kwargs()
@@ -784,8 +783,8 @@ def test_yaml_shift_reaches_the_sampler_and_the_bsmntw_weight():
     assert type(sampler.distribution.shift) is float
     (loss,) = [loss for loss in moved_spec.losses if loss.head == "action_flow"]
     t = torch.tensor([500.0])
-    before = loss.weight_of(t, sampler=base.sampler_for("action"), num_train_timesteps=1000)
-    after = loss.weight_of(t, sampler=sampler, num_train_timesteps=1000)
+    before = loss.weight_of(WeightInputs(t=t, sampler=base.sampler_for("action"), num_train_timesteps=1000))
+    after = loss.weight_of(WeightInputs(t=t, sampler=sampler, num_train_timesteps=1000))
     assert not torch.equal(before, after)
 
 

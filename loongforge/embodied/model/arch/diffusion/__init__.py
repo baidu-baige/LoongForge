@@ -14,14 +14,13 @@ from .timesteps import (
     TimestepSampler, UniformShift,
 )
 from .loss import (BatchGate, Bsmntw, CosineDistance, LossMaskSpec, LossSpec,
-                   MeanSquaredError, TokenMeanSquaredError, UniformWeight,
-                   WeightRamp)
+                   MeanSquaredError, TokenMeanSquaredError, WeightRamp)
 
 __all__ = [
     # loss specs and implementations (protocols: arch/loss_proto.py)
     "LossSpec", "LossMaskSpec", "WeightRamp", "BatchGate",
     "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
-    "UniformWeight", "Bsmntw",
+    "Bsmntw",
     # spec
     "DiffusionSpec",
     # timesteps

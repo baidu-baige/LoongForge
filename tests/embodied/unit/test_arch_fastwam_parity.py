@@ -381,7 +381,7 @@ def _run_new(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
     states = {name: model.blocks[name].prepare(
         inputs[name], timestep=sides.timesteps[name], conditions=bus)
         for name in group.stream_names}
-    return engine, model._run_heads(engine), states
+    return engine, model._run_heads(engine, bus), states
 
 
 def _run_legacy(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:

@@ -56,7 +56,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
                     Sequence, Tuple)
 
@@ -287,7 +287,7 @@ def attach_proprio(out: Dict[str, Any], payload: Mapping[str, Any]) -> None:
 
 
 @dataclass(frozen=True)
-class ArchModelConfig:
+class ArchModelConfig(ABC):
     """Shared ``model:`` section for every arch provider.
 
     Attributes:
@@ -327,32 +327,19 @@ class ArchModelConfig:
     tokenizer_max_len: int = 128
     dtype: str = "bfloat16"
 
+    @abstractmethod
     def provider_kwargs(self) -> Dict[str, Any]:
-        """Collect the per-model provider arguments.
+        """The per-model provider arguments, listed by each model config.
 
-        Every field a *model* config declares is a provider argument, so the
-        set is computed as "fields of this class that no ancestor declares".
-        Listing them by hand in each subclass would be a second place to
-        forget.
-
-        The excluded set is the union over **every dataclass ancestor**, not
-        the fields of this class alone: a family config sits between the two
-        (``Vpp2Config`` -> ``DualStreamWanConfig`` -> ``ArchModelConfig``) and
-        its fields -- the frozen-tower weight path, for one -- are shell
-        business that no provider signature accepts.
-
-        ``None`` means "no opinion" rather than "pass None": the provider's own
-        default is the single source for an unset knob, and forwarding ``None``
-        would overwrite it with a value no signature accepts.
+        Which fields are provider arguments is written out per model rather
+        than derived from where a field sits in the class hierarchy: a model
+        config also carries runtime and checkpoint fields (vpp2's fast path and
+        split warm-start files) that no provider signature accepts, and a
+        ``None`` may need to reach the provider (fastwam's ``proprio_dim``).
 
         Returns:
-            Keyword arguments for the provider, excluding every inherited field.
+            Keyword arguments for the model's registered provider.
         """
-        inherited = frozenset(
-            f.name for ancestor in type(self).__mro__[1:]
-            if is_dataclass(ancestor) for f in fields(ancestor))
-        return {f.name: getattr(self, f.name) for f in fields(self)
-                if f.name not in inherited and getattr(self, f.name) is not None}
 
     def build_spec(self) -> WorldModelSpec:
         """Build the ``WorldModelSpec`` this config describes.
@@ -541,8 +528,6 @@ class ArchModelBase(nn.Module, ABC):
     """Model invariants on the built spec, run in ``__init__``."""
     batch_checks: Tuple[Callable[[Mapping[str, Any]], Any], ...] = ()
     """Checks on the encoded batch, run at the end of ``encode_batch``."""
-    unsupported_config_flags: Tuple[str, ...] = ()
-    """Config fields this model rejects when truthy, checked in ``__init__``."""
     metric_aliases: Mapping[str, str] = {}
     """``alias -> existing metric`` copies added after the core forward."""
     zero_metrics: Tuple[str, ...] = ()
@@ -555,8 +540,8 @@ class ArchModelBase(nn.Module, ABC):
 
         Each ``tower_sources`` name becomes an attribute (``None`` when not
         given); towers in ``tower_dtypes`` are cast, frozen and put in eval.
-        Then runs the opt-in ``spec_checks`` and ``unsupported_config_flags``
-        and freezes what the core reports (see ``freeze_modules``).
+        Then runs the opt-in ``spec_checks`` and freezes what the core reports
+        (see ``freeze_modules``).
 
         Args:
             config: Typed config instance for this model.
@@ -565,7 +550,6 @@ class ArchModelBase(nn.Module, ABC):
 
         Raises:
             TypeError: A tower name is not in ``tower_sources``.
-            NotImplementedError: A flag in ``unsupported_config_flags`` is set.
         """
         super().__init__()
         unknown = sorted(set(towers) - set(self.tower_sources))
@@ -584,10 +568,6 @@ class ArchModelBase(nn.Module, ABC):
                 tower.to(dtype=tower_dtype).requires_grad_(False).eval()
         for check in self.spec_checks:
             check(self.spec)
-        for flag in self.unsupported_config_flags:
-            if getattr(config, flag, False):
-                raise NotImplementedError(
-                    f"{type(self).__name__} does not support {flag}=True")
         self.freeze_modules()
 
     def freeze_modules(self) -> None:
@@ -821,7 +801,7 @@ class ArchModelBase(nn.Module, ABC):
     def _mask_keys(self) -> tuple[str, ...]:
         """Batch keys of the boolean masks the spec reads, in declaration order."""
         keys: list[str] = []
-        for mask_spec in self.spec.loss_masks.values():
+        for _, mask_spec in self.spec.loss_masks:
             keys.extend(mask_spec.batch_keys)
         for loss in self.spec.losses:
             if loss.loss_mask is not None:

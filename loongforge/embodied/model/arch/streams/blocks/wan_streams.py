@@ -801,7 +801,6 @@ class ActionStream(WanDiTStream):
                 differ from ``geometry.action_horizon`` /
                 ``geometry.action_dim``.
         """
-        del bus                     # the action stream has no concat conditions
         if x.ndim != 3:
             raise ValueError(
                 f"stream {self.spec.name!r}: the entry takes 3-D "
