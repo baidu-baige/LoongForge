@@ -61,7 +61,8 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
             if j >= len(trace) or (fn['name'], fn['arguments']) != (trace[j]['tool'], trace[j]['arguments']):
                 raise ValueError(f'Tool call and trace mismatch: {src}')
             outcome = trace[j]['result']
-            if tool_only and (outcome.get('error') or outcome.get('outcome') in ('refused', 'policy_error')):
+            if tool_only and (outcome.get('error') or outcome.get('outcome') in (
+                    'refused', 'policy_error', 'localization_failed')):
                 skip_sys2 = True
             owners.append(i)
         images = [p['image'] for t in messages if isinstance(t['content'], list)

@@ -65,5 +65,14 @@ class TestToolExport(TestCase):
             self.assertEqual((report["sys2_rows"], report["trace_rows"]), (2, 3))
             self.assertEqual([h["decision_index"] for h in report["handoffs"]], [0, 1])
             self.assertEqual(report["handoffs"][0]["replay_span"], [0, 0])
+            trace[1]["result"] = {"outcome": "localization_failed"}
+            trace[1]["tool"] = calls[1]["function"]["name"] = "move_eef"
+            for name, records in (("transcript", transcript), ("trace", trace)):
+                (src / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+            failed = Path(directory) / "failed"
+            with patch("cv2.VideoCapture") as capture:
+                capture.return_value.read.side_effect = ([(True, frame)] * 10 + [(False, None)]) * 3
+                export(src, failed, tool_only=True)
+            self.assertEqual(Decisions(failed / "fast_rua/decisions.jsonl").supervised_indices(), [])
             with self.assertRaisesRegex(ValueError, "non-thinking"):
                 export(src, Path(directory) / "legacy")

@@ -136,7 +136,7 @@ python -m examples.embodied.hier_distill.train_joint_episode \
 
 ## 9. 多工具轨迹和外部验证集
 
-当同一条 assistant 回复包含多个工具调用，或含有无需蒸馏的推理文本时，两批导出都加 `--tool-only`。导出会从上下文和监督中移除 assistant 正文和推理字段，保留有序调用和工具结果。每条回复只产生一个决策，最多允许一次 vla_act。任一调用返回 error、refused 或 policy_error 时，联合训练跳过整个回答的 CE，后续回答仍可看到这轮历史。参数错误可能发生在第一次 RPC 之前，这种调用对应空动作区间。检查 conversion_report.json 的 trace_rows（工具次数）、sys2_rows（含被屏蔽的回答）和 handoffs 中的 decision_index（对应回答，从 0 开始）。这里的 handoffs 是调用映射，不代表全部符合第 7 节的交接条件。
+当同一条 assistant 回复包含多个工具调用，或含有无需蒸馏的推理文本时，两批导出都加 `--tool-only`。导出会从上下文和监督中移除 assistant 正文和推理字段，保留有序调用和工具结果。每条回复只产生一个决策，最多允许一次 vla_act。任一调用返回 error、refused、localization_failed 或 policy_error 时，联合训练跳过整个回答的 CE，后续回答仍可看到这轮历史。参数错误可能发生在第一次 RPC 之前，这种调用对应空动作区间。检查 conversion_report.json 的 trace_rows（工具次数）、sys2_rows（含被屏蔽的回答）和 handoffs 中的 decision_index（对应回答，从 0 开始）。这里的 handoffs 是调用映射，不代表全部符合第 7 节的交接条件。
 
 若验证轨迹来自独立采集，使用两个新目录分别导出。以下示例沿用前文环境变量，另设 `VAL_ROOT` 和 `VAL_EXPORT` 指向独立的原始目录与导出目录。
 
@@ -154,3 +154,19 @@ python -m examples.embodied.hier_distill.prepare_pi05_replay_manifest \
 指定 `--val-index` 后，用两个索引直接划分，忽略随机抽取比例。验证局 ID 带有 `val/` 前缀，两个索引不能重复引用同一原始路径或导出文件。复制过的同一轨迹仍需调用方核对。检查每个 index 的导出错误以及两侧实际可用局数，只有训练侧参与归一化。该选项只负责划分数据，训练命令不会自动跑验证。
 
 长历史可在联合训练命令加 `--history-observations 4`，保留系统消息、首个用户交互块和含当前观测的最近三个块。以 user 消息为分界，块内的工具调用和回复一起保留。该参数下限为 2，默认保留全部历史。偏好样本的输入摘要需使用同样的历史设置。
+
+## 10. 用同一份验证集对照三种训练方式
+
+需要第 7 节或第 9 节带纠偏索引的 manifest，以及一块可用 GPU。下面的命令会先验证初始基座，再依次运行 Turn、Turn 加纠偏、Episode。只跑部分组可缩短 `--arms` 列表。每组从相同的初始参数、空的 AdamW 状态开始，使用相同的训练局顺序和每一步的随机种子。每局更新一次，每组一个 epoch。需预留一份可训练参数的主机内存和每组三类产物的磁盘空间。
+
+```bash
+python -m examples.embodied.hier_distill.compare_joint_episode \
+  --manifest "$EXPORT_DIR/source_manifest.json" --sys2-model "$SYS2_MODEL" \
+  --sys1-checkpoint "$SYS1_CHECKPOINT" --sys1-tokenizer "$SYS1_TOKENIZER" \
+  --output-dir ./outputs/paired_sft --arms turn recovery episode \
+  --seed 42 --sys1-microbatch 4 --history-observations 4 --sys2-max-pixels 50176
+```
+
+- recovery 组使用 0.7、0.2、0 三项系数。若有符合交接条件的首段，该组仍将其移出普通组并赋零权重。此时与 Turn 相比还包含移除交接首段的影响。检查各组实际行数，再解释差异。
+- 在新输出目录的 `results.jsonl` 按 tag 读取初始值、各组逐步训练日志和最终验证。每组权重和配方保存在对应子目录。验证时所有组沿用相同的分组，Sys2 按有效回答等权，Sys1 在每个来源内按动作段等权，沿用四个固定噪声种子 701 至 704。每组的 `val` 包含逐局结果，`episode_mean` 仅对有该项监督的局等权平均，无样本的组记录为 null。
+- 比较相同验证项的变化，勿直接比较不同训练目标的总 loss。验证只覆盖录制好的成功局，真实成功率需用环境闭环评测。

@@ -1,0 +1,71 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+from unittest import TestCase
+
+import torch
+
+from examples.embodied.hier_distill.compare_joint_episode import evaluate, reset_arm, summarize
+from examples.embodied.hier_distill.train_joint_episode import Episode, JointEpisodeTrainer
+from examples.embodied.hier_distill.turn_loss import TurnPlan
+
+
+class Planner(torch.nn.Module):
+    def forward(self, input_ids, logits_to_keep, use_cache):
+        x = input_ids[:, logits_to_keep].float()
+        return SimpleNamespace(logits=torch.stack([x, -x], dim=-1))
+
+
+class Actions(torch.nn.Module):
+    def forward(self, batch):
+        return batch.mean(), {}
+
+
+class Decisions:
+    def __getitem__(self, index):
+        if index != 1:
+            raise AssertionError("Masked decision must not be evaluated")
+        return {"input_ids": torch.tensor([[0, 0]]), "labels": torch.tensor([[-100, 0]])}
+
+    def supervised_indices(self):
+        return [1]
+
+
+class Validation(list):
+    replay = torch.tensor([1., 2., 6., 4.])
+
+
+class TestComparison(TestCase):
+    def test_validation_uses_each_row_once_and_does_not_average_in_missing_groups(self):
+        plan = TurnPlan((0., 1.), (((0, 1), .4), ((2,), .4), ((3,), .2)), ("normal", "normal", "recovery"))
+        val = Validation([Episode("long", Decisions(), (0, 1, 2), plan)])
+        val.append(Episode("short", Decisions(), (0,), TurnPlan((0., 1.), (((0,), 1.),), ("normal",))))
+        trainer = JointEpisodeTrainer(None, Planner(), Actions().eval(), lambda x: x, torch.stack, None,
+                                      0.5, 0.5, 2, torch.device("cpu"))
+        result = evaluate(trainer, val)
+        self.assertFalse(trainer.sys1.training)
+        self.assertTrue(trainer.sys2.training)
+        self.assertAlmostEqual(result["long"]["ce"], 0.69314718)
+        self.assertEqual(result["long"]["normal"]["per_seed"], [3.] * 4)
+        self.assertEqual(result["long"]["decisions"], 1)
+        means = summarize(result)
+        self.assertEqual(means["normal"], dict(fm=2., episodes=2))
+        self.assertEqual(means["recovery"], dict(fm=4., episodes=1))
+        self.assertEqual(means["handoff"], dict(fm=None, episodes=0))
+
+    def test_reset_restores_weights_and_clears_adam_state(self):
+        param = torch.nn.Parameter(torch.tensor([1.]))
+        opt = torch.optim.AdamW([param])
+        initial = [param.detach().clone()]
+        values = []
+        for _ in range(2):
+            param.square().sum().backward()
+            opt.step()
+            values.append(param.item())
+            self.assertTrue(opt.state)
+            reset_arm(opt, [param], initial)
+            self.assertIsNone(param.grad)
+            self.assertFalse(opt.state)
+            self.assertEqual(param.item(), 1.)
+        self.assertEqual(values[0], values[1])
