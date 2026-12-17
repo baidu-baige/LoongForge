@@ -29,7 +29,7 @@ def camera_homography(K, image_shape, render_shape, source_fy):
 
 def warp_camera(array, homography, categorical=False):
     dtype = array.dtype
-    src = array.astype(np.uint8) if dtype is bool else array
+    src = array.astype(np.uint8) if np.issubdtype(dtype, np.bool_) else array
     result = cv2.warpPerspective(
         src,
         homography,
@@ -38,4 +38,4 @@ def warp_camera(array, homography, categorical=False):
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
-    return result.astype(bool) if dtype is bool else result
+    return result.astype(bool) if np.issubdtype(dtype, np.bool_) else result
