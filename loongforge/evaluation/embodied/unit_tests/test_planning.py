@@ -600,3 +600,20 @@ def test_plan_libero_keeps_one_task_per_unit_under_per_task_seeding() -> None:
     }
     shards = plan_libero(config, 64)
     assert [s["overrides"]["benchmark"]["task_ids"] for s in shards] == [[0], [1], [2]]
+
+
+def test_robodojo_registered_in_planners_and_monkeypatchable(monkeypatch) -> None:
+    """RoboDojo routes through PLANNERS['robodojo'] rather than returning early."""
+    from loongforge.evaluation.embodied.orchestrator import planning
+
+    assert "robodojo" in planning.PLANNERS
+    seen = []
+
+    def fake_robodojo(config: dict, total_workers: int):
+        seen.append((config["benchmark"]["name"], total_workers))
+        return [{"id": "fake/eps=0-0", "overrides": {"benchmark": {}}, "expected": 1}]
+
+    monkeypatch.setitem(planning.PLANNERS, "robodojo", fake_robodojo)
+    shards = planning.plan_shards({"benchmark": {"name": "robodojo"}}, 8)
+    assert seen == [("robodojo", 8)]
+    assert shards == [{"id": "fake/eps=0-0", "overrides": {"benchmark": {}}, "expected": 1}]

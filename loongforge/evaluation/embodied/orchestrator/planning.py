@@ -446,6 +446,24 @@ def plan_robolab(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     ]
 
 
+def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """Delegate RoboDojo shard planning lazily to its runner-owned planner."""
+    from loongforge.evaluation.embodied.orchestrator.runners.robodojo import (
+        planning as robodojo_planning,
+    )
+
+    return robodojo_planning.plan_robodojo(config, total_workers)
+
+
+def plan_robocasa365(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """Delegate RoboCasa365 shard planning lazily to its runner-owned planner."""
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import (
+        planning as robocasa365_planning,
+    )
+
+    return robocasa365_planning.plan_robocasa365(config, total_workers)
+
+
 PLANNERS: Dict[str, Planner] = {
     "libero": plan_libero,
     "calvin": plan_calvin,
@@ -453,7 +471,9 @@ PLANNERS: Dict[str, Planner] = {
     "simplerenv": plan_episode_indexed,
     "maniskill": plan_episode_indexed,
     "robolab": plan_robolab,
+    "robodojo": plan_robodojo,
     "molmospaces": plan_episode_indexed,
+    "robocasa365": plan_robocasa365,
 }
 
 
@@ -485,16 +505,6 @@ def _assert_per_task_not_split(config: Dict[str, Any], shards: List[Shard]) -> N
 def plan_shards(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     """Shards for this config, via the planner for its benchmark family."""
     family = benchmark_family(config)
-    if family == "robodojo":
-        from loongforge.evaluation.embodied.orchestrator.runners.robodojo import planning as robodojo_planning
-
-        return robodojo_planning.plan_robodojo(config, total_workers)
-    if family == "robocasa365":
-        from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import (
-            planning as robocasa365_planning,
-        )
-
-        return robocasa365_planning.plan_robocasa365(config, total_workers)
     shards = PLANNERS[family](config, total_workers)
     if family == "libero":
         _assert_per_task_not_split(config, shards)

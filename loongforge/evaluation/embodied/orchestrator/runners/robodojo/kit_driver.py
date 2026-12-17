@@ -351,9 +351,8 @@ def _rss_mb() -> Optional[float]:
 
 def _cuda_allocated_mb() -> Optional[float]:
     """``torch.cuda.memory_allocated()`` in MiB, or ``None`` when torch/CUDA is absent."""
-    try:
-        import torch  # noqa: PLC0415 - only importable inside the sim environment
-    except Exception:  # noqa: BLE001 - diagnostics only
+    torch = sys.modules.get("torch")
+    if torch is None:
         return None
     try:
         if not torch.cuda.is_available():

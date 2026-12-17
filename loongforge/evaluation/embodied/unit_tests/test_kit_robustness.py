@@ -998,3 +998,131 @@ def test_non_resident_run_shards_skips_repair_for_gave_up(tmp_path):
     assert calls_only == [[0]]
     assert failed_only == [0]
     assert repairs_only == 0
+
+
+@pytest.mark.parametrize("fail_before_ok,expected_repair_rounds", [(1, 0), (2, 1)])
+def test_resident_coordinator_retry_recovery_reports_stats(
+    monkeypatch, tmp_path, fail_before_ok, expected_repair_rounds
+):
+    """Resident retry recovery exposes resident_retries / resident_unit_attempts and repair_rounds."""
+    from pathlib import Path
+    from loongforge.evaluation.embodied.orchestrator.runners import robodojo_runner as runner
+
+    attempts_seen = []
+
+    def fake_run_resident_unit(args, session):
+        attempt = len(attempts_seen)
+        attempts_seen.append(attempt)
+        if attempt < fail_before_ok:
+            return {"returncode": 1, "completed": False, "error": "transient crash"}
+        worker_dir = Path(args.output_dir)
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        run_id = getattr(args, "kit_unit_run_id", None) or getattr(args, "run_id", "resident_ok")
+        (worker_dir / "results.jsonl").write_text(
+            json.dumps({
+                "benchmark": "robodojo",
+                "task_suite": "t",
+                "env_cfg_type": "custom",
+                "seed": 17,
+                "episode_id": "t/custom/seed17/episode0",
+                "episode_idx": 0,
+                "layout_id": 4,
+                "planned_layout_id": 4,
+                "success": 1,
+                "skipped": False,
+                "run_id": run_id,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (worker_dir / "robodojo_summary.json").write_text(
+            json.dumps({"completed": True, "returncode": 0, "run_id": run_id}),
+            encoding="utf-8",
+        )
+        return {"returncode": 0, "completed": True}
+
+    monkeypatch.setattr(runner, "run_resident_unit", fake_run_resident_unit)
+    monkeypatch.setattr(coordinator, "wait_healthz", lambda *a, **kw: None)
+
+    out_dir = tmp_path / f"recover_{fail_before_ok}"
+    result = coordinator.run(
+        {
+            "benchmark": {
+                "name": "robodojo",
+                "task_episodes": {"t": 1},
+                "seed": 17,
+                "env_cfg_type": "custom",
+                "task_layout_ids": {"t": [4]},
+                "episodes_per_chunk": 1,
+                "kit_group_units": 2,
+            },
+            "coordinator": {"max_repair_rounds": 2},
+            "servers": [{"gpus": [0]}],
+            "pools": {"gpu_sim": {"n_sims_per_server": 1}},
+            "server": {"external_url": "ws://127.0.0.1:6000"},
+            "run": {"output_dir": str(out_dir), "run_id": "resident_recover"},
+        },
+        "",
+    )
+    assert result["validation"]["ok"] is True
+    assert result["failed_units"] == []
+    assert result["n_units"] == 1
+    assert result["n_units_launched"] == 1
+    assert result["repair_rounds"] == expected_repair_rounds
+    assert result["resident_retries"] == fail_before_ok
+    assert result["resident_unit_attempts"] == fail_before_ok + 1
+    persisted = json.loads((out_dir / "coordinator_result.json").read_text(encoding="utf-8"))
+    assert persisted["resident_retries"] == fail_before_ok
+    assert persisted["resident_unit_attempts"] == fail_before_ok + 1
+    assert persisted["repair_rounds"] == expected_repair_rounds
+
+
+def test_resident_coordinator_persistent_failure_reports_repair_rounds_and_warning(
+    monkeypatch, tmp_path, capsys
+):
+    """Persistent resident failure reports real repair_rounds, resident_retries and accurate warning."""
+    from loongforge.evaluation.embodied.orchestrator.runners import robodojo_runner as runner
+
+    calls = []
+
+    def always_fail(args, session):
+        calls.append(args.output_dir)
+        return {"returncode": 1, "completed": False, "error": "persistent crash"}
+
+    monkeypatch.setattr(runner, "run_resident_unit", always_fail)
+    monkeypatch.setattr(coordinator, "wait_healthz", lambda *a, **kw: None)
+
+    max_repair_rounds = 2
+    out_dir = tmp_path / "persist_fail"
+    result = coordinator.run(
+        {
+            "benchmark": {
+                "name": "robodojo",
+                "task_episodes": {"t": 1},
+                "seed": 17,
+                "env_cfg_type": "custom",
+                "task_layout_ids": {"t": [4]},
+                "episodes_per_chunk": 1,
+                "kit_group_units": 2,
+            },
+            "coordinator": {"max_repair_rounds": max_repair_rounds},
+            "servers": [{"gpus": [0]}],
+            "pools": {"gpu_sim": {"n_sims_per_server": 1}},
+            "server": {"external_url": "ws://127.0.0.1:6000"},
+            "run": {"output_dir": str(out_dir), "run_id": "resident_fail"},
+        },
+        "",
+    )
+    expected_attempts = coordinator.MAX_ATTEMPTS + max_repair_rounds
+    assert len(calls) == expected_attempts
+    assert result["validation"]["ok"] is False
+    assert result["failed_units"] == [0]
+    assert result["n_units"] == 1
+    assert result["n_units_launched"] == 1
+    assert result["repair_rounds"] == max_repair_rounds
+    assert result["resident_retries"] == expected_attempts - 1
+    assert result["resident_unit_attempts"] == expected_attempts
+    err = capsys.readouterr().err
+    assert (
+        f"after {max_repair_rounds} repair round(s) ({expected_attempts - 1} resident retry attempt(s))"
+        in err
+    )
