@@ -56,7 +56,7 @@ python tools/fetch_hand_assets.py          # 写入 hand_assets/
 
 脚本提供 Panda 手臂（mujoco_menagerie）和 8 只手。生成的文件含绝对路径，
 移动目录后需要重新运行。夹爪机器人（jaco、sawyer、SO-ARM101）复用
-`tools/ego2robot/models` 里的模型。
+`tools/ego2gripper/models` 里的模型。
 
 **Sharpa** 不由脚本下载。请自行获取官方 Do-As-I-Do 发布
 （<https://github.com/malik-group/do-as-i-do>，commit `824591b8`），并设置：
