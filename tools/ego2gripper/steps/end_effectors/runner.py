@@ -479,9 +479,31 @@ def run_cached(args):
         raise
 
 
+def _nearest_source_indices(source_timestamps_ns, target_timestamps_ns):
+    source = np.asarray(source_timestamps_ns, dtype=np.int64)
+    target = np.asarray(target_timestamps_ns, dtype=np.int64)
+    right = np.searchsorted(source, target, side="left").clip(0, len(source) - 1)
+    left = np.maximum(right - 1, 0)
+    choose_left = np.abs(target - source[left]) <= np.abs(source[right] - target)
+    return np.where(choose_left, left, right).astype(np.int64)
+
+
+def _resample_keypoints_2d(points, source_timestamps_ns, target_timestamps_ns):
+    if points is None:
+        return None
+    values = np.asarray(points, dtype=float)
+    source = np.asarray(source_timestamps_ns, dtype=np.float64)
+    target = np.asarray(target_timestamps_ns, dtype=np.float64)
+    if len(values) == len(target) and np.array_equal(source, target):
+        return values
+    flat = values.reshape(len(values), -1)
+    result = np.stack([np.interp(target, source, flat[:, i]) for i in range(flat.shape[1])], axis=1)
+    return result.reshape(len(target), *values.shape[1:])
+
+
 def run_prepared(args):
     """EgoVerse/preprocessed input enters the exact same enhanced run_case."""
-    from steps.loader import load_episode
+    from steps.loader import load_episode, process_episode
     from steps.config import dataset_intrinsics_k
 
     output = Path(args.output_dir)
@@ -496,10 +518,18 @@ def run_prepared(args):
     for state in states:
         episode = state.stem
         source = Path(args.zarr_dir) / episode
-        data = load_episode(str(source))
+        data = process_episode(str(source), target_fps=float(getattr(args, "fps", 30.0)))
+        if data is None:
+            raise ValueError("Episode has no valid frames after preprocessing: " + episode)
         n = len(np.load(state)["state"])
         if data["total_frames"] != n:
-            raise ValueError("Raw/preprocessed frame mapping must be explicit; lengths differ for " + episode)
+            raise ValueError(
+                "Prepared state and loader preprocessing disagree for "
+                + episode
+                + f": state={n}, loaded={data['total_frames']}"
+            )
+        raw_data = load_episode(str(source))
+        source_frame_indices = _nearest_source_indices(raw_data["timestamps_ns"], data["timestamps_ns"])
         cap = cv2.VideoCapture(str(Path(args.bg_dir) / episode / "bg.mp4"))
         ok, frame = cap.read()
         cap.release()
@@ -521,7 +551,7 @@ def run_prepared(args):
             if path and not (cache / name).exists():
                 (cache / name).symlink_to(Path(path).resolve(), target_is_directory=True)
         fields = {k: data[k] for k in ("left_obs_keypoints", "right_obs_keypoints", "obs_head_pose", "timestamps_ns")}
-        fields.update(intrinsics=K, source_frame_indices=np.arange(n))
+        fields.update(intrinsics=K, source_frame_indices=source_frame_indices)
         np.savez_compressed(reference / "hand_reference.npz", **fields)
         reference_manifest = dict(
             episode=episode,
@@ -546,7 +576,11 @@ def run_prepared(args):
         (reference / "manifest.json").write_text(json.dumps(reference_manifest, indent=2))
         from steps.retarget.episode import load_episode_keypoints_2d
 
-        keypoints_2d = load_episode_keypoints_2d(args.zarr_dir, episode, n)
+        keypoints_2d = load_episode_keypoints_2d(args.zarr_dir, episode, raw_data["total_frames"])
+        keypoints_2d = tuple(
+            _resample_keypoints_2d(points, raw_data["timestamps_ns"], data["timestamps_ns"])
+            for points in keypoints_2d
+        )
         positions = []
         rotations = []
         widths = []
@@ -600,7 +634,7 @@ def run_prepared(args):
             camera_K=K,
             obs_head_pose=data["obs_head_pose"],
             timestamp=(data["timestamps_ns"] - data["timestamps_ns"][0]) / 1e9,
-            source_frame_indices=np.arange(n),
+            source_frame_indices=source_frame_indices,
             timestamps_ns=data["timestamps_ns"],
         )
         label = stage_episode(result, output, episode, n, metadata)
