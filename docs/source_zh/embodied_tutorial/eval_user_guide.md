@@ -590,3 +590,19 @@ RoboTwin 官方流程会先跑专家 rollout 过滤不可解场景，可缓存�
 2. **消费**：`benchmark.offline_expert_check: <dir>` 跳过专家分支、按索引取 seed；`start_seed` 仍是 seed 值，不用于索引；
 3. **失效**：缓存只在**生成它的环境**有效。「环境」指完整计算栈：GPU 型号、驱动与 CUDA 版本、Python 与依赖版本（torch、SAPIEN/svulkan、cuRobo）、benchmark 资产以及任务/场景定义。GPU 或驱动变化可能改变 seed 的稳定性，异地生成的缓存可能放入一个本地不稳定的 seed。当前实现**不记录也不校验环境摘要**，上述任一项变化都必须重新扫描，缓存应视为某一机器配置的产物；
 4. **stale 回退**：消费时遇到本地不稳定的 seed 不会让单元失败，而是对**该集**改用官方专家流程，并换一个**计划外**的 seed（按 shard 取残差类，两个 stale 的 shard 不会撞到同一个），取第一个被专家接受且本进程还没用过的候选，然后把新 seed 写回本 unit 的计划并重跑这一集。日志依次是 `CACHE STALE` → `candidate N rejected: <原因>` → `REPLACED seed X -> Y`。原因分两类且都计数：`UnStableError` 是场景建不出来，`expert-unsolved` 是场景建好了但专家解不了。**连续 3 个候选失败**分两种情况：本进程一集都没跑成 → 判定进程坏了、立即退出；已经跑成过 → 只跳过这一集，chunk 其余继续。替换集跑在计划 seed 范围之外，validation 会计为 `unexpected`，但仍计入聚合成功率。
+
+
+### 8.7 VLABench 并行评测接入
+
+LoongForge 已支持基于 MuJoCo / `dm_control`（`MUJOCO_GL=egl`）的 **VLABench** 评测基准，覆盖 5 个官方评测赛道（`track_1_in_distribution`、`track_2_cross_category`、`track_3_common_sense`、`track_4_semantic_instruction`、`track_6_unseen_texture`）及 10 个基础操作任务：
+
+- **确定性分片并行与按任务步数对齐**：各赛道 JSON（`configs/evaluation/tracks/<track>.json`）预先固化了每集场景配置，调度器按 `episode_offset` 自动切分（并对 `track_2_cross_category` 等不足 50 集的任务自动按可用集数截断）；默认 `benchmark.max_steps: 0` 按官方 `configs/task_config.json` 自动解析各任务最大步数（`add_condiment=300`、`select_painting`/`select_poker=100`、其余 `200`），配合 `benchmark.plan_order: lpt_long` 优先调度长步数分片，无需场景快照。
+- **渲染与推理加速**：默认开启 `skip_intra_chunk_obs: true` 与 `selective_rgb_only: true`，仅在重规划边界渲染策略所需的 3 路 RGB 相机（`0=right`、`2=front`、`3=wrist`），跳过 chunk 内冗余渲染以及未使用的 depth/segmentation 渲染通道，在保持逐帧图像与物理步进一致的前提下大幅降低 EGL 渲染开销。
+- **已适配模型模板**：
+  - **X-VLA**（`examples/xvla/eval/configs/vlabench/vlabench_4tracks.yaml`）：对齐官方 `domain_id=8`、`state_encoding=ee6d_vlabench`、`view_layout=vlabench`（`[right, front, wrist]`）、`use_bf16=false`、慢速 PIL `CLIPImageProcessor`、`chunk_execute_steps=-1`（完整 30 步开环 chunk）与 `max_substeps=10`。
+  - **Pi0.5**（`examples/pi05/eval/configs/vlabench/vlabench_5tracks.yaml`）：对齐官方 `pi05_ft_vlabench_primitive`（`action_horizon=10`、`chunk_execute_steps=5`、`prompt_format=openpi`、`view_layout=vlabench`（`[front, right, wrist]`）、`openpi_image_size=224`、`eval_image_normalize_mode=siglip`、`eval_normalization_mode=q99`、`action_mode=openpi_delta_ee`、每次调用独立采样噪声、`max_substeps=1`），并支持服务端动态合批（`server.batching`）。
+- **指标聚合**：使用 `python -m loongforge.evaluation.embodied.metrics.vlabench_report --output-dir <目录> --reference pi05_primitive_10task` 同步汇总全量集口径与官方 `Evaluator` 有效集口径（剔除上游 `mjWARN_BADQACC` 物理崩溃）的 Macro SR / Intention / Progress 及微观 95% Wilson 置信区间。
+- **同机官方基线对照与 2 轮并行复现**（8 卡并行，`n_sims_per_server=10`，总并发 80，零缺失/零重复/零服务故障）：
+  - **定噪数值对齐**：真实观测下，Pi0.5 token 误差 `0`、缩放误差 `≤1` uint8 LSB、解码动作误差 `0.72 mm`；X-VLA token/proprio/图像预处理误差均为 `0`、fp32 动作最大误差 `2.38e-7`。
+  - **Pi0.5（`VLABench/pi05-primitive-10task`，5 赛道共 2,460 集）**：同机 8 卡官方并行基线有效 Macro SR **23.63%**（全量 23.12%，耗时 **4,985.4 s**，官方发布参考 24.58%）；LoongForge 2 轮均值有效 Macro SR **24.29% ± 0.23 pp**（R1 24.52%、R2 24.06%，全量均值 23.86%，Intention 60.43%、Progress 40.71%，较同机官方 `+0.66 pp`、较发布参考 `-0.29 pp`），均耗 **3,656.4 ± 28.1 s**（较 8 卡官方并行提速 **1.36×**）。分赛道有效 SR（官方 vs LoongForge 2 轮均值）：`track_1` 38.18% vs **36.97%**、`track_2` 21.75% vs **22.67%**、`track_3` 15.06% vs **18.00%**、`track_4` 16.83% vs **18.12%**、`track_6` 26.32% vs **25.68%**。
+  - **X-VLA（`2toINF/X-VLA-VLABench`，4 赛道共 1,960 集）**：同机 8 卡官方并行基线有效 Progress **35.57%**（前 10 集 34.21%，SR 9.06%，Intention 71.17%，耗时 **7,535.2 s**）；LoongForge 2 轮均值有效 Progress **35.46% ± 0.09 pp**（R1 35.55%、R2 35.36%，较同机官方 `-0.11 pp`；前 10 集 33.33%，SR 9.52%，Intention 71.77%），均耗 **3,866.0 ± 4.2 s**（较 8 卡官方并行提速 **1.95×**）。分赛道有效 Progress（官方 vs LoongForge 2 轮均值）：`track_1` 45.10% vs **44.09%**、`track_2` 22.37% vs **22.33%**、`track_3` 33.60% vs **33.96%**、`track_4` 41.21% vs **41.45%**。

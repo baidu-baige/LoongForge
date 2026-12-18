@@ -122,9 +122,20 @@ class XVLAImageProcessorCore:
     def image_processor(self):
         """Lazy-load the image processor on first access."""
         if self._image_processor is None:
-            self._image_processor = AutoImageProcessor.from_pretrained(
-                self.tokenizer_path, trust_remote_code=True, local_files_only=True
-            )
+            # Prefer the slow PIL processor (matching official X-VLA / transformers 4.46)
+            # so transformers>=4.48 does not silently switch CLIPImageProcessor to the
+            # fast tensor resize implementation.
+            try:
+                self._image_processor = AutoImageProcessor.from_pretrained(
+                    self.tokenizer_path,
+                    trust_remote_code=True,
+                    local_files_only=True,
+                    use_fast=False,
+                )
+            except TypeError:
+                self._image_processor = AutoImageProcessor.from_pretrained(
+                    self.tokenizer_path, trust_remote_code=True, local_files_only=True
+                )
         return self._image_processor
 
     @staticmethod

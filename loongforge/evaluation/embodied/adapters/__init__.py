@@ -16,6 +16,7 @@ __all__ = [
     "SimplerEnvAdapter",
     "RoboTwinAdapter",
     "ManiSkillAdapter",
+    "VLABenchAdapter",
 ]
 
 
@@ -33,4 +34,8 @@ def __getattr__(name: str):
         from .maniskill import ManiSkillAdapter
 
         return ManiSkillAdapter
+    if name == "VLABenchAdapter":
+        from .vlabench import VLABenchAdapter
+
+        return VLABenchAdapter
     raise AttributeError(name)

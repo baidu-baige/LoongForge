@@ -125,6 +125,16 @@ def _pack_images(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndar
     return packed
 
 
+def _pack_images_vlabench(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndarray]:
+    """Official openpi VLABench camera order: ``[front, right, wrist]`` (base, left_wrist, right_wrist)."""
+    front = images_by_cam.get("primary")
+    right = images_by_cam.get("right")
+    wrist = images_by_cam.get("wrist")
+    if front is None or right is None or wrist is None:
+        raise ValueError("pi05 view_layout 'vlabench' requires 'primary', 'right', and 'wrist' views")
+    return [np.asarray(front), np.asarray(right), np.asarray(wrist)]
+
+
 def _pack_images_droid(images_by_cam: Dict[str, Optional[np.ndarray]], size: int) -> List[np.ndarray]:
     """openpi DROID layout ``[exterior, wrist]``, each resize-with-padded to ``size``.
 
@@ -226,6 +236,8 @@ class Pi05PayloadBuilder(PayloadBuilder):
         """Return the kwargs consumed by ``Pi05.predict_action``."""
         if self.view_layout == "droid":
             images = _pack_images_droid(canonical["images"], _DROID_IMAGE_SIZE)
+        elif self.view_layout == "vlabench":
+            images = _pack_images_vlabench(canonical["images"])
         elif not self.view_layout:
             images = _pack_images(canonical["images"])
         else:

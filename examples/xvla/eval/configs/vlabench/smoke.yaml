@@ -1,0 +1,61 @@
+# X-VLA VLABench smoke configuration (open-source template).
+# Official weight: https://huggingface.co/2toINF/X-VLA-VLABench
+# Official protocol: domain_id=8, state_encoding=ee6d_vlabench, view_layout=vlabench
+#   ([right, front, wrist]), use_bf16=false (fp32), chunk_execute_steps=-1 (full 30-step chunk),
+#   max_substeps=10, open_close <= 0.5 -> open (0.04).
+
+benchmark:
+  name: vlabench
+  track: track_1_in_distribution
+  tasks:
+    - select_fruit
+  episodes_per_task: 2
+  max_steps: 0  # 0 = per-task max_episode_length from VLABench configs/task_config.json (add_condiment=300, select_painting/poker=100, others=200)
+  max_substeps: 10
+  tolerance: 0.01
+  intention_score_threshold: 0.1
+  action_mode: xvla_ee6d
+  skip_intra_chunk_obs: true
+  selective_rgb_only: true
+  sim_cpu_threads: 1
+  vlabench_root: /path/to/VLABench/VLABench
+
+model:
+  backend: loongforge
+  model_type: xvla
+  action_mode: ee6d
+  num_actions: 30
+  action_horizon: 30
+  max_action_dim: 20
+  real_action_dim: 20
+  state_encoding: ee6d_vlabench
+  action_encoding: vlabench_ee
+  view_layout: vlabench
+  domain_id: 8
+
+server:
+  host: 127.0.0.1
+  port: 13283
+  health_port: 13284
+  python: /path/to/loongforge/bin/python
+  log: /path/to/outputs/xvla_vlabench_smoke/policy_server.log
+  start_timeout_sec: 1200
+  ckpt_path: /path/to/X-VLA-VLABench
+  processor_path: /path/to/X-VLA-VLABench
+  tokenizer_path: /path/to/X-VLA-VLABench
+  dataset_statistics_path: ""
+  use_bf16: false
+  loongforge_root: /path/to/LoongForge
+  chunk_execute_steps: -1  # full 30-step open-loop chunk (official vlabench_client.py)
+
+run:
+  seed: 42
+  output_dir: /path/to/outputs/xvla_vlabench_smoke
+  disable_action_cache: false
+  return_action_chunk: true
+
+env:
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /path/to/LoongForge
+  vlabench_root: /path/to/VLABench/VLABench
+  mujoco_gl: egl

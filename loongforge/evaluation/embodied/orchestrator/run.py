@@ -337,6 +337,20 @@ def _run_molmospaces_once(config: Dict[str, Any], config_path: str = "") -> Dict
         server.stop()
 
 
+def _run_vlabench_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
+    """Run one VLABench shard or sequential ``(track, task)`` list via ``vlabench_runner``."""
+    from loongforge.evaluation.embodied.orchestrator.runners import vlabench_runner
+
+    server = ManagedServer(_server_args(config, config_path))
+    try:
+        server.start()
+        result = vlabench_runner.run_from_config(config, config_path=config_path)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return result
+    finally:
+        server.stop()
+
+
 def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run _run_once."""
     family = _benchmark_family(config)
@@ -356,6 +370,8 @@ def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         return _run_robodojo_once(config, config_path)
     if family == "molmospaces":
         return _run_molmospaces_once(config, config_path)
+    if family == "vlabench":
+        return _run_vlabench_once(config, config_path)
     raise AssertionError(f"unreachable benchmark family: {family}")
 
 

@@ -44,7 +44,7 @@ from loongforge.evaluation.embodied.orchestrator.calibration.config import (
 from loongforge.evaluation.embodied.orchestrator.calibration.report import build_report, render_markdown
 from loongforge.evaluation.embodied.orchestrator.planning import benchmark_family
 
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "vlabench"}
 DEFAULT_PORT_BASE = 6000
 
 
