@@ -45,6 +45,7 @@ server:
   tokenizer_path: /path/to/X-VLA-VLABench
   dataset_statistics_path: ""
   use_bf16: false
+  eval_image_processor_use_fast: false  # align with upstream slow PIL CLIPImageProcessor
   loongforge_root: /path/to/LoongForge
   chunk_execute_steps: -1  # full 30-step open-loop chunk (official vlabench_client.py)
 

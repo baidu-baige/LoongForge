@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from loongforge.evaluation.embodied.payload_builders.base import PayloadBuilder
-from loongforge.evaluation.embodied.payload_builders.pi05 import _pack_images
+from loongforge.evaluation.embodied.payload_builders.pi05 import _pack_images, _pack_ordered_views
 from loongforge.evaluation.embodied.payload_builders.registry import register_payload_builder
 
 
@@ -222,8 +222,6 @@ def _encode_ee6d_vlabench(state_raw: Dict[str, Any], target_dim: int = 20) -> np
     ``[ee_pos - robot_frame (3), quat_to_rotate6d(ee_quat, scalar_first=False) (6),
     gripper (1)]`` padded to ``target_dim`` with zeros.
     """
-    from scipy.spatial.transform import Rotation
-
     ee_state = np.asarray(state_raw["ee_state"], dtype=np.float64).reshape(-1)
     if ee_state.size < 8:
         raise ValueError(f"ee6d_vlabench requires 8D ee_state, got shape {ee_state.shape}")
@@ -231,10 +229,7 @@ def _encode_ee6d_vlabench(state_raw: Dict[str, Any], target_dim: int = 20) -> np
         state_raw.get("robot_frame", [0.0, -0.4, 0.78]), dtype=np.float64
     ).reshape(3)
     ee_pos = (ee_state[:3] - robot_frame).astype(np.float32)
-    ee_quat = ee_state[3:7]
-    ee_6d = (
-        Rotation.from_quat(ee_quat, scalar_first=False).as_matrix()[:, :2].reshape(6).astype(np.float32)
-    )
+    ee_6d = quat_to_rot6d_interleaved(ee_state[3:7])
     gripper = np.asarray(ee_state[7:8], dtype=np.float32)
     proprio = np.concatenate([ee_pos, ee_6d, gripper], axis=0)
     state = np.zeros(target_dim, dtype=np.float32)
@@ -244,12 +239,7 @@ def _encode_ee6d_vlabench(state_raw: Dict[str, Any], target_dim: int = 20) -> np
 
 def _pack_images_xvla_vlabench(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndarray]:
     """Official X-VLA VLABench camera order: ``[cam0_right, cam2_front, cam3_wrist]``."""
-    right = images_by_cam.get("right")
-    front = images_by_cam.get("primary")
-    wrist = images_by_cam.get("wrist")
-    if right is None or front is None or wrist is None:
-        raise ValueError("xvla view_layout 'vlabench' requires 'right', 'primary', and 'wrist' views")
-    return [np.asarray(right), np.asarray(front), np.asarray(wrist)]
+    return _pack_ordered_views(images_by_cam, ("right", "primary", "wrist"), layout_name="vlabench")
 
 
 DEFAULT_DOMAIN_ID_MAP = {

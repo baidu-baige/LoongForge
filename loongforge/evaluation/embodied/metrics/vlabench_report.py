@@ -21,6 +21,7 @@ from loongforge.evaluation.embodied.adapters.vlabench import (
     OFFICIAL_PI05_PRIMITIVE_10TASK_REF,
     VLABENCH_TRACKS,
 )
+from loongforge.evaluation.embodied.orchestrator.validation import read_unit_records
 
 VLABENCH_REFERENCE_TABLES: Dict[str, Dict[str, Dict[str, float]]] = {
     "pi05_primitive_10task": OFFICIAL_PI05_PRIMITIVE_10TASK_REF,
@@ -38,18 +39,40 @@ def wilson_ci_95(successes: int, total: int, z: float = 1.959963984540054) -> Tu
     return (max(0.0, center - half), min(1.0, center + half))
 
 
-def load_records(output_dir: Path) -> List[Dict[str, Any]]:
-    """Load deduplicated episode records from ``results.jsonl`` and ``worker_*/results.jsonl``."""
-    paths: List[Path] = []
-    direct = output_dir / "results.jsonl"
-    if direct.is_file():
-        paths.append(direct)
-    paths.extend(sorted(output_dir.glob("worker_*/results.jsonl")))
+def _discover_worker_indices(output_dir: Path) -> List[int]:
+    """Return sorted integer worker indices present under ``output_dir/worker_<idx>``."""
+    indices: List[int] = []
+    for path in output_dir.glob("worker_*/results.jsonl"):
+        suffix = path.parent.name.split("_", 1)[1] if "_" in path.parent.name else ""
+        if suffix.isdigit():
+            indices.append(int(suffix))
+    return sorted(set(indices))
 
+
+def load_records(output_dir: Path) -> List[Dict[str, Any]]:
+    """Load deduplicated episode records from ``results.jsonl`` and ``worker_*/results.jsonl``.
+
+    Precedence (last write wins per ``episode_id``):
+    1. Root ``output_dir/results.jsonl`` (serial runs or baseline aggregate file).
+    2. ``worker_<idx>/results.jsonl`` in ascending numeric ``idx`` order via
+       :func:`read_unit_records`, matching ``coordinator.py`` / ``validation.py``
+       so later repair workers (e.g. ``worker_10``) supersede earlier attempts
+       (e.g. ``worker_9``) rather than sorting lexicographically.
+    """
     dedup: Dict[str, Dict[str, Any]] = {}
     fallback_idx = 0
-    for path in paths:
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+
+    def _ingest(rec: Dict[str, Any]) -> None:
+        nonlocal fallback_idx
+        eid = rec.get("episode_id")
+        if eid is None:
+            eid = f"__unkeyed_{fallback_idx}"
+            fallback_idx += 1
+        dedup[str(eid)] = rec
+
+    direct = output_dir / "results.jsonl"
+    if direct.is_file():
+        for line in direct.read_text(encoding="utf-8", errors="ignore").splitlines():
             text = line.strip()
             if not text.startswith("{"):
                 continue
@@ -57,20 +80,38 @@ def load_records(output_dir: Path) -> List[Dict[str, Any]]:
                 rec = json.loads(text)
             except json.JSONDecodeError:
                 continue
-            eid = rec.get("episode_id")
-            if eid is None:
-                eid = f"__unkeyed_{fallback_idx}"
-                fallback_idx += 1
-            dedup[str(eid)] = rec
+            _ingest(rec)
+
+    for worker_idx in _discover_worker_indices(output_dir):
+        for rec in read_unit_records(output_dir, worker_idx):
+            _ingest(rec)
+
     return list(dedup.values())
+
+
+def _extract_episode_index(rec: Dict[str, Any]) -> Optional[int]:
+    """Extract integer episode index from standard ``episode_idx`` or legacy ``episode_index``."""
+    for key in ("episode_idx", "episode_index"):
+        val = rec.get(key)
+        if val is not None:
+            return int(val)
+    return None
 
 
 def summarize_vlabench(
     records: Iterable[Dict[str, Any]],
     *,
     reference_name: Optional[str] = None,
+    first_k_episodes: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Aggregate VLABench episode records into per-task, per-track, and overall summaries."""
+    """Aggregate VLABench episode records into per-task, per-track, and overall summaries.
+
+    When ``first_k_episodes`` is set (e.g. ``10`` for upstream X-VLA's ``--n-episode 10``
+    slice), only records with ``0 <= episode_idx < first_k_episodes`` are included.
+    """
+    if first_k_episodes is not None and int(first_k_episodes) <= 0:
+        raise ValueError(f"first_k_episodes must be positive, got {first_k_episodes}")
+    k_limit = int(first_k_episodes) if first_k_episodes is not None else None
     ref_table = VLABENCH_REFERENCE_TABLES.get(reference_name or "") if reference_name else None
 
     by_track_task: Dict[str, Dict[str, Dict[str, Any]]] = {}
@@ -79,6 +120,10 @@ def summarize_vlabench(
     total_errors = 0
 
     for rec in records:
+        if k_limit is not None:
+            ep_i = _extract_episode_index(rec)
+            if ep_i is None or ep_i < 0 or ep_i >= k_limit:
+                continue
         track = str(rec.get("track") or rec.get("task_suite") or "custom")
         task = str(rec.get("task_name") or rec.get("env_name") or "unknown")
         if "/" in task and task.startswith(f"{track}/"):
@@ -311,13 +356,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Aggregate VLABench evaluation results.")
     parser.add_argument("--output-dir", required=True, help="Directory with results.jsonl or worker_*/results.jsonl")
     parser.add_argument("--reference", default="", help="Optional reference table name (e.g. pi05_primitive_10task)")
+    parser.add_argument(
+        "--first-k-episodes",
+        type=int,
+        default=None,
+        help="Optional per-task cutoff keeping only 0 <= episode_idx < K (e.g. 10 for X-VLA first-10 progress)",
+    )
     parser.add_argument("--json-out", default="", help="Optional path to write JSON summary")
     parser.add_argument("--md-out", default="", help="Optional path to write Markdown report")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
     records = load_records(out_dir)
-    summary = summarize_vlabench(records, reference_name=args.reference or None)
+    summary = summarize_vlabench(
+        records,
+        reference_name=args.reference or None,
+        first_k_episodes=args.first_k_episodes,
+    )
     md = format_markdown(summary)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")

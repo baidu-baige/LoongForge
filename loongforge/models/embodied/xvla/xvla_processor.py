@@ -34,7 +34,7 @@ import torch
 from PIL import Image
 from transformers import AutoImageProcessor
 from transformers import AutoTokenizer
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 from torchvision.transforms.functional import to_pil_image
 
 
@@ -106,6 +106,7 @@ class XVLAImageProcessorCore:
         self,
         tokenizer_path: str = "",
         num_views: int = 3,
+        use_fast: Optional[bool] = None,
     ):
         """
         Args:
@@ -113,29 +114,32 @@ class XVLAImageProcessorCore:
                             contains ``preprocessor_config.json`` (etc.).
             num_views: Expected number of camera views; missing views are
                        zero-padded and marked invalid in ``image_mask``.
+            use_fast: Optional override passed as ``use_fast=...`` to
+                      ``AutoImageProcessor.from_pretrained``. When ``None``
+                      (default), ``use_fast`` is omitted so training and
+                      non-overridden evaluations preserve upstream defaults.
         """
+        if use_fast is not None and not isinstance(use_fast, bool):
+            raise TypeError(f"use_fast must be bool or None, got {type(use_fast).__name__}")
         self.tokenizer_path = tokenizer_path
         self.num_views = num_views
+        self.use_fast = use_fast
         self._image_processor = None
 
     @property
     def image_processor(self):
         """Lazy-load the image processor on first access."""
         if self._image_processor is None:
-            # Prefer the slow PIL processor (matching official X-VLA / transformers 4.46)
-            # so transformers>=4.48 does not silently switch CLIPImageProcessor to the
-            # fast tensor resize implementation.
-            try:
-                self._image_processor = AutoImageProcessor.from_pretrained(
-                    self.tokenizer_path,
-                    trust_remote_code=True,
-                    local_files_only=True,
-                    use_fast=False,
-                )
-            except TypeError:
-                self._image_processor = AutoImageProcessor.from_pretrained(
-                    self.tokenizer_path, trust_remote_code=True, local_files_only=True
-                )
+            load_kwargs: Dict[str, Any] = {
+                "trust_remote_code": True,
+                "local_files_only": True,
+            }
+            if self.use_fast is not None:
+                load_kwargs["use_fast"] = self.use_fast
+            self._image_processor = AutoImageProcessor.from_pretrained(
+                self.tokenizer_path,
+                **load_kwargs,
+            )
         return self._image_processor
 
     @staticmethod

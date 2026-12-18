@@ -20,8 +20,10 @@ Parallel evaluation acceleration features:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import gc
 import json
+import logging
 import os
 import pathlib
 import random
@@ -60,7 +62,50 @@ from loongforge.evaluation.embodied.orchestrator.config import (
     parse_external_url,
 )
 from loongforge.evaluation.embodied.orchestrator.runners import _common
+from loongforge.evaluation.embodied.orchestrator.runners.vlabench.planning import (
+    resolve_vlabench_task_id,
+    resolve_vlabench_work_items,
+)
 from loongforge.evaluation.embodied.transport import PolicyClient
+
+logger = logging.getLogger(__name__)
+
+_LOCAL_FS_OS_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError)
+
+
+class PolicyRPCError(RuntimeError):
+    """Raised on policy server/transport failures (reset error, disconnect, mismatch)."""
+
+
+def _is_simulator_physics_error(exc: BaseException) -> bool:
+    """Return True only for expected MuJoCo/dm_control physics instabilities."""
+    for cls in type(exc).__mro__:
+        if cls.__name__ == "PhysicsError" and cls.__module__.startswith("dm_control"):
+            return True
+    return False
+
+
+def _is_websocket_exception(exc: BaseException) -> bool:
+    for cls in type(exc).__mro__:
+        if cls.__name__ in ("ConnectionClosed", "WebSocketException") and cls.__module__.startswith("websockets"):
+            return True
+    return False
+
+
+def _rpc_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke a PolicyClient RPC method and normalize transport/protocol failures to PolicyRPCError."""
+    try:
+        return fn(*args, **kwargs)
+    except PolicyRPCError:
+        raise
+    except _LOCAL_FS_OS_ERRORS:
+        raise
+    except (TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+        raise PolicyRPCError(f"Policy RPC call failed: {type(exc).__name__}: {exc}") from exc
+    except Exception as exc:
+        if _is_websocket_exception(exc):
+            raise PolicyRPCError(f"Policy RPC websocket failed: {type(exc).__name__}: {exc}") from exc
+        raise
 
 
 def _apply_sim_cpu_threads(sim_cpu_threads: int) -> None:
@@ -122,36 +167,56 @@ def _episode_id(track: str, task_name: str, episode_idx: int) -> str:
     return f"vlabench__{prefix}__ep{episode_idx:04d}"
 
 
-def _make_error_record(
+def _build_episode_record(
     *,
     episode_id: str,
     track: str,
+    task_id: int,
     task_name: str,
-    episode_index: int,
+    episode_idx: int,
+    success: bool,
     max_steps: int,
     action_mode: str,
-    exc: Exception,
+    intention_score: float = 0.0,
+    progress_score: float = 0.0,
+    steps: int = 0,
+    wall_time_sec: float = 0.0,
+    render_calls: int = 0,
+    policy_calls: int = 0,
+    avg_policy_latency_ms: float = 0.0,
+    avg_inference_latency_ms: Optional[float] = None,
+    failure_reason: Optional[str] = None,
+    error: str = "",
 ) -> Dict[str, Any]:
-    """Build a failed-episode record for non-RPC simulator exceptions."""
+    """Build a standardized VLABench episode record compatible with ``metrics/results.py``."""
+    resolved_suite = track or "custom"
+    e2e_ms = float(avg_policy_latency_ms)
+    infer_ms = e2e_ms if avg_inference_latency_ms is None else float(avg_inference_latency_ms)
+    resolved_failure = None if success else (failure_reason or "not_successful_within_max_steps")
     return {
         "episode_id": episode_id,
         "benchmark": "vlabench",
-        "track": track or "custom",
-        "task_suite": track or "custom",
+        "track": resolved_suite,
+        "task_suite": resolved_suite,
+        "task_id": int(task_id),
         "task_name": task_name,
         "env_name": f"{track}/{task_name}" if track else task_name,
-        "episode_index": episode_index,
-        "success": False,
-        "intention_score": 0.0,
-        "progress_score": 0.0,
-        "steps": 0,
+        "episode_idx": int(episode_idx),
+        "episode_index": int(episode_idx),
+        "success": bool(success),
+        "failure_reason": resolved_failure,
+        "intention_score": float(intention_score),
+        "progress_score": float(progress_score),
+        "steps": int(steps),
         "max_steps": int(max_steps),
-        "wall_time_sec": 0.0,
-        "render_calls": 0,
-        "policy_calls": 0,
-        "avg_policy_latency_ms": 0.0,
+        "wall_time_sec": float(wall_time_sec),
+        "render_calls": int(render_calls),
+        "policy_calls": int(policy_calls),
+        "avg_inference_latency_ms": infer_ms,
+        "avg_e2e_latency_ms": e2e_ms,
+        "avg_policy_latency_ms": e2e_ms,
         "action_mode": action_mode,
-        "error": f"{type(exc).__name__}: {exc}",
+        "error": str(error),
     }
 
 
@@ -254,7 +319,7 @@ def run_single_episode(
                 robot_frame=robot_frame,
             )
             if not decoded:
-                raise RuntimeError("Policy returned empty action chunk")
+                raise PolicyRPCError("Policy returned empty action chunk")
             action_queue.extend(decoded)
 
         world_pos, target_euler, gripper_state = action_queue.pop(0)
@@ -295,6 +360,7 @@ def _make_policy_chunk_fn(
     episode_id: str,
     disable_action_cache: bool,
     return_action_chunk: bool,
+    inference_latencies_out: Optional[List[float]] = None,
 ) -> Callable[[Dict[str, Any], Dict[str, Any]], Tuple[np.ndarray, float]]:
     def _request(canonical_obs: Dict[str, Any], ctx: Dict[str, Any]) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
@@ -308,17 +374,19 @@ def _make_policy_chunk_fn(
             disable_action_cache=disable_action_cache,
             return_action_chunk=return_action_chunk,
         )
-        response = client.predict_action(**payload)
+        response = _rpc_call(client.predict_action, **payload)
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        if not response.get("ok", False):
-            raise RuntimeError(f"Policy server error: {response}")
+        if not isinstance(response, Mapping) or not response.get("ok", False):
+            raise PolicyRPCError(f"Policy server error: {response}")
         data = response.get("data") or {}
+        if inference_latencies_out is not None and data.get("inference_latency_ms") is not None:
+            inference_latencies_out.append(float(data["inference_latency_ms"]))
         if "actions" in data and data["actions"] is not None:
             arr = np.asarray(data["actions"], dtype=np.float64)
         elif "action" in data and data["action"] is not None:
             arr = np.asarray(data["action"], dtype=np.float64)
         else:
-            raise RuntimeError(f"Policy response missing 'actions'/'action': {data.keys()}")
+            raise PolicyRPCError(f"Policy response missing 'actions'/'action': {list(data.keys())}")
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         elif arr.ndim == 3 and arr.shape[0] == 1:
@@ -373,11 +441,21 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     base_seed = int(getattr(args, "seed", 42))
 
     episode_configs_for_task: Optional[List[Any]] = None
+    track_tasks: Optional[List[str]] = None
     if track:
         track_data = load_track_episode_configs(track, vlabench_root=vlabench_root)
         if task_name not in track_data:
             raise ValueError(f"Task {task_name!r} not found in track {track!r}")
+        track_tasks = list(track_data.keys())
         episode_configs_for_task = list(track_data[task_name])
+
+    raw_task_id = getattr(args, "task_id", None)
+    task_id = (
+        int(raw_task_id)
+        if raw_task_id is not None
+        else resolve_vlabench_task_id(task_name, track_tasks=track_tasks)
+    )
+    max_retries = max(0, int(getattr(args, "max_retries", 0) or 0))
 
     episode_offset = max(0, int(getattr(args, "episode_offset", 0) or 0))
     requested_eps = int(getattr(args, "episodes_per_task", 0) or 0)
@@ -410,101 +488,138 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
             ep_id = _episode_id(track, task_name, ep_idx)
             ep_cfg = episode_configs_for_task[ep_idx] if episode_configs_for_task is not None else None
 
-            env = None
-            try:
-                if ep_cfg is None:
-                    ep_seed = base_seed + ep_idx
-                    np.random.seed(ep_seed)
-                    random.seed(ep_seed)
-                    env = load_env(task_name, random_init=True, eval=eval_unseen, run_mode="eval")
-                else:
-                    env = load_env(
-                        task_name,
-                        episode_config=ep_cfg,
-                        random_init=False,
-                        eval=eval_unseen,
-                        run_mode="eval",
-                    )
-                env.reset()
-                client.reset(ep_id)
-                payload_builder.reset(ep_id)
-                action_decoder.reset()
+            record: Optional[Dict[str, Any]] = None
+            frames_for_video: List[np.ndarray] = []
+            for attempt in range(max_retries + 1):
+                env = None
+                infer_latencies_ms: List[float] = []
+                try:
+                    if ep_cfg is None:
+                        ep_seed = base_seed + ep_idx
+                        np.random.seed(ep_seed)
+                        random.seed(ep_seed)
+                        env = load_env(task_name, random_init=True, eval=eval_unseen, run_mode="eval")
+                    else:
+                        env = load_env(
+                            task_name,
+                            episode_config=ep_cfg,
+                            random_init=False,
+                            eval=eval_unseen,
+                            run_mode="eval",
+                        )
+                    env.reset()
+                    reset_resp = _rpc_call(client.reset, ep_id)
+                    if isinstance(reset_resp, Mapping) and not reset_resp.get("ok", False):
+                        raise PolicyRPCError(f"Policy server reset error: {reset_resp}")
+                    payload_builder.reset(ep_id)
+                    action_decoder.reset()
 
-                request_fn = _make_policy_chunk_fn(
-                    client,
-                    payload_builder,
-                    action_decoder,
-                    episode_id=ep_id,
-                    disable_action_cache=bool(getattr(args, "disable_action_cache", False)),
-                    return_action_chunk=bool(getattr(args, "return_action_chunk", True)),
-                )
-                ep_res = run_single_episode(
-                    env,
-                    request_chunk_fn=request_fn,
-                    action_mode=action_mode,
-                    max_steps=max_steps,
-                    max_substeps=max_substeps,
-                    tolerance=tolerance,
-                    intention_score_threshold=intention_threshold,
-                    skip_intra_chunk_obs=skip_intra_obs,
-                    selective_rgb_only=selective_rgb_only,
-                    save_video=save_video,
-                )
-                if save_video and ep_res["frames"]:
+                    request_fn = _make_policy_chunk_fn(
+                        client,
+                        payload_builder,
+                        action_decoder,
+                        episode_id=ep_id,
+                        disable_action_cache=bool(getattr(args, "disable_action_cache", False)),
+                        return_action_chunk=bool(getattr(args, "return_action_chunk", True)),
+                        inference_latencies_out=infer_latencies_ms,
+                    )
+                    ep_res = run_single_episode(
+                        env,
+                        request_chunk_fn=request_fn,
+                        action_mode=action_mode,
+                        max_steps=max_steps,
+                        max_substeps=max_substeps,
+                        tolerance=tolerance,
+                        intention_score_threshold=intention_threshold,
+                        skip_intra_chunk_obs=skip_intra_obs,
+                        selective_rgb_only=selective_rgb_only,
+                        save_video=save_video,
+                    )
+                    avg_infer_ms = (
+                        float(sum(infer_latencies_ms) / len(infer_latencies_ms))
+                        if infer_latencies_ms
+                        else float(ep_res["avg_policy_latency_ms"])
+                    )
+                    record = _build_episode_record(
+                        episode_id=ep_id,
+                        track=track,
+                        task_id=task_id,
+                        task_name=task_name,
+                        episode_idx=ep_idx,
+                        success=bool(ep_res["success"]),
+                        max_steps=max_steps,
+                        action_mode=action_mode,
+                        intention_score=float(ep_res["intention_score"]),
+                        progress_score=float(ep_res["progress_score"]),
+                        steps=int(ep_res["steps"]),
+                        wall_time_sec=float(ep_res["wall_time_sec"]),
+                        render_calls=int(ep_res["render_calls"]),
+                        policy_calls=int(ep_res["policy_calls"]),
+                        avg_policy_latency_ms=float(ep_res["avg_policy_latency_ms"]),
+                        avg_inference_latency_ms=avg_infer_ms,
+                    )
+                    frames_for_video = ep_res.get("frames") or []
+                    break
+                except PolicyRPCError as exc:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    if attempt < max_retries:
+                        logger.warning(
+                            "Transient policy RPC failure on %s (attempt %d/%d): %s; reconnecting",
+                            ep_id,
+                            attempt + 1,
+                            max_retries + 1,
+                            exc,
+                        )
+                        client = PolicyClient(host=args.host, port=int(args.port))
+                        continue
+                    raise
+                except Exception as exc:
+                    # Only expected dm_control PhysicsError (e.g. mjWARN_BADQACC) is
+                    # recorded under upstream VLABench skip semantics; config, decoding,
+                    # and code errors fail fast instead of being masked as sim failures.
+                    if not _is_simulator_physics_error(exc):
+                        raise
+                    record = _build_episode_record(
+                        episode_id=ep_id,
+                        track=track,
+                        task_id=task_id,
+                        task_name=task_name,
+                        episode_idx=ep_idx,
+                        success=False,
+                        max_steps=max_steps,
+                        action_mode=action_mode,
+                        failure_reason="physics_error",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    break
+                finally:
+                    if env is not None:
+                        try:
+                            env.close()
+                        except Exception:
+                            pass
+                    gc.collect()
+
+            assert record is not None
+            if save_video and frames_for_video:
+                try:
                     import mediapy
 
                     vid_dir = out_path / "videos" / (track or "custom") / task_name
                     vid_dir.mkdir(parents=True, exist_ok=True)
                     grid_frames = [
                         np.vstack([np.hstack(frame[:2]), np.hstack(frame[2:4])])
-                        for frame in ep_res["frames"]
+                        for frame in frames_for_video
                     ]
                     vid_path = vid_dir / (
-                        f"ep{ep_idx:04d}_success_{ep_res['success']}_prog_{ep_res['progress_score']:.2f}.mp4"
+                        f"ep{ep_idx:04d}_success_{record['success']}_prog_{record['progress_score']:.2f}.mp4"
                     )
                     mediapy.write_video(str(vid_path), grid_frames, fps=10)
-
-                record: Dict[str, Any] = {
-                    "episode_id": ep_id,
-                    "benchmark": "vlabench",
-                    "track": track or "custom",
-                    "task_suite": track or "custom",
-                    "task_name": task_name,
-                    "env_name": f"{track}/{task_name}" if track else task_name,
-                    "episode_index": ep_idx,
-                    "success": bool(ep_res["success"]),
-                    "intention_score": float(ep_res["intention_score"]),
-                    "progress_score": float(ep_res["progress_score"]),
-                    "steps": int(ep_res["steps"]),
-                    "max_steps": int(max_steps),
-                    "wall_time_sec": float(ep_res["wall_time_sec"]),
-                    "render_calls": int(ep_res["render_calls"]),
-                    "policy_calls": int(ep_res["policy_calls"]),
-                    "avg_policy_latency_ms": float(ep_res["avg_policy_latency_ms"]),
-                    "action_mode": action_mode,
-                    "error": "",
-                }
-            except Exception as exc:
-                # Re-raise policy/RPC failures so coordinator retries or fails fast;
-                # record simulator-only crashes (e.g. MuJoCo mjWARN_BADQACC) like upstream Evaluator.
-                if isinstance(exc, RuntimeError) and "Policy" in str(exc):
-                    raise
-                record = _make_error_record(
-                    episode_id=ep_id,
-                    track=track,
-                    task_name=task_name,
-                    episode_index=ep_idx,
-                    max_steps=max_steps,
-                    action_mode=action_mode,
-                    exc=exc,
-                )
-            finally:
-                if env is not None:
-                    try:
-                        env.close()
-                    except Exception:
-                        pass
-                gc.collect()
+                except Exception as vid_exc:
+                    logger.warning("Failed to write VLABench video for %s: %s", ep_id, vid_exc)
 
             records.append(record)
             append_jsonl(results_jsonl, record)
@@ -530,20 +645,17 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def run_from_config(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
-    """Run one VLABench shard or a sequential ``(track, task)`` list from a YAML dict."""
-    from loongforge.evaluation.embodied.orchestrator.runners.vlabench.planning import (
-        resolve_vlabench_work_items,
-    )
+    """Run one VLABench shard or a sequential ``(track, task)`` list from a YAML dict.
 
+    Always delegates work-item resolution to :func:`resolve_vlabench_work_items` so
+    serial and parallel (``plan_vlabench``) runs evaluate the exact same episode set.
+    """
     args = build_argparser().parse_args([])
     args = _apply_config(args, config)
     args.config = config_path
     args.raw_config = config
 
-    if str(args.task_name or "").strip():
-        work_items = [(str(args.track or "").strip(), str(args.task_name).strip(), int(args.episodes_per_task or 0))]
-    else:
-        work_items = resolve_vlabench_work_items(config)
+    work_items = resolve_vlabench_work_items(config)
     if not work_items:
         raise ValueError("VLABench requires benchmark.task_name, benchmark.tasks, or benchmark.track(s)")
 
@@ -558,6 +670,7 @@ def run_from_config(config: Dict[str, Any], config_path: str = "") -> Dict[str, 
         item_args = argparse.Namespace(**vars(args))
         item_args.track = track
         item_args.task_name = task
+        item_args.task_id = None
         if count > 0:
             item_args.episodes_per_task = count
         runs.append(run_evaluation(item_args))
@@ -589,6 +702,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "track", "track"),
         (benchmark, "suite", "track"),
         (benchmark, "task_name", "task_name"),
+        (benchmark, "task_id", "task_id"),
         (benchmark, "episodes_per_task", "episodes_per_task"),
         (benchmark, "episode_offset", "episode_offset"),
         (benchmark, "max_steps", "max_steps"),
@@ -607,6 +721,7 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (server, "port", "port"),
         (run, "seed", "seed"),
         (run, "output_dir", "output_dir"),
+        (run, "max_retries", "max_retries"),
         (run, "disable_action_cache", "disable_action_cache"),
         (run, "return_action_chunk", "return_action_chunk"),
         (run, "cuda_visible_devices", "cuda_visible_devices"),
@@ -634,6 +749,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=61080)
     parser.add_argument("--track", default="")
     parser.add_argument("--task-name", default="")
+    parser.add_argument("--task-id", type=int, default=None)
     parser.add_argument("--episodes-per-task", type=int, default=50)
     parser.add_argument("--episode-offset", type=int, default=0)
     parser.add_argument("--max-steps", type=int, default=0, help="0 = VLABench task_config.json default (200)")
@@ -654,6 +770,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--save-video", action="store_true", default=False)
     parser.add_argument("--sim-cpu-threads", type=int, default=1)
     parser.add_argument("--cuda-visible-devices", default="")
+    parser.add_argument("--max-retries", type=int, default=0)
     parser.add_argument("--output-dir", default="/tmp/loongforge_eval/vlabench")
     return parser
 

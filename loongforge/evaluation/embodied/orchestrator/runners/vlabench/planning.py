@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+import zlib
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from loongforge.evaluation.embodied.adapters.vlabench import (
     VLABENCH_PRIMITIVE_10_TASKS,
@@ -20,6 +21,28 @@ from loongforge.evaluation.embodied.orchestrator.planning import (
     _ranges,
     chunk_size,
 )
+
+
+def resolve_vlabench_task_id(
+    task_name: str,
+    *,
+    track_tasks: Optional[Sequence[str]] = None,
+) -> int:
+    """Return a deterministic non-negative integer ``task_id`` for a VLABench task.
+
+    Within a track JSON, uses the 0-based key order of the track's task table so
+    every task in a ``(benchmark, task_suite)`` gets a distinct, stable integer id
+    compatible with ``metrics/results.py`` and ``completed_episode_keys``.
+    Outside track mode, uses the index in :data:`VLABENCH_PRIMITIVE_10_TASKS` or a
+    deterministic CRC32 fallback for custom tasks.
+    """
+    if track_tasks is not None:
+        ordered = list(track_tasks)
+        if task_name in ordered:
+            return ordered.index(task_name)
+    if task_name in VLABENCH_PRIMITIVE_10_TASKS:
+        return VLABENCH_PRIMITIVE_10_TASKS.index(task_name)
+    return int(zlib.crc32(str(task_name).encode("utf-8")) & 0x7FFFFFFF)
 
 
 def _normalize_str_list(raw: Any) -> List[str]:
@@ -119,8 +142,14 @@ def plan_vlabench(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     )
     max_steps_override = int(benchmark.get("max_steps") or 0)
 
+    track_task_orders: Dict[str, List[str]] = {}
     shards: List[Shard] = []
     for track, task, count in items:
+        if track and track not in track_task_orders:
+            track_task_orders[track] = list(
+                load_track_episode_configs(track, vlabench_root=vlabench_root).keys()
+            )
+        task_id = resolve_vlabench_task_id(task, track_tasks=track_task_orders.get(track))
         task_steps = resolve_task_max_episode_length(
             task,
             vlabench_root=vlabench_root,
@@ -133,6 +162,7 @@ def plan_vlabench(config: Dict[str, Any], total_workers: int) -> List[Shard]:
             prefix = f"{track}/{task}" if track else task
             overrides_bench: Dict[str, Any] = {
                 "task_name": task,
+                "task_id": task_id,
                 "tasks": None,
                 "tracks": None,
                 "episode_offset": abs_offset,

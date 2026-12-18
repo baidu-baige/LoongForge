@@ -515,3 +515,562 @@ def test_vlabench_run_from_config_dispatches_single_and_multi_task(
     ]
     assert res["episodes"] == 3
     assert res["successes"] == 2
+def test_xvla_ee6d_vlabench_non_identity_rotation_interleaved() -> None:
+    """_encode_ee6d_vlabench reuses interleaved row-major rot6d, not LIBERO column-major."""
+    from scipy.spatial.transform import Rotation
+
+    from loongforge.evaluation.embodied.payload_builders.xvla import XVLAPayloadBuilder
+
+    rot = Rotation.from_euler("xyz", [0.4, -0.7, 1.1])
+    quat_xyzw = rot.as_quat()
+    mat = rot.as_matrix()
+    expected_interleaved = mat[:, :2].reshape(6).astype(np.float32)
+    wrong_col_major = np.concatenate([mat[:, 0], mat[:, 1]]).astype(np.float32)
+    assert not np.allclose(expected_interleaved, wrong_col_major)
+
+    builder = XVLAPayloadBuilder(
+        yaml_model={"state_encoding": "ee6d_vlabench", "view_layout": "vlabench", "domain_id": 8}
+    )
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    payload = builder.build(
+        {
+            "images": {"primary": img, "right": img, "wrist": img},
+            "instruction": "pick object",
+            "state_raw": {
+                "ee_state": np.concatenate([[0.25, -0.15, 0.98], quat_xyzw, [0.0]]),
+                "robot_frame": np.array([0.0, -0.4, 0.78]),
+            },
+        },
+        {"benchmark_name": "vlabench"},
+    )
+    np.testing.assert_allclose(payload["state"][:3], np.array([0.25, 0.25, 0.20], dtype=np.float32), atol=1e-6)
+    np.testing.assert_allclose(payload["state"][3:9], expected_interleaved, atol=1e-6)
+    assert float(payload["state"][9]) == 0.0
+    assert np.all(payload["state"][10:] == 0.0)
+
+
+def test_vlabench_view_layout_missing_view_raises() -> None:
+    """Both Pi0.5 and X-VLA VLABench layouts raise clearly when a required view is missing."""
+    from loongforge.evaluation.embodied.payload_builders.pi05 import Pi05PayloadBuilder
+    from loongforge.evaluation.embodied.payload_builders.xvla import XVLAPayloadBuilder
+
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    obs = {"images": {"primary": img, "wrist": img}, "instruction": "pick"}
+
+    pi_builder = Pi05PayloadBuilder(yaml_model={"view_layout": "vlabench"})
+    with pytest.raises(ValueError, match="missing.*right"):
+        pi_builder.build(obs, {"benchmark_name": "vlabench"})
+
+    xvla_builder = XVLAPayloadBuilder(yaml_model={"view_layout": "vlabench"})
+    with pytest.raises(ValueError, match="missing.*right"):
+        xvla_builder.build(obs, {"benchmark_name": "vlabench"})
+
+
+def test_xvla_image_processor_use_fast_isolated_to_explicit_eval_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default XVLAImageProcessorCore omits use_fast; explicit False passes it without swallowing TypeError."""
+    import torch
+
+    from loongforge.evaluation.embodied.servers.eval_server_config import parse_eval_server_config
+    from loongforge.models.embodied.xvla import xvla_processor
+
+    calls = []
+
+    class _DummyProc:
+        def __call__(self, pil_images, return_tensors="pt"):
+            return {"pixel_values": torch.zeros((len(pil_images), 3, 4, 4), dtype=torch.float32)}
+
+    def _fake_from_pretrained(path, **kwargs):
+        calls.append((path, dict(kwargs)))
+        return _DummyProc()
+
+    monkeypatch.setattr(xvla_processor.AutoImageProcessor, "from_pretrained", _fake_from_pretrained)
+
+    # 1. Default (training & non-VLABench eval): use_fast MUST NOT be passed at all.
+    core_default = xvla_processor.XVLAImageProcessorCore(tokenizer_path="/dummy/ckpt", num_views=3)
+    _ = core_default.image_processor
+    assert len(calls) == 1
+    assert "use_fast" not in calls[-1][1]
+
+    # 2. Explicit False (VLABench eval): passes use_fast=False.
+    core_slow = xvla_processor.XVLAImageProcessorCore(
+        tokenizer_path="/dummy/ckpt", num_views=3, use_fast=False
+    )
+    _ = core_slow.image_processor
+    assert len(calls) == 2
+    assert calls[-1][1]["use_fast"] is False
+
+    # 3. Non-bool use_fast fails immediately.
+    with pytest.raises(TypeError, match="use_fast must be bool or None"):
+        xvla_processor.XVLAImageProcessorCore(tokenizer_path="/dummy/ckpt", use_fast="false")  # type: ignore[arg-type]
+
+    # 4. TypeError from AutoImageProcessor.from_pretrained must NOT be silently swallowed.
+    def _raise_type_error(path, **kwargs):
+        raise TypeError("unexpected keyword argument 'use_fast'")
+
+    monkeypatch.setattr(xvla_processor.AutoImageProcessor, "from_pretrained", _raise_type_error)
+    core_fail = xvla_processor.XVLAImageProcessorCore(
+        tokenizer_path="/dummy/ckpt", num_views=3, use_fast=False
+    )
+    with pytest.raises(TypeError, match="use_fast"):
+        _ = core_fail.image_processor
+
+    # 5. EvalServerArgs config parsing: default None vs VLABench YAMLs False.
+    generic_yaml = tmp_path / "generic_xvla.yaml"
+    generic_yaml.write_text(
+        "model:\n  model_type: xvla\nserver:\n  host: 127.0.0.1\n",
+        encoding="utf-8",
+    )
+    generic_args, _ = parse_eval_server_config(str(generic_yaml))
+    assert generic_args.eval_image_processor_use_fast is None
+
+    repo_root = Path(__file__).resolve().parents[4]
+    for rel in (
+        "examples/xvla/eval/configs/vlabench/smoke.yaml",
+        "examples/xvla/eval/configs/vlabench/vlabench_4tracks.yaml",
+    ):
+        vla_args, _ = parse_eval_server_config(str(repo_root / rel))
+        assert vla_args.eval_image_processor_use_fast is False
+
+
+def test_xvla_factory_wires_image_processor_use_fast_only_when_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """XVLAModelFactory leaves _image_transform unset by default and sets use_fast=False when configured."""
+    import torch
+
+    from loongforge.evaluation.embodied.factories import xvla_factory
+    from loongforge.evaluation.embodied.servers.eval_server_config import EvalServerArgs
+    from loongforge.models.embodied.xvla.model_configuration_xvla import XvlaModelConfig
+    from loongforge.models.embodied.xvla.xvla_processor import XVLAImageProcessorCore
+
+    class _FakeModel(torch.nn.Module):
+        def predict_action(self, *args, **kwargs):
+            return np.zeros((1, 30, 20), dtype=np.float32)
+
+    monkeypatch.setattr(xvla_factory, "build_model", lambda cfg: _FakeModel())
+
+    cfg = XvlaModelConfig()
+    default_args = EvalServerArgs(
+        model_type="xvla",
+        tokenizer_path="/dummy/ckpt",
+        device="cpu",
+        random_init=True,
+        use_bf16=False,
+    )
+    spec_default = xvla_factory.XVLAModelFactory.build(cfg, default_args)
+    assert getattr(spec_default.model, "_image_transform", None) is None
+
+    slow_args = EvalServerArgs(
+        model_type="xvla",
+        tokenizer_path="/dummy/ckpt",
+        device="cpu",
+        random_init=True,
+        use_bf16=False,
+        eval_image_processor_use_fast=False,
+    )
+    spec_slow = xvla_factory.XVLAModelFactory.build(cfg, slow_args)
+    tf = getattr(spec_slow.model, "_image_transform", None)
+    assert isinstance(tf, XVLAImageProcessorCore)
+    assert tf.use_fast is False
+
+
+def test_resolve_task_max_episode_length_errors_on_corrupt_json_and_warns_on_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Corrupted task_config.json raises loudly; missing entries log a warning with fallback value."""
+    import logging
+
+    from loongforge.evaluation.embodied.adapters.vlabench import resolve_task_max_episode_length
+
+    bad_root = tmp_path / "bad"
+    (bad_root / "configs").mkdir(parents=True)
+    (bad_root / "configs" / "task_config.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        resolve_task_max_episode_length("add_condiment", vlabench_root=str(bad_root))
+
+    list_root = tmp_path / "non_dict"
+    (list_root / "configs").mkdir(parents=True)
+    (list_root / "configs" / "task_config.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        resolve_task_max_episode_length("add_condiment", vlabench_root=str(list_root))
+
+    empty_root = tmp_path / "missing_cfg"
+    empty_root.mkdir()
+    with caplog.at_level(logging.WARNING):
+        val = resolve_task_max_episode_length("select_book", vlabench_root=str(empty_root))
+    assert val == 200
+    assert any("select_book" in rec.message and "200" in rec.message for rec in caplog.records)
+
+
+def test_vlabench_runner_rpc_error_vs_physics_error_vs_video_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RPC/code errors propagate (never masked as ok=True); only dm_control PhysicsError skips; video failure keeps score."""
+    import sys
+    import types
+
+    from loongforge.evaluation.embodied.orchestrator import validation
+    from loongforge.evaluation.embodied.orchestrator.runners import vlabench_runner
+
+    # Fake VLABench package so run_evaluation executes offline without MuJoCo.
+    PhysicsError = type("PhysicsError", (RuntimeError,), {"__module__": "dm_control.rl.control"})
+
+    class _FakeEnv:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def reset(self) -> None:
+            if self.mode == "physics_reset":
+                raise PhysicsError("Physics state is invalid. Warning(s) raised: mjWARN_BADQACC")
+
+        def get_robot_frame_position(self) -> np.ndarray:
+            return np.array([0.0, -0.4, 0.78], dtype=np.float64)
+
+        def get_intention_score(self, threshold: float = 0.1) -> float:
+            return 1.0
+
+        def get_task_progress(self) -> float:
+            return 1.0
+
+        def close(self) -> None:
+            pass
+
+    state = {"env_mode": "ok", "ep_res_mode": "ok"}
+
+    def _fake_load_env(task_name, **kwargs):
+        return _FakeEnv(state["env_mode"])
+
+    fake_vlabench = types.ModuleType("VLABench")
+    fake_envs = types.ModuleType("VLABench.envs")
+    fake_envs.load_env = _fake_load_env
+    fake_robots = types.ModuleType("VLABench.robots")
+    fake_tasks = types.ModuleType("VLABench.tasks")
+    monkeypatch.setitem(sys.modules, "VLABench", fake_vlabench)
+    monkeypatch.setitem(sys.modules, "VLABench.envs", fake_envs)
+    monkeypatch.setitem(sys.modules, "VLABench.robots", fake_robots)
+    monkeypatch.setitem(sys.modules, "VLABench.tasks", fake_tasks)
+
+    class _DummyBuilder:
+        def reset(self, ep_id: str) -> None:
+            pass
+
+        def build(self, obs, ctx):
+            return {"images": [], "instruction": "pick"}
+
+    class _DummyDecoder:
+        def reset(self) -> None:
+            pass
+
+        def __call__(self, arr, ctx):
+            return arr
+
+    monkeypatch.setattr(
+        vlabench_runner._common,
+        "build_policy_stack",
+        lambda args, adapter: (_DummyBuilder(), "vlabench_ee", _DummyDecoder()),
+    )
+
+    def _fake_run_ep(env, **kwargs):
+        if state["ep_res_mode"] == "decode_value_error":
+            raise ValueError("bad action shape")
+        return {
+            "success": True,
+            "steps": 5,
+            "intention_score": 1.0,
+            "progress_score": 1.0,
+            "wall_time_sec": 0.2,
+            "render_calls": 1,
+            "policy_calls": 1,
+            "avg_policy_latency_ms": 12.5,
+            "frames": [np.zeros((4, 8, 8, 3), dtype=np.uint8)],
+        }
+
+    monkeypatch.setattr(vlabench_runner, "run_single_episode", _fake_run_ep)
+
+    def _base_args(out_dir: Path, *, max_retries: int = 0, save_video: bool = False):
+        args = vlabench_runner.build_argparser().parse_args([])
+        args.task_name = "select_book"
+        args.episodes_per_task = 1
+        args.max_steps = 20
+        args.max_retries = max_retries
+        args.save_video = save_video
+        args.output_dir = str(out_dir)
+        args.raw_config = {"model": {"model_type": "pi05"}}
+        return args
+
+    # Case 1: client.reset raises request_id mismatch -> must NOT write bogus record; validation fails.
+    class _MismatchClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def reset(self, ep_id: str):
+            raise RuntimeError("request_id mismatch: sent a, got b")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vlabench_runner, "PolicyClient", _MismatchClient)
+    out_rpc = tmp_path / "rpc_fail"
+    with pytest.raises(vlabench_runner.PolicyRPCError, match="request_id mismatch"):
+        vlabench_runner.run_evaluation(_base_args(out_rpc, max_retries=1))
+    rep = validation.validate({"s0": 1}, ["s0"], [validation.read_unit_records(out_rpc, 0)])
+    assert rep["ok"] is False
+    assert rep["missing"] == 1
+
+    # Case 2: client.reset returns ok=False on attempt 0, ok=True on retry -> recovers cleanly.
+    reset_calls = {"n": 0}
+
+    class _FlakyResetClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def reset(self, ep_id: str):
+            reset_calls["n"] += 1
+            if reset_calls["n"] == 1:
+                return {"ok": False, "error": {"message": "transient reset error"}}
+            return {"ok": True}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vlabench_runner, "PolicyClient", _FlakyResetClient)
+    out_retry = tmp_path / "rpc_retry"
+    res_retry = vlabench_runner.run_evaluation(_base_args(out_retry, max_retries=1))
+    assert reset_calls["n"] == 2
+    assert res_retry["successes"] == 1
+
+    # Case 3: code/decode ValueError propagates immediately (never downgraded to sim failure).
+    class _OkClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def reset(self, ep_id: str):
+            return {"ok": True}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(vlabench_runner, "PolicyClient", _OkClient)
+    state["ep_res_mode"] = "decode_value_error"
+    with pytest.raises(ValueError, match="bad action shape"):
+        vlabench_runner.run_evaluation(_base_args(tmp_path / "val_err", max_retries=2))
+    state["ep_res_mode"] = "ok"
+
+    # Case 4: dm_control PhysicsError is recorded as failure_reason="physics_error" (not "unknown").
+    state["env_mode"] = "physics_reset"
+    out_phys = tmp_path / "phys_err"
+    res_phys = vlabench_runner.run_evaluation(_base_args(out_phys, max_retries=1))
+    assert res_phys["episodes"] == 1
+    assert res_phys["successes"] == 0
+    recs_phys = load_records(out_phys)
+    assert len(recs_phys) == 1
+    assert recs_phys[0]["failure_reason"] == "physics_error"
+    assert recs_phys[0]["error"].startswith("PhysicsError:")
+    val_phys = validation.validate({"s0": 1}, ["s0"], [recs_phys])
+    assert val_phys["ok"] is True
+    assert val_phys["failures"] == {"physics_error": 1}
+    state["env_mode"] = "ok"
+
+    # Case 5: video write failure logs warning and preserves computed episode score.
+    fake_mediapy = types.ModuleType("mediapy")
+
+    def _boom_video(*args, **kwargs):
+        raise OSError("ffmpeg write failed")
+
+    fake_mediapy.write_video = _boom_video
+    monkeypatch.setitem(sys.modules, "mediapy", fake_mediapy)
+    out_vid = tmp_path / "vid_fail"
+    res_vid = vlabench_runner.run_evaluation(_base_args(out_vid, save_video=True))
+    assert res_vid["episodes"] == 1
+    assert res_vid["successes"] == 1
+    recs_vid = load_records(out_vid)
+    assert recs_vid[0]["success"] is True
+    assert recs_vid[0]["progress_score"] == 1.0
+
+
+def test_vlabench_serial_and_parallel_episode_id_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serial run_from_config and parallel plan_vlabench resolve identical episode_id sets even with tracks+task_name."""
+    from loongforge.evaluation.embodied.orchestrator.runners import vlabench_runner
+    from loongforge.evaluation.embodied.orchestrator.runners.vlabench.planning import plan_vlabench
+
+    track_dir = tmp_path / "configs" / "evaluation" / "tracks"
+    track_dir.mkdir(parents=True)
+    for tname in ("track_a", "track_b"):
+        (track_dir / f"{tname}.json").write_text(
+            json.dumps({"select_book": [{"id": i} for i in range(5)], "select_fruit": [{"id": i} for i in range(5)]}),
+            encoding="utf-8",
+        )
+
+    cfg = {
+        "benchmark": {
+            "name": "vlabench",
+            "tracks": ["track_a", "track_b"],
+            "task_name": "select_book",
+            "episode_offset": 1,
+            "episodes_per_task": 2,
+            "episodes_per_chunk": 1,
+            "max_steps": 200,
+            "vlabench_root": str(tmp_path),
+        },
+        "server": {"host": "127.0.0.1", "port": 6100},
+        "run": {"output_dir": str(tmp_path / "out")},
+    }
+
+    shards = plan_vlabench(cfg, total_workers=4)
+    parallel_ids = set()
+    for s in shards:
+        ov = s["overrides"]["benchmark"]
+        for i in range(ov["episodes_per_task"]):
+            parallel_ids.add(vlabench_runner._episode_id(ov["track"], ov["task_name"], ov["episode_offset"] + i))
+
+    serial_ids = set()
+
+    def _fake_run_eval(args):
+        for i in range(args.episodes_per_task):
+            serial_ids.add(vlabench_runner._episode_id(args.track, args.task_name, args.episode_offset + i))
+        return {"episodes": args.episodes_per_task, "successes": 0, "success_rate": 0.0}
+
+    monkeypatch.setattr(vlabench_runner, "run_evaluation", _fake_run_eval)
+    vlabench_runner.run_from_config(cfg)
+
+    expected = {
+        "vlabench__track_a__select_book__ep0001",
+        "vlabench__track_a__select_book__ep0002",
+        "vlabench__track_b__select_book__ep0001",
+        "vlabench__track_b__select_book__ep0002",
+    }
+    assert parallel_ids == expected
+    assert serial_ids == expected
+
+
+def test_vlabench_public_results_csv_and_completed_keys_multi_task(tmp_path: Path) -> None:
+    """Two tasks in one track keep distinct task_ids in metrics/results.py and resume keys."""
+    from loongforge.evaluation.embodied.metrics.results import (
+        completed_episode_keys,
+        summarize_records,
+        write_summary_csv,
+    )
+    from loongforge.evaluation.embodied.orchestrator.runners.vlabench.planning import resolve_vlabench_task_id
+    from loongforge.evaluation.embodied.orchestrator.runners.vlabench_runner import _build_episode_record
+
+    track_tasks = ["select_book", "select_fruit"]
+    r0 = _build_episode_record(
+        episode_id="vlabench__track_1__select_book__ep0000",
+        track="track_1_in_distribution",
+        task_id=resolve_vlabench_task_id("select_book", track_tasks=track_tasks),
+        task_name="select_book",
+        episode_idx=0,
+        success=True,
+        max_steps=200,
+        action_mode="openpi_delta_ee",
+        steps=40,
+        avg_policy_latency_ms=25.0,
+        avg_inference_latency_ms=18.0,
+    )
+    r1 = _build_episode_record(
+        episode_id="vlabench__track_1__select_fruit__ep0000",
+        track="track_1_in_distribution",
+        task_id=resolve_vlabench_task_id("select_fruit", track_tasks=track_tasks),
+        task_name="select_fruit",
+        episode_idx=0,
+        success=False,
+        max_steps=200,
+        action_mode="openpi_delta_ee",
+        steps=200,
+        avg_policy_latency_ms=30.0,
+        avg_inference_latency_ms=20.0,
+    )
+
+    rows = summarize_records([r0, r1])
+    assert len(rows) == 2
+    assert [row["task_id"] for row in rows] == [0, 1]
+    assert rows[0]["avg_inference_latency_ms"] == pytest.approx(18.0)
+    assert rows[0]["avg_e2e_latency_ms"] == pytest.approx(25.0)
+    assert rows[1]["failure_reasons"] == "not_successful_within_max_steps:1"
+
+    keys = completed_episode_keys([r0, r1])
+    assert keys == {
+        ("vlabench", "track_1_in_distribution", 0, 0),
+        ("vlabench", "track_1_in_distribution", 1, 0),
+    }
+    write_summary_csv(tmp_path / "summary.csv", [r0, r1])
+    assert (tmp_path / "summary.csv").is_file()
+
+
+def test_vlabench_report_numeric_worker_order_and_first_k_episodes(tmp_path: Path) -> None:
+    """load_records sorts worker_* numerically (worker_10 overrides worker_9) and supports first_k_episodes."""
+    # Stale root record + failed worker_9 + repaired succeeded worker_10
+    (tmp_path / "results.jsonl").write_text(
+        json.dumps({"episode_id": "ep0", "track": "t1", "task_name": "select_book", "episode_idx": 0, "success": False, "progress_score": 0.0, "error": "stale"}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "worker_9").mkdir()
+    (tmp_path / "worker_9" / "results.jsonl").write_text(
+        json.dumps({"episode_id": "ep0", "track": "t1", "task_name": "select_book", "episode_idx": 0, "success": False, "progress_score": 0.0, "error": "PhysicsError: bad"}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "worker_10").mkdir()
+    (tmp_path / "worker_10" / "results.jsonl").write_text(
+        json.dumps({"episode_id": "ep0", "track": "t1", "task_name": "select_book", "episode_idx": 0, "success": True, "progress_score": 1.0, "intention_score": 1.0, "error": ""}) + "\n"
+        + json.dumps({"episode_id": "ep10", "track": "t1", "task_name": "select_book", "episode_idx": 10, "success": False, "progress_score": 0.0, "intention_score": 0.0, "error": ""}) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_records(tmp_path)
+    by_id = {r["episode_id"]: r for r in loaded}
+    assert by_id["ep0"]["success"] is True
+    assert by_id["ep0"]["error"] == ""
+
+    full_sum = summarize_vlabench(loaded)
+    assert full_sum["episodes"] == 2
+    assert full_sum["overall_macro_valid_progress_score"] == pytest.approx(0.5)
+
+    first10_sum = summarize_vlabench(loaded, first_k_episodes=10)
+    assert first10_sum["episodes"] == 1
+    assert first10_sum["overall_macro_valid_progress_score"] == pytest.approx(1.0)
+def test_xvla_training_encode_image_transform_preserves_default_and_preencoded_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Training XVLAEncodeImageTransform keeps default from_pretrained (no use_fast) and skips pre-encoded samples."""
+    torch = pytest.importorskip("torch")
+    try:
+        from loongforge.data.embodied.xvla.transforms.xvla_transform import XVLAEncodeImageTransform
+    except ImportError as exc:
+        pytest.skip(f"training transform optional dep missing: {exc}")
+    from loongforge.models.embodied.xvla import xvla_processor
+
+    calls = []
+
+    class _DummyProc:
+        def __call__(self, pil_images, return_tensors="pt"):
+            return {"pixel_values": torch.ones((len(pil_images), 3, 4, 4), dtype=torch.float32)}
+
+    def _fake_from_pretrained(path, **kwargs):
+        calls.append(dict(kwargs))
+        return _DummyProc()
+
+    monkeypatch.setattr(xvla_processor.AutoImageProcessor, "from_pretrained", _fake_from_pretrained)
+
+    tf = XVLAEncodeImageTransform(tokenizer_path="/dummy/ckpt", num_views=3)
+
+    # 1. Pre-encoded HDF5 sample with image_input already present -> complete no-op, processor not loaded.
+    pre_tensor = torch.full((3, 3, 4, 4), 7.0)
+    pre_sample = {"image_input": pre_tensor, "image_mask": torch.ones(3, dtype=torch.bool)}
+    out_pre = tf.apply(pre_sample)
+    assert out_pre["image_input"] is pre_tensor
+    assert len(calls) == 0
+
+    # 2. Raw-image training sample -> loads processor WITHOUT passing use_fast.
+    raw_sample = {
+        "observation.images.cam0": np.zeros((16, 16, 3), dtype=np.uint8),
+        "observation.images.cam1": np.zeros((16, 16, 3), dtype=np.uint8),
+    }
+    out_raw = tf.apply(raw_sample)
+    assert len(calls) == 1
+    assert "use_fast" not in calls[0]
+    assert out_raw["image_input"].shape == (3, 3, 4, 4)
+    assert out_raw["image_mask"].tolist() == [True, True, False]

@@ -60,6 +60,11 @@ PYTHON_BIN=/path/to/vlabench_sim/bin/python \
 python -m loongforge.evaluation.embodied.metrics.vlabench_report \
   --output-dir /path/to/outputs/pi05_vlabench_5tracks \
   --reference pi05_primitive_10task
+
+# Optional first-10-episode slice (matching upstream X-VLA --n-episode 10)
+python -m loongforge.evaluation.embodied.metrics.vlabench_report \
+  --output-dir /path/to/outputs/xvla_vlabench_4tracks \
+  --first-k-episodes 10
 ```
 
 ## Verification
@@ -68,7 +73,7 @@ Same-machine full verification on an 8-GPU node comparing unmodified official ba
 
 Fixed-noise numerical parity on real VLABench observations:
 - **Pi0.5**: Tokenization diff `0`, antialiased resize diff `<= 1` uint8 LSB, decoded 5-step world-position max abs diff `0.72 mm`, gripper diff `0.0`.
-- **X-VLA**: Tokenization diff `0`, `proprio` diff `0.0`, `image_input` diff `0.0` (slow PIL `CLIPImageProcessor`), 30×20 fp32 flow-matching action max abs diff `2.38e-7`.
+- **X-VLA**: Tokenization diff `0`, `proprio` diff `0.0`, `image_input` diff `0.0` (`server.eval_image_processor_use_fast: false` for slow PIL `CLIPImageProcessor`), 30×20 fp32 flow-matching action max abs diff `2.38e-7`.
 
 ### Summary Comparison (8-GPU Wall-Clock & Accuracy)
 

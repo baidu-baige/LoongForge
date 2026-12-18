@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -56,6 +57,8 @@ VLABENCH_ROBOT_FRAME = np.array([0.0, -0.4, 0.78], dtype=np.float64)
 # MuJoCo camera indices in VLABench dm_env: 0=right, 1=left, 2=front, 3=wrist.
 # Both X-VLA and openpi pi0.5 consume only cameras (0, 2, 3).
 VLABENCH_ACTIVE_CAMERA_IDS: Tuple[int, ...] = (0, 2, 3)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_EPISODE_LENGTH = 200
 DEFAULT_SUBSTEP_TOLERANCE = 1e-2
@@ -227,7 +230,9 @@ def load_track_episode_configs(track: str, vlabench_root: str = "") -> Dict[str,
 def _load_task_config_json(cfg_path_str: str) -> Dict[str, Any]:
     """Read and cache ``configs/task_config.json`` by resolved path."""
     data = json.loads(Path(cfg_path_str).read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {cfg_path_str}, got {type(data).__name__}")
+    return data
 
 
 def resolve_task_max_episode_length(
@@ -240,35 +245,66 @@ def resolve_task_max_episode_length(
     When ``max_steps_override > 0``, returns that explicit override. Otherwise reads
     ``configs/task_config.json`` under ``vlabench_root`` (matching ``add_condiment=300``,
     ``select_painting=100``, ``select_poker=100``, others ``200``) without importing
-    ``mujoco``/``dm_control``, falling back to ``VLABench.configs.name2config`` if
-    installed and finally :data:`DEFAULT_MAX_EPISODE_LENGTH`.
+    ``mujoco``/``dm_control``. Corrupted ``task_config.json`` files raise instead of
+    silently falling back; missing files or task entries log a warning and return
+    :data:`DEFAULT_MAX_EPISODE_LENGTH`.
     """
     if int(max_steps_override or 0) > 0:
         return int(max_steps_override)
     root = resolve_vlabench_root(vlabench_root)
-    if root:
-        cfg_path = Path(root) / "configs" / "task_config.json"
-        if cfg_path.is_file():
-            try:
-                task_configs = _load_task_config_json(str(cfg_path.resolve()))
-                candidates = [str(task_name), f"{task_name}_series"]
-                try:
-                    from VLABench.configs import name2config
-                    from VLABench.utils.utils import find_key_by_value
+    if not root:
+        logger.warning(
+            "VLABench task %r falling back to default max_episode_length=%d (vlabench_root not set)",
+            task_name,
+            DEFAULT_MAX_EPISODE_LENGTH,
+        )
+        return DEFAULT_MAX_EPISODE_LENGTH
 
-                    mapped = find_key_by_value(name2config, task_name)
-                    if mapped and mapped not in candidates:
-                        candidates.append(str(mapped))
-                except Exception:
-                    pass
-                for key in candidates:
-                    entry = task_configs.get(key)
-                    if isinstance(entry, dict):
-                        val = entry.get("evaluation", {}).get("max_episode_length")
-                        if val is not None and int(val) > 0:
-                            return int(val)
-            except Exception:
-                pass
+    cfg_path = Path(root) / "configs" / "task_config.json"
+    if not cfg_path.is_file():
+        logger.warning(
+            "VLABench task %r falling back to default max_episode_length=%d (missing %s)",
+            task_name,
+            DEFAULT_MAX_EPISODE_LENGTH,
+            cfg_path,
+        )
+        return DEFAULT_MAX_EPISODE_LENGTH
+
+    task_configs = _load_task_config_json(str(cfg_path.resolve()))
+    candidates = [str(task_name), f"{task_name}_series"]
+    try:
+        from VLABench.configs import name2config
+        from VLABench.utils.utils import find_key_by_value
+
+        mapped = find_key_by_value(name2config, task_name)
+        if mapped and mapped not in candidates:
+            candidates.append(str(mapped))
+    except ImportError:
+        pass
+    for key in candidates:
+        entry = task_configs.get(key)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid task_config.json entry for {key!r}: expected mapping")
+        eval_cfg = entry.get("evaluation")
+        if eval_cfg is None:
+            continue
+        if not isinstance(eval_cfg, dict):
+            raise ValueError(f"Invalid evaluation section for {key!r} in {cfg_path}")
+        val = eval_cfg.get("max_episode_length")
+        if val is not None:
+            parsed = int(val)
+            if parsed <= 0:
+                raise ValueError(f"max_episode_length for {key!r} must be > 0, got {parsed}")
+            return parsed
+
+    logger.warning(
+        "VLABench task %r has no explicit max_episode_length in %s; falling back to %d",
+        task_name,
+        cfg_path,
+        DEFAULT_MAX_EPISODE_LENGTH,
+    )
     return DEFAULT_MAX_EPISODE_LENGTH
 
 
