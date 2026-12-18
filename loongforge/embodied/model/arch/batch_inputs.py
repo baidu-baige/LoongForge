@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Generic, ParamSpec, TypeVar
 
 from torch import dtype
@@ -36,10 +36,6 @@ class BatchInputHook(DeclaresBatchInputs, Generic[_P, _R]):
     __slots__ = ("_hook", "_inputs")
 
     def __init__(self, hook: Callable[_P, _R], inputs: Sequence[tuple[str, dtype | None]]) -> None:
-        if not callable(hook):
-            raise TypeError(f"BatchInputHook requires a callable, got {type(hook).__name__}")
-        if isinstance(inputs, Mapping):
-            raise TypeError("BatchInputHook requires ordered (key, dtype) pairs, not a mapping")
         self._hook = hook
         # Preserve duplicate declarations until the spec checks their dtype policies.
         self._inputs = tuple((key, policy) for key, policy in inputs)

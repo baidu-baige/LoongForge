@@ -32,6 +32,7 @@ from loongforge.embodied.data.datasets.lerobot_dataset import (
     MultiLeRobotV3Dataset,
 )
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
+from loongforge.embodied.model.arch.streams.blocks import QwenVLEncoderConfig
 
 
 class _IndexTransform:
@@ -389,7 +390,7 @@ def test_native_posttrain_validates_vlm_source_and_window(recipe):
         resolve_internw0_model_config(None, cfg, data)
     cached = replace(data, vlm_cache_dir="features")
     resolve_internw0_model_config(None, cfg, cached)
-    resolve_internw0_model_config(None, replace(cfg, action_vlm_encoder={"model_path": "test/model"}), data)
+    resolve_internw0_model_config(None, replace(cfg, action_vlm_encoder=QwenVLEncoderConfig(model_path="test/model")), data)
     with pytest.raises(ValueError, match="num_video_frames"):
         resolve_internw0_model_config(None, cfg, replace(cached, num_video_frames=5))
     # Inline inputs can be supplied directly, but the native v2 reader needs a cache directory.
@@ -403,7 +404,7 @@ def test_native_posttrain_validates_vlm_source_and_window(recipe):
 
 @pytest.mark.parametrize("version", ("v2.0", "v2.1"))
 def test_libero_v2_requires_external_vlm_cache_for_cache_only_inputs(version):
-    cfg = InternW0DeltaConfig(action_vlm_context_width=4, action_vlm_encoder={"model_path": "test/model"})
+    cfg = InternW0DeltaConfig(action_vlm_context_width=4, action_vlm_encoder=QwenVLEncoderConfig(model_path="test/model"))
     data = InternW0DataConfig(native_posttrain_recipe="libero", libero_augmentation=False, require_vlm_cache=True)
     args = SimpleNamespace(streaming=False, lerobotdataset_version=version)
     with pytest.raises(ValueError, match="vlm_cache_dir"):

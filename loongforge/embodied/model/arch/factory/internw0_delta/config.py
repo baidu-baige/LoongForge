@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Optional
 
+import torch
+
 from ...geometry import GeometrySpec
 from ...streams.blocks import QwenVLEncoderConfig
+from ..base import resolve_dtype
 from ..families import DualStreamWanConfig
 
 __all__ = ["InternW0DeltaConfig"]
@@ -22,8 +24,6 @@ class InternW0DeltaConfig(DualStreamWanConfig):
     """``--model-name internw0_delta``.
 
     Attributes:
-        condition_frames: The three clean frames (anchor, recent, current).
-            None uses the provider default.
         inference_steps: Denoising steps for the action stream at eval time.
         proprio_dim: Width of the raw proprioception vector.
         action_vlm_context_width: Frozen VLM hidden width for cached action
@@ -33,7 +33,6 @@ class InternW0DeltaConfig(DualStreamWanConfig):
     """
 
     model_type: str = "internw0_delta"
-    condition_frames: Optional[int] = None
     inference_steps: Optional[int] = None
     proprio_dim: Optional[int] = None
     action_vlm_context_width: Optional[int] = None
@@ -46,9 +45,10 @@ class InternW0DeltaConfig(DualStreamWanConfig):
     mot_checkpoint_mixed_attn: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.mot_checkpoint_mixed_attn, bool):
-            raise TypeError("mot_checkpoint_mixed_attn must be a bool")
-        if self.has_online_vlm and self.action_vlm_context_width is None:
+        width = self.action_vlm_context_width
+        if width is not None and (type(width) is not int or width <= 0):
+            raise ValueError("action_vlm_context_width must be a positive integer")
+        if self.has_online_vlm and width is None:
             raise ValueError("InternW0 online VLM requires action_vlm_context_width")
 
     @cached_property
@@ -56,25 +56,17 @@ class InternW0DeltaConfig(DualStreamWanConfig):
         """Share only the immutable geometry across readers and spawn workers."""
         return self.build_spec().geometry
 
-    @cached_property
-    def resolved_action_vlm_encoder(self) -> Optional[QwenVLEncoderConfig]:
-        """Normalize direct mapping inputs without changing the structured YAML schema."""
-        encoder = self.action_vlm_encoder
-        if isinstance(encoder, Mapping):
-            return QwenVLEncoderConfig(**encoder)
-        if encoder is not None and not isinstance(encoder, QwenVLEncoderConfig):
-            raise TypeError("action_vlm_encoder must be a QwenVLEncoderConfig or mapping")
-        return encoder
-
     @property
     def has_online_vlm(self) -> bool:
-        encoder = self.resolved_action_vlm_encoder
+        encoder = self.action_vlm_encoder
         return encoder is not None and bool(encoder.model_path)
 
-    def provider_kwargs(self) -> dict[str, int | bool]:
+    def provider_kwargs(self) -> dict[str, int | bool | torch.dtype]:
         """Forward only the fields that the topology provider consumes."""
+        dtype = resolve_dtype(self.dtype)
         kwargs = {
-            "condition_frames": self.condition_frames,
+            # Reduced precision quantizes the RoPE bases. FP32 keeps FP64 bases.
+            "rope_base_dtype": torch.float64 if dtype is torch.float32 else dtype,
             "inference_steps": self.inference_steps,
             "proprio_dim": self.proprio_dim,
             "action_vlm_context_width": self.action_vlm_context_width,

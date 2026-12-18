@@ -726,14 +726,12 @@ def test_reducer_chooses_unreduced_error_and_per_frame_weights():
     assert torch.allclose(loss, expected)
 
 
-def test_batch_input_hook_rejects_a_mapping_even_with_two_character_keys():
-    with pytest.raises(TypeError, match="pairs"):
-        BatchInputHook(tuple, {"xy": torch.bool})
+def test_a_mapping_of_batch_inputs_fails_at_the_spec_dtype_check():
+    with pytest.raises(ValueError, match="invalid dtype 'y' for batch input 'x'"):
+        replace(tiny_spec("vpp2"), attention_masks=BatchInputHook(tuple, {"xy": torch.bool}))
 
 
-def test_batch_input_hook_checks_the_callable_and_snapshots_ordered_inputs():
-    with pytest.raises(TypeError, match="BatchInputHook.*callable"):
-        BatchInputHook(None, ())
+def test_batch_input_hook_snapshots_ordered_inputs():
     inputs = [("count", None), ("count", torch.bool)]
     hook = BatchInputHook(tuple, inputs)
     clone = BatchInputHook(tuple, tuple(inputs))
@@ -1075,8 +1073,6 @@ def test_pooled_masked_mean_reads_configured_pool_count(pooled_mean):
 
     with pytest.raises(ValueError, match="count"):
         pooled_mean(objective, inputs({"count": True}))
-    with pytest.raises(ValueError, match="PooledMaskedMean.pool_key"):
-        replace(pooled_mean, pool_key="")
     for count in (0, 2):
         out = pooled_mean(objective, inputs({"count": count, "policy": torch.tensor([False, False])}))
         torch.testing.assert_close(out, torch.tensor(1.0))

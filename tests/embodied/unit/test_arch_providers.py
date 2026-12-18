@@ -685,11 +685,6 @@ def test_disabled_appended_condition_drops_out_of_the_order():
     assert replace(spec, conditions=off).appended_to("text", "video") == ()
 
 
-@pytest.mark.parametrize("kwargs,message", (
-    ({"video_num_layers": 20, "action_num_layers": 20}, "layer 20"),
-    ({"condition_frames": 1}, "clean_prefix=3"),
-    ({"condition_frames": 2}, "clean_prefix=3"),
-))
-def test_internw0_provider_requires_its_teacher_layer_and_clean_prefix(kwargs, message):
-    with pytest.raises(ValueError, match=message):
-        get_provider("internw0_delta")(**kwargs)
+def test_internw0_provider_requires_its_teacher_layer():
+    with pytest.raises(ValueError, match="layer 20"):
+        get_provider("internw0_delta")(video_num_layers=20, action_num_layers=20)

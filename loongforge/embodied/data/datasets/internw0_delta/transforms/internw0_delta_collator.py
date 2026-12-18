@@ -69,6 +69,7 @@ class InternW0PreparedBatch(PreparedBatch):
     action_loss_weighted_valid_cells: torch.Tensor | None = None
     action_loss_weighted_valid_cells_pool: torch.Tensor | None = None
     action_loss_pool_order: tuple[str, ...] | None = None
+    action_loss_pool_count: int | None = None
     attention_keys_valid: bool | None = None
 
     cpu_only_fields: ClassVar[frozenset[str]] = VLM_MISS_FIELDS
@@ -298,7 +299,8 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
     def __call__(self, examples: list[dict[str, Any]]) -> InternW0PreparedBatch:
         if not examples:
             raise ValueError("InternW0 collator received an empty batch")
-        handled_keys = (*RAW_VIDEO_KEYS, *VAE_LATENT_KEYS, "action_loss_pool_order", "attention_keys_valid")
+        handled_keys = (*RAW_VIDEO_KEYS, *VAE_LATENT_KEYS, "action_loss_pool_order", "action_loss_pool_count",
+                        "attention_keys_valid")
         if self._action_pool_columns is not None:
             handled_keys += ACTION_POOL_KEYS
         values: dict[str, Any] = {
@@ -309,6 +311,8 @@ class InternW0DeltaPreprocessor(BasePreprocessor):
         if self._action_pool_columns is not None:
             values.update(_stack_action_loss_pools(examples, self._action_pool_columns))
             values["action_loss_pool_order"] = tuple(self._action_pool_columns)
+            # Every rank reports the configured width, including ranks without pooled rows.
+            values["action_loss_pool_count"] = len(self._action_pool_columns)
         weights = values.get("action_loss_weight")
         if weights is not None and not (torch.isfinite(weights) & (weights > 0)).all():
             raise ValueError("action_loss_weight must be finite and positive")

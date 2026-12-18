@@ -663,6 +663,39 @@ def test_sdpa_bias_cache_follows_layer_precision(monkeypatch):
         torch.testing.assert_close(actual.require(name).hidden, dense.require(name).hidden)
 
 
+def _padding_layout(static_padding: bool) -> TokenLayout:
+    pad = torch.tensor([False, False, False, static_padding])
+    return TokenLayout(segments=(SegmentRange(stream="video", start=0, stop=4),), labels=(("is_padding", pad),))
+
+
+@pytest.mark.parametrize(("report", "static_padding", "folded"), [
+    (True, False, True), (None, False, True), (False, False, False), (None, True, False), (True, True, False),
+])
+def test_flex_engine_drops_only_all_valid_key_masks(report, static_padding, folded):
+    """The batch report skips the device sync, but alignment slots always keep their key mask."""
+    layout = _padding_layout(static_padding)
+    keys = torch.ones((2, 4), dtype=torch.bool)
+    if report is False:
+        keys[0, 1] = False
+    plan = AttentionPlan(key_valid=keys, layout=layout, keys_all_valid=report)
+    flex = JointAttentionEngine(backend="flex", block_size=128)
+    assert (flex._fold_all_valid_keys(plan, layout).key_valid is None) == folded
+    assert JointAttentionEngine()._fold_all_valid_keys(plan, layout) is plan
+
+
+def test_flex_dense_fallback_warns_once(monkeypatch):
+    from loongforge.embodied.model.arch.streams import engine as engine_module
+
+    warnings = []
+    monkeypatch.setattr(engine_module.logger, "warning", lambda *args: warnings.append(args))
+    plan = AttentionPlan(key_valid=torch.tensor([[True, False]]))
+    engine = JointAttentionEngine(backend="flex", block_size=128, flex_dense_fallback=True)
+    for _ in range(2):
+        backend, mask = engine._materialize_attention_mask(plan, query_dtype=torch.float32)
+        assert backend == "dense" and torch.equal(mask, plan.dense_bool())
+    assert len(warnings) == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for fused SDPA")
 def test_cuda_bf16_sdpa_accepts_fp32_planner_bias():
     from loongforge.embodied.model.arch.streams.engine import _joint_attention

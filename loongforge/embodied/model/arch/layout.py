@@ -179,6 +179,23 @@ class TokenLayout:
             f"{list(self.stream_names)}"
         )
 
+    def phase_range(self, stream: str, phase: int) -> tuple[int, int] | None:
+        """Return the stream-local ``(start, stop)`` of the tokens labelled ``phase``.
+
+        None when the layout has no ``phase`` label or the stream has no such
+        token. Raises ``ValueError`` when those tokens are not contiguous.
+        """
+        if not self.has_label("phase"):
+            return None
+        segment = self.range_of(stream)
+        hits = torch.nonzero(self.labels_of("phase")[segment.start:segment.stop] == phase).flatten()
+        if hits.numel() == 0:
+            return None
+        start, stop = int(hits[0]), int(hits[-1]) + 1
+        if hits.numel() != stop - start:
+            raise ValueError(f"stream {stream!r} phase {phase!r} tokens are not contiguous")
+        return start, stop
+
     # ---- Transforms ----
 
     def split(self, packed: Tensor, *, dim: int = 1,

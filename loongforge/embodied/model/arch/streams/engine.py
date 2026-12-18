@@ -20,6 +20,7 @@ Two hard conventions carry the properties of all of L2:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -35,6 +36,8 @@ from .conditions import ConditionBus
 from .routing import KVRoute
 from .spec import StreamSpec
 from .state import QKV, StreamState
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "AttentionGroup", "EngineOutput", "FrozenStreamAdapter",
@@ -649,7 +652,8 @@ class JointAttentionEngine:
                 and the BlockMask is captured by ``torch.compile``.
             compiled_flex: Wrap ``flex_attention`` in ``torch.compile`` on CUDA.
             flex_dense_fallback: Lower plans carrying per-sample key masks
-                to dense SDPA. Mask builders may omit all-valid masks.
+                to dense SDPA, warning once. All-valid key masks are dropped
+                first, so those batches keep the flex BlockMask.
             checkpoint_mixed_attn: Apply non-reentrant activation checkpointing
                 to joint attention and per-stream ``post_attn``.
 
@@ -672,6 +676,7 @@ class JointAttentionEngine:
         self.backend = backend
         self.block_size = block_size
         self.flex_dense_fallback = flex_dense_fallback
+        self._warned_dense_fallback = False
         self._checkpoint_mixed_attn = bool(checkpoint_mixed_attn)
         self._compiled_flex = _get_compiled_flex_attention() if (backend == "flex" and compiled_flex) else None
 
@@ -768,6 +773,7 @@ class JointAttentionEngine:
             batch_size = live[names[0]].hidden.shape[0]
             if plan.key_valid.dtype != torch.bool or plan.key_valid.shape != (batch_size, layout.total):
                 raise ValueError(f"key_valid must be bool with shape [{batch_size},{layout.total}]")
+            plan = self._fold_all_valid_keys(plan, layout)
         query_masks = _resolve_query_valid(query_valid, live)
         for name, mask in query_masks.items():
             live[name] = _mask_query_state(live[name], mask)
@@ -820,11 +826,27 @@ class JointAttentionEngine:
         assert_shape_signature(live, final)
         return EngineOutput(states=final, captured=captured)
 
+    def _fold_all_valid_keys(self, plan: AttentionPlan, layout: TokenLayout) -> AttentionPlan:
+        """Drop an all-True flex key mask once per run, before any per-layer restriction."""
+        if self.backend != "flex":
+            return plan
+        # Alignment slots stay masked whatever the data pipeline reports.
+        if layout.has_label("is_padding") and bool(layout.labels_of("is_padding").any()):
+            return plan
+        all_valid = plan.keys_all_valid
+        if all_valid is None:
+            all_valid = bool(plan.key_valid.all())
+        return replace(plan, key_valid=None) if all_valid else plan
+
     def _materialize_attention_mask(
         self, plan: AttentionPlan, *, query_dtype: torch.dtype,
     ) -> tuple[str, Any]:
         """Lower a scoped attention plan and return ``(effective_backend, mask)``."""
         if self.backend == "flex" and self.flex_dense_fallback and plan.key_valid is not None:
+            if not self._warned_dense_fallback:
+                logger.warning("JointAttentionEngine: flex_dense_fallback lowers batches with padded "
+                               "attention keys to dense attention")
+                self._warned_dense_fallback = True
             return "dense", plan.dense_bool()
         mask = plan.materialize(self.backend, block_size=self.block_size)
         if self.backend == "sdpa" and mask is not None:
