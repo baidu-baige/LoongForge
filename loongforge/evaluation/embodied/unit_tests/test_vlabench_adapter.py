@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Optional, List, Tuple
 
 import numpy as np
 import pytest
@@ -800,22 +800,30 @@ def test_vlabench_runner_rpc_error_vs_physics_error_vs_video_failure(
         args.raw_config = {"model": {"model_type": "pi05"}}
         return args
 
-    # Case 1: client.reset raises request_id mismatch -> must NOT write bogus record; validation fails.
+    # Case 1: client.reset raises request_id mismatch -> retries once, raises, writes zero records.
+    mismatch_attempts = {"n": 0}
+
     class _MismatchClient:
         def __init__(self, **kwargs) -> None:
             pass
 
         def reset(self, ep_id: str):
+            mismatch_attempts["n"] += 1
             raise RuntimeError("request_id mismatch: sent a, got b")
 
         def close(self) -> None:
             pass
 
     monkeypatch.setattr(vlabench_runner, "PolicyClient", _MismatchClient)
-    out_rpc = tmp_path / "rpc_fail"
+    out_rpc_root = tmp_path / "rpc_fail"
+    out_rpc_worker = out_rpc_root / "worker_0"
     with pytest.raises(vlabench_runner.PolicyRPCError, match="request_id mismatch"):
-        vlabench_runner.run_evaluation(_base_args(out_rpc, max_retries=1))
-    rep = validation.validate({"s0": 1}, ["s0"], [validation.read_unit_records(out_rpc, 0)])
+        vlabench_runner.run_evaluation(_base_args(out_rpc_worker, max_retries=1))
+    assert mismatch_attempts["n"] == 2
+    assert load_records(out_rpc_worker) == []
+    actual_records = validation.read_unit_records(out_rpc_root, 0)
+    assert actual_records == []
+    rep = validation.validate({"s0": 1}, ["s0"], [actual_records])
     assert rep["ok"] is False
     assert rep["missing"] == 1
 
@@ -1074,3 +1082,179 @@ def test_xvla_training_encode_image_transform_preserves_default_and_preencoded_n
     assert "use_fast" not in calls[0]
     assert out_raw["image_input"].shape == (3, 3, 4, 4)
     assert out_raw["image_mask"].tolist() == [True, True, False]
+def test_vlabench_runner_explicit_connect_and_policy_call_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """server.connect_timeout_sec and timeouts.policy_call_ms bound real PolicyClient connect/reset/infer."""
+    import sys
+    import types
+
+    from loongforge.evaluation.embodied.orchestrator.runners import vlabench_runner
+    from loongforge.evaluation.embodied.protocol import PROTOCOL_VERSION
+    from loongforge.evaluation.embodied.transport import client as client_mod
+    from loongforge.evaluation.embodied.transport import msgpack_numpy
+
+    # Fake VLABench env with 1-step episode that issues one real PolicyClient reset + infer.
+    class _FakeEnv:
+        def reset(self) -> None:
+            pass
+
+        def get_robot_frame_position(self) -> np.ndarray:
+            return np.array([0.0, -0.4, 0.78], dtype=np.float64)
+
+        def get_intention_score(self, threshold: float = 0.1) -> float:
+            return 1.0
+
+        def get_task_progress(self) -> float:
+            return 1.0
+
+        def close(self) -> None:
+            pass
+
+    fake_vlabench = types.ModuleType("VLABench")
+    fake_envs = types.ModuleType("VLABench.envs")
+    fake_envs.load_env = lambda task_name, **kwargs: _FakeEnv()
+    monkeypatch.setitem(sys.modules, "VLABench", fake_vlabench)
+    monkeypatch.setitem(sys.modules, "VLABench.envs", fake_envs)
+    monkeypatch.setitem(sys.modules, "VLABench.robots", types.ModuleType("VLABench.robots"))
+    monkeypatch.setitem(sys.modules, "VLABench.tasks", types.ModuleType("VLABench.tasks"))
+
+    class _DummyBuilder:
+        def reset(self, ep_id: str) -> None:
+            pass
+
+        def build(self, obs, ctx):
+            return {"images": [], "instruction": "pick"}
+
+    class _DummyDecoder:
+        def reset(self) -> None:
+            pass
+
+        def __call__(self, arr, ctx):
+            return arr
+
+    monkeypatch.setattr(
+        vlabench_runner._common,
+        "build_policy_stack",
+        lambda args, adapter: (_DummyBuilder(), "vlabench_ee", _DummyDecoder()),
+    )
+
+    def _run_one_infer_ep(env, *, request_chunk_fn, **kwargs):
+        chunk, latency_ms = request_chunk_fn({"instruction": "pick"}, {"step": 0, "benchmark_name": "vlabench"})
+        assert chunk.shape == (1, 7)
+        return {
+            "success": True,
+            "steps": 1,
+            "intention_score": 1.0,
+            "progress_score": 1.0,
+            "wall_time_sec": 0.05,
+            "render_calls": 1,
+            "policy_calls": 1,
+            "avg_policy_latency_ms": latency_ms,
+            "frames": [],
+        }
+
+    monkeypatch.setattr(vlabench_runner, "run_single_episode", _run_one_infer_ep)
+
+    # Simulate delayed WebSocket replies (100ms) against real PolicyClient + 20ms policy_call_ms + 2s connect_timeout_sec.
+    trace: Dict[str, Any] = {
+        "open_timeouts": [],
+        "recv_timeouts": [],
+        "delay_types": {"reset": 0.1, "infer": 0.1},
+        "conn_count": 0,
+        "fail_first_infer_only": False,
+    }
+
+    class _FakeWS:
+        def __init__(self, conn_idx: int) -> None:
+            self.conn_idx = conn_idx
+            self._handshake_sent = False
+            self._last_msg: Optional[Dict[str, Any]] = None
+            self.closed = False
+
+        def send(self, data: bytes) -> None:
+            self._last_msg = msgpack_numpy.unpackb(data)
+
+        def recv(self, timeout: Optional[float] = None) -> bytes:
+            if not self._handshake_sent:
+                self._handshake_sent = True
+                assert timeout is not None and timeout <= 2.0
+                return msgpack_numpy.packb({"protocol_version": PROTOCOL_VERSION})
+            assert self._last_msg is not None
+            msg_type = self._last_msg["type"]
+            req_id = self._last_msg["request_id"]
+            trace["recv_timeouts"].append((msg_type, timeout))
+
+            simulated_delay = trace["delay_types"].get(msg_type, 0.0)
+            if trace["fail_first_infer_only"] and msg_type == "infer" and self.conn_idx > 1:
+                simulated_delay = 0.0
+            if timeout is not None and simulated_delay > timeout:
+                raise TimeoutError(f"simulated {msg_type} reply delay {simulated_delay}s > {timeout}s")
+
+            if msg_type == "reset":
+                return msgpack_numpy.packb({"ok": True, "request_id": req_id, "data": {}})
+            return msgpack_numpy.packb(
+                {
+                    "ok": True,
+                    "request_id": req_id,
+                    "data": {
+                        "actions": np.zeros((1, 7), dtype=np.float32),
+                        "inference_latency_ms": 5.0,
+                    },
+                }
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _fake_ws_connect(uri, *, open_timeout=None, **kwargs):
+        trace["conn_count"] += 1
+        trace["open_timeouts"].append(open_timeout)
+        return _FakeWS(trace["conn_count"])
+
+    monkeypatch.setattr(client_mod.websockets.sync.client, "connect", _fake_ws_connect)
+
+    def _build_args(out_dir: Path, max_retries: int = 1):
+        cfg = {
+            "benchmark": {"name": "vlabench", "task_name": "select_book", "episodes_per_task": 1, "max_steps": 10},
+            "server": {"host": "127.0.0.1", "port": 6100, "connect_timeout_sec": 2},
+            "timeouts": {"policy_call_ms": 20},
+            "run": {"output_dir": str(out_dir), "max_retries": max_retries},
+            "model": {"model_type": "pi05"},
+        }
+        args = vlabench_runner.build_argparser().parse_args([])
+        args = vlabench_runner._apply_config(args, cfg)
+        args.raw_config = cfg
+        return args
+
+    # Scenario A: 100ms delayed reset against 20ms timeout -> reconnects with connect_timeout_sec=2, exhausts retries, writes 0 records.
+    out_exhaust = tmp_path / "timeout_exhaust"
+    args_a = _build_args(out_exhaust, max_retries=1)
+    assert args_a.server_connect_timeout_sec == pytest.approx(2.0)
+    assert args_a.policy_call_timeout_ms == pytest.approx(20.0)
+    with pytest.raises(vlabench_runner.PolicyRPCError, match="TimeoutError"):
+        vlabench_runner.run_evaluation(args_a)
+    assert trace["conn_count"] == 2
+    assert all(t is not None and t <= 2.0 for t in trace["open_timeouts"])
+    assert trace["recv_timeouts"] == [("reset", pytest.approx(0.02)), ("reset", pytest.approx(0.02))]
+    assert load_records(out_exhaust) == []
+
+    # Scenario B: reset fast, first infer delayed 100ms (>20ms) -> times out, reconnects with 2s timeout, second infer succeeds.
+    trace["open_timeouts"].clear()
+    trace["recv_timeouts"].clear()
+    trace["conn_count"] = 0
+    trace["delay_types"] = {"reset": 0.0, "infer": 0.1}
+    trace["fail_first_infer_only"] = True
+    out_recover = tmp_path / "timeout_recover"
+    res = vlabench_runner.run_evaluation(_build_args(out_recover, max_retries=1))
+    assert res["episodes"] == 1
+    assert res["successes"] == 1
+    assert trace["conn_count"] == 2
+    assert all(t is not None and t <= 2.0 for t in trace["open_timeouts"])
+    assert trace["recv_timeouts"] == [
+        ("reset", pytest.approx(0.02)),
+        ("infer", pytest.approx(0.02)),
+        ("reset", pytest.approx(0.02)),
+        ("infer", pytest.approx(0.02)),
+    ]
+    assert len(load_records(out_recover)) == 1

@@ -108,6 +108,32 @@ def _rpc_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise
 
 
+def _resolve_connect_timeout_sec(args: argparse.Namespace) -> float:
+    raw = getattr(args, "server_connect_timeout_sec", 300.0)
+    if raw is None or float(raw) <= 0.0:
+        return 300.0
+    return float(raw)
+
+
+def _resolve_call_timeout_sec(args: argparse.Namespace) -> Optional[float]:
+    raw_ms = getattr(args, "policy_call_timeout_ms", 0.0)
+    if raw_ms is None or float(raw_ms) <= 0.0:
+        return None
+    return float(raw_ms) / 1000.0
+
+
+def _rpc_reset(client: Any, episode_id: str, timeout_sec: Optional[float]) -> Any:
+    if timeout_sec is not None and hasattr(client, "request"):
+        return _rpc_call(client.request, "reset", {"episode_id": episode_id}, timeout=timeout_sec)
+    return _rpc_call(client.reset, episode_id)
+
+
+def _rpc_infer(client: Any, payload: Dict[str, Any], timeout_sec: Optional[float]) -> Any:
+    if timeout_sec is not None and hasattr(client, "request"):
+        return _rpc_call(client.request, "infer", payload, timeout=timeout_sec)
+    return _rpc_call(client.predict_action, **payload)
+
+
 def _apply_sim_cpu_threads(sim_cpu_threads: int) -> None:
     """Cap CPU thread pools for this sim worker when ``sim_cpu_threads > 0``."""
     n = int(sim_cpu_threads or 0)
@@ -361,6 +387,7 @@ def _make_policy_chunk_fn(
     disable_action_cache: bool,
     return_action_chunk: bool,
     inference_latencies_out: Optional[List[float]] = None,
+    call_timeout_sec: Optional[float] = None,
 ) -> Callable[[Dict[str, Any], Dict[str, Any]], Tuple[np.ndarray, float]]:
     def _request(canonical_obs: Dict[str, Any], ctx: Dict[str, Any]) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
@@ -374,7 +401,7 @@ def _make_policy_chunk_fn(
             disable_action_cache=disable_action_cache,
             return_action_chunk=return_action_chunk,
         )
-        response = _rpc_call(client.predict_action, **payload)
+        response = _rpc_infer(client, payload, call_timeout_sec)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         if not isinstance(response, Mapping) or not response.get("ok", False):
             raise PolicyRPCError(f"Policy server error: {response}")
@@ -478,7 +505,9 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     out_path.mkdir(parents=True, exist_ok=True)
     results_jsonl = out_path / "results.jsonl"
 
-    client = PolicyClient(host=args.host, port=int(args.port))
+    connect_timeout_sec = _resolve_connect_timeout_sec(args)
+    call_timeout_sec = _resolve_call_timeout_sec(args)
+    client = PolicyClient(host=args.host, port=int(args.port), timeout=connect_timeout_sec)
     records: List[Dict[str, Any]] = []
     t_wall0 = time.perf_counter()
 
@@ -508,7 +537,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
                             run_mode="eval",
                         )
                     env.reset()
-                    reset_resp = _rpc_call(client.reset, ep_id)
+                    reset_resp = _rpc_reset(client, ep_id, call_timeout_sec)
                     if isinstance(reset_resp, Mapping) and not reset_resp.get("ok", False):
                         raise PolicyRPCError(f"Policy server reset error: {reset_resp}")
                     payload_builder.reset(ep_id)
@@ -522,6 +551,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
                         disable_action_cache=bool(getattr(args, "disable_action_cache", False)),
                         return_action_chunk=bool(getattr(args, "return_action_chunk", True)),
                         inference_latencies_out=infer_latencies_ms,
+                        call_timeout_sec=call_timeout_sec,
                     )
                     ep_res = run_single_episode(
                         env,
@@ -573,7 +603,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
                             max_retries + 1,
                             exc,
                         )
-                        client = PolicyClient(host=args.host, port=int(args.port))
+                        client = PolicyClient(host=args.host, port=int(args.port), timeout=connect_timeout_sec)
                         continue
                     raise
                 except Exception as exc:
@@ -694,9 +724,15 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
     benchmark = config.get("benchmark") or {}
     server = config.get("server") or {}
     run = config.get("run") or {}
+    timeouts = config.get("timeouts") or {}
     env_cfg = config.get("env") or {}
-    if not isinstance(benchmark, dict) or not isinstance(server, dict) or not isinstance(run, dict):
-        raise ValueError("benchmark, server, and run sections must be mappings")
+    if (
+        not isinstance(benchmark, dict)
+        or not isinstance(server, dict)
+        or not isinstance(run, dict)
+        or not isinstance(timeouts, dict)
+    ):
+        raise ValueError("benchmark, server, run, and timeouts sections must be mappings")
 
     mapping = [
         (benchmark, "track", "track"),
@@ -719,6 +755,8 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
         (benchmark, "return_action_chunk", "return_action_chunk"),
         (server, "host", "host"),
         (server, "port", "port"),
+        (server, "connect_timeout_sec", "server_connect_timeout_sec"),
+        (timeouts, "policy_call_ms", "policy_call_timeout_ms"),
         (run, "seed", "seed"),
         (run, "output_dir", "output_dir"),
         (run, "max_retries", "max_retries"),
@@ -770,6 +808,8 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--save-video", action="store_true", default=False)
     parser.add_argument("--sim-cpu-threads", type=int, default=1)
     parser.add_argument("--cuda-visible-devices", default="")
+    parser.add_argument("--server-connect-timeout-sec", type=float, default=300.0)
+    parser.add_argument("--policy-call-timeout-ms", type=float, default=0.0)
     parser.add_argument("--max-retries", type=int, default=0)
     parser.add_argument("--output-dir", default="/tmp/loongforge_eval/vlabench")
     return parser
