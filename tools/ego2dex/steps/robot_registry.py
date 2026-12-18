@@ -16,8 +16,8 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-# Gripper-robot models (jaco, sawyer, SO-ARM101) are shared with tools/ego2robot.
-_SHARED_MODELS = Path(__file__).resolve().parents[2] / "ego2robot" / "models"
+# Gripper-robot models (jaco, sawyer, SO-ARM101) are shared with tools/ego2gripper.
+_SHARED_MODELS = Path(__file__).resolve().parents[2] / "ego2gripper" / "models"
 
 try:
     from . import config

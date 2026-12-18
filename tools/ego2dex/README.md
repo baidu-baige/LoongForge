@@ -64,7 +64,7 @@ python tools/fetch_hand_assets.py          # writes hand_assets/
 This provides the Panda arm (mujoco_menagerie) and 8 hands. Generated files
 contain absolute paths; re-run the script after moving the directory.
 The gripper robots (jaco, sawyer, SO-ARM101) reuse the models in
-`tools/ego2robot/models`.
+`tools/ego2gripper/models`.
 
 **Sharpa** is not downloaded by the script. Obtain the official Do-As-I-Do
 release (<https://github.com/malik-group/do-as-i-do>, commit `824591b8`) and
