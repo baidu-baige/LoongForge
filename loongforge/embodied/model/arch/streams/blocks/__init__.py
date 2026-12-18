@@ -23,11 +23,13 @@ from .wan_dit import (
     SelfAttentionIO,
     SlottedCrossAttention,
     WanDiTBlock,
+    WanSharedTrunk,
     assemble_freqs_3d,
     modulate,
     rope_apply,
     rope_freqs_1d,
     rope_freqs_3d,
+    rope_freqs_from_positions,
     sinusoidal_embedding,
 )
 from .wan_clip import WanClipEncoderComponent
@@ -36,6 +38,8 @@ from .wan_streams import (
     ActionStream,
     WanDeltaVideoStream,
     WanDiTStream,
+    WanTrunkActionEntry,
+    WanTrunkVideoEntry,
     WanVideoStream,
     build_context_projector,
     pack_cross_kv,
@@ -44,8 +48,9 @@ from .wan_streams import (
 __all__ = [
     "ActionStream", "FP32LayerNorm", "QwenVLEncoder", "QwenVLEncoderConfig",
     "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention", "WanClipEncoderComponent",
-    "WanDeltaVideoStream", "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
+    "WanDeltaVideoStream", "WanDiTBlock", "WanDiTStream", "WanSharedTrunk",
+    "WanTrunkActionEntry", "WanTrunkVideoEntry", "WanVaeEncoder",
     "WanVideoStream", "assemble_freqs_3d", "build_context_projector",
     "modulate", "pack_cross_kv", "rope_apply", "rope_freqs_1d",
-    "rope_freqs_3d", "sinusoidal_embedding",
+    "rope_freqs_3d", "rope_freqs_from_positions", "sinusoidal_embedding",
 ]

@@ -1,0 +1,56 @@
+# LingBot-VA (LIBERO) on the five-layer ``arch`` spec.
+#
+# Launch:
+#   torchrun ... loongforge/embodied/train.py --model-name arch_lingbot_va_libero \
+#       --dataset-strategy lingbot_va --pretrained-checkpoint <lingbot-va model dir>
+#
+# The legacy implementation keeps ``--model-name lingbot_va_libero``. Topology
+# lives in ``model/arch/factory/lingbot_va/spec.py``; this file only moves
+# numbers. See ``lingbot_va_robotwin.yaml`` for the field notes.
+
+model:
+  dtype: bfloat16
+
+  # Two 8 x 8 cameras side by side; one action step per pixel frame, so 4
+  # steps per latent frame. Whole episodes: the latent frame count varies per
+  # batch and ``num_frames`` is nominal.
+  geometry:
+    frame_height: 8
+    frame_width: 16
+    num_frames: 64
+    action_video_freq_ratio: 4
+
+  diffusion:
+    video:  {shift: 5.0, context_noisy_prob: 0.5}
+    action: {shift: 0.05, context_noisy_prob: 0.0}
+
+  heads: {video_flow: {weight: 1.0}, action_flow: {weight: 1.0}}
+
+  hidden_size: 3072
+  num_heads: 24
+  ffn_width: 14336
+  num_layers: 30
+  text_dim: 4096
+  latent_channels: 48
+  action_dim: 30
+  chunk_size: 4
+  window_size: 64
+  checkpoint_layers: false
+  compiled_flex: true
+
+data:
+  dataset_path: null
+  empty_emb_path: null
+  obs_cam_keys: [observation.images.agentview_rgb, observation.images.eye_in_hand_rgb]
+  inverse_used_action_channel_ids: [0,1,2,3,4,5,6,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]
+  norm_q01: [-0.6589285731315613,-0.84375,-0.9375,-0.12107142806053162,-0.15964286029338837,-0.26571428775787354,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  norm_q99: [0.8999999761581421,0.8544642925262451,0.9375,0.17142857611179352,0.1842857152223587,0.34392857551574707,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  cfg_prob: 0.1
+  env_type: none
+  revision: v2.1
+  video_backend: pyav
+  action_dim: 30
+  latent_dir_name: latents
+  metadata_filename: info.json
+  allow_missing_lerobot: false
+  pad_to_multiple: 1

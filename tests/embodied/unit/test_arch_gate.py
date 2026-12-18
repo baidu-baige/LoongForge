@@ -696,10 +696,10 @@ def test_build_core_needs_a_family_base_to_bind_an_engine():
     """A model class whose core options bind no engine has no topology yet.
 
     The abstract base deliberately binds none: which engine runs the streams
-    *is* the topology, and the family base supplies it via ``core_options``.
+    *is* the topology, and the family base supplies it via ``engine_cls``.
     """
     class Orphan(DualStreamWanBase):
-        core_options = {}
+        engine_cls = None
 
     with pytest.raises(NotImplementedError, match="engine_cls"):
         Orphan.build_core(tiny_spec("vpp2"))
@@ -1671,7 +1671,7 @@ def test_from_pretrained_assembles_the_declared_core_and_towers(monkeypatch, mod
     assert vae.weight.dtype == (cls.tower_dtypes or {}).get("vae", dtype)
     assert any(p.requires_grad for p in model.core.parameters())
     assert type(model.core) is WorldModel
-    assert type(model.core.engine) is cls.core_options["engine_cls"]
+    assert type(model.core.engine) is cls.engine_cls
     model.train()
     assert not model.vae.training
     if model_name == "internw0_delta":

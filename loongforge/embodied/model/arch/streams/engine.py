@@ -16,6 +16,13 @@ Two hard conventions carry the properties of all of L2:
    engine must contain no ``if len(streams) == 1``. The degeneracy shows up
    only in two pieces of data: ``AttentionPlan.structural is None`` and
    ``routes == ()``.
+
+Two engines implement the protocol. ``JointAttentionEngine`` runs groups whose
+streams each own their layers and meet in one attention per layer.
+``SharedTrunkEngine`` runs groups that declare a ``TrunkSpec``: the streams own
+only their entries, and every layer is the trunk's, applied once to the
+concatenated sequence. Its trunk is registered in ``WorldModel.trunks`` and
+passed to ``run``, so convention 1 holds for both.
 """
 
 from __future__ import annotations
@@ -30,17 +37,42 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.checkpoint import checkpoint
 
 from ..layout import SegmentRange, TokenLayout
+from ..spec.core import Spec
 from ..visibility.mask import AttentionPlan, LayerAttentionOverride
 from .conditions import ConditionBus
 from .routing import KVRoute
-from .spec import StreamSpec
+from .spec import LayerMapping, StreamSpec
 from .state import QKV, StreamState
 
 __all__ = [
     "AttentionGroup", "EngineOutput", "FrozenStreamAdapter",
-    "FrozenStreamExecution", "JointAttentionEngine", "SplitStreamAttention",
-    "StreamEngine", "assert_shape_signature",
+    "FrozenStreamExecution", "JointAttentionEngine", "SharedTrunkEngine",
+    "SplitStreamAttention", "StreamEngine", "TrunkSpec", "assert_shape_signature",
 ]
+
+
+@dataclass(frozen=True)
+class TrunkSpec:
+    """One layer stack that every stream of an attention group runs through.
+
+    A group with a trunk is a shared-trunk topology: the streams' tokens are
+    concatenated once and each layer is applied to the whole sequence, so the
+    streams own only their entries (tokenizer, timestep embedding, positions).
+    ``WorldModel`` builds the trunk under ``trunks.<group index>``.
+
+    Attributes:
+        impl: Spec of the trunk module, built as
+            ``build(impl, group=..., geometry=..., world=..., cross_kv_slots=...)``.
+        cross_kv_slots: Cross-attention slots of the trunk's layers. They
+            replace the streams' own slots, which must be empty.
+    """
+
+    impl: Spec
+    cross_kv_slots: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(set(self.cross_kv_slots)) != len(self.cross_kv_slots):
+            raise ValueError(f"TrunkSpec.cross_kv_slots has duplicates: {self.cross_kv_slots}")
 
 
 @dataclass(frozen=True)
@@ -55,11 +87,13 @@ class AttentionGroup:
             stream lines up through
             ``StreamSpec.resolve_layer_index_map(num_layers)``.
         routes: Cross-stream KV routes inside this group.
+        trunk: Shared layer stack, or None when each stream owns its layers.
     """
 
     streams: tuple[StreamSpec, ...]
     num_layers: int
     routes: tuple[KVRoute, ...] = ()
+    trunk: TrunkSpec | None = None
 
     def __post_init__(self) -> None:
         if not self.streams:
@@ -100,6 +134,29 @@ class AttentionGroup:
                     f"{self.spec_of(route.dst).num_layers}. Route layer "
                     "indices are **local** layer indices, not joint ones"
                 )
+        if self.trunk is not None:
+            self._check_trunk()
+
+    def _check_trunk(self) -> None:
+        """Streams sharing one trunk must agree on every shape the layers read."""
+        if self.routes:
+            raise ValueError("an AttentionGroup with a trunk has one sequence and no KV routes")
+        shapes = {spec.name: (spec.residual_width, spec.num_heads, spec.head_dim,
+                              spec.mlp_width, spec.modulation_slots)
+                  for spec in self.streams}
+        if len(set(shapes.values())) != 1:
+            raise ValueError(
+                "streams of a shared trunk must agree on residual_width, num_heads, head_dim, "
+                f"ffn width and modulation slots, got {shapes}")
+        for spec in self.streams:
+            if spec.layer_mapping is not LayerMapping.ONE_TO_ONE or spec.num_layers != self.num_layers:
+                raise ValueError(
+                    f"stream {spec.name!r} of a shared trunk must map one-to-one onto all "
+                    f"{self.num_layers} layers, got {spec.layer_mapping.value} with {spec.num_layers}")
+            if spec.cross_kv_slots:
+                raise ValueError(
+                    f"stream {spec.name!r} of a shared trunk declares cross_kv_slots "
+                    f"{list(spec.cross_kv_slots)}; declare them on the TrunkSpec")
 
     @property
     def head_dim(self) -> int:
@@ -242,9 +299,12 @@ class StreamEngine(Protocol):
             constructor. It is part of the protocol because the model family
             is validated against it (``WorldModel.from_spec``) before the
             engine is constructed.
+        SUPPORTS_TRUNK: Whether the engine runs groups declaring a
+            ``TrunkSpec``; read only for specs that declare one.
     """
 
     SUPPORTED_BACKENDS: tuple[str, ...]
+    SUPPORTS_TRUNK: bool
 
     def run(self, group: AttentionGroup,
             inputs: Mapping[str, Tensor],
@@ -634,6 +694,7 @@ class JointAttentionEngine:
     """
 
     SUPPORTED_BACKENDS: tuple[str, ...] = ("dense", "sdpa", "flex")
+    SUPPORTS_TRUNK: bool = False
 
     def __init__(self, *, backend: str = "dense",
                  block_size: int | None = None,
@@ -908,6 +969,184 @@ class JointAttentionEngine:
             )
         out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend)
         return sub_layout.split(out, dim=1)
+
+
+class SharedTrunkEngine:
+    """``StreamEngine`` for groups whose streams share one ``TrunkSpec`` layer stack.
+
+    Each stream contributes only its entry: ``prepare`` turns its raw input
+    into tokens, a per-token modulation, RoPE frequencies and a per-token
+    timestep embedding. The engine concatenates the streams in layout order,
+    runs every trunk layer once on the whole sequence (``attention_io``, one
+    masked attention, ``post_attention``), applies the trunk's shared output
+    norm and splits the result back per stream.
+
+    A stream may also carry a **context copy** (``contexts``): a second input,
+    such as the clean or lightly noised version of its target used for
+    teacher forcing. The copy goes through the same entry and follows the
+    stream's own tokens in its layout segment (``TokenLayout.with_context_copies``
+    labels it ``noise_level=1``). It is attended to and dropped again before
+    the heads, so ``EngineOutput`` holds only the stream's own tokens.
+
+    Not an ``nn.Module`` and parameter free: the trunk arrives through ``run``.
+
+    Attributes:
+        SUPPORTED_BACKENDS: Backend names this engine implements.
+        SUPPORTS_TRUNK: Read by ``WorldModel.from_spec`` before allocation.
+        backend: ``"dense"`` or ``"flex"``.
+        block_size: BlockMask block size, required by ``"flex"``.
+    """
+
+    SUPPORTED_BACKENDS: tuple[str, ...] = ("dense", "flex")
+    SUPPORTS_TRUNK: bool = True
+
+    def __init__(self, *, backend: str = "dense", block_size: int | None = None,
+                 compiled_flex: bool = False, checkpoint_layers: bool = False) -> None:
+        """Configure the attention backend and layer recomputation.
+
+        Args:
+            backend: ``"dense"`` (boolean-masked SDPA) or ``"flex"``.
+            block_size: BlockMask block size; required for ``"flex"``.
+            compiled_flex: Wrap ``flex_attention`` in ``torch.compile`` on CUDA.
+            checkpoint_layers: Recompute each trunk layer in backward
+                (non-reentrant activation checkpointing).
+
+        Raises:
+            ValueError: An unsupported backend, or flex without a block size.
+        """
+        if backend not in self.SUPPORTED_BACKENDS:
+            raise ValueError(
+                f"SharedTrunkEngine: backend {backend!r} is not supported; choose one of "
+                f"{list(self.SUPPORTED_BACKENDS)}")
+        if backend == "flex" and block_size is None:
+            raise ValueError("SharedTrunkEngine(backend='flex') requires block_size")
+        self.backend = backend
+        self.block_size = block_size
+        self.checkpoint_layers = bool(checkpoint_layers)
+        self._compiled_flex = _get_compiled_flex_attention() if (backend == "flex" and compiled_flex) else None
+
+    def run(self, group: AttentionGroup,
+            inputs: Mapping[str, Tensor],
+            modules: Mapping[str, Any],
+            plan: AttentionPlan,
+            layout: TokenLayout,
+            *,
+            conditions: ConditionBus,
+            timesteps: Mapping[str, Tensor | None],
+            captures: Mapping[str, Sequence[int]] | None = None,
+            override: LayerAttentionOverride | None = None,
+            frozen_streams: Collection[str] = (),
+            query_valid: Mapping[str, Tensor] | None = None,
+            trunk: Any = None,
+            contexts: Mapping[str, tuple[Tensor, Tensor | None]] | None = None) -> EngineOutput:
+        """Run every trunk layer of one group. See ``StreamEngine.run``.
+
+        Args:
+            group: Streams, layer count and the ``TrunkSpec``.
+            inputs: Stream name to its raw input.
+            modules: Stream name to its entry module.
+            plan: Visibility plan over ``layout``, context tokens included.
+            layout: The batch's token layout; each stream's segment holds its
+                own tokens followed by its context copy, if any.
+            conditions: The condition bus; the trunk reads its slots from it.
+            timesteps: Stream name to its timestep.
+            captures: Unsupported; must be empty.
+            override: Unsupported; must be None.
+            frozen_streams: Unsupported; must be empty.
+            query_valid: Unsupported; must be empty.
+            trunk: The group's ``WanSharedTrunk`` from ``WorldModel.trunks``.
+            contexts: Stream name to ``(context input, context timestep)``.
+
+        Returns:
+            ``EngineOutput`` whose states hold each stream's own tokens after
+            the shared output norm, with ``extras["t_embed"]``.
+
+        Raises:
+            ValueError: A missing trunk, mismatched stream sets or token
+                counts, or an unsupported argument.
+        """
+        if trunk is None or group.trunk is None:
+            raise ValueError("SharedTrunkEngine runs only groups that declare a TrunkSpec, with its trunk passed")
+        unsupported = [name for name, value in (("captures", captures), ("override", override),
+                                                ("frozen_streams", frozen_streams),
+                                                ("query_valid", query_valid)) if value]
+        if unsupported:
+            raise NotImplementedError(f"SharedTrunkEngine does not support {unsupported}")
+        names = group.stream_names
+        for label, got in (("inputs", set(inputs)), ("modules", set(modules))):
+            if got != set(names):
+                raise ValueError(
+                    f"SharedTrunkEngine.run: {label} stream set {sorted(got)} != group streams {list(names)}")
+        if layout.stream_names != names:
+            raise ValueError(f"SharedTrunkEngine.run: layout order {list(layout.stream_names)} != {list(names)}")
+        contexts = dict(contexts or {})
+        stray = sorted(set(contexts) - set(names))
+        if stray:
+            raise ValueError(f"SharedTrunkEngine.run: contexts for unknown streams {stray}")
+
+        own: dict[str, int] = {}
+        pieces: list[StreamState] = []
+        for name in names:
+            state = modules[name].prepare(inputs[name], timestep=timesteps.get(name), conditions=conditions)
+            own[name] = state.num_tokens
+            pieces.append(state)
+            if name in contexts:
+                value, context_t = contexts[name]
+                pieces.append(modules[name].prepare(value, timestep=context_t, conditions=conditions))
+            want = layout.range_of(name).length
+            got = sum(piece.num_tokens for piece in pieces if piece.stream == name)
+            if got != want:
+                raise ValueError(
+                    f"stream {name!r} prepared {got} tokens (own and context), but its layout "
+                    f"segment has {want}; the layout and the batch disagree on the frame count")
+        hidden = torch.cat([piece.hidden for piece in pieces], dim=1)
+        modulation = torch.cat([piece.modulation for piece in pieces], dim=1)
+        t_embed = torch.cat([piece.extras["t_embed"] for piece in pieces], dim=1)
+        freqs = torch.cat([piece.extras["freqs"] for piece in pieces], dim=0)
+
+        mask = self._materialize(plan, hidden.device)
+        context, context_masks = trunk.embed_context(conditions)
+        for layer_id in range(group.num_layers):
+            if self.checkpoint_layers and torch.is_grad_enabled():
+                hidden = checkpoint(self._layer, trunk, layer_id, hidden, modulation, freqs,
+                                    context, context_masks, mask, use_reentrant=False)
+            else:
+                hidden = self._layer(trunk, layer_id, hidden, modulation, freqs, context, context_masks, mask)
+        hidden = trunk.finalize(hidden, t_embed)
+
+        states: dict[str, StreamState] = {}
+        for name in names:
+            segment = layout.range_of(name)
+            stop = segment.start + own[name]
+            states[name] = StreamState(stream=name, hidden=hidden[:, segment.start:stop],
+                                       extras={"t_embed": t_embed[:, segment.start:stop]})
+        return EngineOutput(states=states)
+
+    def _materialize(self, plan: AttentionPlan, device: torch.device) -> tuple[str, Any]:
+        """Lower the plan once per run; flex without structure falls back to dense."""
+        updates: dict[str, Any] = {}
+        if plan.structural is not None and plan.structural.device != device:
+            updates["structural"] = plan.structural.to(device)
+        if plan.key_valid is not None and plan.key_valid.device != device:
+            updates["key_valid"] = plan.key_valid.to(device)
+        if updates:
+            plan = replace(plan, **updates)
+        backend = "dense" if self.backend == "flex" and plan.structural is None else self.backend
+        return backend, plan.materialize(backend, block_size=self.block_size)
+
+    def _layer(self, trunk: Any, layer_id: int, hidden: Tensor, modulation: Tensor, freqs: Tensor,
+               context: Mapping[str, Tensor], context_masks: Mapping[str, Tensor],
+               mask: tuple[str, Any]) -> Tensor:
+        block = trunk.blocks[layer_id]
+        slots = trunk.layer_slots(layer_id, modulation)
+        qkv = block.attention_io(hidden, shift_msa=slots["shift_msa"], scale_msa=slots["scale_msa"], freqs=freqs)
+        backend, attention_mask = mask
+        flex = self._compiled_flex if backend == "flex" and hidden.device.type == "cuda" else None
+        out = _joint_attention(qkv, attention_mask, backend=backend, flex_kernel=flex)
+        return block.post_attention(
+            hidden, out, gate_msa=slots["gate_msa"], shift_mlp=slots["shift_mlp"],
+            scale_mlp=slots["scale_mlp"], gate_mlp=slots["gate_mlp"],
+            context=context, context_key_valid=context_masks or None)
 
 
 def _mask_query_state(state: StreamState, mask: Tensor | None) -> StreamState:

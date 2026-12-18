@@ -41,7 +41,7 @@ from ..pairs import check_pairs, keys_of, value_of
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
-from ..visibility.combine import Visibility
+from ..visibility.combine import Visibility, VisibilitySampler
 from ..visibility.mask import AttentionMaskBuilder
 from .core import get_provider
 
@@ -91,6 +91,9 @@ class WorldModelSpec:
         attention_masks: Optional builder called by ``WorldModel.add_noise``.
             True in ``key_valid`` [B, total] permits a key. True in per-stream
             ``query_valid`` [B, L] keeps the query's residual.
+        visibility_sampler: Optional per-step visibility. It replaces
+            ``visibility``: each training step draws a key and uses the rules
+            built for it. The two cannot both be declared.
         attention_backend: Concrete backend resolved from YAML; ``"auto"`` is
             rejected by the L1 check.
         attention_block_size: Only meaningful for ``backend="flex"``; it must
@@ -116,6 +119,7 @@ class WorldModelSpec:
     # Only meaningful for backend="flex"; must match Scenario.block_size.
     layout_transform: LayoutTransform | None = None
     attention_masks: AttentionMaskBuilder | None = None
+    visibility_sampler: VisibilitySampler | None = None
 
     def __post_init__(self) -> None:
         check_pairs("WorldModelSpec.visibility", self.visibility, Visibility)
@@ -233,8 +237,21 @@ class WorldModelSpec:
     @cached_property
     def _layout(self) -> TokenLayout:
         """Materialize the shared static labels once, even during meta-device initialization."""
+        return self.layout_for(self.geometry)
+
+    def layout_for(self, geometry: GeometrySpec) -> TokenLayout:
+        """Build the provider-extended layout of one geometry.
+
+        ``build_layout`` is this for the spec's own geometry. A
+        ``dynamic_frames`` model calls it once per frame count. Streams with a
+        teacher-forcing ``ContextCopy`` get their copy segment before the
+        provider's labels and transform run.
+        """
         with torch.device("cpu"):
-            layout = TokenLayout.from_geometry(self.geometry, self.streams)
+            layout = TokenLayout.from_geometry(geometry, self.streams)
+            contexts = self.diffusion.context_streams if self.diffusion is not None else ()
+            if contexts:
+                layout = layout.with_context_copies(contexts)
             if self.token_labels is not None:
                 layout = layout.with_labels(**dict(self.token_labels(layout)))
             return self.layout_transform(layout) if self.layout_transform is not None else layout
@@ -563,8 +580,11 @@ class WorldModelSpec:
             if cond.kind is InjectionKind.CROSS_ATTENTION and cond.enabled:
                 for target in cond.targets:
                     cross_by_stream[target].add(cond.name)
+        trunk_slots = {spec.name: set(group.trunk.cross_kv_slots)
+                       for group in self.attention_groups if group.trunk is not None
+                       for spec in group.streams}
         for spec in self.streams:
-            declared = set(spec.cross_kv_slots)
+            declared = set(spec.cross_kv_slots) | trunk_slots.get(spec.name, set())
             filled = cross_by_stream[spec.name]
             unfilled = sorted(declared - filled)
             if unfilled:
@@ -849,7 +869,7 @@ class WorldModelSpec:
 
         **Whether an engine implements the named backend is not checked here.**
         That question belongs to the engine, and the engine is chosen by the
-        model family (``core_options["engine_cls"]`` on the family shell),
+        model family (``engine_cls`` on the family shell),
         which does not exist at spec-construction time.
         ``WorldModel.from_spec`` asks it, before any parameter is allocated. A name whitelist at this layer would be a
         second list that no engine consults, and the two drift: a backend in
@@ -868,6 +888,15 @@ class WorldModelSpec:
                 without a positive ``attention_block_size``, or a block size
                 given for a non-flex backend.
         """
+        if self.visibility_sampler is not None:
+            if not isinstance(self.visibility_sampler, VisibilitySampler):
+                raise ValueError(
+                    "WorldModelSpec.visibility_sampler must implement VisibilitySampler, got "
+                    f"{type(self.visibility_sampler).__name__} (L1)")
+            if self.visibility:
+                raise ValueError(
+                    "WorldModelSpec declares both visibility and visibility_sampler; "
+                    "the sampler's rules replace the static ones, so declare one (L1)")
         if self.attention_backend == "auto":
             raise ValueError(
                 f"model {self.model_type!r}: attention_backend does not "

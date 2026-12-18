@@ -268,6 +268,50 @@ class TokenLayout:
             new_labels[name] = torch.cat((values[:target.stop], extra, values[target.stop:]))
         return TokenLayout(segments=tuple(new_segments), labels=pairs(new_labels))
 
+    def with_context_copies(self, streams: Sequence[str]) -> TokenLayout:
+        """Follow each listed stream's tokens with a copy, labelled ``noise_level=1``.
+
+        The copy repeats every label of the stream's segment, so it shares the
+        frame, row, column and stream coordinates of the tokens it copies. The
+        segment grows to twice its length; later segments shift. Unlisted
+        streams keep their tokens and get ``noise_level=0`` like every original.
+
+        Args:
+            streams: Streams carrying a teacher-forcing context copy.
+
+        Returns:
+            The extended layout.
+
+        Raises:
+            KeyError: A listed stream is not in the layout.
+            ValueError: The layout already has a ``noise_level`` label.
+        """
+        unknown = sorted(set(streams) - set(self.stream_names))
+        if unknown:
+            raise KeyError(f"TokenLayout.with_context_copies: unknown streams {unknown}")
+        if self.has_label("noise_level"):
+            raise ValueError("TokenLayout.with_context_copies: noise_level already has a source")
+        segments: list[SegmentRange] = []
+        columns: list[Tensor] = []
+        levels: list[Tensor] = []
+        cursor = 0
+        for seg in self.segments:
+            index = torch.arange(seg.start, seg.stop, dtype=torch.long)
+            copies = 2 if seg.stream in streams else 1
+            columns.append(index.repeat(copies))
+            levels.append(torch.arange(copies, dtype=torch.long).repeat_interleave(seg.length))
+            segments.append(SegmentRange(stream=seg.stream, start=cursor, stop=cursor + copies * seg.length))
+            cursor += copies * seg.length
+        gather = torch.cat(columns)
+        labels = {name: values[gather.to(values.device)] for name, values in self.labels}
+        labels["noise_level"] = torch.cat(levels)
+        return TokenLayout(segments=tuple(segments), labels=pairs(labels))
+
+    def to(self, device: torch.device | str) -> TokenLayout:
+        """Return the layout with every label tensor on ``device``."""
+        return TokenLayout(segments=self.segments,
+                           labels=tuple((name, values.to(device)) for name, values in self.labels))
+
     def label_views(self) -> tuple[LabelView, LabelView]:
         """Return the (query side, key side) label views handed to ``Predicate``."""
         return LabelView(self, "query"), LabelView(self, "key")
@@ -364,7 +408,8 @@ class LabelView:
         that backwards does not fail, it just moves the prefix to the other
         side).
         """
-        flat = torch.arange(self.layout.total, dtype=torch.long)
+        device = self.layout.labels[0][1].device if self.layout.labels else None
+        flat = torch.arange(self.layout.total, dtype=torch.long, device=device)
         return flat.unsqueeze(1) if self.side == "query" else flat.unsqueeze(0)
 
 

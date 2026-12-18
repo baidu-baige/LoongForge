@@ -26,7 +26,7 @@ from .schedule import NoiseSchedule, RectifiedFlow
 from .stepping import Sampler, SteppingGate
 from .timesteps import TimestepSampler
 
-__all__ = ["DiffusionSpec", "NoiseMasker", "StreamNoising"]
+__all__ = ["ContextCopy", "DiffusionSpec", "NoiseMasker", "StreamNoising"]
 
 
 class NoiseMasker(Protocol):
@@ -45,6 +45,36 @@ class NoiseMasker(Protocol):
 
 
 @dataclass(frozen=True)
+class ContextCopy:
+    """A teacher-forcing copy of a stream's clean input.
+
+    The copy enters the stream's entry a second time and follows the stream's
+    own tokens in the layout, labelled ``noise_level=1``
+    (``TokenLayout.with_context_copies``). It is attended to by the visibility
+    rules and never supervised. Each step one draw decides, for the whole
+    batch, whether the copy is noised: with probability ``noisy_prob`` it is
+    noised at a timestep from ``sampler``, otherwise it stays clean at
+    timestep 0.
+
+    Attributes:
+        noisy_prob: Probability that this step's copy is noised.
+        sampler: Timestep sampler of the noised copy; its broadcast axes must
+            match the stream's own sampler. Required when ``noisy_prob > 0``.
+    """
+
+    noisy_prob: float = 0.0
+    sampler: TimestepSampler | None = None
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.noisy_prob <= 1.0:
+            raise ValueError(f"ContextCopy.noisy_prob must lie in [0, 1], got {self.noisy_prob}")
+        if self.noisy_prob > 0 and self.sampler is None:
+            raise ValueError("ContextCopy with noisy_prob > 0 needs a sampler")
+        if self.sampler is not None and not isinstance(self.sampler, TimestepSampler):
+            raise TypeError(f"ContextCopy.sampler must be a TimestepSampler, got {type(self.sampler).__name__}")
+
+
+@dataclass(frozen=True)
 class StreamNoising:
     """Declarative per-stream noising policy consumed by ``WorldModel``.
 
@@ -58,10 +88,12 @@ class StreamNoising:
             broadcastable onto the stream's raw tensor (or its ``frame_start:``
             window). Masked-out elements are zeroed in clean input, epsilon,
             ``x_t`` and target.
+        context: Optional teacher-forcing ``ContextCopy`` of the stream.
     """
 
     frame_start: int | None = None
     value_mask: NoiseMasker | None = None
+    context: ContextCopy | None = None
 
     def __post_init__(self) -> None:
         if self.frame_start is not None:
@@ -75,6 +107,8 @@ class StreamNoising:
                 f"StreamNoising.value_mask must be callable, "
                 f"got {type(self.value_mask).__name__}"
             )
+        if self.context is not None and not isinstance(self.context, ContextCopy):
+            raise TypeError(f"StreamNoising.context must be a ContextCopy, got {type(self.context).__name__}")
 
     def _masks(self, raw: Tensor, valid: Tensor | None, stream: str) -> tuple[Tensor | None, Tensor | None]:
         """Return validity for the full stream and the active window.
@@ -132,16 +166,27 @@ class StreamNoising:
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Return masked clean input, noised input, applied noise and target in raw stream shape.
 
-        Sigma is per sample. Memory before frame_start is excluded from the schedule.
-        Clean conditioning frames inside the active window still consumed a draw.
+        Sigma is ``[B]`` per sample, or ``[B, N]`` along one raw axis: the
+        latent frames (axis 2) of a 5-D video, or the tokens (axis 1) of a
+        3-D ``[B, L, D]`` stream. Memory before frame_start is excluded from
+        the schedule. Clean conditioning frames inside the active window still
+        consumed a draw.
         """
         if (type(clean_prefix) is not int or clean_prefix < (self.frame_start or 0)
                 or (clean_prefix and (raw.ndim != 5 or clean_prefix >= raw.shape[2]))):
             raise ValueError(
                 f"stream {stream!r}: invalid clean_prefix={clean_prefix!r} for "
                 f"frame_start={self.frame_start} and shape {tuple(raw.shape)}")
-        if sigma.ndim != 1:
-            raise ValueError(f"stream {stream!r} per-sample timestep should be [B], got {tuple(sigma.shape)}")
+        axis = None
+        if sigma.ndim == 2:
+            axis = 2 if raw.ndim == 5 else 1 if raw.ndim == 3 else None
+            if axis is None or self.frame_start or sigma.shape[1] != raw.shape[axis]:
+                raise ValueError(
+                    f"stream {stream!r}: a [B, N] timestep needs a 5-D [B,C,F,H,W] or 3-D [B,L,D] "
+                    f"stream with N on its frame or token axis and no frame_start, got sigma "
+                    f"{tuple(sigma.shape)} for {tuple(raw.shape)}")
+        elif sigma.ndim != 1:
+            raise ValueError(f"stream {stream!r} timestep should be [B] or [B, N], got {tuple(sigma.shape)}")
         if sigma.shape[0] != raw.shape[0]:
             raise ValueError(
                 f"stream {stream!r} timestep batch is {sigma.shape[0]}, while the raw tensor batch is {raw.shape[0]}")
@@ -160,7 +205,11 @@ class StreamNoising:
                 clean = torch.cat((clean[:, :, :start], window), dim=2)
             # External draws may contain values outside the declared mask.
             eps = eps.masked_fill(~active, 0.0)
-        t = sigma.to(dtype=raw.dtype).view(-1, *([1] * (raw.ndim - 1)))
+        shape = [1] * raw.ndim
+        shape[0] = raw.shape[0]
+        if axis is not None:
+            shape[axis] = raw.shape[axis]
+        t = sigma.to(dtype=raw.dtype).view(shape)
         noised = schedule.add_noise(window, eps, t)
         target = schedule.target(window, eps, t)
         if active is not None:
@@ -243,6 +292,11 @@ class DiffusionSpec:
         return value_of(self.stream_noising, stream, _DEFAULT_NOISING)
 
     @property
+    def context_streams(self) -> tuple[str, ...]:
+        """Streams that carry a teacher-forcing ``ContextCopy``, in declaration order."""
+        return tuple(name for name, policy in self.stream_noising if policy.context is not None)
+
+    @property
     def timestep_streams(self) -> tuple[str, ...]:
         """The streams that draw a timestep, in draw order."""
         return keys_of(self.timesteps)
@@ -283,6 +337,13 @@ class DiffusionSpec:
             )
         streams_by_name = {spec.name: spec for spec in streams}
         for name, policy in self.stream_noising:
+            context = policy.context
+            if context is not None and context.sampler is not None \
+                    and context.sampler.broadcast.axes != self.sampler_for(name).broadcast.axes:
+                raise ValueError(
+                    f"DiffusionSpec.stream_noising[{name!r}].context samples along "
+                    f"{context.sampler.broadcast.axes}, the stream along "
+                    f"{self.sampler_for(name).broadcast.axes}; both feed one timestep input (L3/V5)")
             if policy.frame_start is None:
                 continue
             stream = streams_by_name[name]

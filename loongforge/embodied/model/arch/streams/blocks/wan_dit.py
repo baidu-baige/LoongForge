@@ -24,7 +24,9 @@ non-reorderable step in interfaces §7).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -33,9 +35,11 @@ from torch.nn import functional as F  # noqa: N812
 from ..state import QKV
 
 __all__ = [
-    "FP32LayerNorm", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
-    "WanDiTBlock", "assemble_freqs_3d", "modulate", "rope_apply",
-    "rope_freqs_1d", "rope_freqs_3d", "sinusoidal_embedding",
+    "FP32LayerNorm", "RMSNorm", "SelfAttentionIO",
+    "SlottedCrossAttention", "WanDiTBlock", "WanSharedTrunk",
+    "assemble_freqs_3d", "build_context_projector", "modulate", "rope_apply",
+    "rope_freqs_1d", "rope_freqs_3d", "rope_freqs_from_positions",
+    "sinusoidal_embedding",
 ]
 
 
@@ -59,7 +63,8 @@ def modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:
     return x * (1 + scale) + shift
 
 
-def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
+def sinusoidal_embedding(width: int, position: Tensor, *,
+                         precision: str = "float64") -> Tensor:
     """Build the sinusoidal timestep embedding.
 
     Args:
@@ -68,6 +73,9 @@ def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
             the ``time_embedding`` Linear and is unrelated to
             residual_width. Must be even.
         position: ``[B]`` timestep values.
+        precision: ``"float64"`` keeps the existing Wan computation.
+            ``"float32"`` is the Diffusers ``Timesteps`` one (LingBot-VA):
+            float32 frequencies ``exp(-ln(10000) * i / half)`` and angles.
 
     Returns:
         ``[B, width]``, the concatenation of cos and sin halves. The float64
@@ -75,7 +83,8 @@ def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
         float32 phase error is visible.
 
     Raises:
-        ValueError: If ``width`` is odd, or if ``position`` is not 1-D.
+        ValueError: If ``width`` is odd, if ``position`` is not 1-D, or if
+            ``precision`` is unknown.
     """
     if width % 2 != 0:
         raise ValueError(f"sinusoidal_embedding: width must be even, got {width}")
@@ -86,6 +95,12 @@ def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
         )
     half = width // 2
     dtype = position.dtype if position.is_floating_point() else torch.float32
+    if precision == "float32":
+        exponent = -math.log(10000) * torch.arange(half, dtype=torch.float32, device=position.device)
+        angles = position.float()[:, None] * torch.exp(exponent / half)[None, :]
+        return torch.cat([angles.cos(), angles.sin()], dim=1).to(dtype)
+    if precision != "float64":
+        raise ValueError(f"sinusoidal_embedding: precision must be float64 or float32, got {precision!r}")
     scales = torch.pow(
         10000,
         -torch.arange(half, dtype=torch.float64,
@@ -210,6 +225,48 @@ def assemble_freqs_3d(parts: Sequence[Tensor],
     ], dim=-1).reshape(t * h * w, 1, -1)
 
 
+def rope_freqs_from_positions(dim: int, positions: Tensor, theta: float = 10000.0, *,
+                              complex_dtype: torch.dtype = torch.complex128) -> Tensor:
+    """Build per-token RoPE frequencies from explicit ``(t, h, w)`` coordinates.
+
+    The axis split is the one ``rope_freqs_3d`` uses. Coordinates may be
+    fractional or negative, which a lookup table indexed by integer position
+    cannot express: LingBot-VA places action steps at ``f + (j + 1) / (T + 1)``
+    on the time axis and at -1 on both spatial axes.
+
+    Args:
+        dim: Head width, the sum of the three axis widths.
+        positions: ``[L, 3]`` coordinates. The phase is computed in float64.
+        theta: Base of the geometric frequency progression.
+        complex_dtype: ``complex128`` keeps the float64 phase;
+            ``complex64`` rounds the phase to float32 before the polar form,
+            which is what a float32 rotary kernel consumes.
+
+    Returns:
+        ``[L, 1, dim / 2]`` complex frequencies on ``positions``' device.
+
+    Raises:
+        ValueError: If ``dim`` is not positive and even, ``positions`` is not
+            ``[L, 3]``, or ``complex_dtype`` is not complex.
+    """
+    if dim <= 0 or dim % 2:
+        raise ValueError(f"rope_freqs_from_positions: dim must be positive and even, got {dim}")
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError(f"rope_freqs_from_positions: positions must be [L, 3], got {tuple(positions.shape)}")
+    if complex_dtype not in (torch.complex64, torch.complex128):
+        raise ValueError(f"rope_freqs_from_positions: complex_dtype must be complex, got {complex_dtype}")
+    spatial = 2 * (dim // 6)
+    coords = positions.to(torch.float64)
+    phases = []
+    for axis, width in enumerate((dim - 2 * spatial, spatial, spatial)):
+        exponents = torch.arange(0, width, 2, dtype=torch.float64, device=coords.device) / width
+        phases.append(coords[:, axis, None] * (1.0 / theta ** exponents))
+    phase = torch.cat(phases, dim=-1)
+    if complex_dtype is torch.complex64:
+        phase = phase.float()
+    return torch.polar(torch.ones_like(phase), phase).unsqueeze(1)
+
+
 def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:
     """Apply RoPE to a 4-D activation tensor.
 
@@ -217,6 +274,9 @@ def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:
     rearranges internally; this one takes 4-D directly because ``QKV``
     already stores heads and head_dim on separate axes (required by the V3
     check). The numerics are identical.
+
+    The rotation runs in the precision of ``freqs``: ``complex128`` tables
+    rotate in float64 (the existing Wan path), ``complex64`` ones in float32.
 
     Args:
         x: ``[B, L, H, D]`` activations.
@@ -238,8 +298,9 @@ def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:
             f"rope_apply: frequency table covers only {freqs.shape[0]} "
             f"positions, but the sequence length is {length}"
         )
+    real = torch.float32 if freqs.dtype == torch.complex64 else torch.float64
     pairs = torch.view_as_complex(
-        x.to(torch.float64).reshape(*x.shape[:-1], -1, 2))
+        x.to(real).reshape(*x.shape[:-1], -1, 2))
     rotated = torch.view_as_real(pairs * freqs[:length].to(x.device))
     return rotated.flatten(3).to(x.dtype)
 
@@ -257,15 +318,20 @@ class RMSNorm(nn.Module):
         weight: ``[width]`` learnable scale.
     """
 
-    def __init__(self, width: int, *, eps: float = 1e-6) -> None:
+    def __init__(self, width: int, *, eps: float = 1e-6,
+                 weight_in_fp32: bool = False) -> None:
         """Create the norm.
 
         Args:
             width: Vector width, normally ``num_heads * head_dim``.
             eps: Variance epsilon.
+            weight_in_fp32: Multiply by the weight in float32 before casting
+                back, as TransformerEngine's ``RMSNorm`` does. The default
+                casts first and multiplies in the input dtype.
         """
         super().__init__()
         self.eps = eps
+        self.weight_in_fp32 = weight_in_fp32
         self.weight = nn.Parameter(torch.ones(width))
 
     def forward(self, x: Tensor) -> Tensor:
@@ -280,6 +346,8 @@ class RMSNorm(nn.Module):
         dtype = x.dtype
         x32 = x.float()
         normed = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)
+        if self.weight_in_fp32:
+            return (normed * self.weight.float()).to(dtype)
         return normed.to(dtype) * self.weight
 
 
@@ -317,6 +385,16 @@ class FP32LayerNorm(nn.LayerNorm):
                             self.eps).type_as(x)
 
 
+NormFactory = Callable[..., nn.Module]
+"""``fn(width, *, eps) -> module`` building one q/k RMSNorm."""
+
+
+def _qk_norm(width: int, *, eps: float, enabled: bool, norm_cls: NormFactory | None) -> nn.Module:
+    if not enabled:
+        return nn.Identity()
+    return (RMSNorm if norm_cls is None else norm_cls)(width, eps=eps)
+
+
 class SelfAttentionIO(nn.Module):
     """The two halves of self-attention: QKV (``qkv``) and output projection.
 
@@ -331,7 +409,8 @@ class SelfAttentionIO(nn.Module):
     """
 
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
-                 eps: float = 1e-6, qk_norm: bool = True) -> None:
+                 eps: float = 1e-6, qk_norm: bool = True,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         """Build the projections and optional q/k norms.
 
         Args:
@@ -340,6 +419,7 @@ class SelfAttentionIO(nn.Module):
             head_dim: Per-head width; attn_width is num_heads * head_dim.
             eps: Epsilon for the q/k RMSNorms.
             qk_norm: When False, ``norm_q`` / ``norm_k`` are Identity.
+            qk_norm_cls: Factory for the q/k norms; ``RMSNorm`` by default.
         """
         super().__init__()
         self.num_heads = num_heads
@@ -349,8 +429,8 @@ class SelfAttentionIO(nn.Module):
         self.k = nn.Linear(residual_width, attn_width)
         self.v = nn.Linear(residual_width, attn_width)
         self.o = nn.Linear(attn_width, residual_width)
-        self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
-        self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.norm_q = _qk_norm(attn_width, eps=eps, enabled=qk_norm, norm_cls=qk_norm_cls)
+        self.norm_k = _qk_norm(attn_width, eps=eps, enabled=qk_norm, norm_cls=qk_norm_cls)
 
     def _heads(self, flat: Tensor) -> Tensor:
         """Split an ``attn_width`` axis into ``(num_heads, head_dim)``."""
@@ -398,7 +478,8 @@ class _CrossKV(nn.Module):
     """
 
     def __init__(self, *, context_width: int, attn_width: int,
-                 eps: float, qk_norm: bool) -> None:
+                 eps: float, qk_norm: bool,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         """Build the k/v projections and the optional key norm.
 
         Args:
@@ -406,11 +487,12 @@ class _CrossKV(nn.Module):
             attn_width: num_heads * head_dim.
             eps: Epsilon for ``norm_k``.
             qk_norm: When False, ``norm_k`` is Identity.
+            qk_norm_cls: Factory for ``norm_k``; ``RMSNorm`` by default.
         """
         super().__init__()
         self.k = nn.Linear(context_width, attn_width)
         self.v = nn.Linear(context_width, attn_width)
-        self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k = _qk_norm(attn_width, eps=eps, enabled=qk_norm, norm_cls=qk_norm_cls)
 
 
 class SlottedCrossAttention(nn.Module):
@@ -438,7 +520,8 @@ class SlottedCrossAttention(nn.Module):
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
                  slots: Sequence[str], eps: float = 1e-6,
                  qk_norm: bool = True,
-                 context_widths: Mapping[str, int] | None = None) -> None:
+                 context_widths: Mapping[str, int] | None = None,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         """Build the query side and one KV group per slot.
 
         Args:
@@ -449,6 +532,7 @@ class SlottedCrossAttention(nn.Module):
             eps: Epsilon for the RMSNorms.
             qk_norm: When False, the q/k norms are Identity.
             context_widths: Per-slot input widths, defaulting to residual_width.
+            qk_norm_cls: Factory for the q/k norms; ``RMSNorm`` by default.
 
         Raises:
             ValueError: If there are no slots, or a width override names
@@ -474,10 +558,11 @@ class SlottedCrossAttention(nn.Module):
         attn_width = num_heads * head_dim
         self.q = nn.Linear(residual_width, attn_width)
         self.o = nn.Linear(attn_width, residual_width)
-        self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.norm_q = _qk_norm(attn_width, eps=eps, enabled=qk_norm, norm_cls=qk_norm_cls)
         self.kv = nn.ModuleDict({
             slot: _CrossKV(context_width=widths.get(slot, residual_width),
-                           attn_width=attn_width, eps=eps, qk_norm=qk_norm)
+                           attn_width=attn_width, eps=eps, qk_norm=qk_norm,
+                           qk_norm_cls=qk_norm_cls)
             for slot in self.slots
         })
 
@@ -559,6 +644,77 @@ class SlottedCrossAttention(nn.Module):
             f"expected the context's [{batch}, {length}] or [{batch}, {queries}, {length}]")
 
 
+class _MLPProj(nn.Module):
+    """``LayerNorm -> Linear -> GELU -> Linear -> LayerNorm``, held in ``proj``.
+
+    The submodule names stay ``proj.{0,1,3,4}``: the existing CLIP projector
+    (``MLPProj`` in ``wan_video_dit.py:301-311``) has exactly this shape, and
+    renaming would stop checkpoints from matching.
+    """
+
+    def __init__(self, in_width: int, out_width: int) -> None:
+        """Build the five-stage projector.
+
+        Args:
+            in_width: Input width.
+            out_width: Output width.
+        """
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.LayerNorm(in_width),
+            nn.Linear(in_width, in_width),
+            nn.GELU(),
+            nn.Linear(in_width, out_width),
+            nn.LayerNorm(out_width),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.proj(x)
+
+
+def build_context_projector(form: str, *, in_width: int,
+                            out_width: int) -> nn.Module:
+    """Build a condition projector from input width to slot width.
+
+    The provider selects one of three projector forms per slot:
+      - ``"mlp2"`` = ``Linear -> GELU(tanh) -> Linear``, the existing
+        ``text_embedding`` (``wan_video_dit.py:373-377``);
+      - ``"mlp_proj"`` = the five-stage form with two LayerNorms, the
+        existing ``img_emb`` (``:398``, the CLIP path).
+      - ``"identity"`` passes the condition at its declared width.
+
+    The form lives in ``Spec.params["context_proj"]``. The stream uses the
+    projector's output width for that slot's K/V projections in every layer.
+
+    Args:
+        form: ``"mlp2"``, ``"mlp_proj"`` or ``"identity"``.
+        in_width: Condition width before projection.
+        out_width: Width consumed by the cross-attention slot.
+
+    Returns:
+        The projector module.
+
+    Raises:
+        ValueError: If the projector form or its widths are incompatible.
+    """
+    if form == "identity":
+        if in_width != out_width:
+            raise ValueError(f"identity context projector requires matching widths, got {in_width} and {out_width}")
+        return nn.Identity()
+    if form == "mlp2":
+        return nn.Sequential(
+            nn.Linear(in_width, out_width),
+            nn.GELU(approximate="tanh"),
+            nn.Linear(out_width, out_width),
+        )
+    if form == "mlp_proj":
+        return _MLPProj(in_width, out_width)
+    raise ValueError(
+        f"build_context_projector: unknown projector shape {form!r}; "
+        "valid names are 'mlp2', 'mlp_proj' and 'identity'"
+    )
+
+
 class WanDiTBlock(nn.Module):
     """One WAN-family layer, split into ``attention_io`` and ``post_attention``.
 
@@ -579,21 +735,23 @@ class WanDiTBlock(nn.Module):
                  cross_kv_slots: Sequence[str] = (),
                  eps: float = 1e-6, qk_norm: bool = True,
                  cross_attn_norm: bool = True, cross_kv_widths: Mapping[str, int] | None = None,
-                 norm_cls: type[nn.LayerNorm] | None = None) -> None:
+                 norm_cls: type[nn.LayerNorm] | None = None,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         super().__init__()
         if cross_kv_widths and not cross_kv_slots:
             raise ValueError("WanDiTBlock received cross_kv_widths without cross_kv_slots")
         norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
         self.self_attn = SelfAttentionIO(
             residual_width=residual_width, num_heads=num_heads,
-            head_dim=head_dim, eps=eps, qk_norm=qk_norm)
+            head_dim=head_dim, eps=eps, qk_norm=qk_norm, qk_norm_cls=qk_norm_cls)
         self.norm1 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         self.norm2 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
             self.cross_attn = SlottedCrossAttention(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
-                qk_norm=qk_norm, context_widths=cross_kv_widths)
+                qk_norm=qk_norm, context_widths=cross_kv_widths,
+                qk_norm_cls=qk_norm_cls)
             self.norm3 = norm_cls(
                 residual_width, eps=eps, elementwise_affine=cross_attn_norm)
         else:
@@ -697,3 +855,116 @@ class WanDiTBlock(nn.Module):
                                     key_valid=context_key_valid)
         gated = self.ffn(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x + gate_mlp * gated
+
+
+class WanSharedTrunk(nn.Module):
+    """One stack of ``WanDiTBlock`` layers that every stream of a group runs through.
+
+    The parameter namespace of an ``AttentionGroup`` declaring a ``TrunkSpec``:
+    the streams keep only their entries (tokenizer, time embedding, RoPE) and
+    the layers live here, under ``trunks.<group>.*``. ``SharedTrunkEngine``
+    drives it; the trunk itself does no attention and holds no layout.
+
+    Besides the layers it owns the two pieces the streams share once their
+    tokens are concatenated:
+      ``context_embedding.<slot>``  one projector per cross-attention slot,
+                                    applied once per forward
+      ``norm_out`` + ``output_modulation``  the shared output norm and its
+                                    two-slot modulation (``shift``, ``scale``)
+                                    driven by each token's timestep embedding
+
+    Attributes:
+        slots: The modulation slot table shared by every stream of the group.
+    """
+
+    def __init__(self, *, group: Any, geometry: Any, world: Any,
+                 cross_kv_slots: Sequence[str] = (),
+                 context_proj: Mapping[str, str] | None = None,
+                 eps: float = 1e-6, qk_norm: bool = True,
+                 cross_attn_norm: bool = True,
+                 norm_cls: type[nn.LayerNorm] | None = None,
+                 qk_norm_cls: NormFactory | None = None) -> None:
+        """Build the shared layers from the group's (identical) stream shapes.
+
+        Args:
+            group: The ``AttentionGroup``; its streams agree on every width.
+            geometry: Shared geometry (unused, part of the build context).
+            world: The world model spec holding the condition widths.
+            cross_kv_slots: The ``TrunkSpec`` slots every layer cross-attends.
+            context_proj: Optional slot name to projector form (``mlp2``
+                by default).
+            eps: Norm epsilon.
+            qk_norm: Whether to use RMSNorm on q and k.
+            cross_attn_norm: Whether the cross-attention norm is affine.
+            norm_cls: LayerNorm implementation for the residual norms.
+            qk_norm_cls: Factory for the q/k norms.
+        """
+        super().__init__()
+        del geometry
+        spec = group.streams[0]
+        width = spec.residual_width
+        self.slots = spec.modulation_slots
+        forms = dict(context_proj or {})
+        unknown = sorted(set(forms) - set(cross_kv_slots))
+        if unknown:
+            raise ValueError(f"WanSharedTrunk: context_proj names slots {unknown} outside {list(cross_kv_slots)}")
+        self.context_embedding = nn.ModuleDict({
+            slot: build_context_projector(forms.get(slot, "mlp2"),
+                                          in_width=_slot_width(world, slot), out_width=width)
+            for slot in cross_kv_slots
+        })
+        self.blocks = nn.ModuleList([
+            WanDiTBlock(residual_width=width, num_heads=spec.num_heads, head_dim=spec.head_dim,
+                        ffn_width=spec.mlp_width, num_modulation_slots=self.slots.width,
+                        cross_kv_slots=tuple(cross_kv_slots), eps=eps, qk_norm=qk_norm,
+                        cross_attn_norm=cross_attn_norm, norm_cls=norm_cls, qk_norm_cls=qk_norm_cls)
+            for _ in range(group.num_layers)
+        ])
+        norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
+        self.norm_out = norm_cls(width, eps=eps, elementwise_affine=False)
+        self.output_modulation = nn.Parameter(torch.randn(1, 2, width) / width ** 0.5)
+
+    def embed_context(self, conditions: Any) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+        """Project each cross-attention slot once for every layer.
+
+        Args:
+            conditions: The step's ``ConditionBus``.
+
+        Returns:
+            Slot name to projected ``[B, Lc, W]`` context, and slot name to
+            ``[B, Lc]`` key mask for the slots whose condition carries one.
+        """
+        context: dict[str, Tensor] = {}
+        masks: dict[str, Tensor] = {}
+        for slot, projector in self.context_embedding.items():
+            condition = conditions.require(slot)
+            context[slot] = projector(condition.value)
+            if condition.key_valid is not None:
+                masks[slot] = condition.key_valid
+        return context, masks
+
+    def layer_slots(self, layer_id: int, modulation: Tensor) -> dict[str, Tensor]:
+        """Add one layer's learnable modulation to ``[B, L, slots, W]`` and unpack it."""
+        block = self.blocks[layer_id]
+        return self.slots.unpack(block.combine_modulation(modulation), slot_axis=-2)
+
+    def finalize(self, hidden: Tensor, t_embed: Tensor) -> Tensor:
+        """Shared output norm with per-token ``(shift, scale)`` from ``t_embed``.
+
+        Args:
+            hidden: ``[B, L, W]`` residual after the last layer.
+            t_embed: ``[B, L, W]`` per-token timestep embedding.
+
+        Returns:
+            ``[B, L, W]`` ready for the per-stream output heads.
+        """
+        table = self.output_modulation.to(dtype=hidden.dtype) + t_embed.to(dtype=hidden.dtype).unsqueeze(-2)
+        shift, scale = table.unbind(dim=-2)
+        return modulate(self.norm_out(hidden), shift, scale)
+
+
+def _slot_width(world: Any, slot: str) -> int:
+    width = world.condition(slot).width
+    if width is None:
+        raise ValueError(f"condition {slot!r} feeds a trunk cross-attention slot but declares no width")
+    return width

@@ -14,9 +14,9 @@ score_mod path.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 from torch import Tensor
@@ -26,7 +26,7 @@ from ..layout import LabelView, TokenLayout
 if TYPE_CHECKING:  # avoid a combine <-> mask import cycle
     from .mask import CompiledMask
 
-__all__ = ["Predicate", "Visibility", "from_predicate", "ALWAYS_VISIBLE"]
+__all__ = ["Predicate", "Visibility", "VisibilitySampler", "from_predicate", "ALWAYS_VISIBLE"]
 
 
 # Type of a predicate function: given the label views of the query side and the
@@ -174,3 +174,23 @@ ALWAYS_VISIBLE = Visibility(
 )
 """Fully visible. Rules degrade to this when a label is absent, rather than
 raising (the default semantics of §3.2)."""
+
+
+@runtime_checkable
+class VisibilitySampler(Protocol):
+    """Visibility drawn per training step from a finite parameter space.
+
+    Some models randomize their attention pattern each step (LingBot-VA draws
+    a chunk size and a window). ``draw`` picks this step's key with the
+    global torch RNG; ``visibility`` builds the per-stream query-side rules
+    for a key, in the shape of ``WorldModelSpec.visibility``. The key must be
+    hashable: the core evaluates and caches the plan per key and layout.
+    """
+
+    def draw(self) -> Hashable:
+        """Return this step's key."""
+        ...
+
+    def visibility(self, key: Hashable) -> Mapping[str, Visibility]:
+        """Return stream name to its query-side visibility for ``key``."""
+        ...

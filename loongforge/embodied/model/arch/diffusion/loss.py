@@ -42,7 +42,7 @@ from ..loss_proto import (
     WeightInputs,
     _check_loss_mask,
 )
-from .timesteps import Constant, TimestepSampler, UniformShift
+from .timesteps import Constant, TimestepSampler, UniformShift, shifted_grid
 
 if TYPE_CHECKING:
     from ..geometry import GeometrySpec
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BatchGate",
+    "BatchKeyMask",
     "Bsmntw",
     "CosineDistance",
     "FrameDeltaTarget",
@@ -60,6 +61,7 @@ __all__ = [
     "MeanSquaredError",
     "PooledMaskedMean",
     "SampleMean",
+    "UnitMaskedMean",
     "TimestepThresholdGate",
     "TokenMeanSquaredError",
     "VideoLossMask",
@@ -392,6 +394,120 @@ class MaskedMean(Reducer):
     @staticmethod
     def _expand(value: Tensor, error: Tensor) -> Tensor:
         return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
+
+
+@dataclass(frozen=True)
+class UnitMaskedMean(Reducer):
+    """Masked mean inside each unit, then the plain mean over all units.
+
+    A unit is one latent frame of one sample. Per unit the reduction is
+    ``sum(error * weight * valid) / (sum(valid) + eps)``; the term is the mean
+    of that over every ``(sample, unit)``, so a unit with no valid element
+    contributes 0 and still counts in the denominator. This is LingBot-VA's
+    reduction for both its video and its action loss.
+
+    Units are read off the error's layout: axis 2 of a 5-D ``[B, C, F, H, W]``
+    error, or ``F`` contiguous groups of the token axis of a 3-D ``[B, F * T,
+    D]`` error, ``F`` taken from the frame weight. Without a frame weight a
+    3-D error is one unit per sample.
+
+    Attributes:
+        eps: Added to every unit's valid count.
+    """
+
+    eps: float = 1e-6
+
+    def check(self, loss: LossSpec) -> None:
+        if loss.gate is not None:
+            raise ValueError(f"LossSpec({loss.name!r}).gate is incompatible with UnitMaskedMean")
+        if not loss.objective.elementwise:
+            raise ValueError(f"LossSpec({loss.name!r}): UnitMaskedMean needs an elementwise objective")
+        if loss.broadcast.axes not in ((), ("frame",)):
+            raise ValueError(f"LossSpec({loss.name!r}): UnitMaskedMean weights per sample or per frame")
+
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        if inputs.active is not None:
+            raise ValueError("UnitMaskedMean does not gate samples")
+        error = objective.unreduced(inputs.prediction, inputs.target).float()
+        valid = inputs.valid_mask
+        if valid is not None:
+            valid = valid.to(device=error.device, dtype=torch.bool).expand_as(error)
+            error = error.masked_fill(~valid, 0.0)
+        weight = inputs.weight
+        batch = error.shape[0]
+        if error.ndim == 5:
+            units = error.shape[2]
+        elif error.ndim == 3 and weight is not None and weight.ndim == 2:
+            units = weight.shape[1]
+        elif error.ndim == 3:
+            units = 1
+        else:
+            raise ValueError(f"UnitMaskedMean takes 5-D video or 3-D token errors, got {tuple(error.shape)}")
+        if weight is not None:
+            weight = weight.to(device=error.device, dtype=error.dtype)
+            if weight.ndim == 0:
+                weight = weight.reshape(1, 1).expand(batch, 1)
+            weight = weight.reshape(batch, -1)
+            if weight.shape[1] not in (1, units):
+                raise ValueError(f"UnitMaskedMean weight {tuple(weight.shape)} does not match {units} units")
+        if error.ndim == 5:
+            error = error.movedim(2, 1).reshape(batch, units, -1)
+            valid = None if valid is None else valid.movedim(2, 1).reshape(batch, units, -1)
+        else:
+            if error.shape[1] % units:
+                raise ValueError(f"UnitMaskedMean: {error.shape[1]} tokens do not split into {units} frames")
+            error = error.reshape(batch, units, -1)
+            valid = None if valid is None else valid.reshape(batch, units, -1)
+        if weight is not None:
+            error = error * weight[:, :, None]
+        count = (error.new_full((batch, units), float(error.shape[2])) if valid is None
+                 else valid.sum(dim=2, dtype=error.dtype))
+        return (error.sum(dim=2) / (count + self.eps)).mean()
+
+
+@dataclass(frozen=True)
+class BatchKeyMask(DeclaresBatchInputs):
+    """An element mask read verbatim from the batch, True where the element counts.
+
+    Serves both as a ``StreamNoising.value_mask`` (``__call__``) and as a loss
+    mask (``valid``). The batch tensor must already have the raw tensor's
+    shape; nothing is folded or broadcast.
+
+    Attributes:
+        key: Batch key of the bool mask.
+    """
+
+    key: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not self.key:
+            raise ValueError(f"BatchKeyMask.key must be a non-empty string, got {self.key!r}")
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return ((self.key, torch.bool),)
+
+    @property
+    def batch_keys(self) -> tuple[str, ...]:
+        return (self.key,)
+
+    @property
+    def mask_kind(self) -> Literal["unit", "element"]:
+        return "element"
+
+    def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
+              temporal_stride: int = 1) -> Tensor | None:
+        mask = batch.get(self.key)
+        if mask is None:
+            return None
+        if not isinstance(mask, Tensor) or tuple(mask.shape) != tuple(raw.shape):
+            shape = tuple(mask.shape) if isinstance(mask, Tensor) else type(mask).__name__
+            raise ValueError(f"stream {stream!r}: batch[{self.key!r}] must have the raw shape {tuple(raw.shape)}, "
+                             f"got {shape}")
+        return mask.to(device=raw.device, dtype=torch.bool)
+
+    def __call__(self, batch: Mapping[str, Any], raw: Tensor) -> Tensor | None:
+        return self.valid(batch, raw, stream=self.key)
 
 
 def _require_all(condition: Tensor, message: str) -> None:
@@ -1018,9 +1134,13 @@ class Bsmntw(TimestepWeight):
 
     Attributes:
         eps: Floor added to the normalizer; master uses 1e-10.
+        grid_dtype: Precision of the grid statistics. ``float32`` computes
+            them on the float32 ``shifted_grid`` exactly as LingBot-VA's
+            scheduler builds its weight table: ``(y - min) * (N / sum)``.
     """
 
     eps: float = 1e-10
+    grid_dtype: torch.dtype = torch.float64
     preserves_timestep_axes: ClassVar[bool] = True
 
     def check(self, sampler: TimestepSampler, *, loss: str) -> None:
@@ -1036,13 +1156,26 @@ class Bsmntw(TimestepWeight):
                 f"grid, but the source stream draws from {type(sampler.distribution).__name__}")
 
     def __call__(self, inputs: WeightInputs) -> Tensor:
-        y_min, norm = _bsmntw_stats(float(inputs.sampler.distribution.shift),
-                                    int(inputs.num_train_timesteps))
+        shift = float(inputs.sampler.distribution.shift)
         t = inputs.t.to(dtype=torch.float32)
         steps = float(inputs.num_train_timesteps)
         y = torch.exp(-2.0 * ((t - (steps / 2.0)) / steps) ** 2)
-        weight = (y - y_min) / (norm + self.eps)
+        if self.grid_dtype == torch.float32:
+            y_min, scale = _bsmntw_stats_fp32(shift, int(inputs.num_train_timesteps))
+            weight = (y - y_min) * scale
+        else:
+            y_min, norm = _bsmntw_stats(shift, int(inputs.num_train_timesteps))
+            weight = (y - y_min) / (norm + self.eps)
         return weight.reshape(()) if weight.numel() == 1 else weight
+
+
+@lru_cache(maxsize=None)
+def _bsmntw_stats_fp32(shift: float, steps: int) -> tuple[float, float]:
+    """Minimum and ``N / sum`` scale of the bell curve on the float32 grid."""
+    t = shifted_grid(shift, steps) * steps
+    y = torch.exp(-2 * ((t - steps / 2) / steps) ** 2)
+    shifted = y - y.min()
+    return float(y.min()), float(steps / shifted.sum())
 
 
 @dataclass(frozen=True)

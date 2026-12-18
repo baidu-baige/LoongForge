@@ -12,6 +12,7 @@ from loongforge.embodied.data.datasets.transforms.registry import (
 
 
 @register_transform_builder("lingbot_va")
+@register_transform_builder("arch_lingbot_va")
 def build_lingbot_va_transforms(ctx: TransformBuilderContext):
     """Return no per-sample transforms for LingBot latent datasets.
 

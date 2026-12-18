@@ -11,7 +11,8 @@ from .conditions import (
 )
 from .engine import (
     AttentionGroup, EngineOutput, FrozenStreamAdapter, FrozenStreamExecution,
-    SplitStreamAttention, StreamEngine, assert_shape_signature,
+    JointAttentionEngine, SharedTrunkEngine, SplitStreamAttention, StreamEngine,
+    TrunkSpec, assert_shape_signature,
 )
 from .registry import (
     STREAMS, StreamAdapter, StreamRegistry, plan_from_legacy_mask,
@@ -34,8 +35,8 @@ __all__ = [
     "KVRoute",
     # engine
     "AttentionGroup", "EngineOutput", "FrozenStreamAdapter",
-    "FrozenStreamExecution", "SplitStreamAttention", "StreamEngine",
-    "assert_shape_signature",
+    "FrozenStreamExecution", "JointAttentionEngine", "SharedTrunkEngine",
+    "SplitStreamAttention", "StreamEngine", "TrunkSpec", "assert_shape_signature",
     # cache
     "CacheSignature", "CacheScope",
     # registry

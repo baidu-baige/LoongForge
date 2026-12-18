@@ -25,6 +25,10 @@ a different number of parameters):
                       The existing ``semantic_future`` computes
                       ``1 - cos`` directly on the 3072-dim raw hidden
                       state (``losses.py:58-72``); it has no projection.
+``patch_linear``      ``head`` Linear + patch unflatten, no norm. The
+                      LingBot-VA video head, whose output norm is shared
+                      with the action head and lives in the trunk. The
+                      frame count is read off the token count.
 ====================  ==================================================
 
 The form name is a **pure implementation detail**, so it travels in the
@@ -56,7 +60,7 @@ if TYPE_CHECKING:          # typing only; not imported at runtime, to avoid a
     from ..streams.conditions import Condition
 
 __all__ = ["IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
-           "build_flow_head", "flow_head_form"]
+           "PatchLinearHead", "build_flow_head", "flow_head_form"]
 
 
 class _HeadBase(nn.Module):
@@ -315,14 +319,46 @@ class PatchFlowHead(_HeadBase):
                 f"head {self.spec.name!r} got {tokens.shape[1]} tokens, "
                 f"fewer than video_seq_len={real}"
             )
-        patch_t, patch_h, patch_w = self.patch_size
-        batch = tokens.shape[0]
-        grid = tokens[:, :real].view(batch, frames, rows, cols,
-                                     patch_t, patch_h, patch_w,
-                                     self.spec.output_width)
-        grid = grid.permute(0, 7, 1, 4, 2, 5, 3, 6)
-        return grid.reshape(batch, self.spec.output_width,
-                            frames * patch_t, rows * patch_h, cols * patch_w)
+        return _unpatchify(tokens[:, :real], (frames, rows, cols), self.patch_size,
+                           self.spec.output_width)
+
+
+def _unpatchify(tokens: Tensor, grid: tuple[int, int, int], patch: tuple[int, ...],
+                channels: int) -> Tensor:
+    """``[B, f*h*w, (pt ph pw C)]`` to ``[B, C, f*pt, h*ph, w*pw]``."""
+    frames, rows, cols = grid
+    patch_t, patch_h, patch_w = patch
+    batch = tokens.shape[0]
+    cells = tokens.reshape(batch, frames, rows, cols, patch_t, patch_h, patch_w, channels)
+    cells = cells.permute(0, 7, 1, 4, 2, 5, 3, 6)
+    return cells.reshape(batch, channels, frames * patch_t, rows * patch_h, cols * patch_w)
+
+
+class PatchLinearHead(_HeadBase):
+    """Video flow head without norm or modulation: ``head`` Linear + unflatten.
+
+    The spatial grid comes from the geometry and the frame count from the
+    token count, so the head follows a ``dynamic_frames`` geometry. Any
+    output norm runs before it, inside the source stream's trunk.
+    """
+
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
+                 world: WorldModelSpec) -> None:
+        super().__init__(spec=spec, geometry=geometry, world=world)
+        self.patch_size = tuple(geometry.patch_size)
+        self.head = nn.Linear(self.input_width, spec.output_width * math.prod(self.patch_size))
+
+    def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
+                conditions: Mapping[str, Condition]) -> Tensor:
+        self._check_timestep_embedding(timestep_embedding)
+        tokens = self.head(self._check_hidden(hidden))
+        _, rows, cols = self.geometry.patch_grid
+        if tokens.shape[1] % (rows * cols):
+            raise ValueError(
+                f"head {self.spec.name!r}: {tokens.shape[1]} tokens do not fill whole "
+                f"{rows}x{cols} latent frames")
+        frames = tokens.shape[1] // (rows * cols)
+        return _unpatchify(tokens, (frames, rows, cols), self.patch_size, self.spec.output_width)
 
 
 _FORMS: dict[str, type[_HeadBase]] = {
@@ -330,6 +366,7 @@ _FORMS: dict[str, type[_HeadBase]] = {
     "linear": LinearHead,
     "norm_linear": NormLinearHead,
     "patch_flow": PatchFlowHead,
+    "patch_linear": PatchLinearHead,
 }
 
 

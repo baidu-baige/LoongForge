@@ -1,0 +1,64 @@
+# LingBot-VA (RoboTwin) on the five-layer ``arch`` spec.
+#
+# Launch:
+#   torchrun ... loongforge/embodied/train.py --model-name arch_lingbot_va_robotwin \
+#       --dataset-strategy lingbot_va --pretrained-checkpoint <lingbot-va model dir>
+#
+# The legacy implementation keeps ``--model-name lingbot_va_robotwin``. Topology
+# (shared trunk, teacher-forcing context copies, chunk/window visibility, loss
+# table) is Python code in ``model/arch/factory/lingbot_va/spec.py``; this file
+# only moves numbers. The checkpoint directory holds a Diffusers
+# ``transformer/``; the dataset ships cached latents and text embeddings, so
+# there are no frozen towers.
+
+model:
+  dtype: bfloat16
+
+  # Latent grid of one sample. The latent frame count varies per episode and
+  # is read off each batch; ``num_frames`` is only the nominal value used for
+  # construction checks. RoboTwin stacks the two wrist cameras (8 x 10 each,
+  # side by side) under the 16 x 20 head camera: 24 x 20. Each latent frame
+  # carries 4 x frame_stride = 16 action steps.
+  geometry:
+    frame_height: 24
+    frame_width: 20
+    num_frames: 10
+    action_video_freq_ratio: 16
+
+  # Per-frame timesteps on the 1000-step shift grid. ``context_noisy_prob`` is
+  # the chance per step that the teacher-forcing copy is lightly noised.
+  diffusion:
+    video:  {shift: 5.0, context_noisy_prob: 0.5}
+    action: {shift: 1.0, context_noisy_prob: 0.0}
+
+  heads: {video_flow: {weight: 1.0}, action_flow: {weight: 1.0}}
+
+  hidden_size: 3072
+  num_heads: 24
+  ffn_width: 14336
+  num_layers: 30
+  text_dim: 4096
+  latent_channels: 48
+  action_dim: 30
+  # Upper bounds of the chunk size and window drawn each step.
+  chunk_size: 4
+  window_size: 64
+  checkpoint_layers: false
+  compiled_flex: true
+
+data:
+  dataset_path: null
+  empty_emb_path: null
+  obs_cam_keys: [observation.images.cam_high, observation.images.cam_left_wrist, observation.images.cam_right_wrist]
+  inverse_used_action_channel_ids: [0,1,2,3,4,5,6,8,9,10,11,12,13,14,16,16,16,16,16,16,16,16,16,16,16,16,16,16,7,15]
+  norm_q01: [-0.06172713458538055,-3.6716461181640625e-05,-0.08783501386642456,-1,-1,-1,-1,-0.3547105032205582,-1.3113021850585938e-06,-0.11975435614585876,-1,-1,-1,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  norm_q99: [0.3462600058317184,0.39966784834861746,0.14745532035827624,1,1,1,1,0.034201726913452024,0.39142737388610793,0.1792279863357542,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1]
+  cfg_prob: 0.1
+  env_type: robotwin_tshape
+  revision: v2.1
+  video_backend: pyav
+  action_dim: 30
+  latent_dir_name: latents
+  metadata_filename: info.json
+  allow_missing_lerobot: false
+  pad_to_multiple: 1
