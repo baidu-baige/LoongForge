@@ -13,6 +13,8 @@ from loongforge.embodied.agent.vla.obs_adapter import ARMS, joint_state
 # Window-level peak-to-peak tolerances across `still_chunks` consecutive chunks.
 DEFAULT_JOINT_MOTION_RAD = 0.025
 DEFAULT_GRIPPER_MOTION = 0.025
+DEFAULT_GRIPPER_STEADY_NET = 0.010
+DEFAULT_GRIPPER_DIRECTION_CONSISTENCY = 0.85
 DEFAULT_STILL_CHUNKS = 5
 DEFAULT_WARMUP_CHUNKS = 2
 DEFAULT_PIXEL_DIFF_THRESHOLD = 3.0
@@ -75,17 +77,23 @@ class Sys1Monitor:
         *,
         joint_motion_rad: float = DEFAULT_JOINT_MOTION_RAD,
         gripper_motion: float = DEFAULT_GRIPPER_MOTION,
+        gripper_steady_net: float = DEFAULT_GRIPPER_STEADY_NET,
+        gripper_direction_consistency: float = DEFAULT_GRIPPER_DIRECTION_CONSISTENCY,
         still_chunks: int = DEFAULT_STILL_CHUNKS,
         warmup_chunks: int = DEFAULT_WARMUP_CHUNKS,
         pixel_diff_threshold: float = DEFAULT_PIXEL_DIFF_THRESHOLD,
         lag_steps: int = DEFAULT_LAG_STEPS,
     ) -> None:
-        if not (arm_step_rad > 0 and joint_motion_rad >= 0 and gripper_motion >= 0):
+        if not (arm_step_rad > 0 and joint_motion_rad >= 0 and gripper_motion >= 0 and gripper_steady_net >= 0):
             raise ValueError("Invalid motion tolerances")
+        if not (0.0 < gripper_direction_consistency <= 1.0):
+            raise ValueError("gripper_direction_consistency must be in (0, 1]")
         if still_chunks < 1 or lag_steps < 1 or warmup_chunks < 0 or pixel_diff_threshold < 0:
             raise ValueError("Monitor windows and thresholds must be valid")
         self.joint_motion_rad = joint_motion_rad
         self.gripper_motion = gripper_motion
+        self.gripper_steady_net = gripper_steady_net
+        self.gripper_direction_consistency = gripper_direction_consistency
         self.still_chunks = still_chunks
         self.warmup_chunks = warmup_chunks
         self.pixel_diff_threshold = pixel_diff_threshold
@@ -143,6 +151,17 @@ class Sys1Monitor:
         gripper_ptp = float(np.max(grippers_stack.max(axis=0) - grippers_stack.min(axis=0)))
         if joint_ptp > self.joint_motion_rad or gripper_ptp > self.gripper_motion:
             return None
+
+        # Allow slow, steady unidirectional gripper closing/opening while still catching
+        # back-and-forth micro-jitter (low net/path ratio) and full stillness.
+        if self.gripper_steady_net > 0 and grippers_stack.shape[0] >= 2:
+            deltas = np.diff(grippers_stack, axis=0)
+            net = np.abs(grippers_stack[-1] - grippers_stack[0])
+            path = np.sum(np.abs(deltas), axis=0)
+            for arm_net, arm_path in zip(net, path):
+                if arm_path > 0.0 and float(arm_net) >= self.gripper_steady_net:
+                    if float(arm_net / arm_path) >= self.gripper_direction_consistency:
+                        return None
 
         if self.pixel_diff_threshold > 0:
             pixel_mad = _max_camera_pixel_mad(self._history[0][2], self._history[-1][2])

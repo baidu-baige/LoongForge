@@ -30,12 +30,31 @@ from loongforge.embodied.agent.embodiments.robodojo.recipes import load_task_rec
 
 Pixel = Annotated[List[int], Field(min_length=2, max_length=2)]
 
+DELTA_TO_ABS_AXIS: Dict[str, str] = {
+    "dx": "x",
+    "dy": "y",
+    "dz": "z",
+    "dpitch_deg": "pitch_deg",
+    "droll_deg": "roll_deg",
+    "dyaw_deg": "yaw_deg",
+}
+
+
+def canonical_target_axis(label: str) -> Tuple[str, str, bool]:
+    """Map a ``move_eef`` target key to ``(arm, physical_axis, is_delta)``."""
+    arm, sep, axis = str(label).partition("_")
+    if not sep:
+        return "", str(label), False
+    if axis in DELTA_TO_ABS_AXIS:
+        return arm, DELTA_TO_ABS_AXIS[axis], True
+    return arm, axis, False
+
 SYSTEM_PROMPT = """You control a dual-arm robot embodiment (`robodojo-arx-x5`) through tools to complete a manipulation task.
 
 ## HOW TO ACT
 
 - You receive RGB camera images, the current world-frame grasp-point state of both arms in the exact 14 dimensions `move_eef` takes, read-only arm joint angles, and a task instruction.
-- Respond with one tool call per turn. Call `move_eef` with a `targets` dict naming only the dimensions you want to change (unnamed pose dimensions hold their current value; gripper values stay latched at your last command). For lifts, pushes, or fine adjustments, you can use relative delta keys (`left_dx`, `left_dy`, `left_dz`, `left_dpitch_deg`, `left_droll_deg`, `left_dyaw_deg`, and `right_*` equivalents) instead of computing absolute coordinates manually.
+- Respond with one tool call per turn. Call `move_eef` with a `targets` dict naming only the dimensions you want to change (unnamed pose dimensions hold their current value; gripper values stay latched at your last command). For lifts, pushes, or fine adjustments, you can use relative delta keys (`left_dx`, `left_dy`, `left_dz`, `left_dpitch_deg`, `left_droll_deg`, `left_dyaw_deg`, and `right_*` equivalents) instead of computing absolute coordinates manually; do not pass both an absolute and a relative key for the same arm and axis in one call (use `ground_offset` instead of `x/y/z` or `dx/dy/dz` on `ground_arm`).
 - Valid dimension names: {labels}.
 - Per-dimension bounds: {bounds}.
 - Positions are metres; orientation angles (`pitch_deg`, `roll_deg`, `yaw_deg`) are degrees relative to a straight-down grasp (all zeros = straight down). Gripper is 0.0 (closed) to 1.0 (open).
@@ -471,6 +490,15 @@ class BimanualPoseToolset:
     ) -> ToolResult:
         """Move one or both arms using absolute targets, relative deltas, and/or 1-step semantic grounding.
 
+        Mixed-coordinate rules:
+            - Different axes may freely mix absolute and relative keys (e.g. ``left_x`` with ``left_dz``).
+            - Specifying both an absolute key and a relative delta key for the same arm and physical axis
+              (e.g. ``left_z`` and ``left_dz``) is rejected before execution regardless of key order.
+            - When ``ground_arm`` / ``ground_query`` is provided, grounded reaching owns ``(x, y, z)`` of
+              ``ground_arm``; passing explicit ``x/y/z`` or ``dx/dy/dz`` for ``ground_arm`` in ``targets``
+              is rejected (use ``ground_offset`` instead). Orientation, gripper, and the other arm may be
+              combined freely in ``targets``.
+
         Args:
             targets: Optional map of dimension to value. Supports absolute keys (e.g. left_x, left_z,
                 left_yaw_deg, left_gripper, right_y) AND relative delta keys (left_dx, left_dy, left_dz,
@@ -483,14 +511,71 @@ class BimanualPoseToolset:
         """
         del note
         targets = dict(targets) if targets is not None else {}
-        by_arm: Dict[str, Dict[str, float]] = {}
-
-        ground_meta: Optional[Dict[str, Any]] = None
-        if ground_query is not None or ground_arm is not None:
+        use_grounding = ground_query is not None or ground_arm is not None
+        if use_grounding:
             if not ground_query or not isinstance(ground_query, str) or not ground_query.strip():
                 return ToolResult({"error": "ground_query must be a nonempty noun phrase when using grounded reaching"})
             if ground_arm not in self._arms:
                 return ToolResult({"error": f"ground_arm must be one of {list(self._arms)}, got {ground_arm!r}"})
+
+        if not targets and not use_grounding:
+            return ToolResult({"error": "targets or ground_query must specify at least one motion"})
+
+        # Validate all targets and check physical-axis conflicts before running grounding or motion.
+        parsed_targets: List[Tuple[str, str, bool, float, str]] = []
+        seen_axes: Dict[Tuple[str, str], str] = {}
+        for label, raw_val in targets.items():
+            if isinstance(raw_val, bool) or not isinstance(raw_val, Real):
+                return ToolResult({"error": f"{label} must be a finite number, got {raw_val!r}"})
+            val = float(raw_val)
+            if not np.isfinite(val):
+                return ToolResult({"error": f"{label} must be finite"})
+            arm, phys_axis, is_delta = canonical_target_axis(label)
+            if is_delta:
+                if arm not in self._arms:
+                    return ToolResult(
+                        {
+                            "error": f"unknown dimension {label!r}",
+                            "valid_dimensions": list(rd_pose.dimension_labels(self._arms)),
+                        }
+                    )
+            else:
+                if label not in self._valid_labels:
+                    return ToolResult(
+                        {
+                            "error": f"unknown dimension {label!r}",
+                            "valid_dimensions": list(rd_pose.dimension_labels(self._arms)),
+                        }
+                    )
+                lo, hi = rd_pose.dimension_bounds(label)
+                if not (lo <= val <= hi):
+                    return ToolResult({"error": f"{label}={val} out of bounds [{lo}, {hi}]"})
+            axis_key = (arm, phys_axis)
+            if axis_key in seen_axes:
+                first_label, second_label = sorted((seen_axes[axis_key], label))
+                return ToolResult(
+                    {
+                        "error": (
+                            f"conflicting targets on {arm}_{phys_axis}: "
+                            f"cannot specify both {first_label!r} and {second_label!r} in one call"
+                        )
+                    }
+                )
+            if use_grounding and arm == ground_arm and phys_axis in ("x", "y", "z"):
+                return ToolResult(
+                    {
+                        "error": (
+                            f"conflicting targets on {arm}_{phys_axis}: "
+                            f"cannot combine grounded reaching with {label!r}; use ground_offset instead"
+                        )
+                    }
+                )
+            seen_axes[axis_key] = label
+            parsed_targets.append((arm, phys_axis, is_delta, val, label))
+
+        by_arm: Dict[str, Dict[str, float]] = {}
+        ground_meta: Optional[Dict[str, Any]] = None
+        if use_grounding:
             eff_offset = [0.0, 0.0, 0.08] if ground_offset is None else ground_offset
             xyz, err_or_meta = self._ground_target_xyz(ground_query, ground_camera, eff_offset)
             if xyz is None:
@@ -500,44 +585,19 @@ class BimanualPoseToolset:
                 lo, hi = rd_pose.dimension_bounds(f"{ground_arm}_{axis}")
                 by_arm.setdefault(ground_arm, {})[axis] = float(np.clip(coord, lo, hi))
 
-        if not targets and not by_arm:
-            return ToolResult({"error": "targets or ground_query must specify at least one motion"})
-
-        _DELTA_TO_ABS = {
-            "dx": "x", "dy": "y", "dz": "z",
-            "dpitch_deg": "pitch_deg", "droll_deg": "roll_deg", "dyaw_deg": "yaw_deg",
-        }
-        for label, raw_val in targets.items():
-            if isinstance(raw_val, bool):
-                return ToolResult({"error": f"{label} must be a finite number, got {raw_val!r}"})
-            val = float(raw_val)
-            if not np.isfinite(val):
-                return ToolResult({"error": f"{label} must be finite"})
-            arm, _, axis = label.partition("_")
-            if arm in self._arms and axis in _DELTA_TO_ABS:
-                abs_axis = _DELTA_TO_ABS[axis]
-                abs_label = f"{arm}_{abs_axis}"
+        for arm, phys_axis, is_delta, val, label in parsed_targets:
+            if is_delta:
+                abs_label = f"{arm}_{phys_axis}"
                 cur = self.obs.arms[arm]
                 cur_pitch, cur_roll, cur_yaw = rd_pose.quat_xyzw_to_angles(cur.eef_quat)
                 cur_map = {
                     "x": float(cur.eef_pos[0]), "y": float(cur.eef_pos[1]), "z": float(cur.eef_pos[2]),
                     "pitch_deg": float(cur_pitch), "roll_deg": float(cur_roll), "yaw_deg": float(cur_yaw),
                 }
-                base_val = by_arm.get(arm, {}).get(abs_axis, cur_map[abs_axis])
                 lo, hi = rd_pose.dimension_bounds(abs_label)
-                by_arm.setdefault(arm, {})[abs_axis] = float(np.clip(base_val + val, lo, hi))
-                continue
-            if label not in self._valid_labels:
-                return ToolResult(
-                    {
-                        "error": f"unknown dimension {label!r}",
-                        "valid_dimensions": list(rd_pose.dimension_labels(self._arms)),
-                    }
-                )
-            lo, hi = rd_pose.dimension_bounds(label)
-            if not (lo <= val <= hi):
-                return ToolResult({"error": f"{label}={val} out of bounds [{lo}, {hi}]"})
-            by_arm.setdefault(arm, {})[axis] = val
+                by_arm.setdefault(arm, {})[phys_axis] = float(np.clip(cur_map[phys_axis] + val, lo, hi))
+            else:
+                by_arm.setdefault(arm, {})[phys_axis] = val
 
         arm_targets: Dict[str, ArmTarget] = {}
         requested_poses: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}

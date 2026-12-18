@@ -569,3 +569,52 @@ def test_hier_empty_locate_guard_and_relative_delta_move_eef():
     tools.obs = replace(tools.obs, cameras={**tools.obs.cameras, "cam_head": CameraFrame(cam2.rgb, depth=depth)})
     r4 = tools.locate(text="missing d").data
     assert r4["found"] == [] and "error" not in r4
+
+
+def test_monitor_slow_monotonic_gripper_vs_jitter_and_stillness():
+    """Regression: slow unidirectional gripper closing continues, while jitter and stillness stop."""
+    # (a) Slow continuous closing: 10 steps/chunk, -0.0004/step (-0.004/chunk => 0.020 over 5 chunks < 0.025).
+    robot = JointRobot(limit=200)
+    obs = robot.reset(SPEC)
+    monitor = Sys1Monitor(robot.arm_step_rad)
+    g = 1.0
+    for _chunk in range(10):
+        monitor.begin_chunk(obs)
+        for _step in range(10):
+            g -= 0.0004
+            cmd = action_to_step(chunk(joint=0.0, gripper=g)[0])
+            obs = robot.step_joints(cmd)
+            assert monitor.after_step(obs, cmd) is None
+        assert monitor.end_chunk() is None
+    assert obs.arms["left"].gripper_open == pytest.approx(0.96, abs=1e-4)
+
+    # (b) Back-and-forth jitter below peak-to-peak threshold: low directional consistency => no_progress at chunk 7.
+    robot_jit = JointRobot(limit=200)
+    obs_jit = robot_jit.reset(SPEC)
+    mon_jit = Sys1Monitor(robot_jit.arm_step_rad)
+    outcomes_jit = []
+    for c_idx in range(7):
+        mon_jit.begin_chunk(obs_jit)
+        target_g = 0.508 if c_idx % 2 == 0 else 0.492
+        cmd = action_to_step(chunk(joint=0.0, gripper=target_g)[0])
+        for _step in range(10):
+            obs_jit = robot_jit.step_joints(cmd)
+            assert mon_jit.after_step(obs_jit, cmd) is None
+        outcomes_jit.append(mon_jit.end_chunk())
+    assert outcomes_jit[:6] == [None] * 6
+    assert outcomes_jit[6] == "no_progress"
+
+    # (c) Completely still gripper & joints => no_progress at chunk 7.
+    robot_still = JointRobot(limit=200)
+    obs_still = robot_still.reset(SPEC)
+    mon_still = Sys1Monitor(robot_still.arm_step_rad)
+    outcomes_still = []
+    still_cmd = action_to_step(chunk(joint=0.0, gripper=1.0)[0])
+    for _chunk in range(7):
+        mon_still.begin_chunk(obs_still)
+        for _step in range(10):
+            obs_still = robot_still.step_joints(still_cmd)
+            assert mon_still.after_step(obs_still, still_cmd) is None
+        outcomes_still.append(mon_still.end_chunk())
+    assert outcomes_still[:6] == [None] * 6
+    assert outcomes_still[6] == "no_progress"

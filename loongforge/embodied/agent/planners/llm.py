@@ -113,14 +113,50 @@ def is_payload_too_large(error: str) -> bool:
     ))
 
 
-def _count_images(messages: List[Dict[str, Any]]) -> int:
-    return sum(
-        1
-        for m in messages
-        if isinstance(m.get("content"), list)
-        for p in m["content"]
-        if isinstance(p, dict) and p.get("type") == "image"
+def _selected_image_positions(
+    messages: List[Dict[str, Any]],
+    max_image_messages: int = 0,
+    max_images: int = 0,
+    *,
+    image_evict_batch: int = 1,
+) -> Tuple[set[int], set[Tuple[int, int]]]:
+    """Return ``(kept_message_indices, kept_image_positions)`` after window eviction and cap."""
+    bearing = [
+        i
+        for i, m in enumerate(messages)
+        if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
+    ]
+    if max_image_messages > 0 and len(bearing) > max_image_messages:
+        batch = min(max(1, int(image_evict_batch)), max_image_messages)
+        evict = ((len(bearing) - max_image_messages + batch - 1) // batch) * batch
+        bearing = bearing[evict:]
+    keep = set(bearing)
+    image_positions = [
+        (i, j)
+        for i in bearing
+        for j, part in enumerate(messages[i]["content"])
+        if isinstance(part, dict) and part.get("type") == "image"
+    ]
+    if max_images > 0:
+        image_positions = image_positions[-max_images:]
+    return keep, set(image_positions)
+
+
+def _count_effective_images(
+    messages: List[Dict[str, Any]],
+    max_image_messages: int = 0,
+    max_images: int = 0,
+    *,
+    image_evict_batch: int = 1,
+) -> int:
+    """Count images actually sent in a request after window eviction and ``max_images`` cap."""
+    _, keep_images = _selected_image_positions(
+        messages,
+        max_image_messages,
+        max_images,
+        image_evict_batch=image_evict_batch,
     )
+    return len(keep_images)
 
 
 def to_openai(
@@ -149,25 +185,12 @@ def to_openai(
       stale CoT from earlier turns).
     - ``"none"``: strip all ``reasoning_content`` fields.
     """
-    bearing = [
-        i
-        for i, m in enumerate(messages)
-        if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
-    ]
-    if max_image_messages > 0 and len(bearing) > max_image_messages:
-        batch = min(max(1, int(image_evict_batch)), max_image_messages)
-        evict = ((len(bearing) - max_image_messages + batch - 1) // batch) * batch
-        bearing = bearing[evict:]
-    keep = set(bearing)
-    image_positions = [
-        (i, j)
-        for i in bearing
-        for j, part in enumerate(messages[i]["content"])
-        if part.get("type") == "image"
-    ]
-    if max_images > 0:
-        image_positions = image_positions[-max_images:]
-    keep_images = set(image_positions)
+    keep, keep_images = _selected_image_positions(
+        messages,
+        max_image_messages,
+        max_images,
+        image_evict_batch=image_evict_batch,
+    )
     last_user_idx = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out = []
     for index, message in enumerate(messages):
@@ -404,14 +427,26 @@ class LLMClient:
             # Some models/gateways refuse requests that carry too many images or exceed a body size cap.
             # Trim older images to a placeholder and retry, keeping the cap for subsequent turns.
             err_text = str(exc)
+            sent_images = _count_effective_images(
+                messages,
+                self.config.max_image_messages,
+                self.max_images,
+                image_evict_batch=self.config.image_evict_batch,
+            )
             limit = image_limit_in(err_text)
-            if not limit and is_payload_too_large(err_text):
-                current = self.max_images or _count_images(messages)
-                if current > 6:
-                    limit = max(6, current // 2)
+            if limit:
+                if sent_images > 0 and limit >= sent_images:
+                    limit = 0
+            elif is_payload_too_large(err_text):
+                if sent_images > 1:
+                    limit = max(1, sent_images // 2)
             if not limit or limit == self.max_images:
                 raise
-            logger.warning("endpoint image/payload limit hit; capping to %d images per request", limit)
+            logger.warning(
+                "endpoint image/payload limit hit (sent=%d); capping to %d images per request",
+                sent_images,
+                limit,
+            )
             self.max_images = limit
             return send(messages, tools)
 

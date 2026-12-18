@@ -16,7 +16,7 @@ from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
-from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, canonical_target_axis
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
 if TYPE_CHECKING:
@@ -26,11 +26,20 @@ if TYPE_CHECKING:
 NO_TOOL_REMINDER = "Call a tool to continue."
 
 
+_MERGEABLE_MOVE_EEF_KEYS = frozenset({"targets", "note"})
+
+
 def _merge_parallel_move_eef(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Fold disjoint parallel ``move_eef`` calls into a single synchronized bimanual call."""
+    """Fold disjoint parallel ``move_eef`` calls into a single synchronized bimanual call.
+
+    Only merges when every call uses solely ``targets`` / ``note`` parameters (so grounding
+    arguments like ``ground_arm`` / ``ground_query`` are never dropped) and no two calls
+    address the same physical arm axis (whether absolute or relative delta).
+    """
     if len(tool_calls) < 2:
         return tool_calls
     merged: Dict[str, Any] = {}
+    seen_axes: set[tuple[str, str]] = set()
     notes: List[str] = []
     for call in tool_calls:
         if call.get("name") != "move_eef":
@@ -39,13 +48,19 @@ def _merge_parallel_move_eef(tool_calls: List[Dict[str, Any]]) -> List[Dict[str,
             args = json.loads(call.get("arguments") or "")
         except (TypeError, json.JSONDecodeError):
             return tool_calls
-        targets = args.get("targets") if isinstance(args, dict) else None
+        if not isinstance(args, dict) or not set(args.keys()).issubset(_MERGEABLE_MOVE_EEF_KEYS):
+            return tool_calls
+        targets = args.get("targets")
         if not isinstance(targets, dict) or not targets:
             return tool_calls
         for label, value in targets.items():
-            if str(label) in merged:
+            key = str(label)
+            arm, phys_axis, _ = canonical_target_axis(key)
+            axis_key = (arm, phys_axis)
+            if key in merged or axis_key in seen_axes:
                 return tool_calls
-            merged[str(label)] = value
+            merged[key] = value
+            seen_axes.add(axis_key)
         note = args.get("note")
         if isinstance(note, str) and note.strip():
             notes.append(note.strip())

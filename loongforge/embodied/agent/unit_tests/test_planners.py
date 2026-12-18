@@ -325,3 +325,67 @@ def test_usage_accumulates_cached_tokens(monkeypatch) -> None:
     assert client.usage.prompt_tokens == 2000
     assert client.usage.completion_tokens == 40
     assert client.usage.cached_tokens == 1536
+
+
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+def test_413_retry_shrinks_from_effective_sent_images(monkeypatch, api_style: str) -> None:
+    """Regression: 12 msgs x 3 imgs with max_image_messages=4 sends 12 imgs, so 413 retry must drop to 6."""
+    sent_image_counts: list[int] = []
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {"role": "user", "content": [text_part(f"turn {i}"), image_part(rgb), image_part(rgb), image_part(rgb)]}
+        for i in range(12)
+    ]
+
+    client = LLMClient(
+        LLMConfig(
+            model="test-model",
+            api_style=api_style,
+            max_image_messages=4,
+            image_evict_batch=1,
+            api_key="test",
+        )
+    )
+
+    if api_style == "chat":
+        def _fake_chat(**kw):
+            n_imgs = sum(
+                1
+                for m in kw["messages"]
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            sent_image_counts.append(n_imgs)
+            if len(sent_image_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake_chat)
+    else:
+        def _fake_responses(**kw):
+            n_imgs = sum(
+                1
+                for item in kw["input"]
+                if isinstance(item.get("content"), list)
+                for p in item["content"]
+                if isinstance(p, dict) and p.get("type") == "input_image"
+            )
+            sent_image_counts.append(n_imgs)
+            if len(sent_image_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                output=[],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.responses, "create", _fake_responses)
+
+    client.chat(msgs)
+    assert sent_image_counts == [12, 6]
+    assert client.max_images == 6

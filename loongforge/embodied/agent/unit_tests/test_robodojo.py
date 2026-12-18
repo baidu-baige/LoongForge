@@ -751,3 +751,80 @@ def test_xpolicylab_sam3_requires_explicit_opt_in(monkeypatch, tmp_path, setting
     else:
         constructor.assert_not_called()
         assert "segmenter" not in planner.call_args.kwargs
+
+
+def test_parallel_move_eef_does_not_merge_grounding_or_same_axis_conflicts(tmp_path):
+    """Regression: parallel move_eef with grounding must not drop ground_* and close gripper in place."""
+    from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner, _merge_parallel_move_eef
+    from loongforge.embodied.agent.unit_tests.fakes import ScriptedLLM
+
+    grounded_left = {
+        "id": "call-left",
+        "name": "move_eef",
+        "arguments": json.dumps({
+            "ground_arm": "left",
+            "ground_query": "red block",
+            "targets": {"left_gripper": 0.0},
+            "note": "grab red block",
+        }),
+    }
+    right_delta = {
+        "id": "call-right",
+        "name": "move_eef",
+        "arguments": json.dumps({"targets": {"right_dz": 0.02}, "note": "lift right"}),
+    }
+    assert _merge_parallel_move_eef([grounded_left, right_delta]) == [grounded_left, right_delta]
+
+    # Same physical axis across parallel calls (left_z vs left_dz) must not merge either.
+    left_abs = {"id": "c1", "name": "move_eef", "arguments": json.dumps({"targets": {"left_z": 0.80}})}
+    left_rel = {"id": "c2", "name": "move_eef", "arguments": json.dumps({"targets": {"left_dz": 0.02}})}
+    assert _merge_parallel_move_eef([left_abs, left_rel]) == [left_abs, left_rel]
+
+    # Disjoint targets/note-only parallel calls still merge into one synchronized bimanual call.
+    left_only = {"id": "c3", "name": "move_eef", "arguments": json.dumps({"targets": {"left_x": 0.12}, "note": "L"})}
+    merged = _merge_parallel_move_eef([left_only, right_delta])
+    assert len(merged) == 1
+    assert json.loads(merged[0]["arguments"])["targets"] == {"left_x": 0.12, "right_dz": 0.02}
+
+    # End-to-end: without a segmenter, parallel grounded left + right_dz fails localization and keeps left gripper open.
+    robot = FakeBimanualEmbodiment()
+    llm = ScriptedLLM([
+        {"content": "", "tool_calls": [grounded_left, right_delta]},
+    ])
+    from loongforge.embodied.agent.core.recorder import Recorder
+    planner = ToolCallPlanner(llm, max_turns=1)
+    planner.run(robot, EpisodeSpec("robodojo", "stack_bowls", 0), Recorder(tmp_path))
+    assert robot.observe().arms["left"].gripper_open == pytest.approx(1.0)
+    transcript = [json.loads(line) for line in (tmp_path / "transcript.jsonl").read_text().splitlines()]
+    tool_outputs = [json.loads(msg["content"]) for msg in transcript if msg.get("role") == "tool"]
+    assert tool_outputs[0]["outcome"] == "localization_failed"
+    assert tool_outputs[1]["outcome"] == "reached"
+
+
+def test_move_eef_rejects_same_axis_abs_and_delta_independent_of_key_order(rgb_locate_tools):
+    """Regression: mixing absolute and delta keys on the same physical axis errors regardless of key order."""
+    tools = rgb_locate_tools
+    initial_steps = tools.obs.steps
+    initial_pos = tools.obs.arms["left"].eef_pos.copy()
+
+    res_abs_first = tools.move_eef(targets={"left_z": 0.80, "left_dz": 0.02}).data
+    res_delta_first = tools.move_eef(targets={"left_dz": 0.02, "left_z": 0.80}).data
+    assert "conflicting targets on left_z" in res_abs_first["error"]
+    assert res_abs_first == res_delta_first
+    assert tools.obs.steps == initial_steps
+    np.testing.assert_allclose(tools.obs.arms["left"].eef_pos, initial_pos)
+
+    # Mixing ground_arm with explicit x/y/z or dx/dy/dz on the same arm is also rejected before segmentation.
+    tools.segmenter.segment.reset_mock()
+    for bad_targets in ({"left_z": 0.80}, {"left_dz": 0.02}):
+        res = tools.move_eef(ground_arm="left", ground_query="red block", targets=bad_targets).data
+        assert "conflicting targets on left_z" in res["error"]
+        assert "ground_offset" in res["error"]
+    tools.segmenter.segment.assert_not_called()
+    assert tools.obs.steps == initial_steps
+
+    # Mixing different physical axes (e.g., absolute left_x + relative left_dz) remains valid and order-independent.
+    ok_res = tools.move_eef(targets={"left_x": 0.15, "left_dz": 0.02}).data
+    assert ok_res["outcome"] == "reached"
+    assert float(tools.obs.arms["left"].eef_pos[0]) == pytest.approx(0.15, abs=1e-4)
+    assert float(tools.obs.arms["left"].eef_pos[2]) == pytest.approx(float(initial_pos[2]) + 0.02, abs=1e-4)
