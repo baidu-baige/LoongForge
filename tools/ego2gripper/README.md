@@ -15,6 +15,8 @@ The 2026-12-17 release `optim-gripper-20261217-view-reuse-frontend-cache` adds t
 
 Both optimizations generate cache keys from input content, parameters, camera calibration, models, and related code. Cache hits re-verify artifact content. Concurrent jobs that share a cache key build it exactly once. Arm solving, rendering, acceptance, and export still run for every job.
 
+The shared Sharpa compatibility path keeps only the mapping implementations used by the current callers: `coupled_mapping.py`, `coupled_mapping_v6.py`, `coupled_mapping_v17.py`, `coupled_mapping_v22.py`, `coupled_mapping_v53.py`, and `coupled_mapping_v54.py`. Older unreferenced mapping revisions are omitted.
+
 ## Pipeline
 
 ```text

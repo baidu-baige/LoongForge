@@ -24,6 +24,12 @@ except ImportError:
     import config
 
 
+# Resolve bundled assets from the public ego2gripper package root. This keeps
+# model loading valid after the repository directory was renamed from
+# ``tools/ego2robot``.
+TOOL_ROOT = Path(__file__).resolve().parents[1]
+
+
 @dataclass(frozen=True)
 class RobotSpec:
     """Describe the kinematic and asset configuration for a robot."""
@@ -379,7 +385,7 @@ ROBOT_SPECS: dict[str, RobotSpec] = {
         reach=1.420,
         gripper_max=0.079,
         gripper_model_path_override=str(
-            Path(__file__).resolve().parents[1] / "models/sawyer_gripper/sawyer_electric_gripper.xml"
+            TOOL_ROOT / "models/sawyer_gripper/sawyer_electric_gripper.xml"
         ),
         gripper_attach_body="right_l6",
         gripper_mode="sawyer_electric",
@@ -433,8 +439,8 @@ ROBOT_SPECS: dict[str, RobotSpec] = {
         model_dir="",
         xml_name="",
         independent_gripper_joints=("grip_finger_1", "grip_finger_2", "grip_finger_3"),
-        model_path_override=str(Path(__file__).resolve().parents[1] / "models/jaco/jaco_arm.xml"),
-        gripper_model_path_override=str(Path(__file__).resolve().parents[1] / "models/jaco/jaco_hand.xml"),
+        model_path_override=str(TOOL_ROOT / "models/jaco/jaco_arm.xml"),
+        gripper_model_path_override=str(TOOL_ROOT / "models/jaco/jaco_hand.xml"),
         base_body="b_base",
         arm_joints=tuple(f"joint_{i}" for i in range(1, 7)),
         finger_joints=("grip_finger_1", "grip_finger_2", "grip_finger_3"),
@@ -550,7 +556,7 @@ ROBOT_SPECS: dict[str, RobotSpec] = {
         model_dir="",
         xml_name="",
         model_path_override=str(
-            Path(__file__).resolve().parents[1] / "models/SO-ARM100/Simulation/SO101/so101_new_calib.xml"
+            TOOL_ROOT / "models/SO-ARM100/Simulation/SO101/so101_new_calib.xml"
         ),
         base_body="base",
         arm_joints=("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"),

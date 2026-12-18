@@ -15,6 +15,8 @@
 
 两项优化都通过输入内容、参数、相机标定、模型和相关代码生成缓存键，命中后重新校验产物内容。同一个缓存键由并发作业加锁构建一次。机械臂求解、渲染、验收和导出仍各自执行。
 
+共享 Sharpa 兼容路径只保留当前调用方使用的实现：`coupled_mapping.py`、`coupled_mapping_v6.py`、`coupled_mapping_v17.py`、`coupled_mapping_v22.py`、`coupled_mapping_v53.py` 和 `coupled_mapping_v54.py`。未被引用的历史 mapping 版本已移除。
+
 ## Pipeline
 
 ```text

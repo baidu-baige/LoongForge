@@ -40,7 +40,7 @@
     "pipeline.py": "6e2fb6734c217b91ad186485c36decb18e4581c89e0c77456964732817990873",
     "cli.py": "9d75a17c2697ada6fcf61e22ea4e78ee7d3b7235a8651e627e8e8063d244e0b0",
     "gripper_cli.py": "72fd08aa3c9f96174fd8719a9b22eb8630760171ed1ad81679530a46d4c41f84",
-    "steps/robot_registry.py": "a0776b73173e0da53cb9460afac8ecd43351755a02dcce2f97a8fefdb916c8f5",
+    "steps/robot_registry.py": "f7a74f0cf4547157e19f0198a14963935d2f0d64fbc97e1663a45b9cf42a7a6f",
     "steps/frontend.py": "33d76ca82a3f755a9fbc0c33817b9c3ee2ce8cadbe6b1c524d88e6992efe3e84",
     "steps/path_b.py": "a5883deb84936a556bead895c778bd688fb9f7448fda1ac58062fd5047a25acd",
     "steps/test_scene_support_surface.py": "88e29acf224712ef11cb814d5c8a99e19457080ba9e3f4d5d33dd06dfba6783f",
