@@ -1,18 +1,20 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``dual_stream_wan`` family shell: pixels in, joint attention, Wan towers.
+"""``dual_stream_wan`` family shell: Wan video latents, a configurable engine, Wan towers.
 
-Three models sit in this family (``vpp2``, ``fastwam``, ``internw0_delta``),
-and everything they share above the spec layer is here:
+Four models sit in this family (``vpp2``, ``fastwam``, ``internw0_delta``,
+``arch_lingbot_va``), and everything they share above the spec layer is here:
 
-* the engine, ``JointAttentionEngine``, because equal-depth streams attending
-  jointly per layer *is* this family's topology;
+* the engine binding. ``engine_cls`` defaults to ``JointAttentionEngine``
+  (equal-depth streams attending jointly per layer); a model whose streams
+  share one trunk sets ``SharedTrunkEngine``. It is a class attribute rather
+  than a config field, because the engine is topology;
 * the batch path, which VAE-encodes pixel video into the latents the video
-  stream reads and materialises the three conditions that depend on the
-  model's own geometry;
-* the two frozen Wan towers, built from the ``source_encoder`` the spec
-  declares next to the key each one feeds.
+  stream reads, or takes cached latents through ``target_latents``, and
+  materialises the conditions that depend on the model's own geometry;
+* the frozen Wan towers, built from the ``source_encoder`` the spec declares
+  next to the key each one feeds. A model reading cached latents builds none.
 
 The weight path lives on this family's config rather than on
 ``ArchModelConfig``: "where do the frozen towers come from" is only a question
@@ -55,13 +57,17 @@ class DualStreamWanBase(ArchModelBase):
     """Shell for the dual-stream Wan family.
 
     Attributes:
-        vae: Frozen video VAE turning pixel frames into latents.
+        vae: Frozen video VAE turning pixel frames into latents. ``None`` when
+            the video stream reads cached latents.
         image_encoder: Frozen CLIP encoder feeding the ``clip_image`` slot.
             ``None`` when the spec declares no such condition.
     """
 
     config_cls: type = DualStreamWanConfig
-    core_options = {"engine_cls": JointAttentionEngine}
+    engine_cls: type = JointAttentionEngine
+    """The ``StreamEngine`` the core runs on; a model package overrides it."""
+    engine_options: Mapping[str, Any] = {}
+    """Constructor options for ``engine_cls``, merged under ``core_options``'s own."""
     tower_sources = {
         "vae": TowerSource(stream="video"),
         "image_encoder": TowerSource(condition="clip_image", required=False),
@@ -94,6 +100,24 @@ class DualStreamWanBase(ArchModelBase):
 
     passthrough_keys: Tuple[str, ...] = ()
     """Boolean masks needed by shell checks when the spec does not already forward them."""
+
+    preserve_input_dtype: Tuple[str, ...] = ()
+    """Non-video streams whose batch tensor keeps its incoming floating dtype.
+
+    The default casts every stream input to the model dtype. A listed stream is
+    noised in its own dtype, and its entry casts to the weight dtype, which is
+    where a reference implementation that noises FP32 actions casts as well.
+    """
+
+    @classmethod
+    def core_options_for(cls, config: Optional[ArchModelConfig]) -> Dict[str, Any]:
+        """Bind ``engine_cls`` and merge ``engine_options`` into the core options."""
+        options = super().core_options_for(config)
+        options.setdefault("engine_cls", cls.engine_cls)
+        engine = {**cls.engine_options, **dict(options.get("engine_options", {}))}
+        if engine:
+            options["engine_options"] = engine
+        return options
 
     @classmethod
     def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
@@ -212,6 +236,8 @@ class DualStreamWanBase(ArchModelBase):
                  if self.condition_clips is None
                  else self.condition_clips(sample, video))
         batch_size = video_latents.shape[0]
+        if geometry.dynamic_frames:
+            geometry = geometry.with_latent_frames(int(video_latents.shape[2]))
         encoded_batch: Dict[str, Any] = {}
         if "global_step" in sample:
             encoded_batch["global_step"] = int(sample["global_step"])
@@ -219,13 +245,16 @@ class DualStreamWanBase(ArchModelBase):
             if stream_spec.name == "video":
                 encoded_batch[stream_spec.batch_key] = video_latents
                 continue
-            stream_tensor = self._require(sample, stream_spec.name).to(
-                device=video_latents.device, dtype=self._dtype)
+            raw = self._require(sample, stream_spec.batch_key)
+            dtype = (raw.dtype if stream_spec.name in self.preserve_input_dtype
+                     and raw.is_floating_point() else self._dtype)
+            stream_tensor = raw.to(device=video_latents.device, dtype=dtype)
             if stream_spec.name == "action" and stream_tensor.shape != (
                     batch_size, geometry.action_horizon,
                     geometry.action_dim):
                 raise ValueError(
-                    "action must match geometry [B,action_horizon,action_dim]")
+                    "action must match geometry [B,action_horizon,action_dim], "
+                    f"got {tuple(stream_tensor.shape)}")
             encoded_batch[stream_spec.batch_key] = stream_tensor
         for cond_spec in self.spec.conditions:
             if not cond_spec.enabled or cond_spec.source_key in encoded_batch:

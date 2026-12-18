@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from .combine import ALWAYS_VISIBLE, Predicate, Visibility, from_predicate
+from .combine import ALWAYS_VISIBLE, Predicate, Visibility, VisibilitySampler, from_predicate
 from .mask import (
     AttentionMaskBuilder, AttentionPlan, Capability,
     CompiledMask, LayerAttentionOverride, Scenario,
@@ -21,7 +21,7 @@ from .rules import (
 
 __all__ = [
     # combine
-    "Predicate", "Visibility", "from_predicate", "ALWAYS_VISIBLE",
+    "Predicate", "Visibility", "VisibilitySampler", "from_predicate", "ALWAYS_VISIBLE",
     # rules
     "same_stream", "stream_edge", "label_edge", "chunk_causal", "frame_causal",
     "prefix_only", "noise_gate", "same_sample", "history", "block_coupling",

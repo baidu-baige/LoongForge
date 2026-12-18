@@ -47,10 +47,7 @@ class InternW0DeltaArchModel(DualStreamWanBase):
 
     config_cls = InternW0DeltaConfig
     transfer = staticmethod(internw0_delta_to_arch)
-    core_options = {
-        **DualStreamWanBase.core_options,
-        "engine_options": {"compiled_flex": True, "flex_dense_fallback": True},
-    }
+    engine_options = {"compiled_flex": True, "flex_dense_fallback": True}
     allow_latent_video = True
     _action_pool_schema: tuple[torch.distributed.ProcessGroup | None, bool, tuple[str, ...] | None, int] | None = None
 

@@ -61,6 +61,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configurat
 from loongforge.embodied.model.arch.factory import (
     FastwamConfig,
     InternW0DeltaConfig,
+    LingbotVaConfig,
     Vpp2Config,
 )
 
@@ -141,6 +142,14 @@ MODEL_SCHEMA = {
         InternW0DeltaConfig,
         InternW0DataConfig,
         resolve_model_config=resolve_internw0_model_config,
+    ),
+    # LingBot-VA on arch, next to the legacy ``lingbot_va_*`` entries above. It
+    # reads the same cached-latent batches, so it reuses LingBotVADataConfig.
+    "arch_lingbot_va_robotwin": ModelSchema(
+        "arch/lingbot_va_robotwin.yaml", LingbotVaConfig, LingBotVADataConfig
+    ),
+    "arch_lingbot_va_libero": ModelSchema(
+        "arch/lingbot_va_libero.yaml", LingbotVaConfig, LingBotVADataConfig
     ),
 }
 

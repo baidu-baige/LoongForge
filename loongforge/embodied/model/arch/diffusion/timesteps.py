@@ -23,8 +23,8 @@ from torch import Tensor
 from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
 
 __all__ = [
-    "TimestepDistribution", "UniformShift", "LogitNormal", "BetaDist",
-    "Constant", "RngPolicy", "TimestepSampler",
+    "TimestepDistribution", "UniformShift", "DiscreteUniformShift", "LogitNormal",
+    "BetaDist", "Constant", "RngPolicy", "TimestepSampler", "shifted_grid",
 ]
 
 
@@ -87,6 +87,63 @@ class UniformShift:
         """
         u = torch.rand(shape, device=device, dtype=dtype)
         return self.shift * u / (1.0 + (self.shift - 1.0) * u)
+
+
+def shifted_grid(shift: float, num_steps: int, *, device: torch.device | None = None,
+                 dtype: torch.dtype = torch.float32) -> Tensor:
+    """The descending ``num_steps`` training grid pushed through the shift.
+
+    ``u = linspace(1, 0, num_steps + 1)[:-1]`` excludes the clean endpoint;
+    ``sigma = s * u / (1 + (s - 1) * u)``. In float32 this is, value for
+    value, the sigma table of the LingBot-VA flow-matching scheduler
+    (``sigma_max=1``, ``sigma_min=0``, ``extra_one_step=True``).
+
+    Args:
+        shift: Shift ``s``; must be positive.
+        num_steps: Grid length.
+        device: Device of the table.
+        dtype: Dtype of the table and of its arithmetic.
+
+    Returns:
+        ``[num_steps]`` sigmas, descending from 1.
+    """
+    u = torch.linspace(1.0, 0.0, num_steps + 1, dtype=dtype, device=device)[:-1]
+    return shift * u / (1 + (shift - 1) * u)
+
+
+@dataclass(frozen=True)
+class DiscreteUniformShift(UniformShift):
+    """``UniformShift`` restricted to the ``num_steps`` float32 training grid.
+
+    A grid index is drawn as ``(U(low, high) * num_steps).clamp(0, N - 1)``
+    and looked up in ``shifted_grid``. ``low=0.5, high=1.0`` keeps the lower
+    half of the noise range, which is how LingBot-VA lightly noises its
+    teacher-forcing context. Being a ``UniformShift``, it carries the shift that
+    ``Bsmntw`` normalizes on.
+
+    Attributes:
+        num_steps: Grid length.
+        low: Lower end of the index fraction, inclusive.
+        high: Upper end of the index fraction.
+    """
+
+    num_steps: int = 1000
+    low: float = 0.0
+    high: float = 1.0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if isinstance(self.num_steps, bool) or not isinstance(self.num_steps, int) or self.num_steps <= 0:
+            raise ValueError(f"DiscreteUniformShift.num_steps must be a positive int, got {self.num_steps!r}")
+        if not 0.0 <= self.low < self.high <= 1.0:
+            raise ValueError(f"DiscreteUniformShift needs 0 <= low < high <= 1, got {self.low}, {self.high}")
+
+    def sample(self, shape: tuple[int, ...], *,
+               device: torch.device, dtype: torch.dtype) -> Tensor:
+        """Draw grid indices uniformly and return their shifted sigmas in [0, 1]."""
+        values = torch.rand(shape, device=device, dtype=torch.float32) * (self.high - self.low) + self.low
+        ids = (values * self.num_steps).clamp(0, self.num_steps - 1).long()
+        return shifted_grid(self.shift, self.num_steps, device=device)[ids].to(dtype)
 
 
 @dataclass(frozen=True)
@@ -288,11 +345,14 @@ class TimestepSampler:
         broadcast: Which label axes the drawn timesteps vary along.
         rng: Draw order of this stream's noise and timestep, and the dtype of
             the training timestep.
+        batch_shared: Draw one value per broadcast cell and share it across
+            the batch instead of drawing one per sample.
     """
 
     distribution: TimestepDistribution
     broadcast: BroadcastSpec = DEFAULT_PER_SAMPLE
     rng: RngPolicy = RngPolicy()
+    batch_shared: bool = False
 
     def sample(self, batch_size: int, *, device: torch.device,
                dtype: torch.dtype = torch.float32,
@@ -326,5 +386,6 @@ class TimestepSampler:
                 f"items, broadcast.axes={self.broadcast.axes} requires "
                 f"{len(self.broadcast.axes)} items"
             )
-        return self.distribution.sample((batch_size, *axis_sizes),
-                                        device=device, dtype=dtype)
+        rows = 1 if self.batch_shared else batch_size
+        drawn = self.distribution.sample((rows, *axis_sizes), device=device, dtype=dtype)
+        return drawn.expand(batch_size, *axis_sizes).contiguous() if self.batch_shared else drawn

@@ -11,7 +11,7 @@ already been reconciled).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import torch
 from torch import Tensor
@@ -119,6 +119,11 @@ class GeometrySpec:
     # Independently encoded latent frames prepended by the provider.
     prefix_latent_frames: int = field(default=0, kw_only=True, metadata={"yaml_overridable": False})
 
+    # The latent frame count varies per batch; every other number stays static.
+    # The fields above then describe a nominal batch used for construction
+    # checks, and ``with_latent_frames`` gives the geometry of an actual one.
+    dynamic_frames: bool = field(default=False, kw_only=True, metadata={"yaml_overridable": False})
+
     def __post_init__(self) -> None:
         positive = (
             "frame_height", "frame_width", "num_frames", "num_views",
@@ -162,6 +167,12 @@ class GeometrySpec:
         # construction time, not at the first property access.
         _ = self.patch_grid
         _ = self.num_chunks
+        if (self.dynamic_frames and self.action_horizon
+                and self.action_horizon != self.latent_grid[0] * self.action_video_freq_ratio):
+            raise ValueError(
+                "GeometrySpec(dynamic_frames=True): action_horizon must be latent frames x "
+                f"action_video_freq_ratio = {self.latent_grid[0] * self.action_video_freq_ratio}, "
+                f"got {self.action_horizon}")
 
     # ---- Derived quantities: all properties, never recomputed elsewhere ----
 
@@ -175,6 +186,37 @@ class GeometrySpec:
             raise ValueError("VAE clip frame count must be a positive integer")
         return 1 + _exact_div(num_frames - 1, self.vae_temporal_stride,
                               what="(num_frames - 1) / vae_temporal_stride")
+
+    def with_latent_frames(self, frames: int) -> GeometrySpec:
+        """Return the geometry of a batch with ``frames`` latent frames.
+
+        Only a ``dynamic_frames`` geometry varies this way. Its action stream
+        carries ``action_video_freq_ratio`` steps per latent frame, so the
+        horizon follows the frame count.
+
+        Args:
+            frames: Latent frames of the batch, including any prefix.
+
+        Returns:
+            ``self`` when the count is unchanged, else a copy with
+            ``num_frames`` and ``action_horizon`` set for ``frames``.
+
+        Raises:
+            ValueError: The geometry is static, or ``frames`` leaves no window
+                frame after the prefix.
+        """
+        if not self.dynamic_frames:
+            raise ValueError("GeometrySpec.with_latent_frames requires dynamic_frames=True")
+        if type(frames) is not int or frames <= self.prefix_latent_frames:
+            raise ValueError(
+                f"GeometrySpec.with_latent_frames: frames={frames!r} must exceed "
+                f"prefix_latent_frames={self.prefix_latent_frames}")
+        if frames == self.latent_grid[0]:
+            return self
+        window = frames - self.prefix_latent_frames
+        horizon = frames * self.action_video_freq_ratio if self.action_horizon else 0
+        return replace(self, num_frames=1 + (window - 1) * self.vae_temporal_stride,
+                       action_horizon=horizon)
 
     @property
     def window_latent_frames(self) -> int:

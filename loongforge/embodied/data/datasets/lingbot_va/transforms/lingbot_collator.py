@@ -37,8 +37,16 @@ class LingBotVAPreparedBatch(PreparedBatch):
             "frame_ids": self.frame_ids,
         }
 
+    def to_sample(self) -> Dict[str, torch.Tensor]:
+        """Return the sample dict the arch model shell consumes."""
+        return self.as_dict()
+
+
+# ``arch_lingbot_va`` consumes the same latent batches as the legacy model.
+
 
 @register_preprocessor("lingbot_va")
+@register_preprocessor("arch_lingbot_va")
 class LingBotVAPreprocessor(BasePreprocessor):
     """Batch-level LingBot-VA preprocessor backed by the existing collator."""
 
