@@ -60,7 +60,10 @@ def _load_statistics(path: str) -> Dict[str, Any]:
 # Eval embodiments whose checkpoint stores its statistics under a different tag: the official
 # RoboDojo fine-tune trains under NEW_EMBODIMENT, so its statistics.json has no
 # ``robodojo_arx_x5`` entry even though the modality layout is registered under that tag.
-_STATISTICS_TAG_ALIASES = {"robodojo_arx_x5": "new_embodiment"}
+_STATISTICS_TAG_ALIASES = {
+    "robodojo_arx_x5": "new_embodiment",
+    "robocasa365_panda_omron": "new_embodiment",
+}
 
 
 def _statistics_for_tag(statistics: Dict[str, Any], embodiment_tag: str) -> Dict[str, Any]:
@@ -171,6 +174,7 @@ class GrootN1d6ModelFactory:
             "action_dim": int(model.action_dim),
             "action_horizon": int(model.action_horizon),
             "chunk_execute_steps": _chunk_execute_steps if _chunk_execute_steps > 0 else None,
+            "supports_batching": True,
             "dataset_statistics_path": server_args.dataset_statistics_path,
         }
         return PredictActionModelSpec(model=model, metadata=metadata)

@@ -44,7 +44,7 @@ from loongforge.evaluation.embodied.orchestrator.calibration.config import (
 from loongforge.evaluation.embodied.orchestrator.calibration.report import build_report, render_markdown
 from loongforge.evaluation.embodied.orchestrator.planning import benchmark_family
 
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robocasa365"}
 DEFAULT_PORT_BASE = 6000
 
 
@@ -266,6 +266,54 @@ def _sweep_rows(ns: Sequence[int], root: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def _gpu_sim_target_episodes(
+    cfg: Dict[str, Any], needed: int, current_episodes: int
+) -> int:
+    """Compute ``episodes_per_task`` for a GPU-sim calibration point.
+
+    For RoboCasa365 under ``per_task`` seeding, raising ``episodes_per_task``
+    past the number of pre-dumped scene snapshots on disk crashes the runner at
+    the first missing snapshot index; without snapshots, a task cannot split
+    across workers at all, so bumping ``episodes_per_task`` adds no parallelism.
+    """
+    if benchmark_family(cfg) != "robocasa365":
+        return max(current_episodes, needed)
+
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365.planning import (
+        _robocasa365_seed_mode,
+        robocasa365_tasks,
+    )
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365.scene_snapshots import (
+        load_robocasa365_snapshots,
+        robocasa365_snapshot_path,
+    )
+
+    benchmark = cfg.get("benchmark") or {}
+    tasks = robocasa365_tasks(cfg)
+    n_tasks = max(1, len(tasks))
+    per_task_needed = max(current_episodes, -(-needed // n_tasks))
+    seed_mode = _robocasa365_seed_mode(cfg)
+    if seed_mode != "per_task":
+        return per_task_needed
+
+    snapshot_dir = str(benchmark.get("scene_snapshot_dir") or "").strip()
+    if not snapshot_dir:
+        return current_episodes
+
+    split = str(benchmark.get("split") or "pretrain").strip() or "pretrain"
+    if benchmark.get("seed") is not None:
+        base_seed = int(benchmark["seed"])
+    else:
+        base_seed = int((cfg.get("run") or {}).get("seed") or 0)
+    snap_paths = [
+        robocasa365_snapshot_path(snapshot_dir, split, task, base_seed) for task in tasks
+    ]
+    if not snap_paths or not all(p.is_file() for p in snap_paths):
+        return current_episodes
+    cap = min(len(load_robocasa365_snapshots(p)[0]) for p in snap_paths)
+    return min(per_task_needed, max(1, cap))
+
+
 def _point_config(
     config: Dict[str, Any],
     n: int,
@@ -304,9 +352,10 @@ def _point_config(
         needed = len(gpus) * int(n)
         benchmark = cfg.setdefault("benchmark", {})
         episodes = int(benchmark.get("episodes_per_task") or 1)
-        if episodes < needed:
-            # Calibration needs one distinct seed per worker slot.
-            benchmark["episodes_per_task"] = needed
+        target_episodes = _gpu_sim_target_episodes(cfg, needed, episodes)
+        if target_episodes != episodes:
+            # Calibration needs one distinct seed per worker slot (capped by snapshots when applicable).
+            benchmark["episodes_per_task"] = target_episodes
     else:
         # The coordinator resolves N with the pool first: a template carrying
         # `pools.cpu_sim.n_sims_per_server` would otherwise pin every sweep
