@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from loongforge.embodied.agent.core import perception
+from loongforge.embodied.agent.core.perception import measure_mask as measure_mask
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.segmenter import Instance, SegmenterClient, SegmenterUnavailable
 from loongforge.embodied.agent.planners.ask import Asker
@@ -206,49 +207,6 @@ class ProgramStop(BaseException):
         super().__init__(message or reason)
         self.reason = reason
         self.message = message
-
-
-def _round(values: Sequence[float], digits: int = 4) -> List[float]:
-    return [round(float(v), digits) for v in values]
-
-
-def measure_mask(frame: Any, mask: np.ndarray) -> Optional[Dict[str, Any]]:
-    """World-frame extent of the surface under ``mask``, from metric depth; None without usable depth.
-
-    The extent uses the 2nd..98th percentile per axis so a few mask pixels
-    that spill onto the background do not stretch it.
-    """
-    if frame.depth is None or frame.intrinsic is None or frame.cam2world is None:
-        return None
-    rows, cols = np.nonzero(mask)
-    if rows.size == 0:
-        return None
-    depth = np.asarray(frame.depth, dtype=np.float64)[rows, cols]
-    valid = np.isfinite(depth) & (depth > 0)
-    if int(valid.sum()) < 10:
-        return None
-    rows, cols, depth = rows[valid], cols[valid], depth[valid]
-    intrinsic = np.asarray(frame.intrinsic, dtype=np.float64)
-    cam = np.stack(
-        [
-            (cols - intrinsic[0, 2]) * depth / intrinsic[0, 0],
-            (rows - intrinsic[1, 2]) * depth / intrinsic[1, 1],
-            depth,
-            np.ones_like(depth),
-        ],
-        axis=1,
-    )
-    world = (cam @ np.asarray(frame.cam2world, dtype=np.float64).T)[:, :3]
-    low, high = np.percentile(world, 2, axis=0), np.percentile(world, 98, axis=0)
-    return {
-        "center": _round((low + high) / 2.0),
-        "top_z": round(float(high[2]), 4),
-        "min": _round(low),
-        "max": _round(high),
-        "size": _round(high - low),
-        "pixel": [int(round(float(rows.mean()))), int(round(float(cols.mean())))],
-        "pixels": int(rows.size),
-    }
 
 
 class ProgramAPI:

@@ -122,6 +122,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--vla-type", args.vla_type, "--replan-every", str(args.replan_every)])
         if args.vla_endpoint:
             argv.extend(["--vla-endpoint", args.vla_endpoint])
+    if args.sam3_endpoint:
+        argv.extend(["--sam3-endpoint", args.sam3_endpoint])
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -132,6 +134,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--base-url", args.base_url])
     if args.max_image_messages is not None:
         argv.extend(["--max-image-messages", str(args.max_image_messages)])
+    if getattr(args, "image_evict_batch", None) is not None:
+        argv.extend(["--image-evict-batch", str(args.image_evict_batch)])
+    if getattr(args, "reasoning_history", None) is not None:
+        argv.extend(["--reasoning-history", str(args.reasoning_history)])
+    if getattr(args, "image_jpeg_quality", None) is not None:
+        argv.extend(["--image-jpeg-quality", str(args.image_jpeg_quality)])
     if args.temperature is not None:
         argv.extend(["--temperature", str(args.temperature)])
     if args.max_tokens is not None:
@@ -146,6 +154,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.append("--no-random")
     if args.record_sys1:
         argv.append("--record-sys1")
+    if getattr(args, "allow_model_substitution", False):
+        argv.append("--allow-model-substitution")
 
     agent_run.main(argv)
 
@@ -206,6 +216,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="run RoboDojo benchmark episodes and write leaderboard comparison")
     p_run.add_argument("--mode", choices=("pose", "hier"), default="pose")
     agent_run.add_vla_arguments(p_run)
+    p_run.add_argument(
+        "--sam3-endpoint", default=None,
+        help="SAM3 HTTP segmentation endpoint (e.g. http://127.0.0.1:8791) to expose the read-only locate tool",
+    )
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)
     p_run.add_argument("--api-style", choices=("chat", "responses"), default=None)
@@ -222,6 +236,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--env-seed", type=int, default=0)
     p_run.add_argument("--max-turns", type=int, default=100)
     p_run.add_argument("--max-image-messages", type=int, default=None)
+    p_run.add_argument("--image-evict-batch", type=int, default=None)
+    p_run.add_argument("--reasoning-history", choices=("all", "current_turn", "none"), default=None)
+    p_run.add_argument("--image-jpeg-quality", type=int, default=None)
     p_run.add_argument("--temperature", type=float, default=None)
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--reasoning-effort", default=None)
@@ -231,6 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--record-sys1",
         action="store_true",
         help="record 25 Hz native Sys1 step trajectories (steps.parquet + camera MP4s) under sys1/",
+    )
+    p_run.add_argument(
+        "--allow-model-substitution",
+        action="store_true",
+        help="allow endpoint to answer with a mapped or aliased model name",
     )
     p_run.add_argument("--include-starred", action="store_true", help="include * entries in output table")
     p_run.set_defaults(func=_cmd_run)

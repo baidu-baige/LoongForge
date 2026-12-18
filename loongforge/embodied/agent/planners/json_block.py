@@ -88,5 +88,14 @@ class JsonBlockPlanner:
             completion_tokens=self.llm.usage.completion_tokens,
             seconds=time.time() - started,
             error=error,
-            extra={"mode": self.mode, "model": self.llm.config.model},
+            extra={
+                "mode": self.mode,
+                "model": self.llm.config.model,
+                "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)),
+                "cache_hit_rate": round(
+                    int(getattr(self.llm.usage, "cached_tokens", 0)) / self.llm.usage.prompt_tokens, 4
+                )
+                if self.llm.usage.prompt_tokens > 0
+                else 0.0,
+            },
         )

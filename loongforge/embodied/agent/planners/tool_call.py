@@ -12,10 +12,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 from loongforge.embodied.agent.core.embodiment import Embodiment
 from loongforge.embodied.agent.core.recorder import Recorder
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
-from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, canonical_target_axis
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
 if TYPE_CHECKING:
@@ -25,11 +26,20 @@ if TYPE_CHECKING:
 NO_TOOL_REMINDER = "Call a tool to continue."
 
 
+_MERGEABLE_MOVE_EEF_KEYS = frozenset({"targets", "note"})
+
+
 def _merge_parallel_move_eef(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Fold disjoint parallel ``move_eef`` calls into a single synchronized bimanual call."""
+    """Fold disjoint parallel ``move_eef`` calls into a single synchronized bimanual call.
+
+    Only merges when every call uses solely ``targets`` / ``note`` parameters (so grounding
+    arguments like ``ground_arm`` / ``ground_query`` are never dropped) and no two calls
+    address the same physical arm axis (whether absolute or relative delta).
+    """
     if len(tool_calls) < 2:
         return tool_calls
     merged: Dict[str, Any] = {}
+    seen_axes: set[tuple[str, str]] = set()
     notes: List[str] = []
     for call in tool_calls:
         if call.get("name") != "move_eef":
@@ -38,13 +48,19 @@ def _merge_parallel_move_eef(tool_calls: List[Dict[str, Any]]) -> List[Dict[str,
             args = json.loads(call.get("arguments") or "")
         except (TypeError, json.JSONDecodeError):
             return tool_calls
-        targets = args.get("targets") if isinstance(args, dict) else None
+        if not isinstance(args, dict) or not set(args.keys()).issubset(_MERGEABLE_MOVE_EEF_KEYS):
+            return tool_calls
+        targets = args.get("targets")
         if not isinstance(targets, dict) or not targets:
             return tool_calls
         for label, value in targets.items():
-            if str(label) in merged:
+            key = str(label)
+            arm, phys_axis, _ = canonical_target_axis(key)
+            axis_key = (arm, phys_axis)
+            if key in merged or axis_key in seen_axes:
                 return tool_calls
-            merged[str(label)] = value
+            merged[key] = value
+            seen_axes.add(axis_key)
         note = args.get("note")
         if isinstance(note, str) and note.strip():
             notes.append(note.strip())
@@ -75,11 +91,13 @@ class ToolCallPlanner:
         *,
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
+        segmenter: Optional[SegmenterClient] = None,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
+        self.segmenter = segmenter
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -98,8 +116,9 @@ class ToolCallPlanner:
                 raise ValueError("Hier mode requires a bimanual embodiment")
             factory = partial(factory or HierBimanualToolset, vla_policies=self.vla_policies)
         if factory is not None or is_bimanual:
+            perception_options = {"segmenter": self.segmenter} if self.segmenter is not None else {}
             toolset: Any = (factory or BimanualPoseToolset)(
-                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task)
+                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
             )
         else:
             toolset = PoseToolset(embodiment, initial_obs)
@@ -141,11 +160,24 @@ class ToolCallPlanner:
         try:
             while motion_turns < self.max_turns and total_turns < self.max_turns * 2:
                 total_turns += 1
+                usage_before = (
+                    int(getattr(self.llm.usage, "prompt_tokens", 0)),
+                    int(getattr(self.llm.usage, "completion_tokens", 0)),
+                    int(getattr(self.llm.usage, "cached_tokens", 0)),
+                )
+                llm_started = time.perf_counter()
                 try:
                     reply = self.llm.chat(messages, toolkit.openai_tools())
                 except LLMError as exc:
                     end_reason, error = "llm_error", str(exc)
                     break
+                llm_elapsed = round(time.perf_counter() - llm_started, 3)
+                turn_llm_usage = {
+                    "prompt_tokens": int(getattr(self.llm.usage, "prompt_tokens", 0)) - usage_before[0],
+                    "completion_tokens": int(getattr(self.llm.usage, "completion_tokens", 0)) - usage_before[1],
+                    "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)) - usage_before[2],
+                    "llm_seconds": llm_elapsed,
+                }
                 raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
                 assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
                 if reply.get("reasoning_content"):
@@ -254,6 +286,8 @@ class ToolCallPlanner:
                     if pending_traces:
                         pending_traces[-1]["frame_paths_after"] = list(latest_frames)
                         pending_traces[-1]["images"] = list(latest_frames)
+                if pending_traces:
+                    pending_traces[0]["llm_usage"] = turn_llm_usage
                 for trace_rec in pending_traces:
                     recorder.trace(trace_rec)
                 if toolset.obs.success:
@@ -295,6 +329,12 @@ class ToolCallPlanner:
                 "summary": toolset.finished,
                 "max_score": round(max_score, 6),
                 "max_score_turn": max_score_turn,
+                "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)),
+                "cache_hit_rate": round(
+                    int(getattr(self.llm.usage, "cached_tokens", 0)) / self.llm.usage.prompt_tokens, 4
+                )
+                if self.llm.usage.prompt_tokens > 0
+                else 0.0,
             },
         )
 
