@@ -479,31 +479,9 @@ def run_cached(args):
         raise
 
 
-def _nearest_source_indices(source_timestamps_ns, target_timestamps_ns):
-    source = np.asarray(source_timestamps_ns, dtype=np.int64)
-    target = np.asarray(target_timestamps_ns, dtype=np.int64)
-    right = np.searchsorted(source, target, side="left").clip(0, len(source) - 1)
-    left = np.maximum(right - 1, 0)
-    choose_left = np.abs(target - source[left]) <= np.abs(source[right] - target)
-    return np.where(choose_left, left, right).astype(np.int64)
-
-
-def _resample_keypoints_2d(points, source_timestamps_ns, target_timestamps_ns):
-    if points is None:
-        return None
-    values = np.asarray(points, dtype=float)
-    source = np.asarray(source_timestamps_ns, dtype=np.float64)
-    target = np.asarray(target_timestamps_ns, dtype=np.float64)
-    if len(values) == len(target) and np.array_equal(source, target):
-        return values
-    flat = values.reshape(len(values), -1)
-    result = np.stack([np.interp(target, source, flat[:, i]) for i in range(flat.shape[1])], axis=1)
-    return result.reshape(len(target), *values.shape[1:])
-
-
 def run_prepared(args):
     """EgoVerse/preprocessed input enters the exact same enhanced run_case."""
-    from steps.loader import load_episode, process_episode
+    from steps.loader import load_episode, prepare_world_episode
     from steps.config import dataset_intrinsics_k
 
     output = Path(args.output_dir)
@@ -518,23 +496,30 @@ def run_prepared(args):
     for state in states:
         episode = state.stem
         source = Path(args.zarr_dir) / episode
-        data = process_episode(str(source), target_fps=float(getattr(args, "fps", 30.0)))
+        raw_data = load_episode(str(source))
+        fps = float(getattr(args, "fps", 30.0))
+        data = prepare_world_episode(raw_data, target_fps=fps)
         if data is None:
             raise ValueError("Episode has no valid frames after preprocessing: " + episode)
-        n = len(np.load(state)["state"])
-        if data["total_frames"] != n:
-            raise ValueError(
-                "Prepared state and loader preprocessing disagree for "
-                + episode
-                + f": state={n}, loaded={data['total_frames']}"
-            )
-        raw_data = load_episode(str(source))
-        source_frame_indices = _nearest_source_indices(raw_data["timestamps_ns"], data["timestamps_ns"])
+        with np.load(state) as aligned:
+            n = len(aligned["state"])
+            if data["total_frames"] != n or not np.array_equal(aligned["timestamps_ns"], data["timestamps_ns"]):
+                raise ValueError(f"Prepared state and world-frame timeline disagree for {episode}")
+        source_frame_indices = data["source_frame_indices"]
         cap = cv2.VideoCapture(str(Path(args.bg_dir) / episode / "bg.mp4"))
-        ok, frame = cap.read()
-        cap.release()
+        try:
+            ok, frame = cap.read()
+            background_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        finally:
+            cap.release()
         if not ok:
             raise FileNotFoundError("Missing background for " + episode)
+        if background_frames == raw_data["total_frames"]:
+            background_indices = source_frame_indices
+        elif background_frames == n:
+            background_indices = np.arange(n)
+        else:
+            raise ValueError(f"Background for {episode} has {background_frames} frames, expected raw or aligned length")
         H, W = frame.shape[:2]
         K = dataset_intrinsics_k(data["attributes"], img_shape=(H, W))
         if K is None:
@@ -558,7 +543,9 @@ def run_prepared(args):
             frames=n,
             height=H,
             width=W,
-            fps=float(1e9 / np.median(np.diff(data["timestamps_ns"]))),
+            fps=fps,
+            background_frame_indices=background_indices.tolist(),
+            background_frame_count=background_frames,
             source_input=str(source),
             source_robot_type="uninitialized",
             depth_mode=getattr(args, "depth_mode", "alpha"),
@@ -577,10 +564,7 @@ def run_prepared(args):
         from steps.retarget.episode import load_episode_keypoints_2d
 
         keypoints_2d = load_episode_keypoints_2d(args.zarr_dir, episode, raw_data["total_frames"])
-        keypoints_2d = tuple(
-            _resample_keypoints_2d(points, raw_data["timestamps_ns"], data["timestamps_ns"])
-            for points in keypoints_2d
-        )
+        keypoints_2d = tuple(points[source_frame_indices] if points is not None else None for points in keypoints_2d)
         positions = []
         rotations = []
         widths = []

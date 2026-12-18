@@ -27,6 +27,24 @@ from steps.retarget.rendering import (
 )
 
 
+def _background_frames(capture, indices, expected_count, shape):
+    """Read source video sequentially, supporting repeated and skipped frames."""
+    cursor = -1
+    for index in indices:
+        while cursor < index:
+            ok, frame = capture.read()
+            if not ok or frame.shape != shape:
+                raise ValueError(f"Missing or invalid background frame {cursor + 1}")
+            cursor += 1
+        yield frame
+    while cursor + 1 < expected_count:
+        if not capture.grab():
+            raise ValueError(f"Background has fewer than {expected_count} frames")
+        cursor += 1
+    if capture.grab():
+        raise ValueError(f"Background has more than {expected_count} frames")
+
+
 def render(spec, q, cache, reference, out, target_masks, model_backend=None):
     native = get_backend(model_backend)
     standalone = native.standalone
@@ -38,16 +56,16 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
     K = ref["intrinsics"]
     head = ref["obs_head_pose"]
     n = len(q)
-    mapped = "source_frame_indices" in ref
-    source_indices = ref["source_frame_indices"] if mapped else np.arange(n)
+    background_count = manifest.get("background_frame_count", n)
+    background_indices = np.asarray(manifest.get("background_frame_indices", np.arange(n)))
     if (
-        not n
-        or source_indices.shape != (n,)
-        or not np.issubdtype(source_indices.dtype, np.integer)
-        or source_indices[0] < 0
-        or np.any(source_indices[1:] < source_indices[:-1])
+        background_indices.shape != (n,)
+        or background_indices.dtype.kind not in "iu"
+        or np.any(background_indices < 0)
+        or np.any(background_indices >= background_count)
+        or np.any(background_indices[1:] < background_indices[:-1])
     ):
-        raise ValueError("Source frame indices must be nonnegative, ordered integers, one per trajectory frame")
+        raise ValueError("Invalid background frame mapping")
     focal = covering_focal(K, (H, W))
     tree = standalone(spec)
     scene_depth = None
@@ -55,13 +73,10 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
         depth_path = manifest.get("scene_depth_path")
         if not depth_path:
             raise ValueError("Depth-aware rendering requires aligned scene depth")
-        scene_depth, _ = load_scene_depth(depth_path)
-        if (
-            scene_depth.shape[1:] != (H, W)
-            or source_indices[-1] >= len(scene_depth)
-            or (not mapped and len(scene_depth) != n)
-        ):
-            raise ValueError("Scene depth must cover the source frame indices at the reference camera dimensions")
+        scene_depth, depth_metadata = load_scene_depth(depth_path)
+        if len(scene_depth) != background_count or scene_depth.shape[1:] != (H, W):
+            raise ValueError("Scene depth must match the background camera dimensions and frames")
+        scene_depth = scene_depth[background_indices]
 
     body = ET.SubElement(tree.find("worldbody"), "body", name="source_camera_mocap", mocap="true")
     ET.SubElement(body, "camera", name="original_ego_camera", fovy=str(np.degrees(2 * np.arctan(H / (2 * focal)))))
@@ -117,16 +132,9 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
     sheets = []
     chosen = set(np.linspace(0, n - 1, 9).round().astype(int))
     m.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
-    source_index = -1
     try:
-        for t, (row, mapped_index) in enumerate(zip(q, source_indices)):
-            # Decode each source frame once. Upsampling can reuse the previous
-            # frame and downsampling can skip frames without seeking in the MP4.
-            while source_index < mapped_index:
-                ok, bg = cap.read()
-                if not ok or bg.shape != (H, W, 3):
-                    raise ValueError(f"Invalid or missing background frame {source_index + 1} for output frame {t}")
-                source_index += 1
+        for t, bg in enumerate(_background_frames(cap, background_indices, background_count, (H, W, 3))):
+            row = q[t]
             d.qpos[:] = row
             R = Rotation.from_quat(head[t, [4, 5, 6, 3]]).as_matrix()
             d.mocap_pos[mc] = head[t, :3]
@@ -145,9 +153,7 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
                 alpha *= depth_visibility_alpha(
                     mask,
                     aligned,
-                    temporal_median_depth_frame(
-                        scene_depth, source_index, int(manifest.get("depth_temporal_window", 5))
-                    ),
+                    temporal_median_depth_frame(scene_depth, t, int(manifest.get("depth_temporal_window", 5))),
                     margin=float(manifest.get("depth_epsilon", 0.02)),
                     transition_width=float(manifest.get("depth_transition_width", 0.04)),
                 )[..., None]
@@ -158,8 +164,6 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
                 cv2.imwrite(str(out / f"review_{t:04d}.jpg"), composite)
             if t % 40 == 0:
                 print("NATIVE_SOURCE_COMPOSITE", t, n, flush=True)
-        if not mapped and cap.read()[0]:
-            raise ValueError("Background contains more frames than the unmapped trajectory")
     finally:
         cap.release()
         renderer.close()
@@ -174,7 +178,7 @@ def render(spec, q, cache, reference, out, target_masks, model_backend=None):
         state_names=np.asarray([m.joint(j).name for j in range(m.njnt)]),
         timestamp=times,
         timestamps_ns=ref["timestamps_ns"],
-        source_frame_indices=source_indices,
+        source_frame_indices=ref["source_frame_indices"],
         obs_head_pose=head,
         camera_K=K,
         robot_type=native.name,

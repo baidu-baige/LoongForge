@@ -15,7 +15,6 @@ import cv2
 import numpy as np
 
 from . import render
-from .runner import _nearest_source_indices
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for MP4 rendering")
@@ -24,7 +23,7 @@ class ResampledRenderTests(unittest.TestCase):
         width, height = 48, 32
         source_times = np.linspace(0, 1e9, 29, dtype=np.int64)
         target_times = np.linspace(0, 1e9, 31, dtype=np.int64)
-        indices = _nearest_source_indices(source_times, target_times)
+        indices = np.abs(target_times[:, None] - source_times[None, :]).argmin(axis=1)
         colors = np.arange(29, dtype=np.uint8) * 7 + 20
         source_frames = np.broadcast_to(colors[:, None, None, None], (29, height, width, 3))
         backend = SimpleNamespace(
@@ -88,6 +87,8 @@ class ResampledRenderTests(unittest.TestCase):
                                 width=width,
                                 fps=30,
                                 depth_mode=mode,
+                                background_frame_indices=indices.tolist(),
+                                background_frame_count=len(source_times),
                                 scene_depth_path=str(depth_path),
                                 depth_temporal_window=1,
                             )

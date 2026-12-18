@@ -305,13 +305,14 @@ def resample_to_target_fps(data: dict, target_fps: float = 30.0) -> dict:
     if abs(actual_fps - target_fps) < 1.0:
         return data
 
-    n_original = data["total_frames"]
-    duration_s = (n_original - 1) / actual_fps
+    clock = data["timestamps_ns"]
+    elapsed = clock - clock[0]
+    duration_s = elapsed[-1] / 1e9
     n_target = int(round(duration_s * target_fps)) + 1
 
     # Original and target time axes.
-    t_orig = np.linspace(0, 1, n_original)
-    t_new = np.linspace(0, 1, n_target)
+    t_orig = elapsed
+    t_new = np.linspace(0, elapsed[-1], n_target)
 
     # Interpolate each numeric field.
     numeric_keys = [
@@ -341,7 +342,7 @@ def resample_to_target_fps(data: dict, target_fps: float = 30.0) -> dict:
         data[key] = resampled
 
     # Rebuild timestamps.
-    data["timestamps_ns"] = np.linspace(data["timestamps_ns"][0], data["timestamps_ns"][-1], n_target).astype(np.int64)
+    data["timestamps_ns"] = clock[0] + t_new.astype(np.int64)
 
     data["total_frames"] = n_target
     data["_resampled_from_fps"] = actual_fps
@@ -354,15 +355,9 @@ def resample_to_target_fps(data: dict, target_fps: float = 30.0) -> dict:
 # ============================================================
 
 
-def process_episode(episode_path: str, target_fps: float = 30.0) -> Optional[dict]:
-    """
-    Process one episode through the complete Step 1 pipeline.
-
-    Returns:
-        Processed data dict, or None if all episode frames are invalid.
-    """
-    print(f"  Loading: {episode_path}")
-    data = load_episode(episode_path)
+def prepare_world_episode(data: dict, target_fps: float = 30.0) -> Optional[dict]:
+    """Clean and resample an episode while keeping world-frame observations."""
+    data = data.copy()
     n_orig = data["total_frames"]
 
     # Filter 1e9 sentinel frames.
@@ -399,6 +394,11 @@ def process_episode(episode_path: str, target_fps: float = 30.0) -> Optional[dic
         data["_dropped_frames"] = int(n_invalid)
         print(f"    Dropped {n_invalid} invalid frames, {n_valid} remaining")
 
+    source_clock = data["timestamps_ns"]
+    raw_indices = np.flatnonzero(valid_mask)
+    if np.any(np.diff(source_clock) <= 0):
+        raise ValueError("Source timestamps must increase strictly")
+
     # FPS resampling.
     actual_fps = estimate_fps(data["timestamps_ns"])
     data = resample_to_target_fps(data, target_fps)
@@ -407,10 +407,22 @@ def process_episode(episode_path: str, target_fps: float = 30.0) -> Optional[dic
     else:
         print(f"    FPS OK: {actual_fps:.1f}fps (~{target_fps:.0f}), no resample needed")
 
-    # Head-relative transform.
+    target_clock = data["timestamps_ns"]
+    right = np.searchsorted(source_clock, target_clock).clip(0, len(source_clock) - 1)
+    left = np.maximum(right - 1, 0)
+    nearest = np.where(target_clock - source_clock[left] <= source_clock[right] - target_clock, left, right)
+    data["source_frame_indices"] = raw_indices[nearest]
+    return data
+
+
+def process_episode(episode_path: str, target_fps: float = 30.0) -> Optional[dict]:
+    """Prepare head-relative observations for state/action alignment."""
+    print(f"  Loading: {episode_path}")
+    data = prepare_world_episode(load_episode(episode_path), target_fps)
+    if data is None:
+        return None
     data = apply_head_relative_transform(data)
     print("    Head-relative transform applied")
-
     return data
 
 
