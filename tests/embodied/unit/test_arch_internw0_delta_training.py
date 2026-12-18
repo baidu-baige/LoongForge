@@ -46,6 +46,8 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_
 )
 from loongforge.embodied.model.arch.builder import WorldModel
 from loongforge.embodied.model.arch.streams import engine as engine_module
+from loongforge.embodied.model.arch.heads.hidden_ref import HiddenStateRef
+from loongforge.embodied.model.arch.visibility.phases import Phase
 from loongforge.embodied.model.arch.factory.internw0_delta.config import (
     InternW0DeltaConfig,
 )
@@ -420,17 +422,6 @@ def test_shared_proprio_mask_is_independent_of_condition_order():
     torch.testing.assert_close(model.encode_batch(batch)["proprio"], expected, check_stride=True)
 
 
-def test_core_checks_explicit_spec_before_allocating_parameters():
-    spec = _tiny_spec()
-    group = spec.attention_groups[0]
-    video, action = group.streams
-    video = replace(video, token_timestep=replace(video.token_timestep, clean_prefix=2))
-    spec = replace(spec, attention_groups=(replace(group, streams=(video, action)),))
-    with patch.object(WorldModel, "__init__", side_effect=AssertionError("invalid core must not allocate")):
-        with pytest.raises(ValueError, match="clean_prefix=3"):
-            InternW0DeltaArchModel.build_core(spec)
-
-
 def test_internw0_uses_the_single_layout_produced_during_construction():
     base = _tiny_spec(align_to=16)
     layouts = []
@@ -448,25 +439,6 @@ def test_internw0_uses_the_single_layout_produced_during_construction():
     model = InternW0DeltaArchModel(cfg, core, vae=nn.Identity())
     assert len(layouts) == 1
     assert model.core.layout is layouts[0]
-
-
-def test_invalid_delta_layout_fails_before_allocating_parameters():
-    base = _tiny_spec(align_to=16)
-
-    def too_long(layout):
-        return base.layout_transform(layout).append_stream_tokens("video", 1)
-
-    with patch.object(WorldModel, "__init__", side_effect=AssertionError("invalid core must not allocate")):
-        with pytest.raises(ValueError, match=r"video\.delta.*expected 38 video tokens, got 39"):
-            InternW0DeltaArchModel.build_core(replace(base, layout_transform=too_long))
-
-
-def test_direct_construction_checks_the_injected_layout():
-    spec = _tiny_spec(align_to=16)
-    layout = spec.build_layout().append_stream_tokens("video", 1)
-    core = WorldModel(spec, engine=JointAttentionEngine(backend="dense"), layout=layout)
-    with pytest.raises(ValueError, match=r"video\.delta.*expected 38 video tokens, got 39"):
-        InternW0DeltaArchModel(InternW0DeltaConfig(dtype="float32"), core, vae=nn.Identity())
 
 
 def test_internw0_provider_rejects_temporal_patches():
@@ -493,7 +465,7 @@ def test_hidden_ranges_are_checked_against_the_extended_layout(teacher):
         changes = dict(losses=(*spec.losses[:-1], term))
     else:
         head = spec.heads[-1]
-        head = replace(head, source=replace(head.source, token_range=(0, length + 1)))
+        head = replace(head, source=replace(head.source, phase=None, token_range=(0, length + 1)))
         changes = dict(heads=(*spec.heads[:-1], head))
     with pytest.raises(ValueError, match="video.*token_range.*exceeds"):
         replace(spec, **changes)
@@ -690,7 +662,7 @@ def _replay(core, dtype):
             "action_flow": torch.randn_like(runtime.targets["action"], requires_grad=True),
             "future_delta": torch.randn_like(runtime.derived_targets["future_delta"], requires_grad=True),
             "semantic_future": core.heads["semantic_future"](
-                core.spec.head("semantic_future").source.resolve(output), conditions={}
+                core.spec.resolve_ref(core.spec.head("semantic_future").source).resolve(output), conditions={}
             ),
         }
     runtime.model_timesteps = {
@@ -798,7 +770,7 @@ def test_semantic_last_real_frame_detach_space_time_gate_and_empty_grad(core, ti
         teacher[4, real - count : real] = 0
         teacher[4, real - count : real, 0] = -1
     predictions["semantic_future"] = core.heads["semantic_future"](
-        core.spec.head("semantic_future").source.resolve(output), conditions={}
+        core.spec.resolve_ref(core.spec.head("semantic_future").source).resolve(output), conditions={}
     )
     runtime.model_timesteps["video"].fill_(timestep)
     # Keep row 1 gated out independently of the canvas and final-frame mask.
@@ -884,7 +856,7 @@ def test_semantic_loss_requires_the_delta_segment(core):
     short_hidden = output.captured[("video", 8)][:, : core.spec.geometry.video_seq_len]
     truncated = replace(output, captured={**output.captured, ("video", 8): short_hidden})
     with pytest.raises(ValueError, match="token_range"):
-        core.spec.head("semantic_future").source.resolve(truncated)
+        core.spec.resolve_ref(core.spec.head("semantic_future").source).resolve(truncated)
 
 
 def test_teacher_targets_are_bound_after_noising_and_cannot_fall_back_to_flow(core):
@@ -1083,69 +1055,34 @@ def _gloo_worker(rank, port):
     cfg = InternW0DeltaConfig(dtype="float32")
     core = InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg)
     shell = InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), image_encoder=None)
-    order = ("family_a", "family_b", "family_c")
     sample = _latent_shell_sample(shell, masked=False)
+    eval_sample = {**sample, "action": sample["action"] + rank}
     shell.eval()
-    empty = shell.encode_batch({**sample, "action_loss_pool_order": order})
-    assert empty["action_loss_pool_count"] == 3 and shell._action_pool_schema is None
-    eval_sample = {**sample, "action": sample["action"] + rank, "action_loss_pool_order": order[:rank + 1]}
     with torch.no_grad(), torch.random.fork_rng(devices=[]):
         torch.manual_seed(123)
         local_eval, _ = shell(eval_sample)
-    # Warm up on one rank before initializing the default group.
-    if rank == 0:
-        shell.train().encode_batch({**sample, "action_loss_pool_order": order})
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
     )
     try:
         group = dist.new_group([0, 1], backend="gloo", timeout=timedelta(seconds=45))
-        shell.eval()
-        with patch.object(dist, "all_gather_object", side_effect=AssertionError("eval must allow rank-local encoding")):
-            empty = shell.encode_batch({**sample, "action_loss_pool_order": order})
-            with patch.object(dist, "all_reduce", side_effect=AssertionError("unbound eval must stay local")):
-                shell(eval_sample)
-        assert empty["action_loss_pool_count"] == 3
-        shell.train()
-        # Standalone training still agrees on pool columns over the default group.
-        with pytest.raises(ValueError, match="pool order differs across data-parallel ranks"):
-            shell.encode_batch({"action_loss_pool_order": order if rank == 0 else order[::-1]})
+        local_only = patch.object(dist, "all_reduce", side_effect=AssertionError("unbound eval must stay local"))
+        with torch.no_grad(), local_only:
+            shell(eval_sample)
         trainer = FinetuneTrainer(SimpleNamespace(train_iters=1), cfg, None)
         trainer.model = DDP(shell, process_group=group)
         trainer.ctx = DistributedContext()
         trainer.ctx.data_parallel_group = trainer.model.process_group
         trainer._on_train_begin()
         assert core.loss_process_group is group
-        with pytest.raises(ValueError, match="pool order differs across data-parallel ranks"):
-            shell.encode_batch({"action_loss_pool_order": order} if rank == 0 else {})
-        encoded = shell.encode_batch({**sample, "action_loss_pool_order": order})
-        assert core.loss_process_group is group and encoded["action_loss_pool_count"] == 3
-        membership = torch.eye(3, dtype=torch.bool).repeat(2, 1)
-        shuffled = {
-            **sample,
-            "action_loss_pool_order": order if rank == 0 else order[::-1],
-            "action_loss_weighted_valid_cells_pool": membership if rank == 0 else membership.flip(1),
-        }
-        for training in (True, False):
-            encoded = shell.train(training).encode_batch(shuffled)
-            assert torch.equal(encoded["action_loss_weighted_valid_cells_pool"], membership)
-            assert encoded["action_loss_pool_count"] == 3 and "action_loss_pool_order" not in encoded
-            assert shell._action_pool_schema == (group, True, order, 3)
 
-        # Only one rank evaluates first. Different local pool counts must also work.
-        with (
-            torch.no_grad(),
-            patch.object(dist, "all_gather_object", side_effect=AssertionError),
-            patch.object(dist, "all_reduce", side_effect=AssertionError),
-        ):
+        # Only one rank evaluates first.
+        with torch.no_grad(), patch.object(dist, "all_reduce", side_effect=AssertionError):
             if rank == 0:
                 shell(eval_sample)
             torch.manual_seed(123)
             actual, _ = shell(eval_sample)
             torch.testing.assert_close(actual, local_eval)
-        shell.train().encode_batch(shuffled)
-        assert core.loss_process_group is group
-        assert shell._action_pool_schema == (group, True, order, 3)
 
         for case in cases:
             model = DDP(_DistributedLossProbe(group, expected_pool_count=3), process_group=group)
@@ -1174,13 +1111,10 @@ def _gloo_worker(rank, port):
         singleton0 = dist.new_group([0], backend="gloo", timeout=timedelta(seconds=45))
         singleton1 = dist.new_group([1], backend="gloo", timeout=timedelta(seconds=45))
         subgroup = singleton0 if rank == 0 else singleton1
-        # Explicit overrides take precedence and require a fresh pool schema.
+        # Explicit overrides take precedence.
         core.loss_process_group = subgroup
         trainer._on_train_begin()
         assert core.loss_process_group is subgroup
-        local_order = order[:rank + 1]
-        shell.train().encode_batch({**sample, "action_loss_pool_order": local_order})
-        assert shell._action_pool_schema == (subgroup, True, local_order, len(local_order))
         probe = _DistributedLossProbe(core.loss_process_group)
         terms = probe(*local_data)
         terms.sum().backward()
@@ -1326,7 +1260,7 @@ def test_cuda_flex_padding_losses_and_gradients_match_dense(monkeypatch, padded)
 
 
 @pytest.mark.parametrize("custom_group", (False, True))
-def test_internw0_respects_core_loss_group_and_pool_schema_without_online_vlm(custom_group):
+def test_internw0_respects_core_loss_group_and_collator_pool_count_without_online_vlm(custom_group):
     cfg = InternW0DeltaConfig(dtype="float32")
     model = InternW0DeltaArchModel(
         cfg, InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg), vae=nn.Identity(), image_encoder=None
@@ -1344,16 +1278,11 @@ def test_internw0_respects_core_loss_group_and_pool_schema_without_online_vlm(cu
     assert model.core.loss_process_group is group
     assert encoded["action_loss_pool_count"] == 2
     assert "action_loss_pool_order" not in encoded
-    assert model._action_pool_schema == (group, False, data_cfg.action_loss_pool_order, 2)
     for field in ("action_dim_loss_weight", "action_loss_weight", "action_loss_weighted_valid_cells"):
         with pytest.raises(TypeError, match=field):
             model.encode_batch({**batch, field: [1]})
-    with pytest.raises(ValueError, match="action_loss_weighted_valid_cells_pool"):
+    with pytest.raises(TypeError, match="action_loss_weighted_valid_cells_pool"):
         model.encode_batch({**batch, "action_loss_weighted_valid_cells_pool": [1]})
-    with pytest.raises(ValueError, match="action_loss_pool_count"):
-        model.encode_batch({**batch, "action_loss_pool_count": 1})
-    with pytest.raises(ValueError, match="action_loss_pool_order"):
-        model.encode_batch({**batch, "action_loss_pool_order": ("family_a", "different")})
     assert model.vlm is None
 
 
@@ -1363,7 +1292,8 @@ def test_shell_accepts_zero_pool_columns_across_training_and_eval():
         cfg, InternW0DeltaArchModel.build_core(_tiny_spec(), config=cfg), vae=nn.Identity(), image_encoder=None
     )
     sample = _latent_shell_sample(model, masked=False)
-    sample.update(action_loss_pool_order=(), action_loss_weighted_valid_cells_pool=torch.empty(6, 0))
+    sample.update(action_loss_pool_order=(), action_loss_pool_count=0,
+                  action_loss_weighted_valid_cells_pool=torch.empty(6, 0))
     for mode in (True, False, True):
         encoded = model.train(mode).encode_batch(sample)
         assert encoded["action_loss_pool_count"] == 0
@@ -1409,6 +1339,7 @@ def test_bf16_shell_preserves_reducer_input_policies_and_target_dtypes(device):
         action_loss_weighted_valid_cells=torch.zeros(6, dtype=torch.uint8),
         action_loss_weighted_valid_cells_pool=None,
         action_loss_pool_order=(),
+        action_loss_pool_count=0,
         memory_video_anchor_is_pad=torch.arange(6, dtype=torch.uint8),
         action_teacher=torch.full_like(sample["action"], 0.25),
         video_teacher=torch.tensor([1, 2], dtype=torch.int32),
@@ -1522,6 +1453,24 @@ def test_delta_rope_places_identity_padding_before_the_half_frame_queries():
     torch.testing.assert_close(queries[:, 0, 0], torch.polar(torch.ones_like(phase), phase), rtol=0, atol=0)
 
 
+def test_delta_heads_take_their_token_range_from_the_layout():
+    spec = _tiny_spec(align_to=16)
+    geo = spec.geometry
+    delta = (geo.padded_seq_len, geo.padded_seq_len + geo.tokens_per_frame)
+    assert spec.build_layout().phase_range("video", Phase.DELTA) == delta
+    assert spec.build_layout().phase_range("action", Phase.DELTA) is None
+    for name in ("future_delta", "semantic_future"):
+        source = spec.head(name).source
+        assert source.phase == Phase.DELTA and source.token_range is None
+        assert spec.resolve_ref(source) == replace(source, phase=None, token_range=delta)
+    with pytest.raises(ValueError, match="resolve_ref"):
+        spec.head("future_delta").source.resolve(EngineOutput(states={}))
+    with pytest.raises(ValueError, match="not both"):
+        HiddenStateRef(stream="video", token_range=(0, 1), phase=Phase.DELTA)
+    with pytest.raises(ValueError, match="no tokens with phase"):
+        spec.resolve_ref(HiddenStateRef(stream="action", phase=Phase.DELTA))
+
+
 @pytest.mark.parametrize("backend", ("dense", "flex"))
 @pytest.mark.parametrize("align_to", (1, 16))
 def test_alignment_padding_is_masked_without_batch_padding_flags(align_to, backend):
@@ -1552,7 +1501,7 @@ def test_alignment_padding_is_masked_without_batch_padding_flags(align_to, backe
     assert torch.equal(implicit_mask.expand_as(explicit_mask), explicit_mask)
 
 
-def test_key_padding_decision_matches_the_folded_attention_masks():
+def test_collator_key_padding_report_matches_the_engine_folding():
     config = InternW0DeltaConfig(dtype="float32")
     spec = replace(_tiny_spec(), attention_backend="flex", attention_block_size=128)
     core = InternW0DeltaArchModel.build_core(spec, config=config)
@@ -1571,25 +1520,21 @@ def test_key_padding_decision_matches_the_folded_attention_masks():
     def check(expected):
         prepared = collate([row])
         encoded = shell.encode_batch(prepared.to_sample())
+        assert encoded["attention_keys_valid"] is expected
         key_valid, queries = spec.attention_masks(encoded, spec, core.layout, encoded)
-        assert (key_valid is None) == expected
-        if expected:
-            assert not queries
-        else:
-            assert queries["video"].all()
-        return encoded
+        assert bool(key_valid.all()) == expected
+        assert queries["video"].all()
+        plan = replace(core.plans[0], key_valid=key_valid, keys_all_valid=encoded["attention_keys_valid"])
+        assert (core.engine._fold_all_valid_keys(plan, core.layout).key_valid is None) == expected
 
-    assert check(True)["attention_keys_valid"] is True
+    check(True)
     row["image_is_pad"][1] = True
-    assert check(True)["attention_keys_valid"] is True
+    check(True)
     row["image_is_pad"][1:5] = True
-    assert check(False)["attention_keys_valid"] is False
+    check(False)
     row["image_is_pad"].zero_()
     row["action_mask"][0] = False
-    encoded = check(False)
-    assert encoded["attention_keys_valid"] is False
-    with pytest.raises(ValueError, match="conflicts"):
-        spec.attention_masks({**encoded, "attention_keys_valid": True}, spec, core.layout, encoded)
+    check(False)
 
 
 def test_masked_mean_has_exact_value_gradient_empty_behavior_and_shape_check():

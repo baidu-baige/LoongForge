@@ -42,7 +42,7 @@ from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility
-from ..visibility.mask import AttentionMaskBuilder
+from ..visibility.mask import ATTENTION_KEYS_VALID, AttentionMaskBuilder
 from .core import get_provider
 
 __all__ = ["WorldModelConfig", "WorldModelSpec", "build_world_model_spec"]
@@ -200,6 +200,8 @@ class WorldModelSpec:
             if cond.enabled and cond.mask_key is not None:
                 add_mask((cond.mask_key,), f"condition {cond.name!r}.mask_key")
         add_hook(self.attention_masks, "attention_masks")
+        if self.attention_masks is not None and self.attention_backend == "flex":
+            add(ATTENTION_KEYS_VALID, None, "flex attention_masks")
         if self.diffusion is not None:
             for stream, policy in self.diffusion.stream_noising:
                 add_hook(policy.value_mask, f"stream_noising[{stream!r}].value_mask")
@@ -242,6 +244,15 @@ class WorldModelSpec:
     def build_layout(self) -> TokenLayout:
         """Return the provider-extended layout used by this spec's construction checks."""
         return self._layout
+
+    def resolve_ref(self, ref: HiddenStateRef) -> HiddenStateRef:
+        """Replace a ``phase`` selection with the stream-local token range it labels."""
+        if ref.phase is None:
+            return ref
+        token_range = self._layout.phase_range(ref.stream, ref.phase)
+        if token_range is None:
+            raise ValueError(f"stream {ref.stream!r} has no tokens with phase {ref.phase!r}")
+        return replace(ref, phase=None, token_range=token_range)
 
     def group_of(self, stream: str) -> AttentionGroup:
         """Find the attention group holding ``stream``.
@@ -670,6 +681,7 @@ class WorldModelSpec:
                 f"{owner} points at unknown stream {ref.stream!r}; "
                 f"streams are {sorted(known_streams)} ({tag})"
             )
+        ref = self.resolve_ref(ref)
         if ref.token_range is not None:
             length = self._layout.range_of(ref.stream).length
             if ref.token_range[1] > length:
@@ -837,7 +849,7 @@ class WorldModelSpec:
                 tag="L4/V8",
             )
             if spec.needs_timestep_embedding and self.stream(spec.source_stream).token_timestep is not None:
-                region = spec.source.token_range
+                region = self.resolve_ref(spec.source).token_range
                 stop = self._layout.range_of(spec.source_stream).length if region is None else region[1]
                 if stop > self.geometry.padded_seq_len:
                     raise ValueError(

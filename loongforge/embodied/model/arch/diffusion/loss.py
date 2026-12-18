@@ -431,19 +431,6 @@ class PooledMaskedMean(Reducer, DeclaresBatchInputs):
     nonunit_sample_overrides_dim: bool = False
     distributed: bool = False
 
-    def __post_init__(self) -> None:
-        for field_name, value in (
-            ("dim_weight_key", self.dim_weight_key),
-            ("sample_weight_key", self.sample_weight_key),
-            ("weighted_cells_key", self.weighted_cells_key),
-            ("pool_key", self.pool_key),
-            ("pool_count_key", self.pool_count_key),
-        ):
-            if not isinstance(value, str) or not value:
-                raise ValueError(
-                    f"PooledMaskedMean.{field_name} must be a non-empty string, got {value!r}"
-                )
-
     def check(self, loss: LossSpec) -> None:
         if loss.gate is not None:
             raise ValueError(f"LossSpec({loss.name!r}).gate is incompatible with PooledMaskedMean")

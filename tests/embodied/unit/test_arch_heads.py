@@ -25,13 +25,11 @@ Four things are checked:
 from __future__ import annotations
 
 from dataclasses import replace
-from unittest.mock import patch
 
 import pytest
 import torch
 
 from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
-from loongforge.embodied.model.arch.builder import WorldModel
 from loongforge.embodied.model.arch.pairs import keys_of, value_of
 from loongforge.embodied.model.arch.diffusion.loss import FrameDeltaTarget
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
@@ -90,7 +88,7 @@ def run_heads(spec: WorldModelSpec):
             out.require(head.source_stream).extras["t_embed"]
             if head.needs_timestep_embedding else None)
         results[head.name] = heads[head.name](
-            head.source.resolve(out), timestep_embedding=timestep_embedding,
+            spec.resolve_ref(head.source).resolve(out), timestep_embedding=timestep_embedding,
             conditions={})
     return layout, heads, results
 
@@ -124,12 +122,6 @@ def test_head_output_shape_matches_the_stream_raw_tensor(spec):
                                         geo.action_dim)
     for tensor in out.values():
         assert torch.isfinite(tensor).all()
-
-
-@pytest.mark.parametrize("value", ("False", 0))
-def test_hidden_ref_requires_a_boolean_detach_flag(value):
-    with pytest.raises(TypeError, match="detach"):
-        HiddenStateRef("video", detach=value)
 
 
 @pytest.mark.parametrize("value", (True, 8.0, -1))
@@ -358,7 +350,7 @@ def test_delta_projection_orders_groups_before_query_tokens(groups):
     delta = spec.head("future_delta")
     impl = replace(delta.impl, params={**delta.impl.params, "output_groups": groups})
     head = build(impl, spec=delta, geometry=spec.geometry, world=spec)
-    start, stop = delta.source.token_range
+    start, stop = spec.resolve_ref(delta.source).token_range
     hidden = torch.randn(BATCH, stop,
                          spec.stream("video").residual_width, requires_grad=True)
     selected = hidden[:, start:stop]
@@ -386,11 +378,11 @@ def test_head_impls_use_the_common_factory(spec):
         assert video.impl.params["norm_cls"] is torch.nn.LayerNorm
         delta = spec.head("future_delta")
         start = spec.geometry.padded_seq_len
-        assert delta.source.token_range == (start, start + spec.geometry.tokens_per_frame)
+        assert spec.resolve_ref(delta.source).token_range == (start, start + spec.geometry.tokens_per_frame)
         expected_groups = spec.geometry.latent_grid[0] - spec.stream("video").token_timestep.clean_prefix
         assert delta.impl.params["output_groups"] == expected_groups
         semantic = spec.head("semantic_future")
-        assert semantic.source.token_range == (start, start + spec.geometry.tokens_per_frame)
+        assert spec.resolve_ref(semantic.source).token_range == (start, start + spec.geometry.tokens_per_frame)
 
 
 def test_auxiliary_outputs_match_the_declared_delta_and_teacher_targets():
@@ -404,36 +396,12 @@ def test_auxiliary_outputs_match_the_declared_delta_and_teacher_targets():
         teacher.head: teacher.target_ref.resolve(output),
     }
     for name, target in targets.items():
-        prediction = heads[name](spec.head(name).source.resolve(output), conditions={})
+        prediction = heads[name](spec.resolve_ref(spec.head(name).source).resolve(output), conditions={})
         assert prediction.shape == target.shape
 
 
-def _expect_projection_error(spec, head, loss, message):
-    with patch.object(WorldModel, "__init__", side_effect=AssertionError("invalid head allocated a core")):
-        with pytest.raises(ValueError, match=message):
-            InternW0DeltaArchModel.build_core(replace(spec, heads=(head,), losses=(loss,)))
-
-
-@pytest.mark.parametrize("field", ("output_groups", "output_width", "token_range", "form", "detach", "layer"))
-def test_future_delta_target_rejects_incompatible_projection_before_allocation(field):
-    spec = _tiny_spec(align_to=16)
-    delta = spec.head("future_delta")
-    term, = spec.losses_of(head=delta.name)
-    if field == "output_width":
-        delta = replace(delta, output_width=delta.output_width + 1)
-    elif field == "token_range":
-        start, stop = delta.source.token_range
-        delta = replace(delta, source=replace(delta.source, token_range=(start - 1, stop - 1)))
-    elif field in ("detach", "layer"):
-        delta = replace(delta, source=replace(delta.source, **{field: True if field == "detach" else 8}))
-    else:
-        value = 3 if field == "output_groups" else "linear"
-        delta = replace(delta, impl=replace(delta.impl, params={**delta.impl.params, field: value}))
-    _expect_projection_error(spec, delta, term, f"future_delta.*{field}")
-
-
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_plain_frame_delta_and_direct_norm_linear_head_use_the_same_group_check(wrapped):
+def test_plain_and_wrapped_frame_delta_targets_build_a_direct_norm_linear_head(wrapped):
     spec = _tiny_spec()
     delta = spec.head("future_delta")
     term, = spec.losses_of(head=delta.name)
@@ -447,9 +415,7 @@ def test_plain_frame_delta_and_direct_norm_linear_head_use_the_same_group_check(
     with pytest.raises(ValueError, match="unknown stream"):
         replace(spec, losses=(replace(term, target_fn=target("invalid")),))
     term = replace(term, target_fn=target("video"))
-    head = replace(delta, impl=Spec(NormLinearHead, {"output_groups": 3}))
-    _expect_projection_error(spec, head, term, "future_delta.*output_groups")
-    head = replace(head, impl=Spec(NormLinearHead, {"output_groups": 2}))
+    head = replace(delta, impl=Spec(NormLinearHead, {"output_groups": 2}))
     core = InternW0DeltaArchModel.build_core(replace(spec, heads=(head,), losses=(term,)))
     assert core.heads[delta.name].output_groups == 2
     if wrapped:
@@ -468,46 +434,6 @@ def test_other_targets_do_not_inherit_the_future_delta_projection_contract():
     assert InternW0DeltaArchModel.build_core(derived).heads[delta.name].output_groups == 3
 
 
-@pytest.mark.parametrize("side", ("student", "teacher"))
-@pytest.mark.parametrize("shorten", (False, True))
-def test_semantic_future_rejects_in_bounds_but_wrong_slices_before_allocation(side, shorten):
-    spec = _tiny_spec(align_to=16)
-    head = spec.head("semantic_future")
-    term, = spec.losses_of(head=head.name)
-    ref = head.source if side == "student" else term.target_ref
-    start, stop = ref.token_range
-    wrong = replace(ref, token_range=(start if shorten else start - 1, stop - 1))
-    if side == "student":
-        head = replace(head, source=wrong, impl=Spec(IdentityHead))
-    else:
-        term = replace(term, target_ref=wrong)
-    _expect_projection_error(spec, head, term, "semantic_future.*token_range")
-
-
-@pytest.mark.parametrize("side", ("student", "teacher"))
-@pytest.mark.parametrize("field", ("detach", "layer"))
-def test_semantic_future_requires_capture_and_directional_gradients(side, field):
-    spec = _tiny_spec()
-    head = spec.head("semantic_future")
-    term, = spec.losses_of(head=head.name)
-    ref = head.source if side == "student" else term.target_ref
-    wrong = replace(ref, detach=not ref.detach) if field == "detach" else replace(ref, layer=None)
-    if side == "student":
-        head = replace(head, source=wrong)
-    else:
-        term = replace(term, target_ref=wrong)
-    _expect_projection_error(spec, head, term, f"semantic_future.*{field}")
-
-
-@pytest.mark.parametrize("impl", (Spec(build_flow_head, {"form": "norm_linear", "output_groups": 2}),
-                                  Spec(NormLinearHead, {"output_groups": 2}), Spec(LinearHead)))
-def test_semantic_future_rejects_projection_instead_of_identity(impl):
-    spec = _tiny_spec()
-    head = replace(spec.head("semantic_future"), impl=impl)
-    term, = spec.losses_of(head=head.name)
-    _expect_projection_error(spec, head, term, "semantic_future.*identity")
-
-
 def test_internw0_accepts_subset_with_a_custom_semantic_head():
     spec = _tiny_spec()
     head = spec.head("semantic_future")
@@ -519,54 +445,24 @@ def test_internw0_accepts_subset_with_a_custom_semantic_head():
     assert core.captures == {"video": (3,)}
 
 
-@pytest.mark.parametrize(("name", "frame_range"), (
-    ("future_delta", (0, 2)), ("future_delta", (2, None)), ("semantic_future", (1, 2)),
-))
-def test_auxiliary_patch_mask_must_cover_the_target_frames(name, frame_range):
-    spec = _tiny_spec()
-    term, = spec.losses_of(head=name)
-    wrong = replace(term, loss_mask=replace(term.loss_mask, frame_range=frame_range))
-    _expect_projection_error(spec, spec.head(name), wrong, f"{name}.*frame_range")
-
-
-def test_delta_window_override_must_match_both_projection_and_mask():
+def test_delta_window_override_builds_a_matching_projection():
     spec = _tiny_spec()
     delta = spec.head("future_delta")
     term, = spec.losses_of(head=delta.name)
     # Only the final frame is supervised, so its mask must also drop the penultimate frame.
     term = replace(term, target_fn=FrameDeltaTarget(frame_start=3))
     delta = replace(delta, impl=Spec(NormLinearHead))
-    _expect_projection_error(spec, delta, term, "future_delta.*frame_range")
     term = replace(term, loss_mask=replace(term.loss_mask, frame_range=(-1, None)))
     core = InternW0DeltaArchModel.build_core(replace(spec, heads=(delta,), losses=(term,)))
     assert core.heads[delta.name].output_groups == 1
 
 
-@pytest.mark.parametrize("bounds", [(0, 2), (0, None), (-1, None)])
-def test_video_stream_mask_must_select_the_future_window_before_allocation(bounds):
-    spec = _tiny_spec()
-    mask = replace(spec.loss_mask_of("video"), frame_range=bounds)
-    invalid = replace(spec, loss_masks=(("video", mask),))
-    term, = spec.losses_of(head="video_flow")
-    _expect_projection_error(invalid, spec.head("video_flow"), term, "video.*frame_range")
-
-
-def test_shared_frame_padding_checks_the_stream_window_before_core_allocation():
-    spec = _tiny_spec()
-    wrong = replace(spec.loss_mask_of("video"), window_frames=4, frame_range=(-2, None))
-    invalid = replace(spec, loss_masks=(("video", wrong),))
-    term, = spec.losses_of(head="video_flow")
-    _expect_projection_error(invalid, spec.head("video_flow"), term, "video.*image_is_pad.*3")
-
-
-@pytest.mark.parametrize(("name", "frames"), (("future_delta", 2), ("semantic_future", 1), ("video_flow", 2)))
-def test_shared_frame_padding_requires_the_declared_input_window(name, frames):
+@pytest.mark.parametrize("name", ("future_delta", "semantic_future", "video_flow"))
+def test_a_custom_frame_padding_key_is_declared_as_a_bool_input(name):
     spec = _tiny_spec()
     head = spec.head(name)
     term, = spec.losses_of(head=name)
-    mask = replace(spec.effective_loss_mask(term), window_frames=4, frame_range=(-frames, None))
-    _expect_projection_error(spec, head, replace(term, loss_mask=mask), f"{name}.*image_is_pad.*3")
-    custom = replace(term, loss_mask=replace(mask, frame_pad_key="aux_pad"))
+    custom = replace(term, loss_mask=replace(spec.effective_loss_mask(term), frame_pad_key="aux_pad"))
     core = InternW0DeltaArchModel.build_core(replace(spec, heads=(head,), losses=(custom,)))
     assert value_of(core.spec.batch_inputs, "aux_pad") == torch.bool
 

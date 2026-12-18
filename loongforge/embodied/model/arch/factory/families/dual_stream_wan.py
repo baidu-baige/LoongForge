@@ -115,8 +115,6 @@ class DualStreamWanBase(ArchModelBase):
 
     def __init__(self, config: DualStreamWanConfig, core: ArchCore | None = None,
                  **towers: nn.Module | None) -> None:
-        if not isinstance(self.passthrough_keys, tuple):
-            raise TypeError("passthrough_keys must be a tuple of bool mask names. Declare typed inputs on the hook.")
         super().__init__(config, core, **towers)
         # Bind names only. Registering a shared module twice would duplicate
         # its checkpoint keys. Rank-local encoders run in prepare_sample.

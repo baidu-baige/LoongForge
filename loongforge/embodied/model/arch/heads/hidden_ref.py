@@ -45,6 +45,9 @@ class HiddenStateRef:
         layer: Joint layer index, or None for the stream's final output.
         token_range: Optional ``(start, stop)`` slice along axis 1 of the
             resolved tensor.
+        phase: Optional ``phase`` label selecting the slice from the layout
+            instead; ``WorldModelSpec.resolve_ref`` turns it into
+            ``token_range``. Mutually exclusive with ``token_range``.
         detach: When True, detach the resolved tensor from autograd (for
             online self-distillation teacher targets).
     """
@@ -53,6 +56,7 @@ class HiddenStateRef:
     layer: int | None = None
     token_range: tuple[int, int] | None = None
     detach: bool = False
+    phase: int | None = None
 
     def __post_init__(self) -> None:
         if self.layer is not None and (type(self.layer) is not int or self.layer < 0):
@@ -60,8 +64,6 @@ class HiddenStateRef:
                 f"HiddenStateRef({self.stream!r}).layer must be a non-negative integer "
                 f"or None, got {self.layer!r}"
             )
-        if not isinstance(self.detach, bool):
-            raise TypeError(f"HiddenStateRef({self.stream!r}).detach must be bool, got {self.detach!r}")
         if self.token_range is not None and (
             not isinstance(self.token_range, tuple) or len(self.token_range) != 2
             or any(type(index) is not int for index in self.token_range)
@@ -71,6 +73,8 @@ class HiddenStateRef:
                 f"HiddenStateRef({self.stream!r}).token_range must be a tuple "
                 f"(start, stop) with 0 <= start < stop, got {self.token_range!r}"
             )
+        if self.phase is not None and self.token_range is not None:
+            raise ValueError(f"HiddenStateRef({self.stream!r}) takes token_range or phase, not both")
 
     @property
     def is_final(self) -> bool:
@@ -108,6 +112,8 @@ class HiddenStateRef:
         Raises:
             KeyError: If the stream or the requested capture is missing.
         """
+        if self.phase is not None:
+            raise ValueError(f"HiddenStateRef({self.stream!r}).phase must be resolved by WorldModelSpec.resolve_ref")
         tensor = (output.require(self.stream).hidden if self.layer is None
                   else output.require_capture(self.stream, self.layer))
         if self.token_range is not None:

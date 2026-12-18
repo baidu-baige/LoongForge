@@ -241,7 +241,7 @@ def validate_internw0_local_paths(model_cfg: InternW0DeltaConfig, data_cfg: Inte
     """Verify host filesystem existence of explicitly configured local VLM weights."""
     if model_cfg.action_vlm_context_width is None:
         return
-    encoder = model_cfg.resolved_action_vlm_encoder
+    encoder = model_cfg.action_vlm_encoder
     model_path = encoder.model_path if encoder is not None else None
     if model_path and not data_cfg.require_vlm_cache:
         local_path = Path(model_path).expanduser()
@@ -269,7 +269,7 @@ def resolve_internw0_model_config(
     if data_cfg.uses_bimanual_augmentation and has_visual_cache:
         raise ValueError("InternW0 native posttrain augmentation requires online visual features")
     if model_cfg.action_vlm_context_width is not None:
-        encoder = model_cfg.resolved_action_vlm_encoder
+        encoder = model_cfg.action_vlm_encoder
         model_path = encoder.model_path if encoder is not None else None
         if data_cfg.native_pretrain and (data_cfg.require_vlm_cache or not model_path):
             raise ValueError("InternW0 native pretraining requires online VLM with model.action_vlm_encoder.model_path")
@@ -289,7 +289,7 @@ def resolve_internw0_model_config(
     resolved = replace(
         model_cfg,
         cached_video_only=data_cfg.require_vae_cache,
-        action_vlm_encoder=None if data_cfg.require_vlm_cache else model_cfg.resolved_action_vlm_encoder,
+        action_vlm_encoder=None if data_cfg.require_vlm_cache else model_cfg.action_vlm_encoder,
     )
     validate_internw0_runtime_config(training_args, resolved, data_cfg)
     if check_local_paths:

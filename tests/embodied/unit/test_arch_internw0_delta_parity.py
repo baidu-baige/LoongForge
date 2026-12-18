@@ -1,9 +1,10 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU FP32 parity against the original InternW0 implementation. Compare entry, RoPE, attention, heads
-and the actual model visibility plan. Source-only cases skip when INTERNW0_DELTA_SOURCE_ROOT is
-unavailable.
+"""FP32 parity against the original InternW0 implementation on CPU and, when available, CUDA.
+
+Compare entry, RoPE, attention, heads and the actual model visibility plan. Source-only cases skip
+when INTERNW0_DELTA_SOURCE_ROOT is unavailable.
 """
 
 from __future__ import annotations
@@ -67,6 +68,8 @@ _frame_attention = pytest.importorskip(
 # Length of the fake text context. Only "more than one token, and not equal to
 # any other length in the fixture" matters.
 TEXT_LEN = 5
+DEVICES = ("cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA is required for device parity")))
 
 
 def parity_spec() -> WorldModelSpec:
@@ -83,10 +86,15 @@ class Sides:
     legacy: Legacy
     batch: dict[str, torch.Tensor]
     timesteps: dict[str, torch.Tensor]
+    device: torch.device
 
 
-def build_sides() -> Sides:
-    """Build both sides, move the weights across, and draw one batch."""
+def build_sides(device: str = "cpu") -> Sides:
+    """Build both sides, move the weights across, and draw one batch.
+
+    Both sides are built on CPU and then moved, so every device compares the
+    same weights and inputs.
+    """
     torch.manual_seed(0)
     spec = parity_spec()
     geo = spec.geometry
@@ -108,13 +116,18 @@ def build_sides() -> Sides:
         proprio.source_key: torch.randn(BATCH, proprio.source_width),
     }
     timesteps = {"video": torch.rand(BATCH), "action": torch.rand(BATCH)}
+    target = torch.device(device)
+    for module in (model, legacy.mot, legacy.video, legacy.action, legacy.proprio):
+        module.to(target)
     return Sides(spec=spec, model=model, legacy=legacy,
-                 batch=batch, timesteps=timesteps)
+                 batch={key: value.to(target) for key, value in batch.items()},
+                 timesteps={key: value.to(target) for key, value in timesteps.items()},
+                 device=target)
 
 
-def padded_text_mask(valid: int) -> torch.Tensor:
+def padded_text_mask(valid: int, device: torch.device | str = "cpu") -> torch.Tensor:
     """Return a ``[B, TEXT_LEN]`` key mask whose tail positions are padding."""
-    mask = torch.zeros(BATCH, TEXT_LEN, dtype=torch.bool)
+    mask = torch.zeros(BATCH, TEXT_LEN, dtype=torch.bool, device=device)
     mask[:, :valid] = True
     return mask
 
@@ -141,8 +154,7 @@ def _legacy_context(sides: Sides,
     source = sides.batch[spec.condition("proprio").source_key]
     token = sides.legacy.proprio(source.unsqueeze(1))
     context = torch.cat([raw, token], dim=1)
-    mask = torch.cat([text_valid,
-                      torch.ones(BATCH, 1, dtype=torch.bool)], dim=1)
+    mask = torch.cat([text_valid, text_valid.new_ones(BATCH, 1)], dim=1)
     return context, mask
 
 
@@ -174,7 +186,7 @@ def _frame_timestep(sides: Sides) -> torch.Tensor:
     frames = sides.spec.geometry.latent_grid[0]
     clean = sides.spec.streams[0].token_timestep.clean_prefix
     draw = sides.timesteps["video"]
-    return torch.cat([torch.zeros(BATCH, clean - 1),
+    return torch.cat([draw.new_zeros(BATCH, clean - 1),
                       draw[:, None].expand(BATCH, frames - clean)], dim=1)
 
 
@@ -198,7 +210,7 @@ def _run_legacy(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
     layers = set(range(group.num_layers))
     tokens, captured = legacy.mot(
         {name: pre[name]["tokens"] for name in pre},
-        legacy_structural(spec),
+        legacy_structural(spec).to(sides.device),
         {name: pre[name]["freqs"] for name in pre},
         {name: {"context": pre[name]["context"],
                 "mask": pre[name]["context_mask"]} for name in pre},
@@ -221,16 +233,16 @@ def run_both(sides: Sides, text_valid: torch.Tensor) -> Run:
                captured=captured, legacy_heads=legacy_heads, pre=pre)
 
 
-@pytest.fixture(scope="module")
-def sides() -> Sides:
-    """Share one pair of reference and native models across parity checks."""
-    return build_sides()
+@pytest.fixture(scope="module", params=DEVICES)
+def sides(request) -> Sides:
+    """Share one pair of reference and native models per device across parity checks."""
+    return build_sides(request.param)
 
 
 @pytest.fixture(scope="module")
 def run(sides: Sides) -> Run:
     """The padded-text run that most cases compare."""
-    return run_both(sides, padded_text_mask(TEXT_LEN - 2))
+    return run_both(sides, padded_text_mask(TEXT_LEN - 2, sides.device))
 
 
 def test_entry_matches_source(run, sides):
@@ -266,13 +278,22 @@ def test_entry_matches_source(run, sides):
 
 
 def test_the_rope_tables_are_identical(run, sides):
-    """The 3-D video table and the 1-D action table, sliced to the token count."""
+    """The 3-D video table and the 1-D action table, sliced to the token count.
+
+    The source builds the video table on the input device. A CPU table moved to
+    CUDA differs from it in the last bits, so the video stream must rebuild its
+    table there; the action table is the same either way.
+    """
     for stream in sides.spec.streams:
         length = run.states[stream.name].hidden.shape[1]
         table = sides.model.blocks[stream.name]._freqs
+        legacy = run.pre[stream.name]["freqs"]
         assert table.dtype is torch.complex128
-        assert_identical(table[:length], run.pre[stream.name]["freqs"],
+        assert_identical(table[:length].to(legacy.device), legacy,
                          f"{stream.name} rope table")
+        assert_identical(run.states[stream.name].extras["freqs"], legacy,
+                         f"{stream.name} rope table fed to the layers")
+    assert sides.model.blocks["video"]._freqs.device == run.states["video"].hidden.device
 
 
 def test_projected_context_and_padding_match_source(run, sides):
@@ -334,7 +355,7 @@ def test_all_joint_layers_exit_and_heads_match_source(run, sides):
 def test_an_all_valid_text_mask_also_matches_and_gives_a_different_answer(
         sides, run):
     """Parity holds under a second mask, and the mask is not decoration."""
-    unmasked = run_both(sides, torch.ones(BATCH, TEXT_LEN, dtype=torch.bool))
+    unmasked = run_both(sides, torch.ones(BATCH, TEXT_LEN, dtype=torch.bool, device=sides.device))
     for stream in sides.spec.streams:
         assert_identical(unmasked.engine.states[stream.name].hidden,
                          unmasked.tokens[stream.name],

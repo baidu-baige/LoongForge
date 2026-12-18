@@ -44,7 +44,7 @@ from .streams.conditions import ConditionBus, ConditionSpec
 from .streams.engine import AttentionGroup, EngineOutput, StreamEngine, restrict_to_streams
 from .streams.spec import StreamSpec
 from .visibility.combine import Visibility, from_predicate
-from .visibility.mask import AttentionPlan, validate_attention_masks
+from .visibility.mask import ATTENTION_KEYS_VALID, AttentionPlan, validate_attention_masks
 
 __all__ = ["DiffusionDraw", "DiffusionRuntime", "STEP_HOOK_EVENTS", "StepHook",
            "WorldModel", "join_stream_visibility",
@@ -231,6 +231,8 @@ class DiffusionRuntime:
             each attention group's ``AttentionPlan``.
         query_valid: Optional per-stream ``[B, L]`` bool residual-zeroing masks
             passed to ``StreamEngine.run`` for the corresponding streams.
+        keys_all_valid: Optional host-side report that ``key_valid`` is all
+            True, read from the ``attention_keys_valid`` batch key.
         derived_targets: Loss name to supervision tensor produced by
             ``LossSpec.target_fn`` during noising or captured via ``LossSpec.target_ref`` after the engine runs.
     """
@@ -243,6 +245,7 @@ class DiffusionRuntime:
     loss_valid_mask: dict[str, Tensor] = field(default_factory=dict)
     key_valid: Tensor | None = None
     query_valid: dict[str, Tensor] = field(default_factory=dict)
+    keys_all_valid: bool | None = None
     derived_targets: dict[str, Tensor] = field(default_factory=dict)
 
     def require(self, stream: str) -> tuple[Tensor, Tensor, Tensor]:
@@ -392,6 +395,11 @@ class WorldModel(nn.Module):
                 loss for loss in spec.losses if loss.head in active_names)
             self.spec = replace(spec, heads=active_heads, losses=active_losses)
         self.captures: dict[str, tuple[int, ...]] = self.spec.captures()
+        self._head_sources = {head.name: self.spec.resolve_ref(head.source) for head in self.spec.heads}
+        self._target_refs = {
+            loss.name: self.spec.resolve_ref(loss.target_ref)
+            for loss in self.spec.losses if loss.target_ref is not None
+        }
         # Bind the optional window check once. The window itself depends on each batch.
         self._stream_mask_windows = {
             name: mask.covers_stream for name, mask in self.spec.loss_masks if isinstance(mask, StreamWindowMask)
@@ -733,7 +741,8 @@ class WorldModel(nn.Module):
             return DiffusionRuntime(timesteps={}, noised=noised, noise={},
                                     targets=targets, derived_targets=derived_targets,
                                     model_timesteps={}, loss_valid_mask=loss_valid_mask,
-                                    key_valid=key_valid, query_valid=query_valid)
+                                    key_valid=key_valid, query_valid=query_valid,
+                                    keys_all_valid=self._keys_all_valid(batch))
         schedule = self.spec.diffusion.schedule
         clean_streams: dict[str, Tensor] = {}
         noised = {}
@@ -782,7 +791,7 @@ class WorldModel(nn.Module):
                                 derived_targets=derived_targets,
                                 model_timesteps=dict(draw.model_timesteps),
                                 loss_valid_mask=loss_valid_mask, key_valid=key_valid,
-                                query_valid=query_valid)
+                                query_valid=query_valid, keys_all_valid=self._keys_all_valid(batch))
 
     def _build_derived_targets(
         self,
@@ -815,6 +824,14 @@ class WorldModel(nn.Module):
         batch_size = next(iter(clean_streams.values())).shape[0]
         validate_attention_masks(self.layout, key_valid, query_valid, batch_size=batch_size)
         return key_valid, dict(query_valid)
+
+    @staticmethod
+    def _keys_all_valid(batch: Mapping[str, Any]) -> bool | None:
+        """Read the data pipeline's host-side report that every attention key is valid."""
+        flag = batch.get(ATTENTION_KEYS_VALID)
+        if flag is not None and not isinstance(flag, bool):
+            raise TypeError(f"{ATTENTION_KEYS_VALID} must be a host bool, got {type(flag).__name__}")
+        return flag
 
     def _clean_prefix(self, stream: str, raw: Tensor) -> int:
         """Leading latent frames of ``stream`` that are clean conditioning.
@@ -936,7 +953,7 @@ class WorldModel(nn.Module):
             if layout is not self.layout:
                 chunks = self.layout.split(keys, streams=group.stream_names)
                 keys = torch.cat(tuple(chunks.values()), dim=1)
-            plan = replace(plan, key_valid=keys)
+            plan = replace(plan, key_valid=keys, keys_all_valid=runtime.keys_all_valid)
         captures = {name: layers for name, layers in self.captures.items()
                     if name in group.stream_names}
         frozen = tuple(name for name in self.frozen_streams
@@ -975,7 +992,8 @@ class WorldModel(nn.Module):
         """
         out: dict[str, Tensor] = {}
         for head in self.spec.heads:
-            hidden = head.source.resolve(output)
+            source = self._head_sources[head.name]
+            hidden = source.resolve(output)
             timestep_embedding: Tensor | None = None
             if head.needs_timestep_embedding:
                 extras = output.require(head.source_stream).extras
@@ -989,11 +1007,11 @@ class WorldModel(nn.Module):
                         "[0, 1]"
                     )
                 timestep_embedding = extras["t_embed"]
-                if head.source.token_range is not None and timestep_embedding.ndim == 3:
-                    start, stop = head.source.token_range
+                if source.token_range is not None and timestep_embedding.ndim == 3:
+                    start, stop = source.token_range
                     if timestep_embedding.shape[1] < stop:
                         raise ValueError(
-                            f"head {head.name!r} token_range={head.source.token_range} "
+                            f"head {head.name!r} token_range={source.token_range} "
                             f"exceeds timestep_embedding shape {tuple(timestep_embedding.shape)}"
                         )
                     timestep_embedding = timestep_embedding[:, start:stop]
@@ -1006,10 +1024,7 @@ class WorldModel(nn.Module):
 
     def _with_captured_targets(self, runtime: DiffusionRuntime, output: EngineOutput) -> DiffusionRuntime:
         """Bind teacher targets without changing the noising snapshot seen by step hooks."""
-        captured = {
-            loss.name: loss.target_ref.resolve(output)
-            for loss in self.spec.losses if loss.target_ref is not None
-        }
+        captured = {name: ref.resolve(output) for name, ref in self._target_refs.items()}
         if not captured:
             return runtime
         return replace(runtime, derived_targets=runtime.derived_targets | captured)

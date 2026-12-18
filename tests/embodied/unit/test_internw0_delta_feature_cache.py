@@ -375,13 +375,17 @@ def test_collator_uses_sorted_pool_columns_for_mixed_action_policies():
     assert batch.action_loss_weight.tolist() == [2.5, 1.0, 1.0]
     assert batch.action_dim_loss_weight.tolist() == [[2.0, 3.0], [1.0, 1.0], [1.0, 1.0]]
 
+    assert batch.action_loss_pool_count == 2
+    # A batch without pooled rows still reports every configured column.
     assert collate([{}]).action_loss_weighted_valid_cells_pool.tolist() == [[False, False]]
+    assert collate([{}]).action_loss_pool_count == 2
     with pytest.raises(ValueError, match="must have 2 columns"):
         collate([{"action_loss_weighted_valid_cells_pool": torch.tensor([True])}])
 
     default = InternW0DeltaPreprocessor(None, InternW0DataConfig())
     assert default([weighted, {}]).action_loss_weighted_valid_cells_pool.tolist() == [[True], [False]]
     assert default([{}]).action_loss_weighted_valid_cells_pool is None
+    assert default([{}]).action_loss_pool_count == 1
     for weight in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="action_loss_weight must be finite and positive"):
             default([{"action_loss_weight": weight}])

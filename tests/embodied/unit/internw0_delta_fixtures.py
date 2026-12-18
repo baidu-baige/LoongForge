@@ -110,9 +110,10 @@ def build_legacy(spec: WorldModelSpec) -> Legacy:
     return Legacy(mot=mot, video=video, action=action, proprio=proprio)
 
 
-def _tiny_spec(*, steps=None, depth=21, clean_prefix=3, action_horizon=3,
-               action_vlm_context_width=None, head_dim=8, align_to=1, action_vlm_encoder=None):
+def _tiny_spec(*, steps=None, depth=21, action_horizon=3, action_vlm_context_width=None,
+               head_dim=8, align_to=1, action_vlm_encoder=None, dtype="float32"):
     spec = InternW0DeltaConfig(
+        dtype=dtype,
         geometry=dict(
             frame_height=64,
             frame_width=96,
@@ -128,7 +129,6 @@ def _tiny_spec(*, steps=None, depth=21, clean_prefix=3, action_horizon=3,
             video=dict(residual_width=16, num_heads=2, head_dim=head_dim, num_layers=depth, ffn_width=24),
             action=dict(residual_width=12, num_heads=2, head_dim=head_dim, num_layers=depth, ffn_width=20),
         ),
-        condition_frames=clean_prefix,
         action_vlm_context_width=action_vlm_context_width,
         action_vlm_encoder=action_vlm_encoder,
         attention_backend="dense",

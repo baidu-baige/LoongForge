@@ -14,10 +14,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.distributed as dist
 from torch import Tensor, nn
 
-from loongforge.embodied.distributed.context import resolve_loss_group
 from loongforge.embodied.input_masks import MaskInputs, mask_columns
 
 from ...batch_inputs import BatchInputHook
@@ -64,15 +62,9 @@ _RAW_SEGMENT_KEYS: tuple[str, str, str] = (
     "memory_video_anchor",
     "memory_video_recent",
 )
-_VLM_CACHE_KEYS: tuple[str, str, str] = (
-    "vlm_context_cache",
-    "vlm_mask_cache",
-    "vlm_cache_hit_mask",
-)
 
 VIDEO_FRAME_PAD_KEY = "image_is_pad"
 VIDEO_CANVAS_KEY = "video_spatial_valid_mask"
-_ATTENTION_KEYS_VALID = "attention_keys_valid"
 _MEMORY_FRAME_PAD_KEYS = (
     "memory_video_anchor_is_pad",
     "memory_video_recent_is_pad",
@@ -120,11 +112,6 @@ def _video_token_masks(
     token_valid: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Expand per-frame and per-patch masks to video tokens and the delta segment."""
-    if frame_valid.ndim != 2 or frame_valid.shape[1] != geometry.latent_grid[0]:
-        raise ValueError(
-            f"frame_valid must have shape [B,{geometry.latent_grid[0]}], "
-            f"got {tuple(frame_valid.shape)}"
-        )
     batch_size = frame_valid.shape[0]
     count = geometry.tokens_per_frame
     align = geometry.padded_seq_len - geometry.video_seq_len
@@ -133,10 +120,6 @@ def _video_token_masks(
     video_keys = torch.cat((frame_valid.repeat_interleave(count, dim=1), *gap, delta_keys), dim=1)
     if token_valid is None:
         return video_keys, None
-    if token_valid.ndim != 2 or tuple(token_valid.shape) != (batch_size, count):
-        raise ValueError(
-            f"token_valid must have shape [B,{count}], got {tuple(token_valid.shape)}"
-        )
     video_queries = torch.cat((token_valid.repeat(1, frame_valid.shape[1]), *gap, token_valid), dim=1)
     return video_keys & video_queries, video_queries
 
@@ -194,21 +177,6 @@ def _internw0_attention_masks(
                        ~mask_columns(step_pad, action, key=ACTION_PAD_KEY, stream="action"))
     key_valid = pack_key_masks(layout, {"video": video_keys, "action": action_keys})
     query_valid = {} if video_queries is None else {"video": video_queries}
-    if spec.attention_backend == "flex" and not has_alignment_padding:
-        # Raw batches without CPU metadata need the exact folded mask to
-        # match the reference kernel selection.
-        all_valid = batch.get(_ATTENTION_KEYS_VALID)
-        if all_valid is None:
-            all_valid = bool(key_valid.all())
-        elif not isinstance(all_valid, bool):
-            raise TypeError("attention_keys_valid must be a host bool")
-        elif key_valid.is_cuda:
-            torch._assert_async(key_valid.all() == all_valid, "attention_keys_valid conflicts with the key mask")
-        elif bool(key_valid.all()) != all_valid:
-            raise ValueError("attention_keys_valid conflicts with the key mask")
-        if all_valid:
-            # Video keys already include the spatial query mask, including the delta segment.
-            return None, {}
     return key_valid, query_valid
 
 
@@ -218,7 +186,6 @@ ATTENTION_MASKS = BatchInputHook(
         *((key, torch.bool) for key in _MEMORY_FRAME_PAD_KEYS),
         (VIDEO_FRAME_PAD_KEY, torch.bool),
         *VIDEO_VALUE_MASK.batch_inputs,
-        (_ATTENTION_KEYS_VALID, None),
         *ACTION_VALUE_MASK.batch_inputs,
     ),
 )
@@ -286,12 +253,6 @@ def _materialize_vlm_batch(
             view_valid_mask=view_mask,
             view_names=[names[i] for i in members],
         )
-        if not isinstance(value, Tensor) or not isinstance(valid, Tensor) or valid.dtype != torch.bool:
-            raise TypeError("Online VLM must return a Tensor context and boolean Tensor mask")
-        if value.ndim != 3 or value.shape[0] != len(members) or value.shape[-1] != width:
-            raise ValueError(f"Online VLM context must have shape [{len(members)},L,{width}]")
-        if valid.shape != value.shape[:2]:
-            raise ValueError("Online VLM mask must have shape [K,L] matching context")
         value, valid = value.detach().to(device=device, dtype=dtype), valid.to(device=device)
         max_length = max(max_length, value.shape[1])
         encoded_rows.append((members, value, valid))
@@ -315,90 +276,16 @@ def _materialize_vlm_batch(
         batch.pop(key, None)
 
 
-def _pool_count(
-    order: tuple[str, ...] | None, count: int | None, width: int | None, *,
-    synchronize: bool, group: dist.ProcessGroup | None,
-) -> int:
-    """Agree on column order and width, including ranks with no membership rows."""
-    declarations = [(order, count, width)]
-    size = dist.get_world_size(group) if synchronize else 1
-    if size > 1:
-        gathered: list[Any] = [None] * size
-        dist.all_gather_object(gathered, declarations[0], group=group)
-        declarations = gathered
-    if any(names != order for names, _, _ in declarations):
-        raise ValueError(f"Loss pool order differs across data-parallel ranks: {declarations}")
-    if any(columns == -1 for _, _, columns in declarations):
-        raise ValueError(f"{ACTION_POOL_KEY} must be a [B] or [B,K] tensor on every participating rank")
-    sizes = [size for _, explicit, columns in declarations for size in (explicit, columns) if size is not None]
-    if order is not None:
-        if (not isinstance(order, tuple) or not all(isinstance(name, str) and name for name in order)
-                or len(set(order)) != len(order)):
-            raise ValueError("action_loss_pool_order must be a tuple of distinct non-empty names")
-        sizes.append(len(order))
-    if (any(type(size) is not int or size < 0 for size in sizes) or len(set(sizes)) > 1
-            or any(columns == 0 and names is None and explicit is None for names, explicit, columns in declarations)):
-        raise ValueError(f"action_loss_pool_count disagrees with pool order or membership: {declarations}")
-    return sizes[0] if sizes else 1
-
-
-def _align_action_pools(
-    model: InternW0DeltaArchModel,
-    sample: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Use the agreed training columns or a deterministic local order for evaluation."""
-    order = sample.get("action_loss_pool_order")
-    count = sample.get(ACTION_POOL_COUNT_KEY)
-    membership = sample.get(ACTION_POOL_KEY)
-    width = None
-    if membership is not None:
-        # Include malformed widths in the initial exchange so all ranks fail together.
-        width = -1
-        if isinstance(membership, Tensor) and membership.ndim in (1, 2):
-            width = 1 if membership.ndim == 1 else membership.shape[1]
-    group = resolve_loss_group(model.core.loss_process_group, training=model.training)
-    synchronize = group is not None and dist.is_available() and dist.is_initialized()
-    schema = model._action_pool_schema
-    if model.training and schema is not None and schema[0] is group and schema[1] == synchronize:
-        _, _, expected, size = schema
-    else:
-        size = _pool_count(order, count, width, synchronize=synchronize, group=group)
-        expected = order
-        if model.training:
-            model._action_pool_schema = (group, synchronize, expected, size)
-        elif order is not None:
-            expected = tuple(sorted(order))
-    if count is not None and (type(count) is not int or count != size):
-        raise ValueError(f"action_loss_pool_count must match the agreed count {size}, got {count!r}")
-    if width is not None and width != size:
-        raise ValueError(f"{ACTION_POOL_KEY} requires a tensor with {size} configured columns")
-    result = dict(sample)
-    result[ACTION_POOL_COUNT_KEY] = size
-    if order != expected:
-        if (expected is None or not isinstance(order, tuple) or len(order) != size
-                or set(order) != set(expected)):
-            raise ValueError(f"action_loss_pool_order changed from {expected} to {order}")
-        result["action_loss_pool_order"] = expected
-        if membership is not None and size > 1:
-            # A new loader may enumerate the same families in a different order.
-            result[ACTION_POOL_KEY] = membership[:, [order.index(name) for name in expected]]
-    return result
-
-
 def prepare_internw0_sample(
     model: InternW0DeltaArchModel,
     sample: Mapping[str, Any],
     device: torch.device,
 ) -> Mapping[str, Any]:
-    """Validate action-loss pools and materialize any online VLM cache misses."""
+    """Materialize any online VLM cache misses."""
     misses = sample.get("vlm_miss_indices") is not None
-    if model.training or sample.get("action_loss_pool_order") is not None:
-        sample = _align_action_pools(model, sample)
-    elif misses:
+    if misses:
         sample = dict(sample)
     if "vlm" not in model.spec.stream("action").cross_kv_slots:
-        if misses or any(sample.get(key) is not None for key in _VLM_CACHE_KEYS):
-            raise ValueError("VLM cache input requires action_vlm_context_width in the model config")
         return sample
 
     condition = model.spec.condition("vlm")
@@ -424,8 +311,6 @@ def _validate_vlm_cache(
     context = model._require(sample, condition.source_key)
     mask = model._require(sample, condition.mask_key)
     action = model._require(sample, "action")
-    if action.ndim != 3:
-        raise ValueError("action must match geometry [B,action_horizon,action_dim]")
     batch_size = action.shape[0]
     if (not isinstance(context, Tensor) or context.ndim != 3
             or context.shape[0] != batch_size or context.shape[2] != condition.width):
@@ -473,8 +358,6 @@ def internw0_target_latents(
                       else model._require(sample, key).to(device=device, dtype=model._dtype))
             if key != "video" and pixels.ndim == 4:
                 pixels = pixels.unsqueeze(2)
-            if pixels.ndim != 5:
-                raise ValueError(f"{key} must have shape [B,C,T,H,W], got {tuple(pixels.shape)}")
             encoded.append(model._encode_pixels(pixels))
         window, *memories = encoded
     else:
@@ -491,8 +374,6 @@ def internw0_target_latents(
     for key, value in zip(_LATENT_SEGMENT_KEYS[1:], memories):
         if tuple(value.shape) != (window.shape[0], geometry.latent_channels, 1, height, width):
             raise ValueError(f"{key} must have shape [B,C,1,H,W] matching the window")
-    if len(memories) != geometry.prefix_latent_frames:
-        raise ValueError("InternW0 memory segments must match the declared latent prefix")
     return torch.cat((*memories, window), dim=2)
 
 
