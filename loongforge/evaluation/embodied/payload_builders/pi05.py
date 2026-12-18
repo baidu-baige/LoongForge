@@ -12,7 +12,7 @@ and instruction fields, plus the ``unnorm_key`` dataset statistics selector.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -125,6 +125,26 @@ def _pack_images(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndar
     return packed
 
 
+def _pack_ordered_views(
+    images_by_cam: Dict[str, Optional[np.ndarray]],
+    order: Sequence[str],
+    *,
+    layout_name: str,
+) -> List[np.ndarray]:
+    """Pack canonical camera views in ``order``, raising on any missing view."""
+    missing = [name for name in order if images_by_cam.get(name) is None]
+    if missing:
+        raise ValueError(
+            f"view_layout {layout_name!r} requires {list(order)!r} views; missing {missing!r}"
+        )
+    return [np.asarray(images_by_cam[name]) for name in order]
+
+
+def _pack_images_vlabench(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndarray]:
+    """Official openpi VLABench camera order: ``[front, right, wrist]`` (base, left_wrist, right_wrist)."""
+    return _pack_ordered_views(images_by_cam, ("primary", "right", "wrist"), layout_name="vlabench")
+
+
 def _pack_images_droid(images_by_cam: Dict[str, Optional[np.ndarray]], size: int) -> List[np.ndarray]:
     """openpi DROID layout ``[exterior, wrist]``, each resize-with-padded to ``size``.
 
@@ -226,6 +246,8 @@ class Pi05PayloadBuilder(PayloadBuilder):
         """Return the kwargs consumed by ``Pi05.predict_action``."""
         if self.view_layout == "droid":
             images = _pack_images_droid(canonical["images"], _DROID_IMAGE_SIZE)
+        elif self.view_layout == "vlabench":
+            images = _pack_images_vlabench(canonical["images"])
         elif not self.view_layout:
             images = _pack_images(canonical["images"])
         else:

@@ -206,3 +206,27 @@ Used by:
 examples/pi05/eval/configs/maniskill/*.yaml
 ```
 
+## VLABench
+
+Runtime Python:
+
+```text
+/path/to/vlabench_sim/bin/python
+```
+
+Current VLABench status:
+
+```text
+xvla VLABench:         official 2toINF/X-VLA-VLABench (domain_id=8, ee6d_vlabench, full 30-step chunk)
+pi05 VLABench:         official VLABench/pi05-primitive-10task (action_horizon=10, chunk_execute_steps=5, prompt_format=openpi)
+Tracks:                track_1_in_distribution, track_2_cross_category (460 eps),
+                       track_3_common_sense, track_4_semantic_instruction, track_6_unseen_texture
+Rendering:             MUJOCO_GL=egl, skip_intra_chunk_obs + selective_rgb_only (cameras 0, 2, 3)
+```
+
+Used by:
+
+```text
+examples/xvla/eval/configs/vlabench/*.yaml
+examples/pi05/eval/configs/vlabench/*.yaml
+```
