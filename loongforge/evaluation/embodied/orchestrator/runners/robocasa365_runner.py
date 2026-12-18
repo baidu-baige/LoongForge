@@ -52,6 +52,9 @@ from loongforge.evaluation.embodied.orchestrator.config import (
     parse_external_url,
 )
 from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import scene_snapshots
+from loongforge.evaluation.embodied.orchestrator.runners.robocasa365.planning import (
+    ensure_output_dir_split_consistent,
+)
 from loongforge.evaluation.embodied.orchestrator.runners import _common
 from loongforge.evaluation.embodied.orchestrator.runners.robocasa365.runtime_patches import (
     apply_robocasa365_runtime_patches,
@@ -296,7 +299,8 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
     _apply_sim_cpu_threads(int(getattr(args, "sim_cpu_threads", 0) or 0))
 
     task_name = str(args.task_name)
-    split = str(args.split or "pretrain")
+    split = str(args.split or "pretrain").strip() or "pretrain"
+    ensure_output_dir_split_consistent(args.output_dir, split)
     episodes_per_task = max(1, int(args.episodes_per_task))
     episode_offset = max(0, int(getattr(args, "episode_offset", 0) or 0))
     env_seed_mode = str(getattr(args, "env_seed_mode", "per_task") or "per_task").strip().lower()

@@ -678,3 +678,375 @@ def test_run_robocasa365_once_supports_benchmark_tasks_list(tmp_path, monkeypatc
     assert "OpenDrawer" in results_text and "CloseFridge" in results_text
     summary_text = (tmp_path / "summary.csv").read_text(encoding="utf-8")
     assert ",2,2,1,0.5," in summary_text
+
+
+def test_repair_shards_preserves_unsharded_per_task_without_snapshots():
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    rc_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "episodes_per_task": 5,
+            "env_seed_mode": "per_task",
+        }
+    }
+    rc_shards = plan_shards(rc_cfg, total_workers=4)
+    assert len(rc_shards) == 1
+    assert rc_shards[0]["overrides"]["benchmark"]["env_seed_mode"] == "per_task"
+    assert rc_shards[0]["overrides"]["benchmark"]["split"] == "pretrain"
+
+    # Both with missing slots and without slots, repair must keep the whole shard intact.
+    repaired_slots = coord._repair_shards(rc_shards[0], chunk=1, slots=[1, 3], config=rc_cfg)
+    assert len(repaired_slots) == 1
+    assert repaired_slots[0]["overrides"]["benchmark"]["episode_offset"] == 0
+    assert repaired_slots[0]["overrides"]["benchmark"]["episodes_per_task"] == 5
+    assert "repair_slot" not in repaired_slots[0]["overrides"]["benchmark"]
+
+    repaired_no_cfg = coord._repair_shards(rc_shards[0], chunk=1)
+    assert len(repaired_no_cfg) == 1
+    assert repaired_no_cfg[0]["overrides"]["benchmark"]["episode_offset"] == 0
+
+    # With scene_snapshot_dir configured, repair may split by missing slots.
+    rc_snap_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "episodes_per_task": 5,
+            "env_seed_mode": "per_task",
+            "scene_snapshot_dir": "/tmp/example_snapshots",
+        }
+    }
+    rc_snap_shards = plan_shards(rc_snap_cfg, total_workers=1)
+    repaired_snap = coord._repair_shards(rc_snap_shards[0], chunk=1, slots=[1, 3], config=rc_snap_cfg)
+    assert [s["overrides"]["benchmark"]["episode_offset"] for s in repaired_snap] == [1, 3]
+    assert [s["overrides"]["benchmark"]["repair_slot"] for s in repaired_snap] == [1, 3]
+
+    # Issue #432: LIBERO per_task (top-level or suite_overrides) without snapshots stays unsplit.
+    libero_shard = {
+        "id": "libero_10/t0/eps=0-4",
+        "overrides": {
+            "benchmark": {
+                "suite": "libero_10",
+                "task_ids": [0],
+                "episode_offset": 0,
+                "episodes_per_task": 5,
+            }
+        },
+        "expected": 5,
+    }
+    libero_per_task_cfg = {
+        "benchmark": {
+            "name": "libero",
+            "suite_overrides": {"libero_10": {"env_seed_mode": "per_task"}},
+        }
+    }
+    repaired_libero = coord._repair_shards(
+        libero_shard, chunk=1, slots=[2], config=libero_per_task_cfg
+    )
+    assert len(repaired_libero) == 1
+    assert repaired_libero[0]["overrides"]["benchmark"]["episode_offset"] == 0
+    assert repaired_libero[0]["overrides"]["benchmark"]["episodes_per_task"] == 5
+
+    libero_per_ep_cfg = {"benchmark": {"name": "libero", "env_seed_mode": "per_episode"}}
+    repaired_libero_ep = coord._repair_shards(
+        libero_shard, chunk=1, slots=[2], config=libero_per_ep_cfg
+    )
+    assert [s["overrides"]["benchmark"]["episode_offset"] for s in repaired_libero_ep] == [2]
+
+
+def test_robocasa365_report_load_records_numeric_worker_order(tmp_path):
+    import json
+
+    from loongforge.evaluation.embodied.metrics.robocasa365_report import load_records
+
+    ep_id = "robocasa365/pretrain/OpenDrawer/ep=0"
+    w2 = tmp_path / "worker_2"
+    w10 = tmp_path / "worker_10"
+    w2.mkdir()
+    w10.mkdir()
+    (w2 / "results.jsonl").write_text(
+        json.dumps({"episode_id": ep_id, "env_name": "OpenDrawer", "success": 0})
+        + "\n"
+        + json.dumps({"env_name": "OpenDrawer", "success": 0})
+        + "\n",
+        encoding="utf-8",
+    )
+    (w10 / "results.jsonl").write_text(
+        json.dumps({"episode_id": ep_id, "env_name": "OpenDrawer", "success": 1}) + "\n",
+        encoding="utf-8",
+    )
+
+    records = load_records(tmp_path)
+    assert len(records) == 1
+    assert records[0]["episode_id"] == ep_id
+    assert records[0]["success"] == 1
+
+
+def test_robocasa365_calibrate_caps_episodes_at_snapshot_count(tmp_path):
+    from loongforge.evaluation.embodied.orchestrator.calibration import calibrate
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import scene_snapshots
+
+    class _MiniEnv:
+        def __init__(self, seed: int) -> None:
+            self.rng = np.random.default_rng(seed)
+
+        def reset(self):
+            return {"v": float(self.rng.random())}, {}
+
+        def close(self) -> None:
+            pass
+
+    snap_dir = tmp_path / "snaps"
+    snap_path = scene_snapshots.robocasa365_snapshot_path(snap_dir, "pretrain", "OpenDrawer", 7)
+    scene_snapshots.dump_robocasa365_snapshots(lambda: _MiniEnv(7), episodes=4, path=snap_path)
+
+    base_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "split": "pretrain",
+            "episodes_per_task": 4,
+            "env_seed_mode": "per_task",
+            "scene_snapshot_dir": str(snap_dir),
+        },
+        "run": {"seed": 7},
+    }
+    # 8 GPUs x N=8 => needed=64, must be capped at 4 available snapshots.
+    point_cfg, _ = calibrate._point_config(
+        base_cfg, n=8, root=tmp_path / "cal_full", index=0, gpu_sim=True, gpus=list(range(8))
+    )
+    assert point_cfg["benchmark"]["episodes_per_task"] == 4
+
+    # Smaller initial episodes_per_task may grow up to snapshot count (4), never beyond.
+    small_cfg = {
+        "benchmark": {**base_cfg["benchmark"], "episodes_per_task": 2},
+        "run": {"seed": 7},
+    }
+    point_small, _ = calibrate._point_config(
+        small_cfg, n=8, root=tmp_path / "cal_grow", index=0, gpu_sim=True, gpus=list(range(8))
+    )
+    assert point_small["benchmark"]["episodes_per_task"] == 4
+
+    # per_task without scene_snapshot_dir keeps original episodes_per_task.
+    no_snap_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "episodes_per_task": 4,
+            "env_seed_mode": "per_task",
+        },
+        "run": {"seed": 7},
+    }
+    point_no_snap, _ = calibrate._point_config(
+        no_snap_cfg, n=8, root=tmp_path / "cal_nosnap", index=0, gpu_sim=True, gpus=list(range(8))
+    )
+    assert point_no_snap["benchmark"]["episodes_per_task"] == 4
+
+    # per_episode mode has no snapshot cap and scales up to needed=64.
+    per_ep_cfg = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "episodes_per_task": 2,
+            "env_seed_mode": "per_episode",
+        },
+        "run": {"seed": 7},
+    }
+    point_per_ep, _ = calibrate._point_config(
+        per_ep_cfg, n=8, root=tmp_path / "cal_perep", index=0, gpu_sim=True, gpus=list(range(8))
+    )
+    assert point_per_ep["benchmark"]["episodes_per_task"] == 64
+
+
+def test_robocasa365_rejects_output_dir_reuse_across_splits(tmp_path):
+    import json
+
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    out_dir = tmp_path / "resume_out"
+    w0 = out_dir / "worker_0"
+    w0.mkdir(parents=True)
+    (w0 / "results.jsonl").write_text(
+        json.dumps(
+            {
+                "episode_id": "robocasa365/pretrain/OpenDrawer/ep=0",
+                "env_split": "pretrain",
+                "env_name": "OpenDrawer",
+                "success": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg_target = {
+        "benchmark": {
+            "name": "robocasa365",
+            "tasks": ["OpenDrawer"],
+            "split": "target",
+            "episodes_per_task": 2,
+        },
+        "run": {"output_dir": str(out_dir), "resume": True, "seed": 7},
+    }
+    with pytest.raises(ValueError, match="output_dir"):
+        plan_shards(cfg_target, total_workers=1)
+
+    cfg_pretrain = {
+        "benchmark": {**cfg_target["benchmark"], "split": "pretrain"},
+        "run": dict(cfg_target["run"]),
+    }
+    shards = plan_shards(cfg_pretrain, total_workers=1)
+    assert len(shards) == 1
+    assert shards[0]["overrides"]["benchmark"]["split"] == "pretrain"
+
+    # Direct runner entry also rejects split mismatch before touching envs.
+    args = robocasa365_runner.build_argparser().parse_args(
+        ["--task-name", "OpenDrawer", "--split", "target", "--output-dir", str(out_dir)]
+    )
+    with pytest.raises(ValueError, match="output_dir"):
+        robocasa365_runner.run_evaluation(args)
+
+
+def test_runtime_patch_egl_reads_display_initialized_after_patch(monkeypatch):
+    import atexit
+    import platform
+    import sys
+    import types
+
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import runtime_patches
+
+    calls = {"make_current": [], "destroy": [], "atexit": []}
+
+    class _FakeCtxHandle:
+        def __init__(self, address: int) -> None:
+            self.address = address
+
+    class _FakeEGL:
+        EGL_OPENGL_API = 1
+        EGL_DRAW = 2
+        EGL_READ = 3
+        EGL_NO_SURFACE = "NO_SURFACE"
+        EGL_NO_CONTEXT = "NO_CONTEXT"
+
+        def __init__(self) -> None:
+            self.current_context = None
+
+        def eglQueryAPI(self):
+            return self.EGL_OPENGL_API
+
+        def eglGetCurrentContext(self):
+            return self.current_context
+
+        def eglGetCurrentDisplay(self):
+            return None
+
+        def eglGetCurrentSurface(self, _which):
+            return self.EGL_NO_SURFACE
+
+        def eglBindAPI(self, _api):
+            return True
+
+        def eglMakeCurrent(self, display, draw, read, ctx):
+            calls["make_current"].append((display, draw, read, ctx))
+            self.current_context = None if ctx == self.EGL_NO_CONTEXT else ctx
+            return True
+
+        def eglDestroyContext(self, display, ctx):
+            calls["destroy"].append((display, ctx))
+            return True
+
+        def eglReleaseThread(self):
+            return True
+
+    fake_egl = _FakeEGL()
+    egl_mod = types.ModuleType("robosuite.renderers.context.egl_context")
+    egl_mod.EGL = fake_egl
+    egl_mod.EGL_DISPLAY = None
+
+    class _FakeEGLGLContext:
+        def __init__(self) -> None:
+            if egl_mod.EGL_DISPLAY is None:
+                egl_mod.EGL_DISPLAY = "DISP_LAZY_42"
+            self._context = _FakeCtxHandle(101)
+            fake_egl.current_context = self._context
+
+        def free(self) -> None:
+            self._context = None
+
+    egl_mod.EGLGLContext = _FakeEGLGLContext
+
+    pkg_robosuite = types.ModuleType("robosuite")
+    pkg_renderers = types.ModuleType("robosuite.renderers")
+    pkg_context = types.ModuleType("robosuite.renderers.context")
+    pkg_context.egl_context = egl_mod
+    pkg_renderers.context = pkg_context
+    pkg_robosuite.renderers = pkg_renderers
+
+    monkeypatch.setitem(sys.modules, "robosuite", pkg_robosuite)
+    monkeypatch.setitem(sys.modules, "robosuite.renderers", pkg_renderers)
+    monkeypatch.setitem(sys.modules, "robosuite.renderers.context", pkg_context)
+    monkeypatch.setitem(sys.modules, "robosuite.renderers.context.egl_context", egl_mod)
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setenv("MUJOCO_GL", "egl")
+    monkeypatch.setattr(atexit, "register", lambda fn: calls["atexit"].append(fn))
+
+    # 1. Install patch while mod.EGL_DISPLAY is still None (unpatched robosuite 1.5.2).
+    assert runtime_patches._patch_egl_context() == "patched_runtime"
+    assert egl_mod.EGL_DISPLAY is None
+    assert calls["atexit"] == []
+
+    # 2. First EGLGLContext() lazily initializes mod.EGL_DISPLAY.
+    ctx = egl_mod.EGLGLContext()
+    assert egl_mod.EGL_DISPLAY == "DISP_LAZY_42"
+    assert len(calls["atexit"]) == 1
+
+    # 3. Teardown reads the live mod.EGL_DISPLAY rather than the cached None.
+    with ctx.preserve_current():
+        ctx.free()
+    assert calls["destroy"] == [("DISP_LAZY_42", calls["destroy"][0][1])]
+    assert all(entry[0] == "DISP_LAZY_42" for entry in calls["make_current"])
+
+
+def test_runtime_patch_fixture_stack_preserves_base_config_rng(monkeypatch):
+    import sys
+    import types
+
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import runtime_patches
+
+    seen = {}
+
+    def _fake_initialize_fixture(config, fixtures, rng=None):
+        config["rng"] = rng
+        seen["rng"] = rng
+        return config
+
+    fs_mod = types.ModuleType("robocasa.models.fixtures.fixture_stack")
+    fs_mod.initialize_fixture = _fake_initialize_fixture
+
+    class _FakeFixtureStack:
+        def _create_stack(self):
+            base_config = {"rng": self.rng}
+            return fs_mod.initialize_fixture(base_config, self.scene_fixtures)
+
+    fs_mod.FixtureStack = _FakeFixtureStack
+
+    pkg_robocasa = types.ModuleType("robocasa")
+    pkg_models = types.ModuleType("robocasa.models")
+    pkg_fixtures = types.ModuleType("robocasa.models.fixtures")
+    pkg_fixtures.fixture_stack = fs_mod
+    pkg_models.fixtures = pkg_fixtures
+    pkg_robocasa.models = pkg_models
+
+    monkeypatch.setitem(sys.modules, "robocasa", pkg_robocasa)
+    monkeypatch.setitem(sys.modules, "robocasa.models", pkg_models)
+    monkeypatch.setitem(sys.modules, "robocasa.models.fixtures", pkg_fixtures)
+    monkeypatch.setitem(sys.modules, "robocasa.models.fixtures.fixture_stack", fs_mod)
+
+    assert runtime_patches._patch_fixture_stack_rng() == "patched_runtime"
+    assert runtime_patches._patch_fixture_stack_rng() == "already_patched"
+
+    sentinel_rng = np.random.default_rng(123)
+    out = fs_mod.initialize_fixture({"rng": sentinel_rng}, {})
+    assert seen["rng"] is sentinel_rng
+    assert out["rng"] is sentinel_rng

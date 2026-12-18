@@ -37,16 +37,33 @@ def wilson_ci_95(successes: int, total: int, z: float = 1.959963984540054) -> Tu
     return (max(0.0, center - half), min(1.0, center + half))
 
 
+def _worker_results_paths(output_dir: Path) -> List[Path]:
+    """Return ``worker_<index>/results.jsonl`` paths sorted by numeric worker index."""
+    indexed: List[Tuple[int, Path]] = []
+    for path in output_dir.glob("worker_*/results.jsonl"):
+        suffix = path.parent.name[len("worker_") :]
+        if suffix.isdigit():
+            indexed.append((int(suffix), path))
+    indexed.sort(key=lambda item: item[0])
+    return [path for _, path in indexed]
+
+
 def load_records(output_dir: Path) -> List[Dict[str, Any]]:
-    """Load deduplicated episode records from ``worker_*/results.jsonl`` or ``results.jsonl``."""
+    """Load deduplicated episode records in Coordinator worker-index order.
+
+    Reads ``results.jsonl`` (single-process runs) followed by
+    ``worker_<index>/results.jsonl`` ordered numerically by ``index`` ascending,
+    keeping only records that carry ``episode_id`` with last-write-wins dedup so
+    re-runs and repair units match ``coordinator._aggregate`` and
+    ``validation.read_records_by_unit``.
+    """
     paths: List[Path] = []
     direct = output_dir / "results.jsonl"
     if direct.is_file():
         paths.append(direct)
-    paths.extend(sorted(output_dir.glob("worker_*/results.jsonl")))
+    paths.extend(_worker_results_paths(output_dir))
 
     dedup: Dict[str, Dict[str, Any]] = {}
-    fallback_idx = 0
     for path in paths:
         for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
@@ -58,8 +75,7 @@ def load_records(output_dir: Path) -> List[Dict[str, Any]]:
                 continue
             eid = rec.get("episode_id")
             if eid is None:
-                eid = f"__unkeyed_{fallback_idx}"
-                fallback_idx += 1
+                continue
             dedup[str(eid)] = rec
     return list(dedup.values())
 
