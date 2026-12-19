@@ -10,10 +10,10 @@ Attention (DSA) path on A100 / A800. Package name is `flash_mla_sm80`.
 | `flash_mla_sparse_fwd_sm80` | implemented, 14 tests passing |
 | `flash_mla_sparse_bwd_sm80` | implemented, 14 tests passing |
 
-LoongForge's `sm80` backend routes both directions here. It deliberately does
-**not** use the pre-existing TileLang `major != 10` fallback: with `h_q = 128` that
-op splits the heads in two and then asks for 216 KB of dynamic shared memory (Q, dO
-and the dkv accumulators for 64 heads × 512) against A100's 164 KB limit, failing
+LoongForge's `sm80` backend routes both directions here. With `h_q = 128`, the
+TileLang backward kernel splits the heads in two and needs 216 KB of dynamic
+shared memory (Q, dO and the dkv accumulators for 64 heads × 512). This
+exceeds A100's 164 KB limit, causing the kernel to fail
 with `Failed to set the allowed dynamic shared memory size to 221184`. Splitting
 the heads four ways would fit, but that is a change to the TileLang op itself.
 

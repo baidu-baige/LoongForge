@@ -1369,7 +1369,7 @@ class CSAIndexerKernelFunction(torch.autograd.Function):
         k = index_k.squeeze(1).contiguous()  # [sk, d]
         w = weights.squeeze(1).contiguous()  # [sq, h]
 
-        # Pad k rows to %128: lightning_indexer_bwd (SM100) hard-requires
+        # Pad k rows to %128: lightning_indexer_bwd (FP8) hard-requires
         # seq_len_kv % 128 (attention_bwd.hpp:83) and packed compressed-kv
         # length is arbitrary. Forward accepts %4 and never reads pad rows.
         sk_orig = k.shape[0]
