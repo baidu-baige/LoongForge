@@ -20,6 +20,7 @@ from loongforge.data.chat_templates.template import (
 )
 from loongforge.engines.megatron.tokenizer import build_tokenizer
 from loongforge.data import constants
+from loongforge.models.catalog import get_all_model_families
 from loongforge.training import TrainingPhase
 from loongforge.data.utils import get_dataset_blend_from_list
 
@@ -97,6 +98,10 @@ def _add_arguments(parser: argparse.ArgumentParser):
                        help="If packing is enabled, and context-parallel is enabled during the training phase, "
                             "it is necessary to set the corresponding context_parallel_size "
                             "to correctly pad the data.")
+
+    group.add_argument('--model-family', type=str, default=None,
+                       choices=get_all_model_families(),
+                       help='Optional model family name for family-specific tokenizer setup.')
 
     group.add_argument('--tokenizer-type', type=str, default='HFTokenizer',
                        choices=['HFTokenizer'],

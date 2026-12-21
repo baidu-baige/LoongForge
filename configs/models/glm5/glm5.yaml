@@ -26,6 +26,7 @@ dsa_indexer_head_dim: 128
 dsa_indexer_topk: 2048
 dsa_indexer_loss_coeff: 1.0
 dsa_indexer_use_sparse_loss: true
+dsa_indexer_rotate_activation: false
 
 # common default
 position_embedding_type: "rope"

@@ -10,8 +10,9 @@ from megatron.core.extensions.transformer_engine import (
     TENorm,
     TERowParallelLinear,
 )
+from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
-from megatron.core.models.backends import LocalSpecProvider
+from megatron.core.models.backends import BackendSpecProvider, LocalSpecProvider
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -55,10 +56,17 @@ class NativeRMSNormFactory:
     def __new__(cls, config, hidden_size, eps=1e-5, **kwargs):
         norm_config = copy(config)
         norm_config.sequence_parallel = False
+        norm_config.persist_layer_norm = False
         return WrappedTorchNorm(config=norm_config, hidden_size=hidden_size, eps=eps)
 
 
-def _dense_mlp_spec(backend: LocalSpecProvider) -> ModuleSpec:
+def _spec_provider(config) -> BackendSpecProvider:
+    if config.transformer_impl == "transformer_engine":
+        return TESpecProvider()
+    return LocalSpecProvider()
+
+
+def _dense_mlp_spec(backend: BackendSpecProvider) -> ModuleSpec:
     return ModuleSpec(
         module=MLP,
         submodules=MLPSubmodules(
@@ -69,7 +77,7 @@ def _dense_mlp_spec(backend: LocalSpecProvider) -> ModuleSpec:
     )
 
 
-def _moe_spec(config, backend: LocalSpecProvider) -> ModuleSpec:
+def _moe_spec(config, backend: BackendSpecProvider) -> ModuleSpec:
     return get_moe_module_spec_for_backend(
         backend=backend,
         num_experts=config.num_moe_experts,
@@ -79,7 +87,7 @@ def _moe_spec(config, backend: LocalSpecProvider) -> ModuleSpec:
     )
 
 
-def _layer_spec(config, layer_index: int, backend: LocalSpecProvider) -> ModuleSpec:
+def _layer_spec(config, layer_index: int, backend: BackendSpecProvider) -> ModuleSpec:
     block_type = config.layer_types[layer_index]
     if block_type == "linear_attention":
         attention = ModuleSpec(module=Glm5NextTextLinearAttention)
@@ -138,7 +146,7 @@ def _layer_spec(config, layer_index: int, backend: LocalSpecProvider) -> ModuleS
 
 def get_glm5_next_decoder_block_spec(config, pg_collection=None, vp_stage=None):
     """Build the local PP slice from native TransformerLayer specifications."""
-    backend = LocalSpecProvider()
+    backend = _spec_provider(config)
     layer_specs = [_layer_spec(config, index, backend) for index in range(config.num_layers)]
     pp_group = getattr(pg_collection, "pp", None)
     pp_rank = config.pipeline_rank if config.pipeline_rank is not None else get_pg_rank(pp_group)

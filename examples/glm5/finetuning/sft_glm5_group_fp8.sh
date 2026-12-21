@@ -113,7 +113,6 @@ TRAINING_ARGS=(
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
   --use-dsa-fused
-  --disable-rotate-activation
 )
 
 MOE_ARGS=(

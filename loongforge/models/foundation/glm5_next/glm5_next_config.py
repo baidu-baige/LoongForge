@@ -113,7 +113,7 @@ class Glm5NextConfig(BaseModelMLAConfig):
     pipeline_rank: int | None = None
 
     position_embedding_type: str = "none"
-    add_position_embedding: bool = False
+    add_position_embedding: bool = True
     normalization: str = "RMSNorm"
     layernorm_epsilon: float = 1e-5
     hidden_dropout: float = 0.0

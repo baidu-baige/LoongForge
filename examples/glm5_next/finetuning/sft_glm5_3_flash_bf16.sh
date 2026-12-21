@@ -71,7 +71,7 @@ SFT_ARGS=(
   --sft-dataset openai
   --sft-num-preprocess-workers 16
   --no-check-for-nan-in-loss-and-grad
-  --packing-sft-data
+  # --packing-sft-data  # Disabled: KPoolDSAIndexer does not yet support packed sequences.
   --use-fixed-seq-lengths
 )
 
@@ -102,9 +102,11 @@ TRAINING_ARGS=(
   --no-load-rng
   --recompute-granularity full
   --recompute-method block
+  --recompute-num-layers 9
   --distributed-timeout-minutes 60
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
+  --freeze-parameters model.visual
 )
 
 MOE_ARGS=(
@@ -124,6 +126,7 @@ MODEL_PARALLEL_ARGS=(
   --expert-tensor-parallel-size 1
   --sequence-parallel
   --moe-token-dispatcher-type alltoall
+  --use-precision-aware-optimizer
   --use-distributed-optimizer
   --moe-permute-fusion
   --overlap-grad-reduce
