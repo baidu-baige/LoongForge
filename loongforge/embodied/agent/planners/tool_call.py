@@ -133,6 +133,7 @@ class ToolCallPlanner:
                 "instruction": initial_obs.instruction,
                 "mode": self.mode,
                 "model": self.llm.config.model,
+                "pin_initial_images": self.llm.config.pin_initial_images,
                 "record_sys1": recorder.record_sys1,
                 "tools": toolkit.openai_tools(),
             }
@@ -201,6 +202,7 @@ class ToolCallPlanner:
                 moved = False
                 vla_feedback = False
                 controller_budget = False
+                controller_env_done = False
                 pending_traces: List[Dict[str, Any]] = []
                 for call in raw_calls:
                     score_before = float(toolset.obs.score)
@@ -229,7 +231,8 @@ class ToolCallPlanner:
                         result_data = toolkit.execute(call["name"], parsed_args, record=False).data
                         if call["name"] in advancing:
                             outcome = result_data.get("outcome")
-                            controller_budget = outcome in ("budget", "env_done")
+                            controller_budget = outcome == "budget"
+                            controller_env_done = outcome == "env_done"
                             if "error" not in result_data and outcome != "refused":
                                 if call["name"] == "vla_act":
                                     vla_feedback = True
@@ -264,6 +267,8 @@ class ToolCallPlanner:
                     recorder.transcript(messages[-1])
                     if (
                         controller_budget
+                        or controller_env_done
+                        or toolset.obs.done
                         or toolset.finished is not None
                         or toolset.obs.success
                         or toolset.obs.remaining_steps <= 0
@@ -275,6 +280,8 @@ class ToolCallPlanner:
                     moved
                     and not toolset.obs.success
                     and not controller_budget
+                    and not controller_env_done
+                    and not toolset.obs.done
                     and toolset.finished is None
                     and toolset.obs.remaining_steps > 0
                 )
@@ -293,14 +300,14 @@ class ToolCallPlanner:
                 if toolset.obs.success:
                     end_reason = "success"
                     break
-                if controller_budget:
+                if toolset.obs.remaining_steps <= 0 or (controller_budget and not toolset.obs.done):
                     end_reason = "budget"
+                    break
+                if controller_env_done or toolset.obs.done:
+                    end_reason = "env_done"
                     break
                 if toolset.finished is not None:
                     end_reason = "finish"
-                    break
-                if toolset.obs.remaining_steps <= 0:
-                    end_reason = "budget"
                     break
         finally:
             if has_step_cb:
@@ -357,5 +364,5 @@ class ToolCallPlanner:
         for camera, frame in obs.cameras.items():
             height, width = frame.rgb.shape[:2]
             parts.append(text_part(f"[{camera}] {width}x{height}"))
-            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb)))
+            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb), camera=camera))
         return {"role": "user", "content": parts}
