@@ -30,6 +30,9 @@ from loongforge.embodied.agent.embodiments.robodojo.recipes import load_task_rec
 
 Pixel = Annotated[List[int], Field(min_length=2, max_length=2)]
 
+DEFAULT_HOLD_STEPS = 15
+MAX_HOLD_STEPS = 40
+
 DELTA_TO_ABS_AXIS: Dict[str, str] = {
     "dx": "x",
     "dy": "y",
@@ -140,10 +143,12 @@ class BimanualPoseToolset:
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
         max_consecutive_empty_locate: int = 0,
+        enable_hold: bool = False,
     ) -> None:
         self.embodiment = embodiment
         self.obs = obs
         self.enable_depth = bool(enable_depth)
+        self.enable_hold = bool(enable_hold)
         self.task_name = task_name or getattr(embodiment, "task_name", None)
         self.segmenter = segmenter
         self._segment_cache: Dict[Any, Any] = {}
@@ -196,6 +201,16 @@ class BimanualPoseToolset:
             .replace("{perception_note}", perception_note)
             .replace("{instruction}", instruction)
         )
+        if self._hold_enabled:
+            hold_note = (
+                "\n- **Waiting for active external motion (`hold`)**: ONLY call `hold(steps=15..35)` when "
+                "something outside the robot is actively moving or about to act (e.g., an external demonstration, "
+                "moving conveyor, or another agent's turn)—never send repeated zero-displacement `move_eef` calls. "
+                "NEVER call `hold` for static scenes, object settling, gripper closing (`move_eef` already steps "
+                "physics), or waiting out remaining steps to preserve partial progress—keep acting until "
+                "`task_success=true` or call `give_up`."
+            )
+            prompt = prompt.replace("\n\n## ENVIRONMENT", f"{hold_note}\n\n## ENVIRONMENT", 1)
         recipe = load_task_recipe(
             self.task_name,
             robodojo_root=getattr(self.embodiment, "robodojo_root", None),
@@ -213,12 +228,17 @@ class BimanualPoseToolset:
         arrival, self._pending_arrival_text = self._pending_arrival_text, None
         return format_bimanual_state_text(obs, arrival_text=arrival)
 
+    @property
+    def _hold_enabled(self) -> bool:
+        return self.enable_hold and callable(getattr(self.embodiment, "hold_joints", None))
+
     def tools(self):
-        """Tools bound to this episode, with perception enabled only when configured."""
+        """Tools bound to this episode, with optional tools enabled only when configured."""
         return [
             t for t in collect_tools(self)
             if (t.name != "pixel_to_world" or self.enable_depth)
             and (t.name != "locate" or self.segmenter is not None)
+            and (t.name != "hold" or self._hold_enabled)
         ]
 
     def _camera_model(self, camera: str) -> Tuple[np.ndarray, np.ndarray]:
@@ -645,6 +665,40 @@ class BimanualPoseToolset:
             return ToolResult({"error": "at most 16 pixels per call"})
         points = perception.pixel_to_world(self.obs.cameras[camera], pixels)
         return ToolResult({"points": [{"pixel": p, "xyz": xyz} for p, xyz in zip(pixels, points)]})
+
+    @tool(advances=True)
+    def hold(self, steps: int = DEFAULT_HOLD_STEPS, note: str = "") -> ToolResult:
+        """Hold both arms stationary at their current joints and latched gripper goals for 1..40 steps. Only use while waiting for active external motion (e.g., an external demonstration, moving conveyor, or another agent's turn); never use for static scenes, object settling, gripper closing, or waiting out remaining steps.
+
+        Args:
+            steps: Number of native environment steps to hold (1..40, default 15).
+            note: Optional short reason for holding.
+        """
+        del note
+        if isinstance(steps, bool) or not isinstance(steps, int) or not (1 <= steps <= MAX_HOLD_STEPS):
+            return ToolResult({"error": f"steps must be an integer in 1..{MAX_HOLD_STEPS}, got {steps!r}"})
+        if not callable(getattr(self.embodiment, "hold_joints", None)):
+            return ToolResult({"error": "hold is not supported by this embodiment"})
+        result = self.embodiment.hold_joints(steps)
+        self.obs = self.embodiment.observe(depth=self.enable_depth)
+        payload: Dict[str, Any] = {
+            "outcome": result.outcome,
+            "executed_steps": result.executed,
+            "steps_used": self.obs.steps,
+            "steps_left": self.obs.remaining_steps,
+            "task_success": self.obs.success,
+        }
+        if result.message:
+            payload["message"] = result.message
+        if result.outcome == "refused":
+            self._pending_arrival_text = None
+        else:
+            self._pending_arrival_text = (
+                f"Held both arms stationary for {result.executed} steps (outcome={result.outcome})."
+            )
+            if result.message:
+                self._pending_arrival_text += f" {result.message}"
+        return ToolResult(payload)
 
     @tool
     def give_up(self, reason: str, hindsight: str = "") -> ToolResult:
