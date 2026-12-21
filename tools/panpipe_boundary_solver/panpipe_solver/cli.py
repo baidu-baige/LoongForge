@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import sys
 
 from .errors import ConfigError, InfeasibleError, SolverError
 from .pipeline import solve_config
