@@ -6,19 +6,10 @@ PanPipe Boundary Solver 根据模型结构、并行配置和 chunk 数量，计�
 
 ## 快速上手
 
-建议在本目录建隔离环境：
+在 `tools/panpipe_boundary_solver/` 目录下直接运行求解器。
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install .
-panpipe-boundary examples/deepseek_v3_pp8_n8.yaml
-```
-
-也可直接从源码运行：
-
-```bash
-PYTHONPATH=. python3 -m panpipe_solver examples/deepseek_v3_pp8_n8.yaml
+python3 -m panpipe_solver examples/deepseek_v3_pp8_n8.yaml
 ```
 
 CLI 输出求解摘要和切分边界：

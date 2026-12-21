@@ -6,19 +6,10 @@ PanPipe Boundary Solver computes non-uniform sequence chunk boundaries — that 
 
 ## Quick Start
 
-It is recommended to create an isolated environment in this directory:
+Run the solver directly from the `tools/panpipe_boundary_solver/` directory.
 
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install .
-panpipe-boundary examples/deepseek_v3_pp8_n8.yaml
-```
-
-You can also run it directly from source:
-
-```bash
-PYTHONPATH=. python3 -m panpipe_solver examples/deepseek_v3_pp8_n8.yaml
+python3 -m panpipe_solver examples/deepseek_v3_pp8_n8.yaml
 ```
 
 The CLI prints a solver summary and the chunk boundaries:
