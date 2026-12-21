@@ -251,13 +251,26 @@ def export_deepspeed_checkpoint(
                 raise RuntimeError(
                     f"DeepSpeed converter returned no model weights for {state_dir}/{tag}"
                 )
+            seen_storage: set[int] = set()
             clean_state = {}
             for key, value in state_dict.items():
                 if not isinstance(value, torch.Tensor):
                     raise TypeError(
                         f"DeepSpeed converter returned a non-tensor for model key {key!r}"
                     )
-                clean_state[key] = value.contiguous()
+                tensor = value.detach().contiguous()
+                if export_format == "safetensors":
+                    storage = tensor.untyped_storage()
+                    ptr = storage.data_ptr()
+                    if (
+                        ptr in seen_storage
+                        or tensor.storage_offset() != 0
+                        or storage.nbytes() != tensor.nbytes
+                    ):
+                        tensor = tensor.clone()
+                        ptr = tensor.untyped_storage().data_ptr()
+                    seen_storage.add(ptr)
+                clean_state[key] = tensor
 
             if export_format == "safetensors":
                 from safetensors.torch import save_file
