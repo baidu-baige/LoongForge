@@ -788,13 +788,8 @@ def _robodojo_stats() -> dict:
     }
 
 
-def _robodojo_cfg():
-    from loongforge.models.embodied.vpp2.modeling_vpp2_infer import (
-        VPP2InferConfig,
-        _robodojo_action_config,
-        _robodojo_video_config,
-    )
-    return VPP2InferConfig(
+def _robodojo_cfg(api):
+    return api.infer.VPP2InferConfig(
         protocol="robodojo_ee16",
         skip_dit_load_from_pretrain=False,
         action_dim=16,
@@ -804,14 +799,12 @@ def _robodojo_cfg():
         sigma_shift=1.0,
         seed=1,
         video_seed=1000004,
-        video_dit_config=_robodojo_video_config(),
-        action_dit_config=_robodojo_action_config(),
+        video_dit_config=api.infer._robodojo_video_config(),
+        action_dit_config=api.infer._robodojo_action_config(),
     )
 
 
-def test_robodojo_ee16_config_normalizer_and_seed_schedule():
-    from loongforge.models.embodied.vpp2.modeling_vpp2_infer import VPP2InferModel
-
+def test_robodojo_ee16_config_normalizer_and_seed_schedule(api):
     calls = []
 
     class _FakeCore:
@@ -821,8 +814,8 @@ def test_robodojo_ee16_config_normalizer_and_seed_schedule():
             calls.append(kwargs)
             return {"action": torch.full((1, 32, 16), 2.0, dtype=torch.float32)}
 
-    cfg = _robodojo_cfg()
-    model = VPP2InferModel(_FakeCore(), cfg, _robodojo_stats())
+    cfg = _robodojo_cfg(api)
+    model = api.infer.VPP2InferModel(_FakeCore(), cfg, _robodojo_stats())
     frames_9 = [np.full((240, 416, 3), i * 10, dtype=np.uint8) for i in range(9)]
     state = np.full(16, 0.3, dtype=np.float32)
 
@@ -846,12 +839,10 @@ def test_robodojo_ee16_config_normalizer_and_seed_schedule():
     assert np.allclose(calls[0]["proprio"].numpy(), (0.3 - (-0.2)) / 0.25, atol=1e-5)
 
 
-def test_robodojo_ee16_checkpoint_validation():
-    from loongforge.models.embodied.vpp2.modeling_vpp2_infer import (
-        _robodojo_action_config,
-        _robodojo_video_config,
-        validate_robodojo_checkpoints,
-    )
+def test_robodojo_ee16_checkpoint_validation(api):
+    _robodojo_action_config = api.infer._robodojo_action_config
+    _robodojo_video_config = api.infer._robodojo_video_config
+    validate_robodojo_checkpoints = api.infer.validate_robodojo_checkpoints
 
     good_action = {
         "step": 100000,
@@ -891,11 +882,9 @@ def test_robodojo_ee16_checkpoint_validation():
         validate_robodojo_checkpoints(good_action, bad_video)
 
 
-def test_robodojo_ee16_tshape_composition_matches_official_policy():
+def test_robodojo_ee16_tshape_composition_matches_official_policy(api):
     """Bit-exact check of compose_robodojo_tshape_uint8 vs official video-prediction-policy-2."""
-    import os
-    import sys
-    from loongforge.evaluation.embodied.payload_builders.vpp2 import compose_robodojo_tshape_uint8
+    compose_robodojo_tshape_uint8 = api.payload.compose_robodojo_tshape_uint8
 
     root_env = os.environ.get("VPP2_OFFICIAL_ROOT", "")
     official_src = Path(root_env) / "src" if root_env else None
@@ -924,7 +913,7 @@ def test_robodojo_ee16_factory_enables_strict_step_cache(api, monkeypatch):
     Args = sys.modules["loongforge.evaluation.embodied.servers.eval_server_config"].EvalServerArgs
     monkeypatch.setattr(api.factory.VPP2InferModel, "from_pretrained", lambda *a, **kw: FakeCore())
 
-    rd_cfg = _robodojo_cfg()
+    rd_cfg = _robodojo_cfg(api)
     rd_cfg.model_id = "/offline/wan"
     rd_cfg.video_checkpoint_path = "/offline/video.pt"
     rd_cfg.dataset_statistics_path = "/offline/stats.json"
@@ -1073,3 +1062,82 @@ def test_loongforge_server_warmup_flag_toggle(monkeypatch, tmp_path):
         loongforge_server.main()
         assert bool(warmed) is expect_warmup
         assert served == [True]
+
+
+@pytest.mark.parametrize("protocol", ["original2000", "robodojo_ee16"])
+def test_from_pretrained_prechecks_mutable_config_default_tokenizer_and_wan_files(
+    api, monkeypatch, tmp_path, protocol,
+):
+    """from_pretrained must re-validate mutated configs, default tokenizer overrides, and Wan files before reading stats."""
+    model_dir = tmp_path / "wan"
+    default_tok = model_dir / "google" / "umt5-xxl"
+    other_tok = tmp_path / "other_tok"
+    default_tok.mkdir(parents=True)
+    other_tok.mkdir(parents=True)
+    action_pt = tmp_path / "action.pt"
+    video_pt = tmp_path / "video.pt"
+    stats_json = tmp_path / "dataset_stats.json"
+    for f in (action_pt, video_pt, stats_json):
+        f.write_bytes(b"placeholder")
+    wan_files = (
+        "Wan2.1_VAE.pth",
+        "models_t5_umt5-xxl-enc-bf16.pth",
+        "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
+    )
+    for name in wan_files:
+        (model_dir / name).write_bytes(b"placeholder")
+
+    stats_calls = []
+    monkeypatch.setattr(api.norm, "load_dataset_stats_from_json", lambda p: stats_calls.append(p))
+
+    def _make_cfg():
+        if protocol == "robodojo_ee16":
+            cfg = _robodojo_cfg(api)
+            cfg.model_id = str(model_dir)
+            cfg.video_checkpoint_path = str(video_pt)
+            cfg.dataset_statistics_path = str(stats_json)
+            cfg.tokenizer_model_id = ""
+            return cfg
+        return api.infer.VPP2InferConfig(
+            model_id=str(model_dir),
+            video_checkpoint_path=str(video_pt),
+            dataset_statistics_path=str(stats_json),
+            tokenizer_model_id="",
+        )
+
+    # 1. Post-construction mutation of frozen fields must fail before touching stats/weights.
+    mutated = _make_cfg()
+    mutated.seed = 9
+    with pytest.raises(ValueError):
+        api.infer.VPP2InferModel.from_pretrained(
+            mutated, checkpoint_path=str(action_pt), stats_path=str(stats_json), device="cpu",
+        )
+    assert stats_calls == []
+
+    # 2. Unset tokenizer_model_id still resolves model_id/google/umt5-xxl and rejects differing overrides.
+    cfg_tok = _make_cfg()
+    with pytest.raises(ValueError, match="tokenizer override"):
+        api.infer.VPP2InferModel.from_pretrained(
+            cfg_tok, checkpoint_path=str(action_pt), stats_path=str(stats_json),
+            device="cpu", tokenizer_path=str(other_tok),
+        )
+    assert stats_calls == []
+
+    Args = sys.modules["loongforge.evaluation.embodied.servers.eval_server_config"].EvalServerArgs
+    exec_steps = 24 if protocol == "robodojo_ee16" else 10
+    bad_args = Args(
+        model_type="vpp2", ckpt_path=str(action_pt), dataset_statistics_path=str(stats_json),
+        device="cpu", chunk_execute_steps=exec_steps, tokenizer_path=str(other_tok),
+    )
+    with pytest.raises(ValueError, match="tokenizer override"):
+        api.factory.VPP2ModelFactory.build(cfg_tok, bad_args)
+    assert stats_calls == []
+
+    # 3. Missing required Wan2.1 encoder weights (VAE / T5 / CLIP) must fail before reading stats.
+    (model_dir / "Wan2.1_VAE.pth").unlink()
+    cfg_missing_vae = _make_cfg()
+    with pytest.raises(FileNotFoundError, match="Wan2.1_VAE.pth"):
+        api.infer.VPP2InferModel.from_pretrained(
+            cfg_missing_vae, checkpoint_path=str(action_pt), stats_path=str(stats_json), device="cpu",
+        )
+    assert stats_calls == []

@@ -249,8 +249,18 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
             f"cannot be enabled for action_bridge={args.action_bridge!r}: "
             "per-step 25-Hz observation history is required"
         )
-    if getattr(args, "action_bridge", "") == "vpp2_ee16" and getattr(args, "sim_patches", None) is None:
-        args.sim_patches = []
+    if getattr(args, "action_bridge", "") == "vpp2_ee16":
+        if getattr(args, "sim_patches", None) is None:
+            args.sim_patches = []
+        if args.first_chunk_len is None:
+            args.first_chunk_len = 24
+        if args.chunk_len is None:
+            args.chunk_len = 24
+        if int(args.first_chunk_len) != 24 or int(args.chunk_len) != 24:
+            raise ValueError(
+                "vpp2_ee16 requires first_chunk_len=24 and chunk_len=24, "
+                f"got first_chunk_len={args.first_chunk_len!r}, chunk_len={args.chunk_len!r}"
+            )
     return args
 
 
@@ -578,8 +588,9 @@ def start_policy_server(args: argparse.Namespace, deploy_cfg_path: pathlib.Path,
     if getattr(args, "kit_unit_output_dir", ""):
         env["PYTHONPATH"] = f"{args.kit_unit_output_dir}:{env['PYTHONPATH']}"
     env["CUDA_VISIBLE_DEVICES"] = ""
-    for _thread_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-        env.setdefault(_thread_var, "1")
+    if getattr(args, "action_bridge", "") == "vpp2_ee16":
+        for _thread_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(_thread_var, "1")
     command = [
         args.policy_python,
         str(robodojo_root / "XPolicyLab" / "setup_policy_server.py"),

@@ -440,12 +440,28 @@ class VPP2InferModel:
         """Offline loader: validate stats/checkpoint first, then build the real core."""
         load_dataset_stats_from_json = _normalizer_module().load_dataset_stats_from_json
 
-        model_dir = require_local_path(config.model_id, "Wan model_id", directory=True)
-        video_path = require_local_path(config.video_checkpoint_path, "video_checkpoint_path")
+        # The config is a mutable dataclass; re-validate at load time to block tampering.
+        config.__post_init__()
         action_path = require_local_path(checkpoint_path, "action checkpoint_path")
+        video_path = require_local_path(config.video_checkpoint_path, "video_checkpoint_path")
         stats_file = require_local_path(stats_path, "dataset_statistics_path")
-        tok_raw = tokenizer_path or config.tokenizer_model_id or str(model_dir / "google/umt5-xxl")
-        tokenizer_dir = require_local_path(tok_raw, "tokenizer_model_id", directory=True)
+        model_dir = require_local_path(config.model_id, "Wan model_id", directory=True)
+        tokenizer_dir = require_local_path(
+            config.tokenizer_model_id or model_dir / "google" / "umt5-xxl",
+            "tokenizer_model_id", directory=True,
+        )
+        if tokenizer_path:
+            override = require_local_path(tokenizer_path, "tokenizer override", directory=True)
+            if override != tokenizer_dir:
+                raise ValueError(
+                    f"VPP2 {config.protocol} forbids a tokenizer override that differs from "
+                    f"model.tokenizer_model_id: {override} != {tokenizer_dir}"
+                )
+        for filename in (
+            "Wan2.1_VAE.pth", "models_t5_umt5-xxl-enc-bf16.pth",
+            "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
+        ):
+            require_local_path(model_dir / filename, filename)
         stats = load_dataset_stats_from_json(str(stats_file))
 
         if config.protocol == "robodojo_ee16":

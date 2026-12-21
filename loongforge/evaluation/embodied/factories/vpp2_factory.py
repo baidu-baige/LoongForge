@@ -52,9 +52,14 @@ class VPP2ModelFactory:
             os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
         stats_path = server_args.dataset_statistics_path or model_cfg.dataset_statistics_path
-        expected_tokenizer = model_cfg.tokenizer_model_id
         if server_args.tokenizer_path:
             from pathlib import Path
+
+            expected_tokenizer = model_cfg.tokenizer_model_id or (
+                str(Path(model_cfg.model_id).expanduser() / "google" / "umt5-xxl")
+                if model_cfg.model_id
+                else ""
+            )
             override = Path(server_args.tokenizer_path).expanduser().resolve()
             if expected_tokenizer:
                 expected = Path(expected_tokenizer).expanduser().resolve()

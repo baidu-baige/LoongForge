@@ -147,7 +147,7 @@ class GenericPredictActionPolicy:
         # exhausted. Caching server-side in that case would replay the *old*
         # chunk on the next request instead of running inference.
         strict_step_cache = bool(self._metadata.get("strict_episode_step_cache", False))
-        step = int(episode_step)
+        step = int(episode_step) if strict_step_cache else 0
         if strict_step_cache and disable_action_cache:
             raise ValueError(
                 f"strict_episode_step_cache forbids disable_action_cache for episode {episode_id!r}"

@@ -2986,3 +2986,105 @@ def test_ensure_plugin_atomic_write_leaves_no_tmp_files(tmp_path):
     pkg2 = robodojo_runner.ensure_plugin(tmp_path, batch=False)
     assert pkg2 == pkg
     assert list(pkg.glob("*.tmp.*")) == []
+
+
+def test_start_policy_server_thread_defaults_scoped_to_vpp2_ee16(monkeypatch, tmp_path):
+    """Only vpp2_ee16 defaults bridge CPU thread counts to 1; other bridges and explicit user values stay intact."""
+    thread_vars = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    captured_envs = []
+
+    def _fake_popen(_cmd, *, env, **_kw):
+        captured_envs.append(dict(env))
+        return object()
+
+    monkeypatch.setattr(robodojo_runner.subprocess, "Popen", _fake_popen)
+    for var in thread_vars:
+        monkeypatch.delenv(var, raising=False)
+
+    base_args = _runner_args(tmp_path)
+    deploy_cfg = tmp_path / "deploy.yml"
+    deploy_cfg.write_text("eval_batch: false\n", encoding="utf-8")
+
+    # 1. Non-VPP2 bridge inherits unset thread env vars unchanged.
+    base_args.action_bridge = "xvla_ee20"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "xvla.log")
+    for var in thread_vars:
+        assert var not in captured_envs[-1]
+
+    # 2. vpp2_ee16 defaults unset thread env vars to "1".
+    base_args.action_bridge = "vpp2_ee16"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "vpp2_default.log")
+    for var in thread_vars:
+        assert captured_envs[-1][var] == "1"
+
+    # 3. Explicit user env values are never overwritten for either bridge.
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("MKL_NUM_THREADS", "8")
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "vpp2_user.log")
+    assert captured_envs[-1]["OMP_NUM_THREADS"] == "4"
+    assert captured_envs[-1]["MKL_NUM_THREADS"] == "8"
+    assert captured_envs[-1]["OPENBLAS_NUM_THREADS"] == "1"
+
+    base_args.action_bridge = "xvla_ee20"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "xvla_user.log")
+    assert captured_envs[-1]["OMP_NUM_THREADS"] == "4"
+    assert captured_envs[-1]["MKL_NUM_THREADS"] == "8"
+    assert "OPENBLAS_NUM_THREADS" not in captured_envs[-1]
+
+
+def test_vpp2_ee16_validates_chunk_lengths_before_launch(monkeypatch):
+    """vpp2_ee16 defaults omitted chunk lengths to 24/24 and rejects any non-24 schedule in runner and bridge."""
+    def parse(benchmark):
+        config = {"benchmark": {"name": "robodojo", "task_name": "swap_blocks", "action_bridge": "vpp2_ee16", **benchmark}}
+        return robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
+
+    args_default = parse({})
+    assert args_default.first_chunk_len == 24 and args_default.chunk_len == 24
+
+    for first, rest in ((10, 10), (32, 32), (24, 10), (10, 24)):
+        with pytest.raises(ValueError, match="first_chunk_len=24 and chunk_len=24"):
+            parse({"first_chunk_len": first, "chunk_len": rest})
+
+    class _DummyClient:
+        def __init__(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", _DummyClient)
+    for first, rest in ((10, 10), (32, 32)):
+        with pytest.raises(ValueError, match="first_chunk_len=24 and chunk_len=24"):
+            robodojo_policy.RoboDojoPolicyModel({
+                "action_bridge": "vpp2_ee16",
+                "task_name": "swap_blocks",
+                "seed": 1,
+                "env_cfg_type": "arx_x5",
+                "first_chunk_len": first,
+                "chunk_len": rest,
+                "lf_host": "127.0.0.1",
+                "lf_port": 62201,
+            })
+
+
+def test_generic_policy_non_strict_mode_does_not_coerce_episode_step():
+    """GenericPredictActionPolicy skips int(episode_step) unless strict_episode_step_cache is enabled."""
+    from loongforge.evaluation.embodied.servers.loongforge_policy import GenericPredictActionPolicy
+
+    class _DummyModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None):
+            return np.zeros((4, 7), dtype=np.float32)
+
+    policy = GenericPredictActionPolicy(
+        model=_DummyModel(),
+        metadata={"action_dim": 7},
+        action_dim=7,
+    )
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    for non_int_step in (None, "step_label"):
+        policy.reset("ep0")
+        resp = policy.predict_action(
+            images=[img],
+            instructions=["pick cup"],
+            episode_id="ep0",
+            episode_step=non_int_step,
+            state=np.zeros(7, dtype=np.float32),
+        )
+        assert resp["actions"].shape == (1, 7)

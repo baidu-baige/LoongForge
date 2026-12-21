@@ -220,7 +220,14 @@ class RoboDojoPolicyModel:
                 f"History-tracking bridge {self.action_bridge!r} requires server-side chunk caching "
                 "and forbids disable_action_cache=True"
             )
-        self.schedule = ChunkSchedule(int(cfg["first_chunk_len"]), int(cfg["chunk_len"]))
+        first_chunk_len = int(cfg["first_chunk_len"])
+        chunk_len = int(cfg["chunk_len"])
+        if self.action_bridge == "vpp2_ee16" and (first_chunk_len != 24 or chunk_len != 24):
+            raise ValueError(
+                "vpp2_ee16 requires first_chunk_len=24 and chunk_len=24, "
+                f"got {first_chunk_len}/{chunk_len}"
+            )
+        self.schedule = ChunkSchedule(first_chunk_len, chunk_len)
         self.episode_end_check = _EPISODE_END_CHECK.get(self.action_bridge, "action")
         self._client_args = dict(
             host=str(cfg.get("lf_host", "127.0.0.1")),
