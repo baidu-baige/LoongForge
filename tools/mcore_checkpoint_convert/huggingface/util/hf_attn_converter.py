@@ -23,10 +23,10 @@ class HfAttnQkvConverter():
 
         hidden_size = cargs["hidden_size"]
         self.heads = cargs["num_attention_heads"]
-        self.head_dim = cargs.get("head_dim", hidden_size // self.heads)
+        self.head_dim = cargs.get("head_dim") or (hidden_size // self.heads)
         self.transpose_query_key_value = margs.get("transpose_query_key_value", False)
-        self.num_key_value_heads = cargs.get("num_key_value_heads", self.heads)
-        self.num_padded_heads = cargs.get("num_padded_heads", 0)
+        self.num_key_value_heads = cargs.get("num_key_value_heads") or self.heads
+        self.num_padded_heads = cargs.get("num_padded_heads") or 0
         self.hidden_size_per_head = hidden_size // self.heads
 
     # common_to_hf attn qkv begin
@@ -99,8 +99,8 @@ class HfAttnGateQkvConverter():
 
         self.heads = cargs["num_attention_heads"]
         self.hidden_size = cargs["hidden_size"]
-        self.head_dim = cargs.get("head_dim", self.hidden_size // self.heads)
-        self.num_key_value_heads = cargs.get("num_key_value_heads", self.heads)
+        self.head_dim = cargs.get("head_dim") or (self.hidden_size // self.heads)
+        self.num_key_value_heads = cargs.get("num_key_value_heads") or self.heads
         self.num_querys_per_group = self.heads // self.num_key_value_heads
 
         self.q_dim = 2 * self.num_querys_per_group * self.head_dim

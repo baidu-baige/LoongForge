@@ -116,9 +116,6 @@ class McoreBase:
     def __init__(self, c_config, args):
         self.c_config = c_config
         self.args = args
-        args.lora_alpha = self.args.lora_alpha
-        args.lora_dim = self.args.lora_dim
-        args.load_lora_ckpt_path = None
         margs = c_config.get_args("mcore")
         self.cargs = self.c_config.get_args("common")
         self.hf_name_map = self.c_config.get("name_map")["huggingface"]
@@ -159,12 +156,11 @@ class McoreBase:
         self.etp_to_tp_mapping, _ = get_etp_map(self.tp, self.ep, self.etp)
 
     def _should_materialize_fp8_for_hf(self):
-        # --fp8_force_no_requant asks the converter to carry FP8 weights and
-        # their scales through unchanged (the GLM-5.2-style fp8->hf_fp8 flow);
-        # without it the HF export materializes dequantized BF16 weights.
-        if getattr(self.args, "fp8_force_no_requant", False):
+        # --fp8_force_no_requant and --convert_to_fp8 keep FP8 weights and scales
+        # for HF export instead of dequantizing back to BF16/FP16.
+        if self.args.fp8_force_no_requant or self.convert_to_fp8:
             return False
-        return getattr(self.args, "save_platform", None) == "huggingface"
+        return self.args.save_platform == "huggingface"
 
     def _get_hf_output_dtype(self):
         return HuggingfaceBase.get_hf_output_dtype(self.c_config, self.args)
@@ -638,10 +634,10 @@ class McoreBase:
             # Merge lora weight
             lora_out_weight, _, _ = self.get_cat_weight(
                 name, self.tp, lora_out_weight_list, None, None,
-                is_fp8, fp8_ignore_tp, ignore_tp=ignore_tp, chunk_dim=0,
+                False, fp8_ignore_tp, ignore_tp=ignore_tp, chunk_dim=0,
             )
             lora_in_weight, _, _ = self.get_cat_weight(
-                name, self.tp, lora_in_weight_list, None, None, is_fp8, fp8_ignore_tp, ignore_tp=ignore_tp)
+                name, self.tp, lora_in_weight_list, None, None, False, fp8_ignore_tp, ignore_tp=ignore_tp)
             weight = self.lora_merge(weight, lora_out_weight, lora_in_weight, self.lora_alpha, self.lora_dim)
 
         if need_emb_padding:
@@ -714,15 +710,16 @@ class McoreBase:
 
     def get_cat_weight(self, name, m_tp, weight_list, bias_list, weight_scale_list,
                        is_fp8, fp8_ignore_tp, ignore_tp=False, chunk_dim=None, quant_type=None):
+        if weight_list is None:
+            return None, None, None
         if name == ENGRAM_EMBED:
-            if weight_list is None:
-                return None, None, None
             weight = torch.cat(weight_list, dim=0) if m_tp > 1 else weight_list[0]
             return weight, None, None
         need_transpose = (m_tp > 1 and self.transpose_mlp_dense and \
                 name in [MLP_DENSE_H_TO_4H, MOE_EXPERT_H_TO_4H])
         chunk_dim = self.tensor_parallel_dim.get(f"{name}.{WEIGHT}", None) if chunk_dim is None else chunk_dim
-        if weight_list is not None and weight_scale_list is not None and self._should_materialize_fp8_for_hf():
+        needs_bf16_to_fp8 = weight_scale_list is None and is_fp8 and self.convert_to_fp8
+        if weight_scale_list is not None and self._should_materialize_fp8_for_hf():
             dtype = self._get_hf_output_dtype()
             if chunk_dim is None or m_tp == 1 or ignore_tp or (is_fp8 and fp8_ignore_tp):
                 weight = convert_fp8_to_bf16(weight_list[0], weight_scale_list[0], dtype=dtype)
@@ -731,7 +728,7 @@ class McoreBase:
                     name, m_tp, chunk_dim, weight_list, weight_scale_list,
                     need_transpose=need_transpose, dtype=dtype)
             weight_scale = None
-        elif chunk_dim is None or m_tp == 1 or ignore_tp:
+        elif (chunk_dim is None or m_tp == 1 or ignore_tp) and not needs_bf16_to_fp8:
             # need not chunk
             weight = weight_list[0] if weight_list is not None else None
             weight_scale = weight_scale_list[0] if weight_scale_list is not None else None
@@ -770,8 +767,9 @@ class McoreBase:
                 )
         else:
             # need quantization. fp8 or bf16 convert_to_fp8
+            effective_chunk_dim = None if ignore_tp else chunk_dim
             weight_bf16 = self.convert_fp8s_to_bf16(
-                name, m_tp, chunk_dim, weight_list, weight_scale_list,
+                name, m_tp, effective_chunk_dim, weight_list, weight_scale_list,
                 need_transpose=need_transpose,
             )
             weight, weight_scale = convert_bf16_to_fp8(
