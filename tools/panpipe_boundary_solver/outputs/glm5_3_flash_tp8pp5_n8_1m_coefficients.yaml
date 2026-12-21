@@ -1,0 +1,230 @@
+schema_version: panpipe-coefficients/v1
+sequence_length: 1048576
+chunk_count: 8
+objective_unit: flops
+constraints:
+  alignment: 128
+  min_chunk_tokens: 4608
+  max_chunk_tokens: 1048576
+stages:
+- name: stage_0
+  fixed: 0.0
+  linear: 22278111232.0
+  pair: 4096.0
+  routing: 0.0
+  length_square: 1792.0
+  forward_fixed: 0.0
+  forward_linear: 7237992448.0
+  forward_pair: 4096.0
+  forward_routing: 0.0
+  forward_length_square: 1792.0
+  metadata:
+    decoder_range:
+    - 0
+    - 9
+    pp_rank: 0
+    vpp_rank: 0
+    indexer_layers: 2
+    moe_layers: 6
+    modules:
+    - embedding
+    layer_types:
+      linear: 7
+      dsa: 2
+- name: stage_1
+  fixed: 0.0
+  linear: 23658299392.0
+  pair: 4096.0
+  routing: 0.0
+  length_square: 1792.0
+  forward_fixed: 0.0
+  forward_linear: 7698055168.0
+  forward_pair: 4096.0
+  forward_routing: 0.0
+  forward_length_square: 1792.0
+  metadata:
+    decoder_range:
+    - 9
+    - 18
+    pp_rank: 1
+    vpp_rank: 0
+    indexer_layers: 2
+    moe_layers: 9
+    modules: []
+    layer_types:
+      linear: 7
+      dsa: 2
+- name: stage_2
+  fixed: 0.0
+  linear: 23658299392.0
+  pair: 4096.0
+  routing: 0.0
+  length_square: 1792.0
+  forward_fixed: 0.0
+  forward_linear: 7698055168.0
+  forward_pair: 4096.0
+  forward_routing: 0.0
+  forward_length_square: 1792.0
+  metadata:
+    decoder_range:
+    - 18
+    - 27
+    pp_rank: 2
+    vpp_rank: 0
+    indexer_layers: 2
+    moe_layers: 9
+    modules: []
+    layer_types:
+      linear: 7
+      dsa: 2
+- name: stage_3
+  fixed: 0.0
+  linear: 25413550080.0
+  pair: 6144.0
+  routing: 0.0
+  length_square: 2688.0
+  forward_fixed: 0.0
+  forward_linear: 8197767168.0
+  forward_pair: 6144.0
+  forward_routing: 0.0
+  forward_length_square: 2688.0
+  metadata:
+    decoder_range:
+    - 27
+    - 36
+    pp_rank: 3
+    vpp_rank: 0
+    indexer_layers: 3
+    moe_layers: 9
+    modules: []
+    layer_types:
+      dsa: 3
+      linear: 6
+- name: stage_4
+  fixed: 0.0
+  linear: 35503931392.0
+  pair: 6144.0
+  routing: 0.0
+  length_square: 2688.0
+  forward_fixed: 0.0
+  forward_linear: 11559305216.0
+  forward_pair: 6144.0
+  forward_routing: 0.0
+  forward_length_square: 2688.0
+  metadata:
+    decoder_range:
+    - 36
+    - 45
+    pp_rank: 4
+    vpp_rank: 0
+    indexer_layers: 2
+    moe_layers: 9
+    modules:
+    - mtp x1
+    - output_logits
+    layer_types:
+      linear: 7
+      dsa: 2
+    stage_module_linear: 11845632000.0
+    stage_mtp_linear: 4195221504.0
+    stage_mtp_pair: 2048.0
+metadata:
+  model_source: ../../../configs/models/glm5_next/glm5.3_flash.yaml
+  objective_unit: flops
+  coefficient_source: static_graph
+  layer_terms:
+    linear:
+      kda: 826343424.0
+      kda_forward: 275447808.0
+      linear_recurrence: 40370176.0
+      linear_recurrence_forward: 11534336.0
+      dense_mlp: 905969664.0
+      moe_mlp: 1366032384.0
+      dense_mlp_forward: 301989888.0
+      moe_mlp_forward: 455344128.0
+      effective_topk: 0.0
+      hyper_connections: 5898240.0
+      hyper_connections_forward: 1966080.0
+    dsa:
+      mla: 704643072.0
+      mla_forward: 234881024.0
+      sparse_attention: 1879048192.0
+      sparse_attention_forward: 536870912.0
+      effective_topk: 2048.0
+      indexer_projection: 29884416.0
+      indexer_backward: 8388608.0
+      indexer_key_pool: 4.0
+      dense_mlp: 905969664.0
+      moe_mlp: 1366032384.0
+      dense_mlp_forward: 301989888.0
+      moe_mlp_forward: 455344128.0
+      hyper_connections: 5898240.0
+      hyper_connections_forward: 1966080.0
+  tensor_parallel: 8
+  pipeline_decoder_boundaries:
+  - 0
+  - 9
+  - 18
+  - 27
+  - 36
+  - 45
+  attention_capabilities:
+    linear:
+      projection: kda
+      core: linear_recurrent
+      indexer: none
+    dsa:
+      projection: mla
+      core: sparse_topk
+      indexer: dsa_indexer
+  pipeline:
+    pipeline_parallel: 5
+    virtual_pipeline_parallel: 1
+    layout: null
+    stages:
+    - name: stage_0
+      pp_rank: 0
+      vpp_rank: 0
+      decoder_range:
+      - 0
+      - 9
+      num_decoder_layers: 9
+      modules:
+      - embedding
+    - name: stage_1
+      pp_rank: 1
+      vpp_rank: 0
+      decoder_range:
+      - 9
+      - 18
+      num_decoder_layers: 9
+      modules: []
+    - name: stage_2
+      pp_rank: 2
+      vpp_rank: 0
+      decoder_range:
+      - 18
+      - 27
+      num_decoder_layers: 9
+      modules: []
+    - name: stage_3
+      pp_rank: 3
+      vpp_rank: 0
+      decoder_range:
+      - 27
+      - 36
+      num_decoder_layers: 9
+      modules: []
+    - name: stage_4
+      pp_rank: 4
+      vpp_rank: 0
+      decoder_range:
+      - 36
+      - 45
+      num_decoder_layers: 9
+      modules:
+      - mtp x1
+      - output_logits
+recompute:
+  keep_activations_chunks: 0
+  recompute_chunk_count: 8

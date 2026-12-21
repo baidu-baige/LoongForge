@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling==1.29.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "panpipe-boundary-solver"
+version = "0.1.0"
+description = "Static workload modeling and non-uniform PanPipe boundary solving"
+requires-python = ">=3.9"
+dependencies = ["PyYAML==6.0.2"]
+
+[project.scripts]
+panpipe-boundary = "panpipe_solver.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["panpipe_solver"]

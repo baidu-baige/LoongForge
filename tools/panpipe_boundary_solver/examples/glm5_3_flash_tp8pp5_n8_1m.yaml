@@ -1,0 +1,121 @@
+schema_version: panpipe-boundary-input/v1
+
+# GLM-5.3-Flash (45 layers) with the TP8/PP5/EP8 launch settings.
+# Hybrid, Linear + Sparse: Glm5NextConfig makes every fourth layer
+# (i % 4 == 3) KPool-DSA and the rest KDA, 11 DSA + 34 KDA; the MTP block is
+# KPool-DSA. Residual streams use mHC (hc_mult 4).
+model:
+  loader: loongforge
+  config_path: ../../../configs/models/glm5_next/glm5.3_flash.yaml
+  expected:
+    family: glm5_next
+    num_decoder_layers: 45
+    hidden_size: 4096
+  runtime_overrides:
+    # The model YAML uses HF key names; map them to the Megatron names the
+    # builder reads (values unchanged).
+    num_experts: 288
+    moe_ffn_hidden_size: 2048
+    moe_shared_expert_intermediate_size: 2048
+    moe_router_topk: 8
+    first_k_dense_replace: 3
+    moe_layer_freq: 1
+    num_query_groups: 64
+    qk_head_dim: 256
+    qk_pos_emb_head_dim: 0
+    dsa_indexer_n_heads: 32
+    dsa_indexer_head_dim: 128
+    dsa_indexer_topk: 2048
+    vocab_size_in_config_file: 154880
+    padded_vocab:
+      make_vocab_size_divisible_by: 128
+    tensor_parallel_for_vocab: 8
+
+architecture:
+  layer_types:
+    linear:
+      # GLM KDA uses a low-rank output gate (g_a: hidden -> 128 -> heads*head_dim).
+      projection: kda
+      core: linear_recurrent
+      indexer: none
+      gate_rank: 128
+    dsa:
+      # The K-pool size comes from index_kpool (4) in the model YAML.
+      projection: mla
+      core: sparse_topk
+      indexer: dsa_indexer
+  mtp_layer_type: dsa
+
+training:
+  phase: pretrain
+  sequence_length: 1048576
+  micro_batch_size: 1
+  precision: bf16
+  keep_activations_chunks: 0
+
+parallel:
+  tensor_parallel: 8
+  pipeline_parallel: 5
+  virtual_pipeline_parallel: 1
+  expert_parallel: 8
+  expert_tensor_parallel: 1
+  context_parallel: 1
+  data_parallel: 1
+  sequence_parallel: true
+  pipeline_partition:
+    mode: explicit
+    decoder_layer_boundaries: [0, 9, 18, 27, 36, 45]
+
+execution_semantics:
+  attention:
+    backend: analytic
+  dsa:
+    topk_alignment: 128
+  linear_attention:
+    chunk_size: 64
+
+workload_model:
+  objective_unit: flops
+  objective: forward_backward_minimax
+  accounting:
+    coefficient_source: static_graph
+    per_chunk_fixed_cost:
+      mode: zero
+    include_output_logits: true
+    include_mtp: true
+  moe_routing:
+    systematic_skew:
+      mode: uniform
+    sampling_fluctuation:
+      mode: disabled
+  analytic_efficiency_priors:
+    gemm: 1.0
+    indexer: 1.0
+    sparse_attention: 1.0
+
+chunking:
+  chunk_count:
+    mode: fixed
+    value: 8
+  constraints:
+    alignment: 128
+    min_chunk_tokens:
+      mode: derive_grouped_gemm
+      tile_size: 128
+      fallback: 1024
+    max_chunk_tokens:
+      mode: disabled
+
+solver:
+  algorithm: auto
+  integer:
+    relative_load_tolerance: 1.0e-13
+    absolute_load_tolerance: 1.0
+    max_iterations: 200
+  fallback:
+    max_grid_states: 200000
+
+artifacts:
+  output_path: ../outputs/glm5_3_flash_tp8pp5_n8_1m_boundaries.yaml
+  coefficient_snapshot_path: ../outputs/glm5_3_flash_tp8pp5_n8_1m_coefficients.yaml
+  include_solver_certificate: true
