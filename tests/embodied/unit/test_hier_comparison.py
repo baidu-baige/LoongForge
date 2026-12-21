@@ -1,11 +1,15 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
 
+from examples.embodied.hier_distill import compare_joint_episode as comparison
 from examples.embodied.hier_distill.compare_joint_episode import evaluate, reset_arm, summarize
 from examples.embodied.hier_distill.train_joint_episode import Episode, JointEpisodeTrainer
 from examples.embodied.hier_distill.turn_loss import TurnPlan
@@ -37,6 +41,23 @@ class Validation(list):
 
 
 class TestComparison(TestCase):
+    def test_handoff_only_episode_fails_before_training_any_arm(self):
+        def episodes(*args, **kwargs):
+            if kwargs.get("mix") == (0.7, 0.2, 0.0):
+                raise ValueError("No positively weighted action group")
+            return []
+
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            cli = ["compare", "--manifest", "manifest.json", "--output-dir", str(out),
+                   "--sys1-checkpoint", "pi", "--sys1-tokenizer", "tok", "--sys2-model", "q"]
+            with patch("sys.argv", cli), patch.object(comparison, "JointEpisodes", side_effect=episodes), \
+                    patch.object(comparison, "build_trainer") as build:
+                with self.assertRaisesRegex(ValueError, "No positively weighted"):
+                    comparison.main()
+                build.assert_not_called()
+            self.assertFalse(out.exists())
+
     def test_validation_uses_each_row_once_and_does_not_average_in_missing_groups(self):
         plan = TurnPlan((0., 1.), (((0, 1), .4), ((2,), .4), ((3,), .2)), ("normal", "normal", "recovery"))
         val = Validation([Episode("long", Decisions(), (0, 1, 2), plan)])

@@ -14,9 +14,12 @@ scratch=$(mktemp -d)
 export LOONGFORGE_PATH="$repo"
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HUB_OFFLINE=1 WANDB_MODE=disabled
-jq -c 'select(.meta.turn_index == 1) | .messages |= map(if (.content|type)=="array" then .content |= (map(if .type=="image" then "<image>" elif .type=="text" then .text else error("unsupported content") end)|join("\n")) else . end)' \
+jq -c 'select(.meta.turn_index == 1 and (.meta.skip_sys2 != true)) | .messages |= map(if (.content|type)=="array" then .content |= (map(if .type=="image" then "<image>" elif .type=="text" then .text else error("unsupported content") end)|join("\n")) else . end)' \
   "$data/decisions.jsonl" > "$scratch/decisions.jsonl"
-test -s "$scratch/decisions.jsonl"
+if [[ ! -s "$scratch/decisions.jsonl" ]]; then
+    echo "The insert_tubes smoke test requires a supervised second decision" >&2
+    exit 1
+fi
 python "$repo/tools/vlm_data_preprocess/convert_to_webdataset.py" \
   --json_file "$scratch/decisions.jsonl" --image_dir "$data" \
   --output_dir "$scratch/wds" --media image --sample_type chat_mix

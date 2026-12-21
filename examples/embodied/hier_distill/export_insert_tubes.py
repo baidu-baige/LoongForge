@@ -61,8 +61,8 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
             if j >= len(trace) or (fn['name'], fn['arguments']) != (trace[j]['tool'], trace[j]['arguments']):
                 raise ValueError(f'Tool call and trace mismatch: {src}')
             outcome = trace[j]['result']
-            if tool_only and (outcome.get('error') or outcome.get('outcome') in (
-                    'refused', 'policy_error', 'localization_failed')):
+            if outcome.get('error') or outcome.get('outcome') in (
+                    'refused', 'policy_error', 'localization_failed'):
                 skip_sys2 = True
             owners.append(i)
         images = [p['image'] for t in messages if isinstance(t['content'], list)
@@ -107,6 +107,8 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
         # error can leave one final request without any executed command.
         result_info = t['result']
         outcome = result_info.get('outcome')
+        if 'executed_steps' in result_info and result_info['executed_steps'] != b - a:
+            raise ValueError(f'Executed steps disagree with trace at decision {decision_index}: {src}')
         if a == b and result_info.get('error') and 'rpc_calls' not in result_info:
             # Argument validation may fail before the first RPC. Retain the empty alignment.
             unexecuted = 0

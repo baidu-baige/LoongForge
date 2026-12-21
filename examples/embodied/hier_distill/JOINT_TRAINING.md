@@ -24,7 +24,7 @@ python examples/embodied/hier_distill/export_insert_tubes.py \
   "$TRACE_ROOT" "$EXPORT_DIR" --batch --horizon 10
 ```
 
-`EXPORT_DIR` 必须不存在、且在输入树之外。默认只导出成功局。检查 `$EXPORT_DIR/index.json` 中的 `error` 条目和 `sys2_rows`、`sys1_rows`。每个 `episode_*` 目录包含：
+`EXPORT_DIR` 必须不存在、且在输入树之外。默认只处理成功局。纯直驱轨迹缺少 Sys1 动作段，批量导出时会在索引中记录并跳过。检查 `$EXPORT_DIR/index.json` 中的 `error` 条目和 `sys2_rows`、`sys1_rows`。每个 `episode_*` 目录包含：
 
 - `fast_rua/decisions.jsonl` 和它引用的 PNG：每行是一条 Sys2 决策，包含工具 schema、历史和最后一轮老师答案。
 - `loopengine_replay/replay.npz`：每行是一次 Sys1 RPC，输入是起点三路 RGB、指令、动作前状态，目标是实际执行的 `10×14` 绝对关节/夹爪命令。不足 10 步的行保留 `executed` 和补零，训练时排除。
@@ -66,7 +66,7 @@ CUDA_VISIBLE_DEVICES=0 python -m examples.embodied.hier_distill.train_joint_epis
 
 ## 5. 读 loss 和权重产物
 
-- `get_batch()` 返回一个 episode 的两侧样本引用。Sys2 逐决策前向，只监督最后 assistant 的工具调用和结束符；交叉熵总和除以整局有效目标 token 数。Sys1 分 microbatch 前向，原生 π0.5 flow-matching 误差总和除以整局完整段的有效动作元素数（完整段数 × 10 × 14）。
+- `get_batch()` 返回一个 episode 的两侧样本引用。Sys2 逐决策前向，只监督最后一条有效 assistant 回复和结束符，使用 `--tool-only` 时仅保留工具调用及结束符；交叉熵总和除以整局有效目标 token 数。Sys1 分 microbatch 前向，原生 π0.5 flow-matching 误差总和除以整局完整段的有效动作元素数（完整段数 × 10 × 14）。
 - 每个 microbatch 反传前已经乘本分支权重并除以整局分母。两侧全部完成才执行一次 `optimizer.step()`，产出一个局级 `episode_loss`。不把两个分支的标签拼接，也不让动作 loss 穿过 `vla_act`；Sys1 用录制时的实际指令，不执行当前 Qwen 新生成的指令。
 - 两个模型用独立的优化器参数组、学习率和梯度裁剪。loss 权重定义目标值及裁剪前的梯度缩放，不等同于 AdamW 两侧参数更新量的比例。
 - 默认最后另存一个 `step-XXXXXX/`；`--save-every N` 增加周期保存，`--no-save` 禁用权重导出。目录包含 `sys2_adapter/`（与原 Qwen 基座一起加载）、`sys1_trainable.safetensors`（先按相同配置加载原 Torch π0.5，再向 `PI05Policy` 加载训练参数）和 `recipe.json`（命令参数与归一化统计）。这些是权重增量，不能用于恢复 optimizer 或 sampler 的进度；原始基座需保留。
@@ -136,7 +136,7 @@ python -m examples.embodied.hier_distill.train_joint_episode \
 
 ## 9. 多工具轨迹和外部验证集
 
-当同一条 assistant 回复包含多个工具调用，或含有无需蒸馏的推理文本时，两批导出都加 `--tool-only`。导出会从上下文和监督中移除 assistant 正文和推理字段，保留有序调用和工具结果。每条回复只产生一个决策，最多允许一次 vla_act。任一调用返回 error、refused、localization_failed 或 policy_error 时，联合训练跳过整个回答的 CE，后续回答仍可看到这轮历史。参数错误可能发生在第一次 RPC 之前，这种调用对应空动作区间。检查 conversion_report.json 的 trace_rows（工具次数）、sys2_rows（含被屏蔽的回答）和 handoffs 中的 decision_index（对应回答，从 0 开始）。这里的 handoffs 是调用映射，不代表全部符合第 7 节的交接条件。
+当同一条 assistant 回复包含多个工具调用，或含有无需蒸馏的推理文本时，两批导出都加 `--tool-only`。导出会从上下文和监督中移除 assistant 正文和推理字段，保留有序调用和工具结果。每条回复只产生一个决策，最多允许一次 vla_act。无论是否启用 `--tool-only`，任一调用返回 error、refused、localization_failed 或 policy_error 时，联合训练跳过整个回答的 CE，后续回答仍可看到这轮历史。参数错误可能发生在第一次 RPC 之前，这种调用对应空动作区间。检查 conversion_report.json 的 trace_rows（工具次数）、sys2_rows（含被屏蔽的回答）和 handoffs 中的 decision_index（对应回答，从 0 开始）。这里的 handoffs 是调用映射，不代表全部符合第 7 节的交接条件。
 
 若验证轨迹来自独立采集，使用两个新目录分别导出。以下示例沿用前文环境变量，另设 `VAL_ROOT` 和 `VAL_EXPORT` 指向独立的原始目录与导出目录。
 
@@ -167,6 +167,6 @@ python -m examples.embodied.hier_distill.compare_joint_episode \
   --seed 42 --sys1-microbatch 4 --history-observations 4 --sys2-max-pixels 50176
 ```
 
-- recovery 组使用 0.7、0.2、0 三项系数。若有符合交接条件的首段，该组仍将其移出普通组并赋零权重。此时与 Turn 相比还包含移除交接首段的影响。检查各组实际行数，再解释差异。
+- `recovery` 组的普通动作权重为 0.7，纠偏动作为 0.2，交接动作为 0。按本局实际存在的组重新归一化。若有符合交接条件的首段，该组仍将其移出普通组并赋零权重。此时与 Turn 相比还包含移除交接首段的影响。如果某局只有交接段能参与训练，脚本会在加载模型前报告该局路径。可将该局从所有组的训练清单中一并排除后重新生成统计，或只运行不含 recovery 的对照。
 - 在新输出目录的 `results.jsonl` 按 tag 读取初始值、各组逐步训练日志和最终验证。每组权重和配方保存在对应子目录。验证时所有组沿用相同的分组，Sys2 按有效回答等权，Sys1 在每个来源内按动作段等权，沿用四个固定噪声种子 701 至 704。每组的 `val` 包含逐局结果，`episode_mean` 仅对有该项监督的局等权平均，无样本的组记录为 null。
 - 比较相同验证项的变化，勿直接比较不同训练目标的总 loss。验证只覆盖录制好的成功局，真实成功率需用环境闭环评测。

@@ -13,7 +13,7 @@ python examples/embodied/hier_distill/export_insert_tubes.py \
   ./tracer_runs/shards ./distill_success --batch
 ```
 
-批量模式默认只导出整局成功的轨迹。`index.json` 列出来源、产物、样本数或错误；每个 `episode_*` 目录有 `fast_rua/decisions.jsonl`、相对路径引用的 PNG、`loopengine_replay/replay.npz` 和转换报告。`--horizon` 默认 10，表示导出宽度，不代表老师完整预测长度；设得比已执行段短会报错。
+默认只处理成功局。每局至少需要一个实际执行的 `vla_act` 动作段。纯直驱轨迹会在 `index.json` 中记录错误并跳过。`index.json` 列出来源、产物、样本数或错误；每个 `episode_*` 目录有 `fast_rua/decisions.jsonl`、相对路径引用的 PNG、`loopengine_replay/replay.npz` 和转换报告。`--horizon` 默认 10，表示导出宽度，不代表老师完整预测长度；设得比已执行段短会报错。
 
 后续冒烟检查使用 `insert_tubes/init0` 的单局产物。将输入替换为该局的实际目录，不带 `--batch`：
 
@@ -24,7 +24,7 @@ python examples/embodied/hier_distill/export_insert_tubes.py \
 
 ## 喂给我们自己的模型
 
-- **Sys2**：每行用 `tools`、`messages[:-1]` 和对应图片作输入，`messages[-1]` 作唯一监督目标。目标模型必须支持轨迹中的工具 schema，例如 `vla_act` 和 `move_eef`。使用我们模型自己的 chat template 并检查历史不算 loss。批量读取时保留每个 JSONL 自己的图片根目录；若合并 JSONL，要重写图路径，避免不同局的 `frames/0000_*.png` 冲突。
+- **Sys2**：每行用 `tools`、`messages[:-1]` 和对应图片作输入，`messages[-1]` 作唯一监督目标。目标模型必须支持轨迹中的工具 schema，例如 `vla_act` 和 `move_eef`。使用我们模型自己的 chat template 并检查历史不算 loss。跳过 `meta.skip_sys2=true` 的回答，后续决策仍保留这轮历史。批量读取时保留每个 JSONL 自己的图片根目录；若合并 JSONL，要重写图路径，避免不同局的 `frames/0000_*.png` 冲突。
 - **Sys1**：以 `replay.npz` 的一行为一条决策样本。三路 RGB、`state[i]`、`prompt[i]` 作为观测；`actions[i, :executed[i]]` 是老师实际执行的双臂绝对关节命令。脚本只把 `vla_act` 段导出为 Sys1 标签；`move_eef` 仍是 Sys2 标签和历史。由目标训练 loader 做图像预处理、动作编码和归一化。若目标直接预测 RoboDojo 绝对关节命令，不要额外做差分。固定长度训练要屏蔽尾部补零；不支持 mask 的训练器只能取符合其完整长度要求的段。
 - **划分**：先按 `index.json` 里的 episode 划分训练/验证，再分别读两份数据，同一局不能跨集合。分数只用于离线选样和检查，不是任一模型的预测标签。
 
@@ -71,14 +71,14 @@ bash examples/embodied/hier_distill/run_qwen_sys2_smoke.sh . \
 
 ## LoongForge π0.5 Sys1 多局 SFT
 
-在 LoongForge 训练环境中，从仓库根目录执行。`batch_export/index.json` 是上面 `--batch` 导出的索引，manifest 可以放在同一目录，不会复制图片或动作。
+在 LoongForge 训练环境中，从仓库根目录执行。`distill_success/index.json` 是上面 `--batch` 导出的索引，manifest 可以放在同一目录，不会复制图片或动作。
 
 ```bash
 PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
   python examples/embodied/hier_distill/prepare_pi05_replay_manifest.py \
-  batch_export/index.json batch_export/pi05_manifest.json --val-fraction 0.2 --seed 42
+  distill_success/index.json distill_success/pi05_manifest.json --val-fraction 0.2 --seed 42
 
-DATA_PATH="$PWD/batch_export/pi05_manifest.json" \
+DATA_PATH="$PWD/distill_success/pi05_manifest.json" \
 CHECKPOINT_PATH=/path/to/pi05_base_pytorch \
 TOKENIZER_PATH=/path/to/paligemma-3b-pt-224 \
 OUTPUT_DIR="$PWD/outputs/pi05_robodojo" \

@@ -122,6 +122,8 @@ def main():
     args = parser.parse_args()
     p = AutoProcessor.from_pretrained(args.sys2_processor, local_files_only=True)
     decisions = Decisions(args.export_dir / 'fast_rua/decisions.jsonl')
+    if 1 not in decisions.supervised_indices():
+        raise ValueError("The insert_tubes smoke test requires a supervised second decision")
     b2 = next(iter(DataLoader(decisions, batch_sampler=[[1]], collate_fn=lambda rows: collate_decisions(rows, p))))
     target = b2.labels[b2.labels != -100]
     answer = p.tokenizer.decode(target)

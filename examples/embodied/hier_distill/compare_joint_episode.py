@@ -105,10 +105,16 @@ def main():
     if not 0 <= args.seed < 2**32:
         p.error("Use a 32-bit unsigned seed")
     root = args.output_dir
-    root.mkdir(parents=True)
     val = JointEpisodes(args.manifest, split="val", reduction="source", history_observations=args.history_observations)
     seed_all(args.seed)
-    train = JointEpisodes(args.manifest, reduction="source", history_observations=args.history_observations)
+    # Recovery is the only arm that excludes the first RPC after a takeover.
+    # Validate its eligibility before any GPU work or partial comparison output.
+    if "recovery" in args.arms:
+        train = JointEpisodes(args.manifest, reduction="source", mix=ARMS["recovery"],
+                              history_observations=args.history_observations)
+    else:
+        train = JointEpisodes(args.manifest, reduction="turn", history_observations=args.history_observations)
+    root.mkdir(parents=True)
     trainer = build_trainer(args, train)
     ordered_ids = [ep.episode_id for ep in train]
     del train

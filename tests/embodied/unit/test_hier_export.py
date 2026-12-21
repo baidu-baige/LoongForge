@@ -28,6 +28,40 @@ class TestToolExport(TestCase):
         with self.assertRaisesRegex(ValueError, "image sequence"):
             limit_observations(dict(row, images=paths[::-1]), 3)
 
+    def test_default_export_masks_failed_calls_and_checks_executed_steps(self):
+        with TemporaryDirectory() as directory:
+            src = Path(directory) / "in"
+            (src / "sys1").mkdir(parents=True)
+            (src / "meta.json").write_text(json.dumps(dict(suite="s", task="t", tools=[], init_idx=0)))
+            (src / "result.json").write_text(json.dumps(dict(success=True, score=1, llm_turns=2, steps=10)))
+            (src / "sys1/manifest.json").write_text(json.dumps(dict(steps_file="steps.gz", num_steps=10)))
+            with gzip.open(src / "sys1/steps.gz", "wt") as stream:
+                for i in range(10):
+                    print(json.dumps(dict(step_idx=i, turn_idx=2, source="vla_act", rpc_chunk_id=0,
+                                          state_q14=[0]*14, action_q14=[1]*14, instruction="pick")), file=stream)
+            trace = [dict(tool="move_eef", turn_idx=1, arguments={}, sys1_span=[0, 0], result=dict(outcome="refused")),
+                     dict(tool="vla_act", turn_idx=2, arguments={}, sys1_span=[0, 10], score_before=0, score_after=1,
+                          result=dict(outcome="success", rpc_calls=1, executed_steps=10))]
+            transcript = [dict(role="assistant", content="", tool_calls=[
+                dict(function=dict(name=t["tool"], arguments={}))]) for t in trace]
+            (src / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in transcript))
+
+            def run(name):
+                (src / "trace.jsonl").write_text("".join(json.dumps(r) + "\n" for r in trace))
+                dest = Path(directory) / name
+                with patch("cv2.VideoCapture") as capture:
+                    frame = np.zeros((3, 3, 3), np.uint8)
+                    capture.return_value.read.side_effect = ([(True, frame)] * 10 + [(False, None)]) * 3
+                    export(src, dest)
+                return Decisions(dest / "fast_rua/decisions.jsonl")
+
+            decisions = run("good")
+            self.assertEqual(decisions.supervised_indices(), [1])
+            self.assertEqual(decisions.rows[1]["messages"][0], transcript[0])
+            trace[1]["result"]["executed_steps"] = 9
+            with self.assertRaisesRegex(ValueError, "Executed steps"):
+                run("bad")
+
     def test_ordered_calls_and_empty_error_before_vla(self):
         with TemporaryDirectory() as directory:
             src, dst = Path(directory) / "in", Path(directory) / "out"

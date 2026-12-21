@@ -82,5 +82,8 @@ def add_sources(plan, replay_rows, indices, shard, mix):
                 replay_rows.extend((extra, i) for i in range(raw, raw + size))
                 buckets["recovery"].append((tuple(range(start, start + size)), 1.0))
                 raw += size
-    actions, kinds = mix_groups(buckets, mix)
+    try:
+        actions, kinds = mix_groups(buckets, mix)
+    except ValueError as exc:
+        raise ValueError(f"{shard}: {exc} (normal, recovery, handoff weights: {mix})") from exc
     return TurnPlan(plan.decisions, actions, kinds)
