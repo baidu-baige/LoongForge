@@ -1,3 +1,6 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Per-decoder-layer attention type labels read from framework model configs.
 
 Labels are the keys of ``architecture.layer_types`` in the solver input:

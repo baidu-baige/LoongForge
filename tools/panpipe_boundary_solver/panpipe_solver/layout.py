@@ -1,3 +1,6 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
 """Parse Megatron ``pipeline-model-parallel-layout`` strings into virtual stages.
 
 The layout string describes every virtual pipeline stage (there are
