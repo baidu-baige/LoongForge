@@ -52,11 +52,13 @@ optimizer sees those parameters, and which of ``encode_batch`` / a condition
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
                     Sequence, Tuple)
 
@@ -363,7 +365,7 @@ class ArchModelConfig(ABC):
         # the one function that needs a populated registry keeps the import
         # cycle out (a model package imports ``families`` -> ``base``) while
         # guaranteeing the lookup never sees an empty table.
-        from . import fastwam, internw0_delta, vpp2  # noqa: F401
+        from . import fastwam, internw0_delta, lingbot_va, vpp2  # noqa: F401
 
         return build_world_model_spec(self)
 
@@ -890,7 +892,8 @@ class ArchModelBase(nn.Module, ABC):
         """The batch as a sample dict, with the trainer's iteration as its step.
 
         Args:
-            batch: The trainer's batch object (``to_sample()``) or a plain dict.
+            batch: The trainer's batch object (``to_sample()`` or ``as_dict()``)
+                or a plain dict.
             iteration: Optimizer steps completed before this one, or ``None``.
 
         Returns:
@@ -900,7 +903,8 @@ class ArchModelBase(nn.Module, ABC):
         Raises:
             ValueError: The sample already carries a different ``global_step``.
         """
-        sample = batch.to_sample() if hasattr(batch, "to_sample") else dict(batch)
+        sample = (batch.to_sample() if hasattr(batch, "to_sample")
+                  else batch.as_dict() if hasattr(batch, "as_dict") else dict(batch))
         if iteration is not None:
             given = sample.get("global_step")
             if given is not None and int(given) != int(iteration):
@@ -946,7 +950,10 @@ class ArchModelBase(nn.Module, ABC):
         hyper-parameter problem.
 
         Args:
-            path: Checkpoint file written by the upstream implementation.
+            path: Checkpoint written by the upstream implementation: a
+                ``torch.save`` file, a ``.safetensors`` file, or a directory
+                (or its ``transformer/`` subdirectory) of sharded safetensors
+                listed by one ``*.safetensors.index.json``.
             device: Optional device to move the model to afterwards.
 
         Returns:
@@ -961,11 +968,36 @@ class ArchModelBase(nn.Module, ABC):
                 f"{self.config.model_type!r}; write one in this model's "
                 f"factory/<model_name>/transfer.py and point the subclass's "
                 f"'transfer' attribute at it")
-        payload = torch.load(path, map_location="cpu", weights_only=True)
+        payload = _read_checkpoint(path)
         mapped = self.transfer(payload, target_spec=self.spec)
+        # Module runtime state (Transformer Engine's ``_extra_state``) is not a
+        # weight, and upstream checkpoints do not carry it.
+        for key, value in self.core.state_dict().items():
+            if key.endswith("._extra_state"):
+                mapped.setdefault(key, value)
         self.core.load_state_dict(mapped, strict=True)
         logger.info("[arch] core weights loaded from %s", path)
         if device is not None:
             self.to(device)
         step = payload.get("step") if isinstance(payload, dict) else None
         return int(step) if isinstance(step, int) else None
+
+
+def _read_checkpoint(path: str) -> Any:
+    """Read a checkpoint payload on the host; see ``ArchModelBase.load_pretrained`` for the accepted forms."""
+    root = Path(path)
+    if root.suffix == ".safetensors" or root.is_dir():
+        from safetensors.torch import load_file
+
+        if root.is_file():
+            return load_file(str(root))
+        directory = root / "transformer" if (root / "transformer").is_dir() else root
+        indexes = sorted(directory.glob("*.safetensors.index.json"))
+        if len(indexes) != 1:
+            raise FileNotFoundError(f"expected one *.safetensors.index.json in {directory}, found {len(indexes)}")
+        weight_map = json.loads(indexes[0].read_text(encoding="utf-8"))["weight_map"]
+        state: dict[str, Tensor] = {}
+        for shard in sorted(set(weight_map.values())):
+            state.update(load_file(str(directory / shard)))
+        return state
+    return torch.load(path, map_location="cpu", weights_only=True)

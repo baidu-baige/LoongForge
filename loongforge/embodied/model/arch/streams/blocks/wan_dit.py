@@ -24,7 +24,9 @@ non-reorderable step in interfaces §7).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import torch
 from torch import Tensor, nn
@@ -33,9 +35,10 @@ from torch.nn import functional as F  # noqa: N812
 from ..state import QKV
 
 __all__ = [
-    "FP32LayerNorm", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
-    "WanDiTBlock", "assemble_freqs_3d", "modulate", "rope_apply",
-    "rope_freqs_1d", "rope_freqs_3d", "sinusoidal_embedding",
+    "FP32LayerNorm", "PackedRope3D", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
+    "WanDiTBlock", "assemble_freqs_3d", "diffusers_sinusoidal_embedding",
+    "modulate", "rope_apply", "rope_apply_pair", "rope_freqs_1d",
+    "rope_freqs_3d", "sinusoidal_embedding",
 ]
 
 
@@ -92,6 +95,31 @@ def sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
                       device=position.device).div(half))
     sinusoid = torch.outer(position.to(torch.float64), scales)
     return torch.cat([sinusoid.cos(), sinusoid.sin()], dim=1).to(dtype)
+
+
+def diffusers_sinusoidal_embedding(width: int, position: Tensor) -> Tensor:
+    """Diffusers ``Timesteps`` embedding (``flip_sin_to_cos``, no shift), in fp32.
+
+    Unlike :func:`sinusoidal_embedding` the frequencies are ``exp`` of an fp32
+    ramp computed on ``position.device``, which is what checkpoints trained
+    with the diffusers Wan transformer saw.
+
+    Args:
+        width: Embedding width; must be even.
+        position: 1-D ``[N]`` timestep values.
+
+    Returns:
+        ``[N, width]`` fp32 embedding, cosines first.
+    """
+    if width % 2 != 0:
+        raise ValueError(f"diffusers_sinusoidal_embedding: width must be even, got {width}")
+    if position.ndim != 1:
+        raise ValueError(
+            f"diffusers_sinusoidal_embedding: position must be 1-D [N], got {tuple(position.shape)}")
+    half = width // 2
+    exponent = -math.log(10000) * torch.arange(half, dtype=torch.float32, device=position.device)
+    angles = position[:, None].float() * torch.exp(exponent / half)[None, :]
+    return torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1)
 
 
 def _rope_axis(dim: int, positions: Tensor, theta: float, base_dtype: torch.dtype) -> Tensor:
@@ -210,6 +238,52 @@ def assemble_freqs_3d(parts: Sequence[Tensor],
     ], dim=-1).reshape(t * h * w, 1, -1)
 
 
+@dataclass(frozen=True)
+class PackedRope3D:
+    """Complex RoPE frequencies ``[L, 1, head_dim / 2]`` for a packed stream input (a ``rope_fn``).
+
+    The input is ``[N, C, F, H, W]`` with ``L = N * f * h * w`` tokens: one
+    sample's (frame, row, col) patch grid, tiled over the ``N`` rows (in
+    LingBot-VA the noised copies, then the condition copies). With ``action``
+    the input is ``[N, C, F, T, 1]`` and step ``t`` of ``T`` sits at frame
+    ``f + (t + 1) / (T + 1)`` with row and col -1. Positions are float32 and
+    the per-axis angles are float64 products rounded to float32 before
+    ``polar``; the head dim splits into ``d - 2 * (d // 3)`` frame channels and
+    ``d // 3`` each for row and col.
+
+    Attributes:
+        head_dim: Attention head dim.
+        patch: Patch size ``(t, h, w)`` of the input grid.
+        action: Whether the input is an action tensor.
+        theta: RoPE base.
+    """
+
+    head_dim: int
+    patch: tuple[int, int, int] = (1, 1, 1)
+    action: bool = False
+    theta: float = 10000.0
+
+    def __call__(self, x: Tensor) -> Tensor:
+        p_t, p_h, p_w = self.patch
+        frames, height, width = x.shape[2] // p_t, x.shape[3] // p_h, x.shape[4] // p_w
+        grid = torch.stack(torch.meshgrid(
+            torch.arange(frames, device=x.device), torch.arange(height, device=x.device),
+            torch.arange(width, device=x.device), indexing="ij")).flatten(1).float()
+        if self.action:
+            steps = torch.arange(1, height + 1, device=x.device) / (height + 1)
+            grid[0] = (grid[0].view(frames, height, width) + steps.view(1, -1, 1)).flatten()
+            grid[1:] = -1
+        dims = (self.head_dim - 2 * (self.head_dim // 3), self.head_dim // 3, self.head_dim // 3)
+        angles = torch.cat([grid[axis, :, None] * self._base(dim).to(x.device) for axis, dim in enumerate(dims)],
+                           dim=-1).float()
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        return freqs.repeat(x.shape[0], 1)[:, None]
+
+    def _base(self, dim: int) -> Tensor:
+        """Inverse frequencies, computed on the host so every device sees the same float64 values."""
+        return 1.0 / self.theta ** (torch.arange(0, dim, 2, dtype=torch.float64)[: dim // 2] / dim)
+
+
 def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:
     """Apply RoPE to a 4-D activation tensor.
 
@@ -242,6 +316,15 @@ def rope_apply(x: Tensor, freqs: Tensor) -> Tensor:
         x.to(torch.float64).reshape(*x.shape[:-1], -1, 2))
     rotated = torch.view_as_real(pairs * freqs[:length].to(x.device))
     return rotated.flatten(3).to(x.dtype)
+
+
+def rope_apply_pair(q: Tensor, k: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
+    """Apply :func:`rope_apply` to queries and keys; the default ``rope_apply_fn``."""
+    return rope_apply(q, freqs), rope_apply(k, freqs)
+
+
+RopePairFn = Callable[[Tensor, Tensor, Tensor], tuple[Tensor, Tensor]]
+NormFactory = Callable[..., nn.Module]
 
 
 class RMSNorm(nn.Module):
@@ -331,7 +414,9 @@ class SelfAttentionIO(nn.Module):
     """
 
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
-                 eps: float = 1e-6, qk_norm: bool = True) -> None:
+                 eps: float = 1e-6, qk_norm: bool = True,
+                 qk_norm_cls: NormFactory | None = None,
+                 rope_apply_fn: RopePairFn | None = None) -> None:
         """Build the projections and optional q/k norms.
 
         Args:
@@ -349,8 +434,10 @@ class SelfAttentionIO(nn.Module):
         self.k = nn.Linear(residual_width, attn_width)
         self.v = nn.Linear(residual_width, attn_width)
         self.o = nn.Linear(attn_width, residual_width)
-        self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
-        self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        norm = RMSNorm if qk_norm_cls is None else qk_norm_cls
+        self.norm_q = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.rope_apply_fn = rope_apply_pair if rope_apply_fn is None else rope_apply_fn
 
     def _heads(self, flat: Tensor) -> Tensor:
         """Split an ``attn_width`` axis into ``(num_heads, head_dim)``."""
@@ -374,8 +461,7 @@ class SelfAttentionIO(nn.Module):
         k = self._heads(self.norm_k(self.k(x)))
         v = self._heads(self.v(x))
         if freqs is not None:
-            q = rope_apply(q, freqs)
-            k = rope_apply(k, freqs)
+            q, k = self.rope_apply_fn(q, k, freqs)
         return QKV(q=q, k=k, v=v)
 
     def project(self, attn_out: Tensor) -> Tensor:
@@ -398,7 +484,8 @@ class _CrossKV(nn.Module):
     """
 
     def __init__(self, *, context_width: int, attn_width: int,
-                 eps: float, qk_norm: bool) -> None:
+                 eps: float, qk_norm: bool,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         """Build the k/v projections and the optional key norm.
 
         Args:
@@ -410,7 +497,8 @@ class _CrossKV(nn.Module):
         super().__init__()
         self.k = nn.Linear(context_width, attn_width)
         self.v = nn.Linear(context_width, attn_width)
-        self.norm_k = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        norm = RMSNorm if qk_norm_cls is None else qk_norm_cls
+        self.norm_k = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
 
 
 class SlottedCrossAttention(nn.Module):
@@ -438,7 +526,8 @@ class SlottedCrossAttention(nn.Module):
     def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
                  slots: Sequence[str], eps: float = 1e-6,
                  qk_norm: bool = True,
-                 context_widths: Mapping[str, int] | None = None) -> None:
+                 context_widths: Mapping[str, int] | None = None,
+                 qk_norm_cls: NormFactory | None = None) -> None:
         """Build the query side and one KV group per slot.
 
         Args:
@@ -474,10 +563,12 @@ class SlottedCrossAttention(nn.Module):
         attn_width = num_heads * head_dim
         self.q = nn.Linear(residual_width, attn_width)
         self.o = nn.Linear(attn_width, residual_width)
-        self.norm_q = RMSNorm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        norm = RMSNorm if qk_norm_cls is None else qk_norm_cls
+        self.norm_q = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
         self.kv = nn.ModuleDict({
             slot: _CrossKV(context_width=widths.get(slot, residual_width),
-                           attn_width=attn_width, eps=eps, qk_norm=qk_norm)
+                           attn_width=attn_width, eps=eps, qk_norm=qk_norm,
+                           qk_norm_cls=qk_norm_cls)
             for slot in self.slots
         })
 
@@ -579,21 +670,25 @@ class WanDiTBlock(nn.Module):
                  cross_kv_slots: Sequence[str] = (),
                  eps: float = 1e-6, qk_norm: bool = True,
                  cross_attn_norm: bool = True, cross_kv_widths: Mapping[str, int] | None = None,
-                 norm_cls: type[nn.LayerNorm] | None = None) -> None:
+                 norm_cls: type[nn.LayerNorm] | None = None,
+                 qk_norm_cls: NormFactory | None = None,
+                 rope_apply_fn: RopePairFn | None = None) -> None:
         super().__init__()
         if cross_kv_widths and not cross_kv_slots:
             raise ValueError("WanDiTBlock received cross_kv_widths without cross_kv_slots")
         norm_cls = FP32LayerNorm if norm_cls is None else norm_cls
         self.self_attn = SelfAttentionIO(
             residual_width=residual_width, num_heads=num_heads,
-            head_dim=head_dim, eps=eps, qk_norm=qk_norm)
+            head_dim=head_dim, eps=eps, qk_norm=qk_norm,
+            qk_norm_cls=qk_norm_cls, rope_apply_fn=rope_apply_fn)
         self.norm1 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         self.norm2 = norm_cls(residual_width, eps=eps, elementwise_affine=False)
         if cross_kv_slots:
             self.cross_attn = SlottedCrossAttention(
                 residual_width=residual_width, num_heads=num_heads,
                 head_dim=head_dim, slots=cross_kv_slots, eps=eps,
-                qk_norm=qk_norm, context_widths=cross_kv_widths)
+                qk_norm=qk_norm, context_widths=cross_kv_widths,
+                qk_norm_cls=qk_norm_cls)
             self.norm3 = norm_cls(
                 residual_width, eps=eps, elementwise_affine=cross_attn_norm)
         else:

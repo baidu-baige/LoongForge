@@ -26,7 +26,7 @@ from .schedule import NoiseSchedule, RectifiedFlow
 from .stepping import Sampler, SteppingGate
 from .timesteps import TimestepSampler
 
-__all__ = ["DiffusionSpec", "NoiseMasker", "StreamNoising"]
+__all__ = ["ConditionCopy", "DiffusionSpec", "NoiseMasker", "StreamNoising"]
 
 
 class NoiseMasker(Protocol):
@@ -42,6 +42,44 @@ class NoiseMasker(Protocol):
 
     def __call__(self, batch: Mapping[str, Any], raw: Tensor) -> Tensor | None:
         ...
+
+
+@dataclass(frozen=True)
+class ConditionCopy:
+    """A clean-side copy of a stream fed next to its noised copy, itself noised with probability ``prob``.
+
+    The coin is a host draw made on every step, also when ``prob`` is 0, so
+    the random sequence does not depend on ``prob``. On a hit the copy's
+    timesteps come from ``sampler`` and its noise is a full draw like the
+    stream's; on a miss the copy is the clean stream at timestep 0.
+    """
+
+    prob: float
+    sampler: TimestepSampler
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.prob <= 1.0:
+            raise ValueError(f"ConditionCopy.prob must lie in [0, 1], got {self.prob}")
+
+    def draw(self, raw: Tensor, *, axis_sizes: tuple[int, ...],
+             num_train_timesteps: int) -> tuple[Tensor, Tensor, Tensor] | None:
+        """Draw the coin and, on a hit, the copy's sigma, model timesteps and noise.
+
+        Args:
+            raw: The stream's raw tensor.
+            axis_sizes: Sizes of the sampler's broadcast axes.
+            num_train_timesteps: Schedule step count for the model timesteps.
+
+        Returns:
+            ``(sigma, model_timesteps, noise)`` on ``raw.device``, or None on a miss.
+        """
+        if not torch.rand(1).item() < self.prob:
+            return None
+        rng = self.sampler.rng
+        device = torch.device("cpu") if rng.timestep_device == "cpu" else raw.device
+        drawn = self.sampler.sample(int(raw.shape[0]), device=device, dtype=torch.float32, axis_sizes=axis_sizes)
+        sigma, t = rng.quantize(drawn, num_train_timesteps=num_train_timesteps, sample_dtype=raw.dtype)
+        return sigma.to(raw.device), t.to(raw.device), torch.randn_like(raw)
 
 
 @dataclass(frozen=True)
@@ -62,8 +100,16 @@ class StreamNoising:
 
     frame_start: int | None = None
     value_mask: NoiseMasker | None = None
+    frame_dim: int | None = None
+    # Raw-tensor dim of a one-axis timestep broadcast ([B, F] sigma); None means per-sample
+    condition_copy: ConditionCopy | None = None
 
     def __post_init__(self) -> None:
+        if self.frame_dim is not None and (type(self.frame_dim) is not int or self.frame_dim < 1
+                                           or self.frame_start is not None):
+            raise ValueError(
+                f"StreamNoising.frame_dim must be a positive dim and excludes frame_start, got "
+                f"frame_dim={self.frame_dim!r} frame_start={self.frame_start!r}")
         if self.frame_start is not None:
             if isinstance(self.frame_start, bool) or not isinstance(self.frame_start, int) or self.frame_start < 0:
                 raise ValueError(
@@ -140,11 +186,11 @@ class StreamNoising:
             raise ValueError(
                 f"stream {stream!r}: invalid clean_prefix={clean_prefix!r} for "
                 f"frame_start={self.frame_start} and shape {tuple(raw.shape)}")
-        if sigma.ndim != 1:
-            raise ValueError(f"stream {stream!r} per-sample timestep should be [B], got {tuple(sigma.shape)}")
-        if sigma.shape[0] != raw.shape[0]:
+        frames = 1 if self.frame_dim is None else raw.shape[self.frame_dim]
+        if sigma.shape != ((raw.shape[0],) if self.frame_dim is None else (raw.shape[0], frames)):
             raise ValueError(
-                f"stream {stream!r} timestep batch is {sigma.shape[0]}, while the raw tensor batch is {raw.shape[0]}")
+                f"stream {stream!r} timestep should be [B] or, with frame_dim, [B, F]; got {tuple(sigma.shape)} "
+                f"for raw {tuple(raw.shape)}")
         if not isinstance(noise, Tensor) or noise.shape != raw.shape:
             actual = tuple(noise.shape) if isinstance(noise, Tensor) else type(noise).__name__
             raise ValueError(
@@ -160,7 +206,7 @@ class StreamNoising:
                 clean = torch.cat((clean[:, :, :start], window), dim=2)
             # External draws may contain values outside the declared mask.
             eps = eps.masked_fill(~active, 0.0)
-        t = sigma.to(dtype=raw.dtype).view(-1, *([1] * (raw.ndim - 1)))
+        t = self._expand_sigma(sigma, raw)
         noised = schedule.add_noise(window, eps, t)
         target = schedule.target(window, eps, t)
         if active is not None:
@@ -176,6 +222,33 @@ class StreamNoising:
             eps = torch.cat((zeros, eps), dim=2)
             target = torch.cat((zeros, target), dim=2)
         return clean, noised, eps, target
+
+    def condition_latent(self, clean: Tensor, draw: tuple[Tensor, Tensor, Tensor] | None, *,
+                         schedule: NoiseSchedule, stream: str, valid_mask: Tensor | None = None) -> Tensor:
+        """The ``condition_copy`` input: ``clean`` noised by a ``ConditionCopy.draw`` hit, else ``clean``.
+
+        Args:
+            clean: The clean stream returned by :meth:`add_noise`.
+            draw: ``(sigma, model_timesteps, noise)`` of a hit, or None.
+            schedule: Noise schedule.
+            stream: Stream name, for error messages.
+            valid_mask: The ``value_mask`` result; masked values stay zero.
+
+        Returns:
+            The condition copy, shaped like ``clean``.
+        """
+        if draw is None:
+            return clean
+        sigma, _, noise = draw
+        copy = schedule.add_noise(clean, noise, self._expand_sigma(sigma, clean))
+        _, active = self._masks(clean, valid_mask, stream)
+        return copy if active is None else copy.masked_fill(~active, 0.0)
+
+    def _expand_sigma(self, sigma: Tensor, raw: Tensor) -> Tensor:
+        shape = [raw.shape[0]] + [1] * (raw.ndim - 1)
+        if self.frame_dim is not None:
+            shape[self.frame_dim] = raw.shape[self.frame_dim]
+        return sigma.to(dtype=raw.dtype).reshape(shape)
 
 
 _DEFAULT_NOISING = StreamNoising()

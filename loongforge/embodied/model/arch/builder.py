@@ -235,6 +235,11 @@ class DiffusionRuntime:
             True, read from the ``attention_keys_valid`` batch key.
         derived_targets: Loss name to supervision tensor produced by
             ``LossSpec.target_fn`` during noising or captured via ``LossSpec.target_ref`` after the engine runs.
+        condition_latents: Stream name to its ``StreamNoising.condition_copy``
+            input, fed after the noised copy along the batch dim.
+        condition_timesteps: Stream name to the condition copy's model timesteps.
+        layout: This step's layout from ``WorldModelSpec.step_layout``, or None.
+        plans: This step's per-group attention plans, empty without ``step_layout``.
     """
 
     timesteps: dict[str, Tensor]
@@ -247,6 +252,10 @@ class DiffusionRuntime:
     query_valid: dict[str, Tensor] = field(default_factory=dict)
     keys_all_valid: bool | None = None
     derived_targets: dict[str, Tensor] = field(default_factory=dict)
+    condition_latents: dict[str, Tensor] = field(default_factory=dict)
+    condition_timesteps: dict[str, Tensor] = field(default_factory=dict)
+    layout: TokenLayout | None = None
+    plans: tuple[AttentionPlan, ...] = ()
 
     def require(self, stream: str) -> tuple[Tensor, Tensor, Tensor]:
         """Return (x_t, target, timestep) for one stream.
@@ -281,12 +290,19 @@ class DiffusionDraw:
             ``sigma * num_train_timesteps`` (see ``RngPolicy.quantize``).
         value_masks: Optional cached results of ``StreamNoising.value_mask``
             evaluated once during ``draw()`` and reused by ``add_noise()``.
+        condition_copies: Stream name to its ``ConditionCopy.draw`` result
+            (None on a miss), for streams with a condition copy.
+        layout: This step's layout from ``WorldModelSpec.step_layout``, or None.
+        plans: This step's per-group attention plans, empty without ``step_layout``.
     """
 
     noise: dict[str, Tensor]
     sigma: dict[str, Tensor]
     model_timesteps: dict[str, Tensor]
     value_masks: dict[str, Tensor | None] = field(default_factory=dict)
+    condition_copies: dict[str, tuple[Tensor, Tensor, Tensor] | None] = field(default_factory=dict)
+    layout: TokenLayout | None = None
+    plans: tuple[AttentionPlan, ...] = ()
 
 
 # What ``WorldModel.register_step_hook`` reports, in the order of one forward.
@@ -553,7 +569,7 @@ class WorldModel(nn.Module):
                 partial = self.run_group(group, inputs, conditions, runtime)
                 merged.states.update(partial.states)
                 merged.captured.update(partial.captured)
-            outputs = self._run_heads(merged, conditions)               # 6
+            outputs = self._run_heads(merged, conditions, layout=runtime.layout)  # 6
             self._notify_step("outputs", MappingProxyType(outputs))
             runtime = self._with_captured_targets(runtime, merged)
             loss, metrics = self.compute_losses(runtime, outputs, step=step, batch=batch)  # 7
@@ -674,27 +690,38 @@ class WorldModel(nn.Module):
         sigma: dict[str, Tensor] = {}
         model_timesteps: dict[str, Tensor] = {}
         value_masks: dict[str, Tensor | None] = {}
+        copies: dict[str, tuple[Tensor, Tensor, Tensor] | None] = {}
+        raws: dict[str, Tensor] = {}
         for name, timestep_sampler in self.spec.diffusion.timesteps:
-            raw = self._raw_tensor(batch, self.spec.stream(name))
+            raw = raws[name] = self._raw_tensor(batch, self.spec.stream(name))
             policy = self.spec.diffusion.noising_for(name)
             if policy.frame_start is not None:
                 self._clean_prefix(name, raw)
             if policy.value_mask is not None:
                 value_masks[name] = policy.value_mask(batch, raw)
             dtype = raw.dtype if raw.is_floating_point() else torch.float32
-            axis_sizes = tuple(int(self.layout.labels_of(axis).max()) + 1
-                               for axis in timestep_sampler.broadcast.axes)
-            for kind in timestep_sampler.rng.draws:
+            if policy.frame_dim is not None:
+                if len(timestep_sampler.broadcast.axes) != 1:
+                    raise ValueError(f"stream {name!r}: StreamNoising.frame_dim needs a one-axis timestep broadcast")
+                axis_sizes: tuple[int, ...] = (int(raw.shape[policy.frame_dim]),)
+            else:
+                axis_sizes = tuple(int(self.layout.labels_of(axis).max()) + 1
+                                   for axis in timestep_sampler.broadcast.axes)
+            rng = timestep_sampler.rng
+            for kind in rng.draws:
                 if kind == "noise":
                     noise[name] = policy.draw_noise(raw, stream=name, valid_mask=value_masks.get(name))
                     continue
                 drawn = timestep_sampler.sample(
-                    int(raw.shape[0]), device=raw.device, dtype=torch.float32,
-                    axis_sizes=axis_sizes)
-                sigma[name], model_timesteps[name] = timestep_sampler.rng.quantize(
-                    drawn, num_train_timesteps=steps, sample_dtype=dtype)
+                    int(raw.shape[0]), device=torch.device("cpu") if rng.timestep_device == "cpu" else raw.device,
+                    dtype=torch.float32, axis_sizes=axis_sizes)
+                drawn_sigma, drawn_t = rng.quantize(drawn, num_train_timesteps=steps, sample_dtype=dtype)
+                sigma[name], model_timesteps[name] = drawn_sigma.to(raw.device), drawn_t.to(raw.device)
+            if policy.condition_copy is not None:
+                copies[name] = policy.condition_copy.draw(raw, axis_sizes=axis_sizes, num_train_timesteps=steps)
+        layout, plans = (None, ()) if self.spec.step_layout is None else self.spec.step_layout(self.spec, raws)
         return DiffusionDraw(noise=noise, sigma=sigma, model_timesteps=model_timesteps,
-                             value_masks=value_masks)
+                             value_masks=value_masks, condition_copies=copies, layout=layout, plans=plans)
 
     def build_conditions(self, batch: Mapping[str, Any]) -> ConditionBus:
         """Extension point 2, step 2. Materializes each ``ConditionSpec``."""
@@ -749,8 +776,11 @@ class WorldModel(nn.Module):
         noise = dict(draw.noise)
         targets: dict[str, Tensor] = {}
         loss_valid_mask = {}
+        condition_latents: dict[str, Tensor] = {}
+        condition_timesteps: dict[str, Tensor] = {}
         for name, timestep_sampler in self.spec.diffusion.timesteps:
-            if not timestep_sampler.broadcast.is_per_sample:
+            policy = self.spec.diffusion.noising_for(name)
+            if not timestep_sampler.broadcast.is_per_sample and policy.frame_dim is None:
                 raise NotImplementedError(
                     f"stream {name!r} samples its timestep per axis "
                     f"{timestep_sampler.broadcast.axes}, while the default add_noise "
@@ -761,7 +791,6 @@ class WorldModel(nn.Module):
                 )
             raw = self._raw_tensor(batch, self.spec.stream(name))
             prefix = self._clean_prefix(name, raw)
-            policy = self.spec.diffusion.noising_for(name)
             valid = None
             if policy.value_mask is not None:
                 valid = draw.value_masks[name] if name in draw.value_masks else policy.value_mask(batch, raw)
@@ -770,6 +799,12 @@ class WorldModel(nn.Module):
                 clean_prefix=prefix, valid_mask=valid,
             )
             clean_streams[name] = clean
+            if name in draw.condition_copies:
+                copy = draw.condition_copies[name]
+                condition_latents[name] = policy.condition_latent(
+                    clean, copy, schedule=schedule, stream=name, valid_mask=valid)
+                condition_timesteps[name] = (torch.zeros_like(draw.model_timesteps[name]) if copy is None
+                                             else copy[1])
             valid_mask = self._loss_valid_mask(batch, name, clean, prefix)
             if valid_mask is not None:
                 loss_valid_mask[name] = valid_mask
@@ -791,7 +826,9 @@ class WorldModel(nn.Module):
                                 derived_targets=derived_targets,
                                 model_timesteps=dict(draw.model_timesteps),
                                 loss_valid_mask=loss_valid_mask, key_valid=key_valid,
-                                query_valid=query_valid, keys_all_valid=self._keys_all_valid(batch))
+                                query_valid=query_valid, keys_all_valid=self._keys_all_valid(batch),
+                                condition_latents=condition_latents, condition_timesteps=condition_timesteps,
+                                layout=draw.layout, plans=draw.plans)
 
     def _build_derived_targets(
         self,
@@ -930,7 +967,10 @@ class WorldModel(nn.Module):
                 "(needs_timestep=False) must override this method and read "
                 "its own raw input from batch"
             )
-        return dict(runtime.noised)
+        inputs = dict(runtime.noised)
+        for name, copy in runtime.condition_latents.items():
+            inputs[name] = torch.cat((inputs[name], copy), dim=0)
+        return inputs
 
     def run_group(self, group: AttentionGroup,
                   inputs: Mapping[str, Tensor],
@@ -946,7 +986,7 @@ class WorldModel(nn.Module):
         do not work around it).
         """
         index = self.spec.attention_groups.index(group)
-        plan = self.plans[index]
+        plan = runtime.plans[index] if runtime.plans else self.plans[index]
         layout = plan.layout
         if runtime.key_valid is not None:
             keys = runtime.key_valid
@@ -969,12 +1009,20 @@ class WorldModel(nn.Module):
             group, {name: inputs[name] for name in group.stream_names},
             {name: self.blocks[name] for name in group.stream_names},
             plan, layout, conditions=conditions,
-            timesteps={name: runtime.model_timesteps.get(name)
-                       for name in group.stream_names},
+            timesteps={name: self._model_timestep(runtime, name) for name in group.stream_names},
             **kwargs)
 
+    @staticmethod
+    def _model_timestep(runtime: DiffusionRuntime, name: str) -> Tensor | None:
+        """The stream's model timesteps, followed by its condition copy's along the batch dim."""
+        timestep = runtime.model_timesteps.get(name)
+        if name not in runtime.condition_timesteps:
+            return timestep
+        return torch.cat((timestep, runtime.condition_timesteps[name]), dim=0)
+
     def _run_heads(self, output: EngineOutput,
-                   conditions: ConditionBus) -> dict[str, Tensor]:
+                   conditions: ConditionBus, *,
+                   layout: TokenLayout | None = None) -> dict[str, Tensor]:
         """Step 6. **Deliberately not an extension point**: §4.5.4's six do not
         include it, because ``HiddenStateRef`` already declares which layer of
         which stream a head consumes, so there is no decision left to override.
@@ -992,7 +1040,8 @@ class WorldModel(nn.Module):
         """
         out: dict[str, Tensor] = {}
         for head in self.spec.heads:
-            source = self._head_sources[head.name]
+            source = (self._head_sources[head.name] if layout is None
+                      else self.spec.resolve_ref(head.source, layout))
             hidden = source.resolve(output)
             timestep_embedding: Tensor | None = None
             if head.needs_timestep_embedding:
@@ -1107,7 +1156,8 @@ class WorldModel(nn.Module):
             if not isinstance(weight, Tensor):
                 raise TypeError(f"LossSpec({loss.name!r}).weight_of must return a Tensor, got {type(weight).__name__}")
         inputs = ReduceInputs(prediction, target, weight=weight, valid_mask=valid_mask,
-                              active=active, layout=self.layout, context=context, weight_axes=loss.broadcast.axes)
+                              active=active, layout=self.layout if runtime.layout is None else runtime.layout,
+                              context=context, weight_axes=loss.broadcast.axes)
         value = loss.reducer(loss.objective, inputs)
         if not isinstance(value, Tensor):
             raise TypeError(f"LossSpec({loss.name!r}).reducer must return a scalar Tensor, got {type(value).__name__}")

@@ -24,9 +24,10 @@ numbers:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch import Tensor, nn
@@ -34,11 +35,15 @@ from torch import Tensor, nn
 from ...geometry import GeometrySpec
 from ...visibility.phases import Phase
 from ..conditions import ConditionBus, InjectionKind
-from ..spec import StreamSpec
+from ..spec import HEAD_SLOTS, StreamSpec
 from ..state import QKV, StreamState
 from .wan_dit import (
+    FP32LayerNorm,
+    NormFactory,
+    RopePairFn,
     WanDiTBlock,
     assemble_freqs_3d,
+    modulate,
     rope_freqs_1d,
     rope_freqs_3d,
     sinusoidal_embedding,
@@ -207,7 +212,14 @@ class WanDiTStream(nn.Module):
                  cross_attn_norm: bool = True, norm_cls: type[nn.LayerNorm] | None = None,
                  cross_attn_contiguous_mask: bool = False,
                  timestep_first: bool = False,
-                 rope_base_dtype: torch.dtype | None = None) -> None:
+                 rope_base_dtype: torch.dtype | None = None,
+                 qk_norm_cls: NormFactory | None = None,
+                 rope_apply_fn: RopePairFn | None = None,
+                 sinusoid_fn: Callable[[int, Tensor], Tensor] = sinusoidal_embedding,
+                 rope_fn: Callable[[Tensor], Tensor] | None = None,
+                 packed: bool = False,
+                 owns_trunk: bool = True,
+                 output_norm: bool = False) -> None:
         """Build the per-stream parameters from the spec.
 
         Args:
@@ -239,6 +251,16 @@ class WanDiTStream(nn.Module):
         self._timestep_first = timestep_first
         self._cross_attn_contiguous_mask = cross_attn_contiguous_mask
         self._rope_base_dtype = torch.float64 if rope_base_dtype is None else rope_base_dtype
+        if packed and (rope_fn is None or spec.token_timestep is not None):
+            raise ValueError(
+                f"stream {spec.name!r}: packed=True needs rope_fn (positions change per step) "
+                "and no token_timestep (the timestep is repeated per token after projection)")
+        if output_norm and not owns_trunk:
+            raise ValueError(f"stream {spec.name!r}: only the trunk owner applies output_norm")
+        self._sinusoid_fn = sinusoid_fn
+        self._rope_fn = rope_fn
+        self._packed = packed
+        self.owns_trunk = owns_trunk
         width = spec.residual_width
         forms = dict(context_proj or {})
         unknown = sorted(set(forms) - set(spec.cross_kv_slots))
@@ -251,7 +273,7 @@ class WanDiTStream(nn.Module):
             )
         self.context_embedding = nn.ModuleDict()
         kv_widths: dict[str, int] = {}
-        for slot in spec.cross_kv_slots:
+        for slot in spec.cross_kv_slots if owns_trunk else ():
             form = forms.get(slot, "mlp2")
             in_width = _condition_width(world, slot)
             out_width = in_width if form == "identity" else width
@@ -278,9 +300,17 @@ class WanDiTStream(nn.Module):
                 num_modulation_slots=spec.modulation_slots.width,
                 cross_kv_slots=spec.cross_kv_slots, eps=eps,
                 qk_norm=qk_norm, cross_attn_norm=cross_attn_norm,
-                cross_kv_widths=kv_widths, norm_cls=norm_cls)
-            for _ in range(spec.num_layers)
+                cross_kv_widths=kv_widths, norm_cls=norm_cls,
+                qk_norm_cls=qk_norm_cls, rope_apply_fn=rope_apply_fn)
+            for _ in range(spec.num_layers if owns_trunk else 0)
         ])
+        if output_norm:
+            self.norm_out = (FP32LayerNorm if norm_cls is None else norm_cls)(
+                width, eps=eps, elementwise_affine=False)
+            self.out_modulation = nn.Parameter(torch.randn(1, HEAD_SLOTS.width, width) / width**0.5)
+        else:
+            self.norm_out = None
+            self.register_parameter("out_modulation", None)
         # Per-token RoPE frequency table, ``[L, 1, head_dim/2]`` complex;
         # None means no rotation is applied. Subclasses fill it in their own
         # __init__. It is deliberately **not** a buffer: a complex tensor
@@ -367,7 +397,10 @@ class WanDiTStream(nn.Module):
             )
         if self.future_delta_queries is not None:
             tokens, modulation = self._append_delta_queries(tokens, t_embed, modulation)
-        return self._build_state(tokens, context, t_embed, modulation)
+        if self._packed and t_embed is not None:
+            t_embed, modulation = _repeat_per_token(t_embed, modulation, tokens.shape[1])
+        freqs = None if self._rope_fn is None else self._rope_fn(x)
+        return self._build_state(tokens, context, t_embed, modulation, freqs=freqs)
 
     def _append_delta_queries(
         self, tokens: Tensor, t_embed: Tensor | None, modulation: Tensor | None,
@@ -399,12 +432,13 @@ class WanDiTStream(nn.Module):
 
     def _build_state(
         self, tokens: Tensor, context: tuple[dict[str, Tensor], dict[str, Tensor]],
-        t_embed: Tensor | None, modulation: Tensor | None,
+        t_embed: Tensor | None, modulation: Tensor | None, *, freqs: Tensor | None = None,
     ) -> StreamState:
         """Pack the outputs of the stream's entry projections."""
         cross_kv, context_key_valid = context
         # Share this forward's device-local RoPE table across all layers and Q/K.
-        freqs = None if self._freqs is None else self._freqs[:tokens.shape[1]].to(device=tokens.device)
+        if freqs is None and self._freqs is not None:
+            freqs = self._freqs[:tokens.shape[1]].to(device=tokens.device)
         extras: dict[str, Any] = {"cross_kv": cross_kv, "freqs": freqs}
         if context_key_valid:
             if self._cross_attn_contiguous_mask:
@@ -424,7 +458,7 @@ class WanDiTStream(nn.Module):
         assert self.spec.timestep_embed_width is not None
         assert self.time_embedding is not None
         assert self.time_projection is not None
-        time_input = sinusoidal_embedding(
+        time_input = self._sinusoid_fn(
             self.spec.timestep_embed_width, values.reshape(-1))
         t_embed = self.time_embedding(
             time_input.to(dtype=self.time_embedding[0].weight.dtype))
@@ -455,18 +489,100 @@ class WanDiTStream(nn.Module):
         return state.replace_hidden(hidden)
 
     def finalize(self, state: StreamState) -> StreamState:
-        """Return the state unchanged.
+        """Apply the stream-side output norm, or return the state unchanged.
 
-        The final norm of the WAN family lives in the output head (L4), not
-        in the stream.
+        The final norm of the WAN family normally lives in the output head
+        (L4). A trunk owner built with ``output_norm=True`` applies it here
+        instead, once over the whole trunk, modulated per token by
+        ``extras["t_embed"]`` through the ``HEAD_SLOTS`` (shift, scale) table.
 
         Args:
             state: The state after the last layer.
 
         Returns:
-            The same state object.
+            The normalised state, or the same state object.
         """
-        return state
+        if self.norm_out is None:
+            return state
+        t_embed = state.extras["t_embed"]
+        if t_embed.ndim != 3:
+            raise ValueError(
+                f"stream {self.spec.name!r}: output_norm needs a per-token t_embed [B, L, W], "
+                f"got {tuple(t_embed.shape)}")
+        dtype = state.hidden.dtype
+        table = self.out_modulation.to(dtype)[None] + t_embed[:, :, None].to(dtype)
+        return state.replace_hidden(
+            modulate(self.norm_out(state.hidden), table[:, :, 0], table[:, :, 1]))
+
+    token_extras: ClassVar[tuple[tuple[str, int], ...]] = (("t_embed", 1), ("freqs", 0))
+    """Per-token ``StreamState.extras`` entries and their token axis; a trunk joins and splits them."""
+
+    def merge_states(self, states: Mapping[str, StreamState], *, total: int) -> StreamState:
+        """Join the prepared states of a shared trunk into this owner's single state.
+
+        Hidden states, per-token modulation and ``token_extras`` are joined in
+        member order and zero-padded up to ``total`` tokens; every other extra
+        (the cross-attention context) is the owner's.
+
+        Args:
+            states: Member name to prepared state, in trunk order; holds this stream.
+            total: Trunk length in tokens, i.e. the joined layout segment.
+
+        Returns:
+            The trunk state, named after this stream.
+        """
+        parts = tuple(states.values())
+        if any(part.modulation is None or part.modulation.ndim != 4 for part in parts):
+            raise ValueError("a shared trunk needs per-token modulation [B, L, slots, W] on every member")
+        pad = total - sum(part.num_tokens for part in parts)
+        if pad < 0:
+            raise ValueError(f"shared trunk members produce more than the {total} tokens of the trunk segment")
+
+        def join(values: list[Tensor], dim: int) -> Tensor:
+            if pad:
+                shape = list(values[0].shape)
+                shape[dim] = pad
+                values = [*values, values[0].new_zeros(shape)]
+            return torch.cat(values, dim=dim)
+
+        extras = dict(states[self.spec.name].extras)
+        for key, dim in self.token_extras:
+            values = [part.extras.get(key) for part in parts]
+            if all(value is None for value in values):
+                continue
+            if any(value is None for value in values):
+                raise ValueError(f"shared trunk members disagree on whether extras[{key!r}] exists")
+            extras[key] = join(values, dim)
+        return StreamState(stream=self.spec.name,
+                           hidden=join([part.hidden for part in parts], 1),
+                           modulation=join([part.modulation for part in parts], 1),
+                           extras=extras)
+
+    def split_state(self, state: StreamState, lengths: Mapping[str, int]) -> dict[str, StreamState]:
+        """Cut a trunk state back into member states (inverse of :meth:`merge_states`).
+
+        Args:
+            state: The trunk state.
+            lengths: Member name to token count, in trunk order; the counts must
+                cover the trunk, padding included.
+
+        Returns:
+            Member name to state, carrying the hidden states, modulation and
+            ``token_extras`` slices.
+        """
+        if sum(lengths.values()) != state.num_tokens:
+            raise ValueError(
+                f"split_state: member lengths {dict(lengths)} do not cover the {state.num_tokens} trunk tokens")
+        out: dict[str, StreamState] = {}
+        start = 0
+        for name, length in lengths.items():
+            extras = {key: state.extras[key].narrow(dim, start, length)
+                      for key, dim in self.token_extras if key in state.extras}
+            modulation = None if state.modulation is None else state.modulation.narrow(1, start, length)
+            out[name] = StreamState(stream=name, hidden=state.hidden.narrow(1, start, length),
+                                    modulation=modulation, extras=extras)
+            start += length
+        return out
 
     # ---- internals ----
 
@@ -535,7 +651,7 @@ class WanDiTStream(nn.Module):
             ValueError: If the stream declares cross-attention slots but no
                 bus was passed to ``prepare``.
         """
-        if not self.spec.cross_kv_slots:
+        if not self.spec.cross_kv_slots or not self.owns_trunk:
             return {}, {}
         if bus is None:
             raise ValueError(
@@ -558,6 +674,9 @@ class WanDiTStream(nn.Module):
                      else piece.value.new_ones(piece.value.shape[:2],
                                                dtype=torch.bool)
                      for piece in pieces], dim=1)
+        if self._packed:
+            out = {slot: value.flatten(0, 1)[None] for slot, value in out.items()}
+            masks = {slot: value.flatten(0, 1)[None] for slot, value in masks.items()}
         return out, masks
 
     def _modulation(self, block: WanDiTBlock,
@@ -600,7 +719,7 @@ class WanDiTStream(nn.Module):
             packed = block.modulation.new_zeros((1, slots.width, 1))
         unpacked = slots.unpack(block.combine_modulation(packed),
                                 slot_axis=-2)
-        if self.spec.token_timestep is not None:
+        if self.spec.token_timestep is not None or self._packed:
             return unpacked
         return {name: tensor.unsqueeze(1)
                 for name, tensor in unpacked.items()}
@@ -637,6 +756,26 @@ def _pad_tokens(tokens: Tensor, total: int) -> Tensor:
     return torch.cat([tokens, pad], dim=1)
 
 
+def _repeat_per_token(t_embed: Tensor, modulation: Tensor, length: int) -> tuple[Tensor, Tensor]:
+    """Repeat ``[N, W]`` / ``[N, slots, W]`` embeddings ``length / N`` times into ``[1, length, ...]``."""
+    count = t_embed.shape[0]
+    if t_embed.ndim != 2 or length % count:
+        raise ValueError(
+            f"packed timestep embedding {tuple(t_embed.shape)} does not divide {length} tokens")
+    repeats = length // count
+    return (t_embed.repeat_interleave(repeats, dim=0)[None],
+            modulation.repeat_interleave(repeats, dim=0)[None])
+
+
+def _patchify(x: Tensor, patch: tuple[int, int, int]) -> Tensor:
+    """``[B, C, F, H, W]`` to ``[B, (f h w), (C p1 p2 p3)]`` patch rows."""
+    batch, channels, frames, height, width = x.shape
+    p1, p2, p3 = patch
+    x = x.reshape(batch, channels, frames // p1, p1, height // p2, p2, width // p3, p3)
+    return x.permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(
+        batch, (frames // p1) * (height // p2) * (width // p3), channels * p1 * p2 * p3)
+
+
 def _pad_freqs(freqs: Tensor, geometry: GeometrySpec) -> Tensor:
     """Insert identity rotations between video patches and any appended tokens."""
     real = geometry.video_seq_len
@@ -664,6 +803,7 @@ class WanVideoStream(WanDiTStream):
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, rope_end: int = 1024,
                  rope_on_device: bool = False,
+                 patch_embed: str = "conv3d",
                  **kwargs: Any) -> None:
         """Build the patchify entry, the 3-D RoPE table and any delta queries.
 
@@ -707,13 +847,20 @@ class WanVideoStream(WanDiTStream):
             and spec.name in cond.targets
         )
         in_channels = geometry.latent_channels + world.concat_channels(spec.name)
-        self.patch_embedding = nn.Conv3d(
-            in_channels, spec.residual_width,
-            kernel_size=geometry.patch_size, stride=geometry.patch_size)
+        if patch_embed == "conv3d":
+            self.patch_embedding = nn.Conv3d(
+                in_channels, spec.residual_width,
+                kernel_size=geometry.patch_size, stride=geometry.patch_size)
+        elif patch_embed == "linear":
+            self.patch_embedding = nn.Linear(
+                in_channels * math.prod(geometry.patch_size), spec.residual_width)
+        else:
+            raise ValueError(f"stream {spec.name!r}: patch_embed must be 'conv3d' or 'linear', got {patch_embed!r}")
+        self._patch_embed = patch_embed
         self._rope_end = rope_end
         # Derived, non-buffer data must remain real even during meta builds:
         # to_empty/load_state_dict only materialize parameters and buffers.
-        self._freqs = self._init_rope_freqs(torch.device("cpu"))
+        self._freqs = None if self._packed else self._init_rope_freqs(torch.device("cpu"))
         if self._has_delta:
             reference = next(self.parameters())
             self.future_delta_queries = nn.Parameter(
@@ -753,7 +900,7 @@ class WanVideoStream(WanDiTStream):
                 from ``geometry.latent_channels``, or if channel-concat
                 conditions are declared but no bus was passed.
         """
-        if self._rope_on_device and self._freqs.device != x.device:
+        if self._rope_on_device and self._freqs is not None and self._freqs.device != x.device:
             self._freqs = self._init_rope_freqs(x.device)
         if x.ndim != 5:
             raise ValueError(
@@ -777,7 +924,13 @@ class WanVideoStream(WanDiTStream):
                 )
             x = torch.cat([x] + [bus.require(slot).value
                                  for slot in self._concat_slots], dim=1)
-        tokens = self.patch_embedding(x).flatten(2).transpose(1, 2)
+        if self._patch_embed == "linear":
+            rows = _patchify(x, self.geometry.patch_size)
+            tokens = self.patch_embedding(rows.to(self.patch_embedding.weight.dtype))
+        else:
+            tokens = self.patch_embedding(x).flatten(2).transpose(1, 2)
+        if self._packed:
+            return tokens.flatten(0, 1)[None]
         return _pad_tokens(tokens, self.geometry.padded_seq_len)
 
     def _expand_timestep(self, timestep: Tensor) -> Tensor:
@@ -863,6 +1016,7 @@ class ActionStream(WanDiTStream):
 
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
                  world: WorldModelSpec, rope_end: int = 1024,
+                 channels_first: bool = False,
                  **kwargs: Any) -> None:
         """Build the Linear entry and the 1-D RoPE table.
 
@@ -887,10 +1041,12 @@ class ActionStream(WanDiTStream):
             )
         self.action_encoder = nn.Linear(geometry.action_dim,
                                         spec.residual_width)
-        with torch.device("cpu"):
-            self._freqs = rope_freqs_1d(
-                spec.head_dim, rope_end, base_dtype=self._rope_base_dtype
-            ).unsqueeze(1)
+        self._channels_first = channels_first
+        if not self._packed:
+            with torch.device("cpu"):
+                self._freqs = rope_freqs_1d(
+                    spec.head_dim, rope_end, base_dtype=self._rope_base_dtype
+                ).unsqueeze(1)
 
     def _embed(self, x: Tensor, bus: ConditionBus | None) -> Tensor:
         """Project packed actions to the residual width.
@@ -907,6 +1063,14 @@ class ActionStream(WanDiTStream):
                 differ from ``geometry.action_horizon`` /
                 ``geometry.action_dim``.
         """
+        if self._channels_first:
+            if x.ndim < 3 or x.shape[1] != self.geometry.action_dim:
+                raise ValueError(
+                    f"stream {self.spec.name!r}: channels_first takes [B, action_dim, ...] with "
+                    f"action_dim={self.geometry.action_dim}, got {tuple(x.shape)}")
+            rows = x.permute(0, *range(2, x.ndim), 1).reshape(x.shape[0], -1, x.shape[1])
+            tokens = self.action_encoder(rows.to(self.action_encoder.weight.dtype))
+            return tokens.flatten(0, 1)[None] if self._packed else tokens
         if x.ndim != 3:
             raise ValueError(
                 f"stream {self.spec.name!r}: the entry takes 3-D "
@@ -924,4 +1088,5 @@ class ActionStream(WanDiTStream):
                 f"{self.geometry.action_dim} (geometry.action_dim), "
                 f"got {x.shape[2]}"
             )
-        return self.action_encoder(x)
+        tokens = self.action_encoder(x)
+        return tokens.flatten(0, 1)[None] if self._packed else tokens

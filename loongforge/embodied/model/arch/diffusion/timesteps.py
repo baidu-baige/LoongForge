@@ -15,6 +15,7 @@ in YAML, only its **parameters** are (the people tuning them sweep repeatedly).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Literal, Protocol
 
 import torch
@@ -24,7 +25,7 @@ from ..broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
 
 __all__ = [
     "TimestepDistribution", "UniformShift", "LogitNormal", "BetaDist",
-    "Constant", "RngPolicy", "TimestepSampler",
+    "Constant", "ShiftedGrid", "RngPolicy", "TimestepSampler",
 ]
 
 
@@ -212,6 +213,54 @@ class Constant:
 
 
 @dataclass(frozen=True)
+class ShiftedGrid:
+    """Sigmas of a discrete shifted flow-matching training grid (Wan FlowMatch).
+
+    The grid holds ``num_train_timesteps`` sigmas running from 1 towards
+    ``sigma_min`` (the endpoint dropped) under the ``shift`` map. A draw
+    ``u ~ U[0, 1)`` picks grid index ``int((u * (high - low) + low) * N)``.
+    ``training_weight`` is the grid's normalized Gaussian weight.
+    """
+
+    shift: float = 1.0
+    num_train_timesteps: int = 1000
+    sigma_min: float = 0.0
+    low: float = 0.0
+    high: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.shift <= 0 or self.num_train_timesteps <= 0 or not 0.0 <= self.low < self.high <= 1.0:
+            raise ValueError(
+                f"ShiftedGrid needs shift > 0, num_train_timesteps > 0 and 0 <= low < high <= 1, got {self}")
+
+    @cached_property
+    def sigmas(self) -> Tensor:
+        """The grid, ``[num_train_timesteps]`` float32 on the host."""
+        sigmas = torch.linspace(1.0, self.sigma_min, self.num_train_timesteps + 1)[:-1]
+        return self.shift * sigmas / (1 + (self.shift - 1) * sigmas)
+
+    @cached_property
+    def _weights(self) -> Tensor:
+        steps = self.num_train_timesteps
+        weights = torch.exp(-2 * ((self.sigmas * steps - steps / 2) / steps) ** 2)
+        weights = weights - weights.min()
+        return weights * (steps / weights.sum())
+
+    def sample(self, shape: tuple[int, ...], *,
+               device: torch.device, dtype: torch.dtype) -> Tensor:
+        u = torch.rand(shape, device=device, dtype=dtype)
+        steps = self.num_train_timesteps
+        index = ((u * (self.high - self.low) + self.low) * steps).clamp(0, steps - 1).long()
+        return self.sigmas.to(device=device)[index]
+
+    def training_weight(self, t: Tensor) -> Tensor:
+        """Grid weight of model timesteps ``t = sigma * N`` that lie on the grid."""
+        timesteps = (self.sigmas * self.num_train_timesteps).to(t.device)
+        index = (timesteps.view(-1, *([1] * t.ndim)) - t[None]).abs().argmin(dim=0)
+        return self._weights.to(t.device)[index]
+
+
+@dataclass(frozen=True)
 class RngPolicy:
     """How one stream draws its randomness in a training step (Lane C v2 §1.1).
 
@@ -240,6 +289,7 @@ class RngPolicy:
 
     order: Literal["noise_first", "t_first"] = "noise_first"
     sigma_dtype: Literal["like_sample", "float32"] = "like_sample"
+    timestep_device: Literal["sample", "cpu"] = "sample"    # where timesteps are drawn
 
     def __post_init__(self) -> None:
         if self.order not in ("noise_first", "t_first"):
@@ -247,6 +297,8 @@ class RngPolicy:
         if self.sigma_dtype not in ("like_sample", "float32"):
             raise ValueError(
                 f"RngPolicy.sigma_dtype must be like_sample or float32, got {self.sigma_dtype!r}")
+        if self.timestep_device not in ("sample", "cpu"):
+            raise ValueError(f"RngPolicy.timestep_device must be sample or cpu, got {self.timestep_device!r}")
 
     @property
     def draws(self) -> tuple[str, str]:
@@ -326,5 +378,7 @@ class TimestepSampler:
                 f"items, broadcast.axes={self.broadcast.axes} requires "
                 f"{len(self.broadcast.axes)} items"
             )
-        return self.distribution.sample((batch_size, *axis_sizes),
-                                        device=device, dtype=dtype)
+        if not self.broadcast.batch_shared:
+            return self.distribution.sample((batch_size, *axis_sizes), device=device, dtype=dtype)
+        shared = self.distribution.sample((1, *axis_sizes), device=device, dtype=dtype)
+        return shared.expand(batch_size, *axis_sizes)

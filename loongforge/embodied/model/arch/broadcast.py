@@ -43,6 +43,7 @@ class BroadcastSpec:
     """
 
     axes: tuple[str, ...] = ()
+    batch_shared: bool = False      # one draw shared by every sample of the batch
 
     def __post_init__(self) -> None:
         if len(set(self.axes)) != len(self.axes):
