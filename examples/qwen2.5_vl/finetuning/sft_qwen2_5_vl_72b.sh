@@ -30,7 +30,7 @@ DISTRIBUTED_ARGS=(
 )
 
 # or you can setup qwen2_5-vl-72b by using the following command
-MODEL_CONFIG_PATH=${LOONGFORGE_PATH}/configs/models/qwen2.5vl/qwen2_5_vl_32b.yaml
+MODEL_CONFIG_PATH=${LOONGFORGE_PATH}/configs/models/qwen2.5vl/qwen2_5_vl_72b.yaml
 
 DATA_ARGS=(
     --tokenizer-type HFTokenizer \
@@ -78,7 +78,7 @@ MODEL_PARALLEL_ARGS=(
     --pipeline-model-parallel-size 4
     --tensor-model-parallel-size 2
     --custom-pipeline-layers 17,21,22,20
-    --disable-turn-off-bucketing
+    --force-turn-on-bucketing
     --use-precision-aware-optimizer
     --optimizer-cpu-offload
     --optimizer-offload-fraction 1.0

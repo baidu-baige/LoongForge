@@ -91,9 +91,11 @@ TRAINING_ARGS=(
   --no-load-rng
   --recompute-granularity full
   --recompute-method block
+  --recompute-num-layers 9
   --distributed-timeout-minutes 60
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
+  --freeze-parameters model.visual
 )
 
 MOE_ARGS=(
@@ -117,6 +119,7 @@ MODEL_PARALLEL_ARGS=(
   --moe-token-dispatcher-type alltoall
   # If the DeepEP extension is available, flex dispatch + DeepEP can replace
   # alltoall above for lower all-to-all latency at large expert counts.
+  --use-precision-aware-optimizer
   --use-distributed-optimizer
   --moe-permute-fusion
   --overlap-grad-reduce

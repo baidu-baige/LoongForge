@@ -54,7 +54,7 @@ MODEL_ARGS=(
   --norm-epsilon 1e-6
   --rotary-scaling-factor 40
   --enable-fa-within-mla
-  --use-fp32-dtype-for-param-pattern '^expert_bias$' '.+\.expert_bias$'
+  --use-fp32-dtype-for-param-pattern expert_bias
 )
 
 DATA_ARGS=(

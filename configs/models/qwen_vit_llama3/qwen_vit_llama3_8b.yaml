@@ -9,7 +9,7 @@ defaults:
   - _self_
 
 model:
-  model_type: qwen_vit_llama
+  model_type: vlm
   position_idx_func: ${position_func:position_ids}
   loss_func: ${loss_func:default}
   foundation:

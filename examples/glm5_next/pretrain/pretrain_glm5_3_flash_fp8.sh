@@ -98,12 +98,14 @@ TRAINING_ARGS=(
   --no-load-rng
   --recompute-granularity full
   --recompute-method block
+  --recompute-num-layers 9
   --distributed-timeout-minutes 60
   --optimizer-cpu-offload
   --optimizer-offload-fraction 1.0
   --fp8-format e4m3
   --fp8-recipe blockwise
   --fp8-param-gather
+  --freeze-parameters model.visual
 )
 
 MOE_ARGS=(
