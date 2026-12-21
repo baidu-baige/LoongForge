@@ -30,6 +30,7 @@ class HierBimanualToolset(BimanualPoseToolset):
         enable_depth: bool = False,
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
+        free_routing: bool = False,
     ) -> None:
         super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter, max_consecutive_empty_locate=2)
         self._policies = (
@@ -42,6 +43,12 @@ class HierBimanualToolset(BimanualPoseToolset):
         self._episode_id = uuid4().hex
         self._executor = VLASkillExecutor(embodiment, replan_every=replan_every)
         self._on_chunk: Optional[Callable[[int, str], None]] = None
+        self.free_routing = bool(free_routing)
+
+    @property
+    def vla_policies(self) -> dict[str, VLAPolicyClient]:
+        """Read-only view of mounted VLA policy clients."""
+        return dict(self._policies)
 
     def set_chunk_callback(self, callback: Optional[Callable[[int, str], None]]) -> None:
         """Register an optional hook invoked before each VLA RPC chunk."""
@@ -49,6 +56,37 @@ class HierBimanualToolset(BimanualPoseToolset):
 
     def system_prompt(self) -> str:
         names = ", ".join(self._policies)
+        if self.free_routing:
+            turn0_rule = (
+                "- **Turn-0 routing (`vla_act` vs `move_eef`)**: By default, start with `vla_act` so "
+                "the trained VLA handles low-level contact and grasping (or run a short exploratory "
+                "`vla_act(max_steps=80)` probe when uncertain); follow any turn-0 routing guidance in "
+                "the initial observation when direct geometric execution (`locate` + `move_eef`) is "
+                "selected instead of `vla_act`.\n"
+            )
+            fallback_scope = "(never when this episode is routed to direct geometric execution)"
+            locate_skip_reason = (
+                "when routed to direct `move_eef`, for explicit target selection, "
+                "or recovery after `vla_act` stalls"
+            )
+            locate_example = '"cup", "blue block"'
+        else:
+            turn0_rule = (
+                "- **When to skip `vla_act` and start directly with `move_eef`**: For standard grasping, "
+                "stacking, sorting, packing, pouring, folding, or tube/object placement, start with "
+                "`vla_act` first so the trained VLA handles low-level contact and grasping; only skip "
+                "`vla_act` at turn 0 when the task clearly cannot be solved by reactive VLA prompts alone: "
+                "(a) tool-mediated pushing or alignment under fragile constraints (e.g. pushing objects "
+                "without lifting them), or (b) explicit memory, occlusion tracking, spatial swaps, or "
+                "symbolic/math target selection.\n"
+            )
+            fallback_scope = "(never on memory, symbolic, or tool-push tasks)"
+            locate_skip_reason = (
+                "when skipping `vla_act`, for explicit language, memory, or math target selection, "
+                "or recovery after `vla_act` stalls"
+            )
+            locate_example = '"shovel", "blue block"'
+
         prompt = (
             super().system_prompt()
             + "\n\n## HIERARCHICAL VLA DELEGATION (`vla_act` vs `move_eef`)\n\n"
@@ -63,22 +101,16 @@ class HierBimanualToolset(BimanualPoseToolset):
             "`chunk_budget` (ran without stalling) and the fresh frames show the robot moving toward the "
             "right target or advancing the task, call `vla_act` again to continue rather than abandoning "
             "the VLA for `move_eef`.\n"
-            "- **When to skip `vla_act` and start directly with `move_eef`**: For standard grasping, "
-            "stacking, sorting, packing, pouring, folding, or tube/object placement, start with "
-            "`vla_act` first so the trained VLA handles low-level contact and grasping; only skip "
-            "`vla_act` at turn 0 when the task clearly cannot be solved by reactive VLA prompts alone: "
-            "(a) tool-mediated pushing or alignment under fragile constraints (e.g. pushing objects "
-            "without lifting them), or (b) explicit memory, occlusion tracking, spatial swaps, or "
-            "symbolic/math target selection.\n"
-            "- **When to switch between `vla_act` and `move_eef`**: Switch to `move_eef` when (1) "
+            + turn0_rule
+            + "- **When to switch between `vla_act` and `move_eef`**: Switch to `move_eef` when (1) "
             "two consecutive `vla_act` chunks move toward the wrong object, make no clear task "
             "progress, or leave the object poorly grasped—do not chain repeated large `vla_act` chunks "
             "that exhaust the step budget, (2) `vla_act` returns `no_progress`, `contact_stall`, or "
             "`policy_error`, or (3) you need a brief arm retraction / clearance adjustment before "
             "resuming `vla_act`. Conversely, if `move_eef` repeatedly returns `partial_arrival` or "
-            "`refused` without progress on a standard manipulation step (never on memory, symbolic, "
-            "or tool-push tasks), lift to a safe clearance height, adjust wrist orientation in smaller "
-            "increments, or delegate back to `vla_act`."
+            f"`refused` without progress on a standard manipulation step {fallback_scope}, lift to a "
+            "safe clearance height, adjust wrist orientation in smaller increments, or delegate back "
+            "to `vla_act`."
         )
 
         if self.segmenter is not None:
@@ -90,9 +122,8 @@ class HierBimanualToolset(BimanualPoseToolset):
                 "As long as `vla_act` is progressing on standard grasping, stacking, folding, "
                 "pouring, sorting, or throwing, keep calling `vla_act` without `locate`.\n"
                 "- **Bounded `locate` before `move_eef`**: Only call `locate` once you have decided "
-                "to execute a direct `move_eef` (when skipping `vla_act`, for explicit language, "
-                "memory, or math target selection, or recovery after `vla_act` stalls). Query a "
-                'short 1-3 word noun (e.g. "shovel", "blue block"), retry at most once if `found` '
+                f"to execute a direct `move_eef` ({locate_skip_reason}). Query a "
+                f"short 1-3 word noun (e.g. {locate_example}), retry at most once if `found` "
                 "is empty, and immediately execute your action—never chain 3+ `locate` calls in a row."
             )
         return prompt

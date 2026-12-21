@@ -418,11 +418,24 @@ class LLMClient:
             max_retries=0,
         )
 
-    def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """One completion; returns ``{"content", "reasoning", "tool_calls"}``."""
         send = self._chat_responses if self.config.api_style == "responses" else self._chat_completions
+        overrides = {
+            "reasoning_effort": reasoning_effort,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
         try:
-            return send(messages, tools)
+            return send(messages, tools, **overrides)
         except LLMError as exc:
             # Some models/gateways refuse requests that carry too many images or exceed a body size cap.
             # Trim older images to a placeholder and retry, keeping the cap for subsequent turns.
@@ -448,7 +461,7 @@ class LLMClient:
                 limit,
             )
             self.max_images = limit
-            return send(messages, tools)
+            return send(messages, tools, **overrides)
 
     def _check_served(self, served: Optional[str]) -> None:
         """Raise :class:`ModelSubstituted` when the reply names another model than the requested one."""
@@ -486,7 +499,13 @@ class LLMClient:
         raise LLMError(str(last)) from last
 
     def _chat_completions(
-        self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
     ) -> Dict[str, Any]:
         request: Dict[str, Any] = {
             "model": self.config.model,
@@ -501,12 +520,19 @@ class LLMClient:
         }
         if tools:
             request["tools"] = tools
-        if self.config.temperature is not None:
-            request["temperature"] = self.config.temperature
-        if self.config.max_tokens is not None:
-            request["max_tokens"] = self.config.max_tokens
+        effective_temp = temperature if temperature is not None else self.config.temperature
+        if effective_temp is not None:
+            request["temperature"] = effective_temp
+        effective_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+        if effective_max_tokens is not None:
+            request["max_tokens"] = effective_max_tokens
         extra_body = dict(self.config.extra_body)
-        if self.config.reasoning_effort and "reasoning_effort" not in extra_body:
+        if reasoning_effort is not None:
+            if reasoning_effort:
+                extra_body["reasoning_effort"] = reasoning_effort
+            else:
+                extra_body.pop("reasoning_effort", None)
+        elif self.config.reasoning_effort and "reasoning_effort" not in extra_body:
             extra_body["reasoning_effort"] = self.config.reasoning_effort
         if extra_body:
             request["extra_body"] = extra_body
@@ -571,7 +597,13 @@ class LLMClient:
         return reply
 
     def _chat_responses(
-        self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        *,
+        reasoning_effort: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
     ) -> Dict[str, Any]:
         instructions, input_items = to_responses_input(
             messages,
@@ -586,11 +618,16 @@ class LLMClient:
             request["instructions"] = instructions
         if tools:
             request["tools"] = to_responses_tools(tools)
-        if self.config.temperature is not None:
-            request["temperature"] = self.config.temperature
-        if self.config.max_tokens is not None:
-            request["max_output_tokens"] = self.config.max_tokens
-        effort = self.config.reasoning_effort or self.config.extra_body.get("reasoning_effort")
+        effective_temp = temperature if temperature is not None else self.config.temperature
+        if effective_temp is not None:
+            request["temperature"] = effective_temp
+        effective_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+        if effective_max_tokens is not None:
+            request["max_output_tokens"] = effective_max_tokens
+        if reasoning_effort is not None:
+            effort = reasoning_effort or None
+        else:
+            effort = self.config.reasoning_effort or self.config.extra_body.get("reasoning_effort")
         if effort:
             reasoning_cfg = {"effort": effort}
             summary_mode = os.environ.get("LOONGFORGE_REASONING_SUMMARY")
