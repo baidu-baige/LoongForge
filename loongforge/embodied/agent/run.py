@@ -228,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--robodojo-cfg", default="arx_x5", help="RoboDojo env_cfg name (default arx_x5)")
     parser.add_argument("--device-id", type=int, default=0, help="GPU device id for RoboDojo Isaac Sim")
     parser.add_argument("--depth", action="store_true", help="enable metric depth & pixel_to_world on RoboDojo")
+    parser.add_argument(
+        "--enable-hold",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="expose hold(steps) stationary wait tool in bimanual pose/hier modes",
+    )
     parser.add_argument("--no-random", action="store_true", help="exclude *_random variants when expanding RoboDojo suites")
     parser.add_argument(
         "--record-sys1",
@@ -261,8 +267,11 @@ def main(argv=None) -> None:
             "vla_policies": policy,
             "toolset_factory": partial(HierBimanualToolset, replan_every=args.replan_every),
         }
-    if segmenter is not None and args.mode in ("pose", "hier"):
-        planner_options["segmenter"] = segmenter
+    if args.mode in ("pose", "hier"):
+        if segmenter is not None:
+            planner_options["segmenter"] = segmenter
+        if getattr(args, "enable_hold", False):
+            planner_options["enable_hold"] = True
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

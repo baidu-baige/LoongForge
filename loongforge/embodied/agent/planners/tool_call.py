@@ -92,12 +92,14 @@ class ToolCallPlanner:
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
         segmenter: Optional[SegmenterClient] = None,
+        enable_hold: bool = False,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
         self.segmenter = segmenter
+        self.enable_hold = bool(enable_hold)
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -116,9 +118,11 @@ class ToolCallPlanner:
                 raise ValueError("Hier mode requires a bimanual embodiment")
             factory = partial(factory or HierBimanualToolset, vla_policies=self.vla_policies)
         if factory is not None or is_bimanual:
-            perception_options = {"segmenter": self.segmenter} if self.segmenter is not None else {}
+            toolset_options: Dict[str, Any] = {"segmenter": self.segmenter} if self.segmenter is not None else {}
+            if self.enable_hold:
+                toolset_options["enable_hold"] = True
             toolset: Any = (factory or BimanualPoseToolset)(
-                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
+                embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **toolset_options
             )
         else:
             toolset = PoseToolset(embodiment, initial_obs)
@@ -133,6 +137,7 @@ class ToolCallPlanner:
                 "instruction": initial_obs.instruction,
                 "mode": self.mode,
                 "model": self.llm.config.model,
+                "enable_hold": self.enable_hold,
                 "record_sys1": recorder.record_sys1,
                 "tools": toolkit.openai_tools(),
             }
