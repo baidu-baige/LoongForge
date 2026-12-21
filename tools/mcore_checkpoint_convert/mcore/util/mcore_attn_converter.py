@@ -19,8 +19,8 @@ class McoreAttnGateQkvConverter():
 
         self.heads = cargs["num_attention_heads"]
         self.hidden_size = cargs["hidden_size"]
-        self.head_dim = cargs.get("head_dim", self.hidden_size // self.heads)
-        self.num_key_value_heads = cargs.get("num_key_value_heads", self.heads)
+        self.head_dim = cargs.get("head_dim") or (self.hidden_size // self.heads)
+        self.num_key_value_heads = cargs.get("num_key_value_heads") or self.heads
         self.num_querys_per_group = self.heads // self.num_key_value_heads
 
         self.q_dim = 2 * self.num_querys_per_group * self.head_dim
@@ -60,10 +60,10 @@ class McoreMixerAttnConverter:
         # For attention
         hidden_size = cargs["hidden_size"]
         self.heads = cargs["num_attention_heads"]
-        self.mixer_num_key_heads = cargs.get("mixer_num_key_heads", self.heads)
-        self.mixer_num_value_heads = cargs.get("mixer_num_value_heads", self.heads)
-        self.mixer_key_head_dim = cargs.get("mixer_key_head_dim", hidden_size // self.heads)
-        self.mixer_value_head_dim = cargs.get("mixer_value_head_dim", hidden_size // self.heads)
+        self.mixer_num_key_heads = cargs.get("mixer_num_key_heads") or self.heads
+        self.mixer_num_value_heads = cargs.get("mixer_num_value_heads") or self.heads
+        self.mixer_key_head_dim = cargs.get("mixer_key_head_dim") or (hidden_size // self.heads)
+        self.mixer_value_head_dim = cargs.get("mixer_value_head_dim") or (hidden_size // self.heads)
 
 
     def chunk_mixer_in_proj_qkvz(self, qkvz, tp):

@@ -181,9 +181,9 @@ class McoreMoe(McoreBase):
         if lora_in_weight_list is not None and lora_out_weight_list is not None:
             # Merge lora weight
             lora_out_weight, _, _ = self.get_cat_weight(
-                name, self.tp, lora_out_weight_list, None, None, is_fp8, fp8_ignore_tp, ignore_tp=ignore_tp, chunk_dim=0)
+                name, self.tp, lora_out_weight_list, None, None, False, fp8_ignore_tp, ignore_tp=ignore_tp, chunk_dim=0)
             lora_in_weight, _, _ = self.get_cat_weight(
-                name, self.tp, lora_in_weight_list, None, None, is_fp8, fp8_ignore_tp, ignore_tp=ignore_tp)
+                name, self.tp, lora_in_weight_list, None, None, False, fp8_ignore_tp, ignore_tp=ignore_tp)
             weight = self.lora_merge(weight, lora_out_weight, lora_in_weight, self.lora_alpha, self.lora_dim)
 
         log_flag = (expert_id is None or expert_id == 0)
