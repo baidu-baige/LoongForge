@@ -1,0 +1,192 @@
+# Input schema version; the solver requires v1.
+schema_version: panpipe-boundary-input/v1
+
+# Model configuration.
+model:
+  # External model config loader; the current implementation supports the lightweight LoongForge YAML adapter.
+  loader: loongforge
+  # LoongForge model YAML; relative paths resolve against the directory of this input file.
+  config_path: ../../../configs/models/glm5.2/glm5_2.yaml
+  # Identity check on the external model config, so the wrong model is not read.
+  expected:
+    # Expected model family, matched against model_type in the external config.
+    family: glm
+    # Expected number of decoder layers.
+    num_decoder_layers: 78
+    # Expected hidden size.
+    hidden_size: 6144
+  # Static overrides known before training starts; not measured on GPU.
+  runtime_overrides:
+    # Number of experts the MoE router selects per token.
+    moe_router_topk: 8
+    # Vocabulary padding.
+    padded_vocab:
+      # Pad the vocabulary to a multiple of this value.
+      make_vocab_size_divisible_by: 128
+    # Tensor parallel degree of the vocabulary output projection.
+    tensor_parallel_for_vocab: 8
+
+# Attention structure is declared independently of the model family:
+# GLM-5.2 uses MLA projection, a DSA sparse core and an Indexer.
+architecture:
+  attention:
+    projection: mla
+    core: sparse_topk
+    indexer: dsa_indexer
+
+# Training job.
+training:
+  # Training phase; the analytic model only supports pretraining.
+  phase: pretrain
+  # Sequence length of one training sample, here 1M tokens.
+  sequence_length: 1048576
+  # Micro batch size per data-parallel replica.
+  micro_batch_size: 1
+  # Compute precision; recorded as part of the training config and modeling basis.
+  precision: bf16
+  # Activation recomputation: keep activations for the last keep_activations_chunks
+  # chunks; the first chunk_count - keep_activations_chunks chunks rerun the forward
+  # pass during backward. 0 recomputes every chunk; here it equals chunk_count (8), so nothing is recomputed.
+  keep_activations_chunks: 8
+
+# Distributed parallelism.
+parallel:
+  # Tensor parallel degree.
+  tensor_parallel: 8
+  # Number of pipeline parallel stages; PP=8 here.
+  pipeline_parallel: 8
+  # Virtual pipeline parallel degree; 1 means no virtual pipeline split.
+  virtual_pipeline_parallel: 1
+  # Expert parallel degree.
+  expert_parallel: 8
+  # Expert tensor parallel degree.
+  expert_tensor_parallel: 1
+  # Context parallel degree; 1 means CP is off.
+  context_parallel: 1
+  # Data parallel degree; 1 means no data-parallel replicas in this config.
+  data_parallel: 1
+  # Whether sequence parallel is enabled.
+  sequence_parallel: true
+  # Decoder layer split across pipeline stages and module placement.
+  pipeline_partition:
+    # Use the decoder_layer_boundaries below instead of a uniform split.
+    mode: explicit
+    # 9 boundaries for 8 stages; every stage start satisfies the GLM-5.2 IndexShare constraint.
+    decoder_layer_boundaries: [0, 10, 18, 26, 34, 46, 58, 70, 78]
+    # Stages that hold embedding, output logits and MTP.
+    module_placement:
+      # Embedding on stage 0.
+      embedding_stage: 0
+      # Output logits on stage 7.
+      output_logits_stage: 7
+      # MTP on stage 7.
+      mtp_stage: 7
+
+# DSA execution semantics; these fields fix the basis of the static workload formulas.
+execution_semantics:
+  # DeepSeek Sparse Attention.
+  dsa:
+    # Fused DSA implementation; only records execution semantics, no kernel is launched.
+    backend: fused
+    # Indexer mode; dense_prefix models the Indexer as a dense scan over the prefix.
+    indexer_mode: dense_prefix
+    # The sparse attention core uses padded top-k semantics.
+    sparse_attention_mode: padded_topk
+    # Whether sparse attention may exit early; false models the full configured path.
+    sparse_attention_early_exit: false
+    # Alignment granularity of top-k computation.
+    topk_alignment: 128
+
+# Workload cost model and objective.
+workload_model:
+  # Objective unit; flops means theoretical FLOPs with no efficiency scaling.
+  objective_unit: flops
+  # Objective: max over devices g of (max_{p in g, i} F_{p,i} + max_{p in g, i} B_{p,i}),
+  # where F/B are the forward/backward costs of chunk i on stage p.
+  # In 1F1B steady state each slot on a device runs one F and one B (from different chunks),
+  # so a slot never exceeds that device's max F + max B.
+  objective: forward_backward_minimax
+  # Where cost terms come from and what they include.
+  accounting:
+    # Build stage coefficients from the static model structure, layer config and parallelism.
+    coefficient_source: static_graph
+    # Fixed cost per chunk.
+    per_chunk_fixed_cost:
+      # zero adds no extra runtime fixed overhead.
+      mode: zero
+    # Charge the theoretical cost of output logits to its stage.
+    include_output_logits: true
+    # Charge the theoretical cost of MTP to its stage.
+    include_mtp: true
+  # MoE routing imbalance.
+  moe_routing:
+    # Systematic routing skew model.
+    systematic_skew:
+      # uniform sets no systematic skew between stages.
+      mode: uniform
+    # Random routing fluctuation model.
+    sampling_fluctuation:
+      # disabled adds no random fluctuation term Delta.
+      mode: disabled
+  # These priors are only used when objective_unit is equivalent_flops.
+  # They must be declared before training and must not come from GPU measurements of this run.
+  analytic_efficiency_priors:
+    # Relative GEMM efficiency prior.
+    gemm: 1.0
+    # Relative Indexer efficiency prior.
+    indexer: 1.0
+    # Relative sparse attention efficiency prior.
+    sparse_attention: 1.0
+
+# Chunk boundaries and chunk length constraints.
+chunking:
+  # Chunk count.
+  chunk_count:
+    # v1 only supports a fixed chunk count.
+    mode: fixed
+    # Split the 1M sequence into 8 chunks.
+    value: 8
+  # Boundary validity constraints.
+  constraints:
+    # Every boundary must be aligned to 128 tokens.
+    alignment: 128
+    # Minimum chunk length.
+    min_chunk_tokens:
+      # Derived from the grouped GEMM expert count and tile size, then floored at fallback.
+      mode: derive_grouped_gemm
+      # Token tile size of the grouped GEMM.
+      tile_size: 128
+      # Lower bound used when the derived value is too small.
+      fallback: 4096
+    # Maximum chunk length.
+    max_chunk_tokens:
+      # disabled defaults the maximum to the full sequence length.
+      mode: disabled
+
+# Solver.
+solver:
+  # auto picks the integer grid solver grid_threshold; minimax_dp is a DP for small exact checks.
+  algorithm: auto
+  # Numeric parameters of the integer grid solver.
+  integer:
+    # Branch-and-bound stops once lower bound and best split differ by at most
+    # max(absolute tolerance, relative tolerance x objective).
+    relative_load_tolerance: 1.0e-13
+    absolute_load_tolerance: 1.0
+    # Maximum bisection steps on the bound tau per ratio theta (stops early at adjacent floats).
+    max_iterations: 200
+    # Maximum branch-and-bound nodes over theta; reaching it marks the certificate as inexact.
+    max_ratio_nodes: 400
+  # Resource budget when the DP fallback is needed.
+  fallback:
+    # Maximum grid transitions the DP may visit.
+    max_grid_states: 200000
+
+# Output files.
+artifacts:
+  # Path for the non-uniform chunk boundaries and verification certificate.
+  output_path: ../outputs/glm5_2_pp8_n8_boundaries.yaml
+  # Path for the snapshot of resolved stage coefficients.
+  coefficient_snapshot_path: ../outputs/glm5_2_pp8_n8_coefficients.yaml
+  # Whether to write the solver certificate into the boundary output.
+  include_solver_certificate: true
