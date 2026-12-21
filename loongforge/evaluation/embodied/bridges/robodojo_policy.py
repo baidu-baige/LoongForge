@@ -125,11 +125,29 @@ _BRIDGE_WIRING = {
         "joint14",
         {"state_encoding": "robodojo_joint14", "action_dim": 14, "action_horizon": 24},
     ),
+    "vpp2_ee16": (
+        "vpp2",
+        "",
+        None,
+        "ee16",
+        {"state_encoding": "robodojo_ee16", "action_encoding": "ee16", "action_dim": 16, "action_horizon": 32},
+    ),
 }
 
 # action_bridge -> when the plugin deploy.py calls is_episode_end(): "action" (after every
 # action, the default) or "chunk" (only at chunk ends).
-_EPISODE_END_CHECK = {"fastwam_joint14": "chunk"}
+_EPISODE_END_CHECK = {"fastwam_joint14": "chunk", "vpp2_ee16": "chunk"}
+# Bridges that match the official chunked single-env loop: one server RPC returns the full
+# chunk (bypassing server action cache), and intermediate steps record 25-Hz history via update_obs.
+_SINGLE_ENV_CHUNKED_BRIDGES = frozenset({"vpp2_ee16"})
+
+
+def _jsonable_action(action: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert any numpy array leaves in a RoboDojo action dict to Python lists for JSONL trace."""
+    return {
+        key: value.tolist() if isinstance(value, np.ndarray) else value
+        for key, value in action.items()
+    }
 
 
 class ChunkSchedule:
@@ -160,6 +178,7 @@ class _EnvState:
     decoder: Any
     client: Any = None  # batch_parallel: this env's own connection; else the shared one
     step: int = 0
+    obs_step: int = 0
     trace: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
@@ -196,6 +215,11 @@ class RoboDojoPolicyModel:
         self.disable_action_cache = bool(
             cfg.get("disable_action_cache", False) or getattr(self.payload_builder, "disable_action_cache", False)
         )
+        if self.disable_action_cache and getattr(self.payload_builder, "tracks_step_history", False):
+            raise ValueError(
+                f"History-tracking bridge {self.action_bridge!r} requires server-side chunk caching "
+                "and forbids disable_action_cache=True"
+            )
         self.schedule = ChunkSchedule(int(cfg["first_chunk_len"]), int(cfg["chunk_len"]))
         self.episode_end_check = _EPISODE_END_CHECK.get(self.action_bridge, "action")
         self._client_args = dict(
@@ -222,6 +246,8 @@ class RoboDojoPolicyModel:
         self.episode_index = -1
         self.episode_id: Optional[str] = None
         self.episode_step = 0
+        self._obs_step = 0
+        self._obs_recorded = False
         self._new_episode_pending = True
         self._obs: Optional[Dict[str, Any]] = None
         self._trace: List[Dict[str, Any]] = []
@@ -231,22 +257,41 @@ class RoboDojoPolicyModel:
         """Mark that the next step starts a new episode (RoboDojo calls reset twice per episode)."""
         self._flush_trace()
         self._new_episode_pending = True
+        self.episode_id = None
+        self.episode_step = 0
         self._obs = None
+        self._obs_step = 0
+        self._obs_recorded = False
+        self.payload_builder.reset("")
+        self.decoder.reset()
 
     def update_obs(self, obs: Dict[str, Any]) -> None:
-        """Keep the latest observation (generic XPolicyLab call order)."""
+        """Keep the latest observation and record 25-Hz history for chunked single-env bridges."""
         self._obs = obs
+        if self.action_bridge in _SINGLE_ENV_CHUNKED_BRIDGES and getattr(
+            self.payload_builder, "tracks_step_history", False
+        ):
+            if self._new_episode_pending:
+                self._start_episode()
+            instruction = self._extract_instruction(obs)
+            canonical = self.adapter.obs_to_canonical(
+                obs, {"instruction": instruction, "episode_id": self.episode_id, "episode_step": self._obs_step}
+            )
+            self.payload_builder.observe(canonical, episode_step=self._obs_step)
+            self._obs_step += 1
+            self._obs_recorded = True
 
     def get_action(self, obs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Return ``{"actions": [one action dict], "chunk_end": bool, "end_check": str}`` for the current observation."""
+        """Return action(s) for the current observation (whole chunk for official-aligned vpp2_ee16)."""
         if obs is not None:
             self._obs = obs
+            self._obs_recorded = False
         if self._obs is None:
             raise RuntimeError("get_action called before any observation")
         if self._new_episode_pending:
             self._start_episode()
         step = self.episode_step
-        instruction = str(self._obs.get("instruction") or "")
+        instruction = self._extract_instruction(self._obs)
         canonical = self.adapter.obs_to_canonical(
             self._obs, {"instruction": instruction, "episode_id": self.episode_id, "episode_step": step}
         )
@@ -256,6 +301,72 @@ class RoboDojoPolicyModel:
             "episode_step": step,
             "instruction": instruction,
         }
+        if self.action_bridge in _SINGLE_ENV_CHUNKED_BRIDGES:
+            if getattr(self.payload_builder, "tracks_step_history", False):
+                if not self._obs_recorded:
+                    if self._obs_step != step:
+                        raise RuntimeError(
+                            f"{self.action_bridge} expected consecutive obs_step={step}, got {self._obs_step}"
+                        )
+                    self.payload_builder.observe(canonical, episode_step=self._obs_step)
+                    self._obs_step += 1
+                    self._obs_recorded = True
+                elif self._obs_step != step + 1:
+                    raise RuntimeError(
+                        f"{self.action_bridge} expected obs_step={step + 1} after update_obs, got {self._obs_step}"
+                    )
+            model_kwargs = self.payload_builder.build(canonical, ctx)
+            start = time.perf_counter()
+            response = self.client.predict_action(
+                episode_id=self.episode_id,
+                episode_step=step,
+                disable_action_cache=self.disable_action_cache,
+                return_action_chunk=True,
+                **model_kwargs,
+            )
+            if not response.get("ok", False):
+                raise RuntimeError(f"Policy error: {response}")
+            data = response["data"]
+            rows = np.asarray(data["actions"], dtype=np.float32)
+            rows = rows.reshape(-1, rows.shape[-1]) if rows.ndim > 1 else rows.reshape(1, -1)
+            n_exec = 1
+            while not self.schedule.is_chunk_end(step + n_exec - 1):
+                n_exec += 1
+            if rows.shape[0] < n_exec:
+                raise RuntimeError(f"server returned {rows.shape[0]} actions, chunk needs {n_exec}")
+            rtt = time.perf_counter() - start
+            actions = []
+            for k in range(n_exec):
+                raw = rows[k : k + 1]
+                decode_ctx = {
+                    "current_joint": canonical["state_raw"]["joint"],
+                    "pi_state": model_kwargs.get("state"),
+                    "is_fresh_chunk": k == 0,
+                }
+                decoded = np.asarray(self.decoder(raw, decode_ctx), dtype=np.float32)
+                action = self.adapter.action_from_canonical(decoded[0])
+                self.payload_builder.note_env_action(decoded[0])
+                self._record(
+                    step + k,
+                    instruction,
+                    raw[0],
+                    action,
+                    k == n_exec - 1,
+                    data if k == 0 else {},
+                    rtt if k == 0 else 0.0,
+                )
+                actions.append(action)
+            self._flush_trace()
+            self.episode_step += n_exec
+            self._obs = None
+            self._obs_recorded = False
+            return {
+                "actions": actions,
+                "chunk_end": True,
+                "end_check": self.episode_end_check,
+                "update_obs_in_chunk": True,
+            }
+
         model_kwargs = self.payload_builder.build(canonical, ctx)
         start = time.perf_counter()
         response = self.client.predict_action(
@@ -301,8 +412,20 @@ class RoboDojoPolicyModel:
         """Keep the latest observation of every env in the batch (keyed by ``env_idx``)."""
         if self._new_episode_pending:
             self._start_batch()
+        tracks_history = bool(getattr(self.payload_builder, "tracks_step_history", False))
         for item in obs:
-            self._batch_obs[int(item["env_idx"])] = item
+            idx = int(item["env_idx"])
+            self._batch_obs[idx] = item
+            if tracks_history:
+                if idx not in self._envs or self._envs[idx].batch != self._batch_index:
+                    self._envs[idx] = self._new_env(idx)
+                env = self._envs[idx]
+                instruction = self._extract_instruction(item)
+                canonical = self.adapter.obs_to_canonical(
+                    item, {"instruction": instruction, "episode_id": env.episode_id, "episode_step": env.obs_step}
+                )
+                env.builder.observe(canonical, episode_step=env.obs_step)
+                env.obs_step += 1
 
     def get_action_batch(self, obs: Sequence[int]) -> List[List[Dict[str, Any]]]:
         """Per env in ``obs`` (env indices, the official call convention): the rest of its chunk.
@@ -347,6 +470,23 @@ class RoboDojoPolicyModel:
         return env
 
     # ── internals ────────────────────────────────────────────────────
+    def _extract_instruction(self, obs: Dict[str, Any]) -> str:
+        """Extract the task prompt; ``vpp2_ee16`` matches the official VPP2 fallback chain."""
+        if self.action_bridge != "vpp2_ee16":
+            return str(obs.get("instruction") or "")
+        fallback = "follow the instruction"
+        value = obs.get("task_instruction")
+        if value is None:
+            value = obs.get("instruction", obs.get("instructions"))
+        if isinstance(value, (list, tuple)):
+            return str(value[0]) if value else fallback
+        if value is None:
+            return fallback
+        if hasattr(value, "item"):
+            value = value.item()
+        text = str(value).strip()
+        return text if text else fallback
+
     def _tag(self) -> str:
         """``<episode_tag>/`` when set, else empty: part of every episode id."""
         return f"{self.episode_tag}/" if self.episode_tag else ""
@@ -366,7 +506,12 @@ class RoboDojoPolicyModel:
         if obs is None:
             raise RuntimeError(f"get_action_batch: no observation for env {idx}")
         step = env.step
-        instruction = str(obs.get("instruction") or "")
+        if getattr(env.builder, "tracks_step_history", False) and env.obs_step - 1 != step:
+            raise RuntimeError(
+                f"History-tracking bridge {self.action_bridge!r} expected per-step observations up to "
+                f"step {step}, but observed {env.obs_step} steps; disable benchmark.skip_intra_chunk_obs"
+            )
+        instruction = self._extract_instruction(obs)
         canonical = self.adapter.obs_to_canonical(
             obs, {"instruction": instruction, "episode_id": env.episode_id, "episode_step": step}
         )
@@ -421,7 +566,7 @@ class RoboDojoPolicyModel:
                 "step": int(step),
                 "instruction": instruction if step == 0 else None,
                 "raw_action": np.asarray(raw).tolist(),
-                "env_action": action,
+                "env_action": _jsonable_action(action),
                 "chunk_end": bool(self.schedule.is_chunk_end(step)),
                 "inference_latency_ms": data.get("inference_latency_ms"),
                 "rtt_ms": round(rtt_sec * 1000.0, 3),
@@ -444,6 +589,8 @@ class RoboDojoPolicyModel:
             f"robodojo/{self.task_name}/seed{self.seed}/{self._tag()}ep{self.episode_index:04d}"
         )
         self.episode_step = 0
+        self._obs_step = 0
+        self._obs_recorded = False
         self._new_episode_pending = False
         self._trace = []
         self.payload_builder.reset(self.episode_id)
@@ -458,7 +605,7 @@ class RoboDojoPolicyModel:
                 "step": int(step),
                 "instruction": instruction if step == 0 else None,
                 "raw_action": np.asarray(raw).tolist(),
-                "env_action": action,
+                "env_action": _jsonable_action(action),
                 "chunk_end": bool(chunk_end),
                 "inference_latency_ms": data.get("inference_latency_ms"),
                 "rtt_ms": round(rtt_sec * 1000.0, 3),

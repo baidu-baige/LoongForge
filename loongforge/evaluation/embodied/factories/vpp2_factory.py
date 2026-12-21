@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""VPP2 LIBERO inference factory; registration mirrors FastWAM, protocol is frozen."""
+"""VPP2 inference factory for released LIBERO original2000 and RoboDojo EE16 100k."""
 
 from __future__ import annotations
 
@@ -22,30 +22,23 @@ VPP2EvalConfig = VPP2InferConfig
 
 @register_factory("vpp2")
 class VPP2ModelFactory:
-    """Released compact Action30k / Video10k only; random init is rejected."""
+    """Released VPP2 checkpoints only; random init is rejected."""
 
     model_config_cls = VPP2InferConfig
 
     @classmethod
     def build(cls, model_cfg: VPP2InferConfig, server_args: EvalServerArgs) -> PredictActionModelSpec:
-        """Build a wrapper that preloads stats so the generic server can warm up.
-
-        Args:
-            model_cfg: inference config freezing the original2000 protocol and architecture.
-            server_args: generic eval server args (checkpoint, stats, device).
-
-        Returns:
-            A ``PredictActionModelSpec`` with the inference model and protocol metadata.
-
-        Raises:
-            ValueError: random init, chunk length or tokenizer override violates the release.
-        """
+        """Build a wrapper that preloads stats so the generic server can warm up."""
         import torch
 
         if server_args.random_init:
-            raise ValueError("VPP2 LIBERO eval requires released checkpoints; random_init is unsupported")
-        if server_args.chunk_execute_steps not in (0, 10):
-            raise ValueError("VPP2 original2000 executes exactly 10 steps per 32-step chunk")
+            raise ValueError("VPP2 eval requires released checkpoints; random_init is unsupported")
+        is_robodojo = model_cfg.protocol == "robodojo_ee16"
+        expected_exec = 24 if is_robodojo else 10
+        if server_args.chunk_execute_steps not in (0, expected_exec):
+            raise ValueError(
+                f"VPP2 {model_cfg.protocol} executes exactly {expected_exec} steps per 32-step chunk"
+            )
         if server_args.device.startswith("cuda") and not torch.cuda.is_available():
             # Never fall back to CPU silently: 14B-model CPU inference would stall the run.
             raise RuntimeError(
@@ -54,8 +47,8 @@ class VPP2ModelFactory:
             )
         device = torch.device(server_args.device)
         logging.getLogger(__name__).info(
-            "VPP2 device: requested=%s resolved=%s cuda_available=%s visible=%s",
-            server_args.device, device, torch.cuda.is_available(),
+            "VPP2 device: protocol=%s requested=%s resolved=%s cuda_available=%s visible=%s",
+            model_cfg.protocol, server_args.device, device, torch.cuda.is_available(),
             os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
         stats_path = server_args.dataset_statistics_path or model_cfg.dataset_statistics_path
@@ -67,7 +60,7 @@ class VPP2ModelFactory:
                 expected = Path(expected_tokenizer).expanduser().resolve()
                 if override != expected:
                     raise ValueError(
-                        "VPP2 original2000 forbids a server tokenizer override "
+                        f"VPP2 {model_cfg.protocol} forbids a server tokenizer override "
                         f"different from model.tokenizer_model_id: {override} != {expected}"
                     )
         model = VPP2InferModel.from_pretrained(
@@ -84,19 +77,20 @@ class VPP2ModelFactory:
             "tokenizer_path": server_args.tokenizer_path or model_cfg.tokenizer_model_id,
             "random_init": False,
             "loongforge_root": server_args.loongforge_root,
-            "action_dim": 7,
-            "state_dim": 8,
+            "action_dim": 16 if is_robodojo else 7,
+            "state_dim": 16 if is_robodojo else 8,
             "action_horizon": 32,
-            "chunk_execute_steps": 10,
-            "num_camera_views": 2,
+            "chunk_execute_steps": expected_exec,
+            "num_camera_views": 3 if is_robodojo else 2,
             "supports_batching": False,
-            "protocol": "original2000",
+            "protocol": model_cfg.protocol,
             "num_inference_steps": 10,
-            "sigma_shift": 5.0,
+            "sigma_shift": 1.0 if is_robodojo else 5.0,
             "num_video_frames": 17,
             "text_cfg_scale": 1.0,
-            "seed": 42,
-            "video_seed": 43,
+            "seed": 1 if is_robodojo else 42,
+            "video_seed": 1000004 if is_robodojo else 43,
             "rand_device": "cpu",
-            "gripper_postprocessed": True,
+            "gripper_postprocessed": not is_robodojo,
+            "strict_episode_step_cache": is_robodojo,
         })
