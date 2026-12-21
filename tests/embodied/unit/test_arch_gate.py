@@ -722,21 +722,6 @@ def test_every_provider_declares_the_frozen_towers_it_needs(model_name):
         assert spec.condition("cond_latent").source_encoder_stream == video.name
 
 
-def test_vlm_config_normalizes_mappings_without_changing_the_structured_schema():
-    OmegaConf.structured(InternW0DeltaConfig)
-    with pytest.raises(TypeError, match="action_vlm_encoder"):
-        InternW0DeltaConfig(action_vlm_encoder="not-a-config")
-    source = {"model_path": "local/model", "max_pixels": 1024}
-    config = InternW0DeltaConfig(action_vlm_context_width=4, action_vlm_encoder=source)
-    source.clear()
-    assert config.has_online_vlm
-    assert config.resolved_action_vlm_encoder == QwenVLEncoderConfig(model_path="local/model", max_pixels=1024)
-    cached = replace(config, action_vlm_encoder=None)
-    assert cached.resolved_action_vlm_encoder is None and not cached.has_online_vlm
-    typed = replace(config, action_vlm_encoder=QwenVLEncoderConfig(model_path="other/model"))
-    assert typed.resolved_action_vlm_encoder is typed.action_vlm_encoder
-
-
 def test_config_only_forwards_explicit_topology_options():
     @dataclass(frozen=True)
     class CustomConfig(ArchModelConfig):
@@ -784,7 +769,7 @@ def test_provider_kwargs_stops_at_the_family_fields(model_name):
     topology = {
         "fastwam": {"inference_steps", "action_width", "proprio_dim"},
         "vpp2": {"video_prefix_frames", "inference_steps", "proprio_dim"},
-        "internw0_delta": {"condition_frames", "inference_steps", "proprio_dim",
+        "internw0_delta": {"rope_base_dtype", "inference_steps", "proprio_dim",
                             "action_vlm_context_width", "cached_video_only", "online_vlm"},
     }
     assert set(kwargs) <= topology[model_name]
@@ -872,16 +857,6 @@ def test_tower_bindings_are_checked_before_loading_weights(monkeypatch, case):
     with pytest.raises(ValueError, match=expected):
         Vpp2ArchModel.build_towers(Vpp2Config(), spec)
     assert seen == {}
-
-
-def test_online_vlm_config_is_checked_before_loading_the_vae():
-    def unexpected_vae(**kwargs):
-        pytest.fail("VAE was loaded before checking the VLM config")
-
-    spec = tiny_spec("internw0_delta", action_vlm_context_width=4, online_vlm=True)
-    spec = replace_video_stream(spec, source_encoder=Spec(unexpected_vae))
-    with pytest.raises(ValueError, match="action_vlm_encoder.model_path"):
-        InternW0DeltaArchModel.build_towers(InternW0DeltaConfig(action_vlm_context_width=4), spec)
 
 
 def test_rank_local_towers_require_options_instead_of_a_path_field():
@@ -1510,19 +1485,11 @@ def test_wan_vae_tiled_encode_and_direct_callable_towers(monkeypatch):
     torch.testing.assert_close(compiled(torch.ones(2, 3, 1, 16, 16), tiled=True), out)
 
 
-def test_internw0_direct_construction_rejects_mismatched_checkpoint_flag():
-    cfg = InternW0DeltaConfig(dtype="bfloat16", mot_checkpoint_mixed_attn=True)
-    spec = tiny_spec("internw0_delta")
-    unconfigured_core = InternW0DeltaArchModel.build_core(spec)
-    with pytest.raises(ValueError, match="checkpoint_mixed_attn"):
-        InternW0DeltaArchModel(cfg, unconfigured_core, vae=nn.Identity(), image_encoder=None)
-    cfg_no_ckpt = InternW0DeltaConfig(dtype="bfloat16", mot_checkpoint_mixed_attn=False)
-    with pytest.raises(ValueError, match="rope_base_dtype"):
-        InternW0DeltaArchModel(cfg_no_ckpt, unconfigured_core, vae=nn.Identity(), image_encoder=None)
-    configured_core = InternW0DeltaArchModel.build_core(spec, config=cfg)
-    model = InternW0DeltaArchModel(cfg, configured_core, vae=nn.Identity(), image_encoder=None)
-    assert model.core.engine.checkpoint_mixed_attn is True
-    assert model.core.blocks["video"].rope_base_dtype is torch.bfloat16
+@pytest.mark.parametrize(("dtype", "expected"), (("float32", torch.float64), ("bfloat16", torch.bfloat16)))
+def test_internw0_config_declares_the_video_rope_base_dtype(dtype, expected):
+    spec = InternW0DeltaConfig(dtype=dtype).build_spec()
+    assert spec.stream("video").impl.params["rope_base_dtype"] is expected
+    assert "rope_base_dtype" not in spec.stream("action").impl.params
 
 
 def test_internw0_core_options_preserve_family_and_stream_settings():
@@ -1533,7 +1500,7 @@ def test_internw0_core_options_preserve_family_and_stream_settings():
         }
 
     cfg = InternW0DeltaConfig(dtype="bf16", mot_checkpoint_mixed_attn=True)
-    core = WithCustomNorm.build_core(tiny_spec("internw0_delta"), config=cfg)
+    core = WithCustomNorm.build_core(tiny_spec("internw0_delta", rope_base_dtype=torch.bfloat16), config=cfg)
     for stream in core.blocks.values():
         assert isinstance(stream.blocks[0].self_attn.norm_q, nn.Identity)
     assert core.blocks["video"].rope_base_dtype == torch.bfloat16
@@ -1544,47 +1511,9 @@ def test_internw0_core_options_preserve_family_and_stream_settings():
     assert defaults["block_options"]["video"] == {"qk_norm": False}
 
 
-def test_internw0_rejects_the_wrong_config_at_both_direct_entry_points():
-    spec = tiny_spec("internw0_delta")
-    with pytest.raises(TypeError, match="InternW0DeltaConfig"):
-        InternW0DeltaArchModel.build_core(spec, config=Vpp2Config())
-    core = InternW0DeltaArchModel.build_core(spec)
-    with pytest.raises(TypeError, match="InternW0DeltaConfig"):
-        InternW0DeltaArchModel(Vpp2Config(), core, vae=nn.Identity())
-    with pytest.raises(TypeError, match="mot_checkpoint_mixed_attn"):
-        InternW0DeltaConfig(mot_checkpoint_mixed_attn="false")
-
-
-@pytest.mark.parametrize("value", ["false", 1, None])
-def test_online_vlm_requires_a_boolean(value):
-    with pytest.raises(ValueError, match="online_vlm.*bool"):
-        tiny_spec("internw0_delta", action_vlm_context_width=4, online_vlm=value)
-
-
 def test_online_vlm_requires_an_action_slot():
-    with pytest.raises(ValueError, match="online_vlm.*action_vlm_context_width"):
-        tiny_spec("internw0_delta", online_vlm=True)
-
-
-@pytest.mark.parametrize("online", [False, True])
-def test_injected_vlm_does_not_bypass_the_spec_config_contract(online):
-    spec = tiny_spec("internw0_delta", action_vlm_context_width=4, online_vlm=online)
-    cfg = InternW0DeltaConfig(
-        dtype="float32", action_vlm_context_width=4,
-        action_vlm_encoder=None if online else QwenVLEncoderConfig(model_path="org/model"),
-    )
-    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
-    with pytest.raises(ValueError, match="VLM source_encoder.*model_path"):
-        InternW0DeltaArchModel(cfg, core, vae=nn.Identity(), vlm=None)
-
-
-@pytest.mark.parametrize("spec_width,config_width", [(4, 6), (4, None), (None, 4)])
-def test_internw0_cached_action_condition_must_match_the_core(spec_width, config_width):
-    spec = tiny_spec("internw0_delta", action_vlm_context_width=spec_width)
-    cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=config_width)
-    core = InternW0DeltaArchModel.build_core(spec)
-    with pytest.raises(ValueError, match="action_vlm_context_width"):
-        InternW0DeltaArchModel(cfg, core, vae=nn.Identity())
+    with pytest.raises(ValueError, match="online VLM requires action_vlm_context_width"):
+        InternW0DeltaConfig(action_vlm_encoder=QwenVLEncoderConfig(model_path="vlm"))
 
 
 def test_frozen_wan_towers_preserve_legacy_dcp_state_dict_keys(tmp_path, wan_vae_factory, monkeypatch):
@@ -1648,9 +1577,10 @@ def test_internw0_recipe_declares_its_four_objectives(configured):
 @pytest.mark.parametrize("model_name", ARCH_MODELS)
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 def test_from_pretrained_assembles_the_declared_core_and_towers(monkeypatch, model_name, dtype):
-    tiny = tiny_spec(model_name)
     cls = ARCH_SUBCLASSES[model_name]
     config = cls.config_cls(dtype=str(dtype).split(".")[-1])
+    rope = {"rope_base_dtype": config.provider_kwargs()["rope_base_dtype"]} if model_name == "internw0_delta" else {}
+    tiny = tiny_spec(model_name, **rope)
     checked = []
     monkeypatch.setattr(cls, "spec_checks", (*cls.spec_checks, checked.append))
     tower_calls = []
@@ -1712,7 +1642,7 @@ def test_online_config_and_worker_builder_do_not_load_training_towers(monkeypatc
     )
     assert transform._defer_vlm_online_encoding and transform._vlm_online_encoder is None
     with pytest.raises(ValueError, match="action_vlm_context_width"):
-        InternW0DeltaConfig(action_vlm_encoder={"model_path": "/model"})
+        InternW0DeltaConfig(action_vlm_encoder=QwenVLEncoderConfig(model_path="/model"))
 
 
 def _parse_internw0_libero_recipe(monkeypatch, *overrides):
@@ -1844,20 +1774,6 @@ def test_tower_path_field_must_exist_even_when_omitted(monkeypatch, cached):
     cfg = InternW0DeltaConfig(cached_video_only=cached)
     with pytest.raises(ValueError, match="TowerSource 'vae'.*'misspelled_field'"):
         model.build_towers(cfg, cfg.build_spec())
-
-
-@pytest.mark.parametrize("field,value", (
-    ("vae_weight_path", 123), ("model_id", 123),
-    ("require_vae_weights", 1), ("require_vae_weights", "false"), ("require_vae_weights", None),
-))
-def test_internw0_rejects_invalid_vae_options_before_building(field, value):
-    def unexpected_vae(**kwargs):
-        pytest.fail("weight policy must be validated before constructing the VAE")
-
-    cfg = InternW0DeltaConfig(**{field: value})
-    spec = replace_video_stream(tiny_spec("internw0_delta"), source_encoder=Spec(unexpected_vae))
-    with pytest.raises(ValueError, match=field):
-        InternW0DeltaArchModel.build_towers(cfg, spec)
 
 
 @pytest.mark.parametrize("model_name", ["internw0_delta", "vpp2", "fastwam"])

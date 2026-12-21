@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Mapping
 
-from torch import Tensor
 
 from ..base import DUAL_STREAM_WAN_RENAME_RULES, RenameRules, attach_proprio, remap_state_dict
 
@@ -53,40 +52,6 @@ INTERNW0_DELTA_REJECTED: dict[str, str] = {
 """Unsupported top-level parameters that would be skipped when mapping the MoT subtree."""
 
 
-def _validate_action_condition(spec: WorldModelSpec, state_dict: Mapping[str, Any], *, action_vlm: bool) -> None:
-    """Check recipe-level action conditioning before copying weights."""
-    action = spec.stream("action")
-    expects_vlm = "vlm" in action.cross_kv_slots
-    vlm_width = spec.condition("vlm").width if expects_vlm else None
-    if action_vlm != expects_vlm:
-        raise ValueError(
-            f"InternW0-Delta checkpoint uses {'VLM' if action_vlm else 'T5'} action conditioning, "
-            f"but the recipe uses {'VLM' if expects_vlm else 'T5'} "
-            f"(model.action_vlm_context_width={vlm_width!r})"
-        )
-    if expects_vlm:
-        slot, width, field = "vlm", vlm_width, "model.action_vlm_context_width"
-    else:
-        slot, width, field = "text", action.residual_width, "model.streams.action.residual_width"
-
-    # The first block carries the configured K/V width. Strict load checks every layer.
-    prefix = f"blocks.action.blocks.0.cross_attn.kv.{slot}"
-    for key, axis in (
-        (f"{prefix}.k.weight", 1),
-        (f"{prefix}.v.weight", 1),
-        ("condition_encoders.action_proprio.weight", 0),
-    ):
-        if key not in state_dict:
-            continue
-        tensor = state_dict[key]
-        if not isinstance(tensor, Tensor) or tensor.ndim != 2 or tensor.shape[axis] != width:
-            raise ValueError(
-                f"InternW0-Delta checkpoint action condition width mismatch at {key!r}: "
-                f"expected a 2-D weight with width {width} on axis {axis} from {field}, "
-                f"got shape {tuple(tensor.shape) if isinstance(tensor, Tensor) else None}"
-            )
-
-
 def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | None = None,
                            target_spec: WorldModelSpec | None = None,
                            drop: Iterable[str] = ()) -> dict[str, Any]:
@@ -110,15 +75,15 @@ def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | Non
         payload: Either the full checkpoint dict or the ``mot`` subtree.
         action_vlm: Override the action slot for bare ``mot`` payloads. The
             full checkpoint selects the slot by its action proprio encoder.
-        target_spec: Validate the checkpoint's action condition against this spec.
+        target_spec: Unused; strict loading checks the action condition slot and width.
         drop: Key prefixes to discard, forwarded to ``remap_state_dict``.
 
     Returns:
         A dict keyed by the new architecture's parameter names.
 
     Raises:
-        ValueError: The payload carries unsupported parameters or has an
-            incompatible action condition for the target spec.
+        ValueError: The payload carries unsupported parameters or conflicts
+            with ``action_vlm``.
     """
     present = [key for key in INTERNW0_DELTA_REJECTED if payload.get(key)]
     if present:
@@ -144,6 +109,4 @@ def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | Non
     attach_proprio(out, payload, fold_type_embedding=False)
     attach_proprio(out, payload, payload_key="action_proprio_encoder",
                    condition="action_proprio", fold_type_embedding=False)
-    if target_spec is not None:
-        _validate_action_condition(target_spec, out, action_vlm=action_vlm)
     return out

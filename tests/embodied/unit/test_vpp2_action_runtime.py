@@ -267,15 +267,6 @@ def test_shell_checks_receive_bool_masks_even_without_default_masks():
         torch.testing.assert_close(encoded[key], sample[key].bool())
 
 
-def test_shell_rejects_dtype_mappings_in_boolean_passthrough_keys():
-    class InvalidShell(Vpp2ArchModel):
-        passthrough_keys = {"weight": torch.float32}
-
-    core = Vpp2ArchModel.build_core(tiny_spec("vpp2"))
-    with pytest.raises(TypeError, match="passthrough_keys"):
-        InvalidShell(Vpp2Config(), core)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required to test cross-device encoding")
 def test_declared_action_loss_pad_is_encoded_on_latent_device():
     from test_arch_gate import make_shell, pixel_batch

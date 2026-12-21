@@ -124,15 +124,25 @@ def test_recipe_probes_materialize_the_required_vlm_mask(capsys):
 
 
 def test_timestep_probe_detects_incorrect_query_modulation(capsys, monkeypatch):
-    from loongforge.embodied.model.arch.streams.blocks import WanDeltaVideoStream
+    from loongforge.embodied.model.arch.streams.blocks import WanVideoStream
 
-    original = WanDeltaVideoStream._append_query_modulation
+    original = WanVideoStream._append_delta_queries
 
-    def corrupt_query(self, real, modulation):
-        result = original(self, real, modulation)
+    def corrupt_query(self, tokens, t_embed, modulation):
+        tokens, result = original(self, tokens, t_embed, modulation)
         result[:, modulation.shape[1]:] += 1
-        return result
+        return tokens, result
 
-    monkeypatch.setattr(WanDeltaVideoStream, "_append_query_modulation", corrupt_query)
+    monkeypatch.setattr(WanVideoStream, "_append_delta_queries", corrupt_query)
     output = run(capsys, "timestep", "internw0_delta")
     assert "query modulation matches zero timestep=False" in output
+
+
+@pytest.mark.parametrize("model_type", ("fastwam", "vpp2"))
+def test_video_streams_without_a_delta_segment_own_no_queries(model_type):
+    from loongforge.embodied.model.arch.streams.blocks import WanVideoStream
+
+    model = arch_probe.world(arch_probe.tiny_spec(model_type))
+    videos = [block for block in model.blocks.values() if isinstance(block, WanVideoStream)]
+    assert videos and all(block.future_delta_queries is None for block in videos)
+    assert not any("future_delta_queries" in key for key in model.state_dict())

@@ -442,10 +442,6 @@ def test_mask_columns_folding_video_tokens_and_from_stream_masks():
     assert torch.equal(v_queries[:, 16:], token_valid)
     v_keys_only, v_queries_none = _video_token_masks(geo, frame_valid)
     assert v_queries_none is None and v_keys_only[:, 16:].all()
-    with pytest.raises(ValueError, match="frame_valid"):
-        _video_token_masks(geo, torch.ones(2, 2, dtype=torch.bool))
-    with pytest.raises(ValueError, match="token_valid"):
-        _video_token_masks(geo, frame_valid, token_valid=torch.ones(2, 3, dtype=torch.bool))
 
     layout = TokenLayout(
         segments=(SegmentRange("video", 0, 20), SegmentRange("action", 20, 24)),

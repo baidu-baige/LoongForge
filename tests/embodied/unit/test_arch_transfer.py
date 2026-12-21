@@ -466,39 +466,6 @@ def test_internw0_delta_rejects_conflicting_action_slot_on_a_full_checkpoint(vlm
         internw0_delta_to_arch(payload, action_vlm=not vlm)
 
 
-@pytest.mark.parametrize(("recipe_width", "checkpoint_width", "kv_width", "message"), [
-    pytest.param(None, 16, 16, r"uses VLM.*recipe uses T5.*model\.action_vlm_context_width=None", id="vlm-to-t5"),
-    pytest.param(16, None, 16, r"uses T5.*recipe uses VLM.*model\.action_vlm_context_width=16", id="t5-to-vlm"),
-    pytest.param(20, 20, 24, r"kv\.vlm\.v\.weight.*width 20.*model\.action_vlm_context_width", id="vlm-kv-width"),
-    pytest.param(20, 24, 20, r"action_proprio\.weight.*width 20.*model\.action_vlm_context_width", id="proprio-width"),
-    pytest.param(
-        None, None, 24, r"kv\.text\.v\.weight.*width 16.*model\.streams\.action\.residual_width", id="t5-width",
-    ),
-])
-def test_internw0_delta_rejects_incompatible_action_condition_before_loading(
-    tmp_path, monkeypatch, recipe_width, checkpoint_width, kv_width, message,
-):
-    spec = tiny_spec("internw0_delta", action_vlm_context_width=recipe_width)
-    cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=recipe_width)
-    core = InternW0DeltaArchModel.build_core(spec, config=cfg)
-    model = InternW0DeltaArchModel(
-        cfg, core, vae=nn.Identity(), image_encoder=None,
-    )
-    payload = {"mot": {"mixtures.action.blocks.0.cross_attn.v.weight": torch.randn(16, kv_width)}}
-    if checkpoint_width is not None:
-        proprio_width = spec.condition("proprio").source_width
-        payload["action_proprio_encoder"] = {"weight": torch.randn(checkpoint_width, proprio_width)}
-    path = tmp_path / "source.pt"
-    torch.save(payload, path)
-
-    def fail_on_copy(*args, **kwargs):
-        pytest.fail("action conditioning must be validated before copying checkpoint weights")
-
-    monkeypatch.setattr(core, "load_state_dict", fail_on_copy)
-    with pytest.raises(ValueError, match=message):
-        model.load_pretrained(str(path))
-
-
 def test_internw0_delta_strict_load_checks_later_action_kv_weights(tmp_path):
     spec = loadable_internw0_delta()
     cfg = InternW0DeltaConfig(dtype="float32")

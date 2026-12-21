@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AttentionMaskBuilder", "AttentionPlan", "Capability",
     "Scenario", "CompiledMask", "LayerAttentionOverride", "KNOWN_BACKENDS",
-    "pack_key_masks", "validate_attention_masks",
+    "pack_key_masks", "validate_attention_masks", "ATTENTION_KEYS_VALID",
 ]
 
 KNOWN_BACKENDS = ("dense", "sdpa", "flex", "varlen")
@@ -84,6 +84,10 @@ def _block_mask(structural: Tensor, *, block_size: int,
                              BLOCK_SIZE=block_size)
 
 
+ATTENTION_KEYS_VALID = "attention_keys_valid"
+"""Batch key of the host bool reporting that every sample-dependent attention key is valid."""
+
+
 @dataclass(frozen=True)
 class AttentionPlan:
     """Carrier of I1. The two-channel split is what makes this refactor fast.
@@ -103,11 +107,15 @@ class AttentionPlan:
         structural: Batch-shared structural visibility, or None for all visible.
         key_valid: Per-sample valid bits, or None for all valid.
         layout: The layout these channels came from.
+        keys_all_valid: Host-side report that ``key_valid`` is all True, or
+            None when unknown. It lets a flex engine drop the key mask
+            without a device sync.
     """
 
     structural: Tensor | None = None    # [total, total] bool, shared; None = all visible
     key_valid: Tensor | None = None     # [B, total] bool, per-sample; None = all valid
     layout: TokenLayout | None = None   # Source layout; lets B assert order (C8)
+    keys_all_valid: bool | None = None
     # structural=None is **the normal case for a monolithic model**
     # (interfaces §2.3): one stream and no causality means all visible, and then
     # materializing an all-True [L, L] tensor is pure wasted memory and blocks
