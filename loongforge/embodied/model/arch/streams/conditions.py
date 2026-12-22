@@ -15,16 +15,18 @@ never meet.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 import torch
 from torch import Tensor
 
 from ..spec.core import Spec
+from .source_cache import CachedSourceRows
 
-__all__ = ["InjectionKind", "Condition", "ConditionBus", "ConditionSpec"]
+__all__ = ["InjectionKind", "Condition", "ConditionBus", "ConditionSpec", "ConditionValueMask", "FeaturePadMask"]
 
 
 class InjectionKind(Enum):
@@ -211,6 +213,36 @@ class ConditionBus:
         return iter(self.conditions.values())
 
 
+ConditionValueMask = Callable[[Mapping[str, Any], Tensor], Tensor | None]
+"""``fn(sample, raw) -> bool validity mask | None`` for a raw condition input."""
+
+
+@dataclass(frozen=True)
+class FeaturePadMask:
+    """Validity of the feature columns of a raw ``[B, D]`` or ``[B, T, D]`` input.
+
+    ``pad_key`` holds a bool ``[D]``, ``[1, D]`` or ``[B, D]`` mask that is
+    True on padded columns. It is shared by every step of a sequence input.
+    """
+
+    pad_key: str
+
+    def __call__(self, sample: Mapping[str, Any], raw: Tensor) -> Tensor | None:
+        pad = sample.get(self.pad_key)
+        if pad is None:
+            return None
+        if pad.ndim == 1:
+            pad = pad.unsqueeze(0)
+        if pad.ndim == 2 and pad.shape[0] == 1:
+            pad = pad.expand(raw.shape[0], -1)
+        if pad.shape != raw.shape[:1] + raw.shape[-1:]:
+            raise ValueError(f"{self.pad_key} must match the condition input width and batch")
+        pad = pad.to(device=raw.device, dtype=torch.bool)
+        if raw.ndim == 3:
+            pad = pad.unsqueeze(1)
+        return ~pad
+
+
 @dataclass(frozen=True)
 class ConditionSpec:
     """Declaration of one condition, resolved at construction time.
@@ -251,8 +283,10 @@ class ConditionSpec:
             ``value = encoder(source_encoder(raw))``.
         source_encoder_stream: Reuse this stream's frozen encoder for the
             condition's pixels. Mutually exclusive with ``source_encoder``.
-        preprocess_source: The sample preparation hook supplies this input,
-            using cached values or the condition's frozen encoder.
+        source_cache: Row cache feeding ``source_key`` and ``mask_key``. The
+            shell validates it and fills the cache misses with this
+            condition's rank-local ``source_encoder``, which may be None
+            while every row is a hit.
         source_key: Batch key holding the raw input. It always names the raw
             source regardless of ``encoder``: when ``encoder`` is not None,
             ``value = encoder(batch[source_key])``.
@@ -269,6 +303,10 @@ class ConditionSpec:
         enabled: [YAML] Set False to switch this condition off.
         dropout_prob: [YAML] Condition dropout probability used for CFG.
         require_mask: Require the declared cross-attention key mask in each batch.
+        value_mask: Optional ``fn(sample, raw) -> bool mask | None`` for a
+            batch-supplied raw input. The shell zeroes the elements where the
+            mask is False before any step selection or encoder runs. None from
+            the hook means every element is valid.
     """
 
     name: str
@@ -285,13 +323,16 @@ class ConditionSpec:
     dropout_prob: float = 0.0
     require_mask: bool = False
     source_encoder_stream: str | None = None
-    preprocess_source: bool = False
+    source_cache: CachedSourceRows | None = None
+    value_mask: ConditionValueMask | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.preprocess_source, bool):
-            raise ValueError(f"ConditionSpec({self.name!r}): preprocess_source must be a bool")
-        if self.preprocess_source and self.source_encoder_stream is not None:
-            raise ValueError(f"ConditionSpec({self.name!r}): preprocessing cannot share a stream encoder")
+        if self.source_cache is not None:
+            if self.source_encoder_stream is not None:
+                raise ValueError(f"ConditionSpec({self.name!r}): a source cache cannot share a stream encoder")
+            if self.source_key is None or self.mask_key is None or self.width is None:
+                raise ValueError(
+                    f"ConditionSpec({self.name!r}): a source cache requires source_key, mask_key and width")
         if self.source_encoder_stream is not None and self.source_encoder is not None:
             raise ValueError(
                 f"ConditionSpec({self.name!r}): source_encoder_stream and source_encoder are mutually exclusive"

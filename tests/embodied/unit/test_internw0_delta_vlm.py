@@ -32,9 +32,6 @@ from loongforge.embodied.data.datasets.transforms.registry import TransformBuild
 from loongforge.embodied.model.arch.factory.internw0_delta import spec as internw0_delta_spec_module
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
-from loongforge.embodied.model.arch.factory.internw0_delta.preprocess import (
-    _materialize_vlm_batch,
-)
 from loongforge.embodied.model.arch.streams.blocks import (
     QwenVLEncoderConfig,
     qwen_vl_encoder as qwen_vl_encoder_module,
@@ -99,7 +96,8 @@ def _materialize(batch, encoder):
     if encoder is not None:
         encoder.eval()
     condition = _tiny_spec(action_vlm_context_width=4).condition("vlm")
-    _materialize_vlm_batch(batch, encoder=encoder, condition=condition, device=torch.device("cpu"), dtype=torch.float32)
+    condition.source_cache.materialize(
+        batch, encoder=encoder, condition=condition, device=torch.device("cpu"), dtype=torch.float32)
 
 
 def test_all_hits_and_materialized_false_hits_do_not_call_encoder():
@@ -445,7 +443,7 @@ def test_online_encoder_is_built_once_before_first_batch_and_stays_out_of_checkp
     model.load_state_dict(cached.state_dict(), strict=True)
     cached.load_state_dict(model.state_dict(), strict=True)
     _encode_batch(cached, _collate([_hit(0)]))
-    with pytest.raises(RuntimeError, match="Online VLM cache misses require"):
+    with pytest.raises(RuntimeError, match=r"'vlm' cache misses require.*action_vlm_encoder\.model_path"):
         _encode_batch(cached, _collate([_miss(0)]))
     assert len(loader) == 1
 

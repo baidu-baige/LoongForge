@@ -29,7 +29,7 @@ from typing import Any, Protocol
 import torch
 from torch import Tensor
 
-from ..batch_inputs import BatchInputs, DeclaresBatchInputs, unwrap_batch_hook
+from ..batch_inputs import BatchInputs, DeclaresBatchInputs
 from ..diffusion.loss import LossSpec, WeightRamp
 from ..diffusion.spec import DiffusionSpec
 from ..geometry import GeometrySpec
@@ -819,7 +819,7 @@ class WorldModelSpec:
                     known_streams=known_streams,
                     tag="L3/V6",
                 )
-            for hook in (unwrap_batch_hook(loss.target_fn), loss.gate):
+            for hook in (loss.target_fn, loss.gate):
                 if isinstance(hook, SpecCheckable) and callable(hook.check):
                     hook.check(self, loss=loss.name)
             mask = self.effective_loss_mask(loss)

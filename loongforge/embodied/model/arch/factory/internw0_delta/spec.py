@@ -292,20 +292,21 @@ def _internw0_delta(config: Any = None, *,
                       targets=text_targets, width=4096, append_to="text",
                       source_width=proprio_dim,
                       encoder=Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}),
-                      source_key="proprio"),
+                      source_key="proprio", value_mask=preprocess.PROPRIO_VALUE_MASK),
     )
     if use_vlm:
         conditions += (
             ConditionSpec(name="vlm", kind=InjectionKind.CROSS_ATTENTION,
                           targets=("action",), width=action_vlm_context_width,
-                          preprocess_source=True,
+                          source_cache=preprocess.VLM_SOURCE_CACHE,
                           source_encoder=Spec(QwenVLEncoder) if online_vlm else None,
                           source_key="vlm_context_cache", mask_key="vlm_mask_cache",
                           require_mask=True),
             ConditionSpec(name="action_proprio", kind=InjectionKind.APPEND_TO_SLOT,
                           targets=("action",), width=action_vlm_context_width,
                           append_to="vlm", source_width=proprio_dim,
-                          encoder=Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}), source_key="proprio"),
+                          encoder=Spec(linear_token_encoder, {"encoder_cls": TypedTokenEncoder}),
+                          source_key="proprio", value_mask=preprocess.PROPRIO_VALUE_MASK),
         )
 
     return WorldModelSpec(

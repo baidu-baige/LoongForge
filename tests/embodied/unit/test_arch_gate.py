@@ -64,6 +64,7 @@ from loongforge.embodied.model.arch.factory import (ArchModelConfig,
 from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
+from loongforge.embodied.model.arch.streams.source_cache import CachedSourceRows
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.registry import MODEL_REGISTRY
@@ -923,11 +924,12 @@ def test_direct_construction_checks_required_local_towers_before_loading():
     WithRequiredText(cfg, core, **towers, text=nn.Identity())
 
 
-def test_preprocessing_tower_uses_the_declared_condition_name_and_stays_local_to_the_shell():
-    class WithText(Vpp2ArchModel):
-        def prepare_sample(self, sample, device):
-            return sample
+_TEXT_CACHE = CachedSourceRows(
+    indices_key="text_miss_indices", images_key="text_miss_images", view_mask_key="text_miss_view_mask",
+    prompts_key="text_miss_prompts", view_names_key="text_miss_view_names", hit_key="text_hit")
 
+
+def test_cached_source_tower_uses_the_declared_condition_name_and_stays_local_to_the_shell():
     calls = []
 
     def build_text(*, spec, device, dtype):
@@ -937,37 +939,51 @@ def test_preprocessing_tower_uses_the_declared_condition_name_and_stays_local_to
     cfg = Vpp2Config(dtype="float32")
     base = stub_towers(tiny_spec("vpp2"), {})
     spec = replace(base, conditions=tuple(
-        replace(c, preprocess_source=True, source_encoder=Spec(build_text)) if c.name == "text" else c
+        replace(c, source_cache=_TEXT_CACHE, source_encoder=Spec(build_text)) if c.name == "text" else c
         for c in base.conditions
     ))
-    with pytest.raises(ValueError, match="prepare_sample"):
-        Vpp2ArchModel.build_towers(cfg, spec)
-    towers = WithText.build_towers(cfg, spec)
-    model = WithText(cfg, WithText.build_core(spec), **towers)
+    towers = Vpp2ArchModel.build_towers(cfg, spec)
+    model = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **towers)
     model.train()
     assert calls == [(torch.device("cpu"), torch.float32)]
     assert not towers["text"].training and not towers["text"].weight.requires_grad
     assert not any(k.startswith("text.") for k in model.state_dict())
-    assert set(WithText.build_towers(cfg, base)) == {"vae", "image_encoder"}
+    assert set(Vpp2ArchModel.build_towers(cfg, base)) == {"vae", "image_encoder"}
 
 
-def test_preprocessing_cannot_rebind_the_family_clip_condition():
-    class WithPreprocessing(Vpp2ArchModel):
-        def prepare_sample(self, sample, device):
-            return sample
-
+def test_cached_source_cannot_rebind_the_family_clip_condition():
     spec = tiny_spec("vpp2")
     spec = replace(spec, conditions=tuple(
-        replace(c, preprocess_source=True) if c.name == "clip_image" else c for c in spec.conditions
+        replace(c, source_cache=replace(_TEXT_CACHE), mask_key="clip_mask") if c.name == "clip_image" else c
+        for c in spec.conditions
     ))
     with pytest.raises(ValueError, match="clip_image.*family tower"):
-        WithPreprocessing(Vpp2Config(), WithPreprocessing.build_core(spec), clip_image=None)
+        Vpp2ArchModel(Vpp2Config(), Vpp2ArchModel.build_core(spec), clip_image=None)
 
 
-@pytest.mark.parametrize("value", ["false", 0, None])
-def test_preprocessing_flag_requires_a_boolean(value):
-    with pytest.raises(ValueError, match="preprocess_source.*bool"):
-        replace(tiny_spec("vpp2").condition("text"), preprocess_source=value)
+@pytest.mark.parametrize("field", ["source_key", "mask_key", "width"])
+def test_cached_source_requires_the_keys_and_width_it_fills(field):
+    text = tiny_spec("vpp2").condition("text")
+    with pytest.raises(ValueError, match="source cache requires source_key, mask_key and width"):
+        replace(text, source_cache=_TEXT_CACHE, **{field: None})
+
+
+def test_cached_source_validates_the_rows_before_the_core_runs():
+    cfg = Vpp2Config(dtype="float32")
+    base = stub_towers(tiny_spec("vpp2"), {})
+    spec = replace(base, conditions=tuple(
+        replace(c, source_cache=_TEXT_CACHE) if c.name == "text" else c for c in base.conditions))
+    shell = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **Vpp2ArchModel.build_towers(cfg, spec))
+    batch = pixel_batch(shell)
+    encoded = shell.encode_batch(batch)
+    assert torch.equal(encoded["context"], batch["context"])
+    width = spec.condition("text").width
+    with pytest.raises(ValueError, match=f"context must have shape.*D={width}"):
+        shell.encode_batch({**batch, "context": batch["context"][..., :1]})
+    with pytest.raises(ValueError, match="text_hit must have shape"):
+        shell.encode_batch({**batch, "text_hit": torch.ones(1, 2, dtype=torch.bool)})
+    with pytest.raises(RuntimeError, match="'text' cache misses require a source encoder"):
+        shell.encode_batch({**batch, "text_miss_indices": torch.zeros(1, dtype=torch.long)})
 
 
 def test_build_towers_injects_the_weight_path_the_family_config_carries():
@@ -990,8 +1006,8 @@ def test_vpp2_condition_shares_the_declared_video_encoder():
     assert cond.source_encoder_stream == "video" and cond.source_encoder is None
     with pytest.raises(ValueError, match="source_encoder_stream.*mutually exclusive"):
         replace(cond, source_encoder=Spec(StubVAE))
-    with pytest.raises(ValueError, match="preprocessing cannot share"):
-        replace(cond, preprocess_source=True)
+    with pytest.raises(ValueError, match="source cache cannot share"):
+        replace(cond, source_cache=_TEXT_CACHE)
     cfg = Vpp2Config(dtype="float32")
     shell = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **Vpp2ArchModel.build_towers(cfg, spec))
     encoded = shell.encode_batch(pixel_batch(shell))

@@ -21,11 +21,7 @@ from ...towers import build_wan_vae
 from ..base import ArchCore, ArchModelConfig, resolve_dtype
 from ..families import DualStreamWanBase
 from .config import InternW0DeltaConfig
-from .preprocess import (
-    internw0_condition_transform,
-    internw0_target_latents,
-    prepare_internw0_sample,
-)
+from .preprocess import internw0_target_latents
 from .transfer import internw0_delta_to_arch
 
 __all__ = ["InternW0DeltaArchModel"]
@@ -83,6 +79,4 @@ class InternW0DeltaArchModel(DualStreamWanBase):
                 f"{config.action_vlm_context_width}")
 
     # Preprocessing hooks: bound as methods, so each receives the model.
-    prepare_sample = prepare_internw0_sample
     target_latents = internw0_target_latents
-    condition_transform = internw0_condition_transform
