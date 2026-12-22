@@ -95,6 +95,9 @@ class DualStreamWanBase(ArchModelBase):
     passthrough_keys: Tuple[str, ...] = ()
     """Boolean masks needed by shell checks when the spec does not already forward them."""
 
+    cast_streams: bool = True
+    """Cast non-video stream tensors to the model dtype; ``False`` keeps the dataset dtype for noising."""
+
     @classmethod
     def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
         if spec.geometry.prefix_latent_frames and cls.target_latents is None:
@@ -218,8 +221,8 @@ class DualStreamWanBase(ArchModelBase):
                 encoded_batch[stream_spec.batch_key] = video_latents
                 continue
             stream_tensor = self._require(sample, stream_spec.name).to(
-                device=video_latents.device, dtype=self._dtype)
-            if stream_spec.name == "action" and stream_tensor.shape != (
+                device=video_latents.device, dtype=self._dtype if self.cast_streams else None)
+            if stream_spec.name == "action" and stream_spec.raw_ndim in (None, 3) and stream_tensor.shape != (
                     batch_size, geometry.action_horizon,
                     geometry.action_dim):
                 raise ValueError(

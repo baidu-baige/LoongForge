@@ -11,9 +11,10 @@ by guessing an axis from a tensor shape.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from functools import lru_cache
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import torch
 from torch import Tensor
@@ -22,9 +23,12 @@ from .pairs import check_pairs, keys_of, pairs, value_of
 
 if TYPE_CHECKING:  # Annotation only: layout must not depend on L0/L2 at runtime
     from .geometry import GeometrySpec
+    from .spec.world import WorldModelSpec
     from .streams.spec import StreamSpec
+    from .visibility.combine import Visibility
+    from .visibility.mask import AttentionPlan
 
-__all__ = ["SegmentRange", "TokenLayout", "LabelView"]
+__all__ = ["ChunkWindowLayout", "SegmentRange", "TokenLayout", "LabelView"]
 
 
 @dataclass(frozen=True)
@@ -197,6 +201,31 @@ class TokenLayout:
         return start, stop
 
     # ---- Transforms ----
+
+    def merge_segments(self, names: Sequence[str], *, into: str) -> TokenLayout:
+        """Join adjacent segments into one segment; labels are unchanged.
+
+        Args:
+            names: Segments to join, adjacent and in segment order.
+            into: Name of the joined segment.
+
+        Returns:
+            A layout over the same tokens with ``names`` replaced by ``into``.
+
+        Raises:
+            ValueError: If ``names`` are not adjacent segments in order.
+        """
+        order = self.stream_names
+        if len(names) < 2 or tuple(names) not in {order[i:i + len(names)] for i in range(len(order))}:
+            raise ValueError(f"TokenLayout.merge_segments: {list(names)} are not adjacent segments of {list(order)}")
+        first, last = self.range_of(names[0]), self.range_of(names[-1])
+        segments: list[SegmentRange] = []
+        for seg in self.segments:
+            if seg.stream == names[0]:
+                segments.append(SegmentRange(stream=into, start=first.start, stop=last.stop))
+            elif seg.stream not in names:
+                segments.append(seg)
+        return TokenLayout(segments=tuple(segments), labels=self.labels)
 
     def split(self, packed: Tensor, *, dim: int = 1,
               streams: Sequence[str] | None = None) -> dict[str, Tensor]:
@@ -471,3 +500,104 @@ def _build_joint_labels(geometry: GeometrySpec,
         frame[seg.start:seg.stop] = aligned
     return {"stream_id": stream, "frame": frame, "row": row, "col": col,
             "is_padding": pad, "chunk": chunk}
+
+
+@dataclass(frozen=True)
+class ChunkWindowLayout:
+    """A ``WorldModelSpec.step_layout`` that packs a video and an action stream with their condition copies.
+
+    One step packs every sample into one sequence, in four blocks plus padding:
+    ``[video noisy | video condition | action noisy | action condition | pad]``.
+    The first two form the ``video`` segment, the rest the ``action``
+    segment, so the trunk padding stays with the last trunk member. A chunk
+    size and an attention window are drawn on the host generator every step,
+    in that order (LingBot-VA's draw order).
+
+    Attributes:
+        visibility: Visibility of a step for a drawn window, over the
+            ``sample_id``, ``frame`` and ``noise`` labels.
+        chunk_size: Largest chunk drawn; the draw is ``randint(1, chunk_size + 1)``.
+        window_size: Largest window drawn; the draw is ``randint(min_window, window_size + 1)``.
+        min_window: Smallest window drawn.
+        pad_multiple: The packed sequence is padded to a multiple of this.
+        patch: Video patch size ``(t, h, w)``.
+    """
+
+    NOISY: ClassVar[int] = 0
+    """``noise`` label of the noised copies."""
+    CLEAN: ClassVar[int] = 1
+    """``noise`` label of the condition copies."""
+
+    visibility: Callable[[int], Visibility]
+    chunk_size: int = 4
+    window_size: int = 64
+    min_window: int = 4
+    pad_multiple: int = 128
+    patch: tuple[int, int, int] = (1, 2, 2)
+
+    def __post_init__(self) -> None:
+        if self.chunk_size < 1 or not 1 <= self.min_window <= self.window_size or self.pad_multiple < 1:
+            raise ValueError(f"ChunkWindowLayout needs chunk_size >= 1 and 1 <= min_window <= window_size, got {self}")
+
+    def __call__(self, spec: WorldModelSpec, raw: Mapping[str, Tensor]
+                 ) -> tuple[TokenLayout, tuple[AttentionPlan, ...]]:
+        # The visibility package imports this module.
+        from .visibility.mask import AttentionPlan
+
+        chunk = int(torch.randint(1, self.chunk_size + 1, (1,)).item())
+        window = int(torch.randint(self.min_window, self.window_size + 1, (1,)).item())
+        video, action = raw["video"], raw["action"]
+        layout, structural = _step_plan(self, tuple(video.shape), tuple(action.shape), chunk, window, video.device)
+        return layout, (AttentionPlan(structural=structural, layout=layout),)
+
+    def build(self, video_shape: tuple[int, ...], action_shape: tuple[int, ...], *, chunk: int) -> TokenLayout:
+        """The layout of raw video ``[B, C, F, H, W]`` and action ``[B, C, F, T, 1]`` tensors.
+
+        Labels: ``sample_id``, ``frame`` (``2 * (frame // chunk)``, plus one
+        for action), ``noise`` (0 noisy, 1 condition) and ``phase``; padding
+        carries -1 on every label.
+        """
+        # The visibility package imports this module.
+        from .visibility.phases import Phase
+
+        batch, _, frames, height, width = video_shape
+        p_t, p_h, p_w = self.patch
+        video_frames = torch.arange(frames // p_t).repeat_interleave((height // p_h) * (width // p_w))
+        action_frames = torch.arange(action_shape[2]).repeat_interleave(action_shape[3] * action_shape[4])
+        video_frame = (video_frames // chunk * 2).repeat(batch)
+        action_frame = (action_frames // chunk * 2 + 1).repeat(batch)
+        video_sample = torch.arange(batch).repeat_interleave(video_frames.numel())
+        action_sample = torch.arange(batch).repeat_interleave(action_frames.numel())
+        blocks = (
+            (video_sample, video_frame, self.NOISY, Phase.FUTURE),
+            (video_sample, video_frame, self.CLEAN, Phase.CURRENT),
+            (action_sample, action_frame, self.NOISY, Phase.ACTION),
+            (action_sample, action_frame, self.CLEAN, Phase.ACTION_CONDITION),
+        )
+        total = sum(block[0].numel() for block in blocks)
+        pad = (-total) % self.pad_multiple
+        filler = torch.full((pad,), -1, dtype=torch.long)
+
+        def label(parts: list[Tensor]) -> Tensor:
+            return torch.cat([*parts, filler])
+
+        labels = {
+            "sample_id": label([sample for sample, _, _, _ in blocks]),
+            "frame": label([frame for _, frame, _, _ in blocks]),
+            "noise": label([torch.full_like(frame, noise) for _, frame, noise, _ in blocks]),
+            "phase": label([torch.full_like(frame, int(phase)) for _, frame, _, phase in blocks]),
+        }
+        video_tokens = 2 * video_sample.numel()
+        segments = (SegmentRange("video", 0, video_tokens), SegmentRange("action", video_tokens, total + pad))
+        return TokenLayout(segments=segments, labels=pairs(labels))
+
+
+@lru_cache(maxsize=16)
+def _step_plan(layout_spec: ChunkWindowLayout, video_shape: tuple[int, ...], action_shape: tuple[int, ...],
+               chunk: int, window: int, device: torch.device) -> tuple[TokenLayout, Tensor]:
+    """Host layout and on-device structural mask of one step shape; cached across steps."""
+    with torch.device("cpu"):
+        layout = layout_spec.build(video_shape, action_shape, chunk=chunk)
+    on_device = TokenLayout(segments=layout.segments,
+                            labels=tuple((key, value.to(device)) for key, value in layout.labels))
+    return layout, layout_spec.visibility(window).evaluate(on_device)

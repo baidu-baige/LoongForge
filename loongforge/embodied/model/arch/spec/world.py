@@ -42,7 +42,7 @@ from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility
-from ..visibility.mask import ATTENTION_KEYS_VALID, AttentionMaskBuilder
+from ..visibility.mask import ATTENTION_KEYS_VALID, AttentionMaskBuilder, AttentionPlan
 from .core import get_provider
 
 __all__ = ["WorldModelConfig", "WorldModelSpec", "build_world_model_spec"]
@@ -52,6 +52,26 @@ LabelProducer = Callable[[TokenLayout], Mapping[str, Tensor]]
 
 LayoutTransform = Callable[[TokenLayout], TokenLayout]
 """Optional post-processing transform applied to the built ``TokenLayout``."""
+
+
+class StepLayout(Protocol):
+    """Per-step token layout and attention plans, for models whose layout changes every step."""
+
+    def __call__(self, spec: WorldModelSpec, raw: Mapping[str, Tensor]
+                 ) -> tuple[TokenLayout, tuple[AttentionPlan, ...]]:
+        """Draw this step's layout parameters and build the layout.
+
+        Called by ``WorldModel.draw`` after every stream's noise and timesteps
+        are drawn, so host-side draws made here follow them.
+
+        Args:
+            spec: The model spec.
+            raw: Stream name to raw stream tensor of this step.
+
+        Returns:
+            The step's layout and one attention plan per attention group.
+        """
+        ...
 
 
 @dataclass(frozen=True)
@@ -88,6 +108,9 @@ class WorldModelSpec:
             here, so the label and the rules that read it stay in one file.
         layout_transform: Optional post-processing transform applied to the
             built ``TokenLayout``.
+        step_layout: Optional per-step layout. When set, the layout built from
+            ``geometry`` only serves construction checks, and each step runs on
+            the layout and plans this returns.
         attention_masks: Optional builder called by ``WorldModel.add_noise``.
             True in ``key_valid`` [B, total] permits a key. True in per-stream
             ``query_valid`` [B, L] keeps the query's residual.
@@ -116,6 +139,7 @@ class WorldModelSpec:
     # Only meaningful for backend="flex"; must match Scenario.block_size.
     layout_transform: LayoutTransform | None = None
     attention_masks: AttentionMaskBuilder | None = None
+    step_layout: StepLayout | None = None
 
     def __post_init__(self) -> None:
         check_pairs("WorldModelSpec.visibility", self.visibility, Visibility)
@@ -124,6 +148,7 @@ class WorldModelSpec:
             ("token_labels", self.token_labels),
             ("layout_transform", self.layout_transform),
             ("attention_masks", self.attention_masks),
+            ("step_layout", self.step_layout),
         ):
             if hook is not None and not callable(hook):
                 raise ValueError(f"WorldModelSpec.{name} must be callable, got {type(hook).__name__}")
@@ -245,11 +270,14 @@ class WorldModelSpec:
         """Return the provider-extended layout used by this spec's construction checks."""
         return self._layout
 
-    def resolve_ref(self, ref: HiddenStateRef) -> HiddenStateRef:
-        """Replace a ``phase`` selection with the stream-local token range it labels."""
+    def resolve_ref(self, ref: HiddenStateRef, layout: TokenLayout | None = None) -> HiddenStateRef:
+        """Replace a ``phase`` selection with the stream-local token range it labels.
+
+        ``layout`` is a per-step layout (``step_layout``); None means the built layout.
+        """
         if ref.phase is None:
             return ref
-        token_range = self._layout.phase_range(ref.stream, ref.phase)
+        token_range = (self._layout if layout is None else layout).phase_range(ref.stream, ref.phase)
         if token_range is None:
             raise ValueError(f"stream {ref.stream!r} has no tokens with phase {ref.phase!r}")
         return replace(ref, phase=None, token_range=token_range)

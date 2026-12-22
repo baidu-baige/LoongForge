@@ -42,7 +42,7 @@ from ..loss_proto import (
     WeightInputs,
     _check_loss_mask,
 )
-from .timesteps import Constant, TimestepSampler, UniformShift
+from .timesteps import Constant, ShiftedGrid, TimestepSampler, UniformShift
 
 if TYPE_CHECKING:
     from ..geometry import GeometrySpec
@@ -54,6 +54,8 @@ __all__ = [
     "Bsmntw",
     "CosineDistance",
     "FrameDeltaTarget",
+    "FrameMean",
+    "GridWeight",
     "LossMaskSpec",
     "LossSpec",
     "MaskedMean",
@@ -392,6 +394,69 @@ class MaskedMean(Reducer):
     @staticmethod
     def _expand(value: Tensor, error: Tensor) -> Tensor:
         return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
+
+
+@dataclass(frozen=True)
+class FrameMean(Reducer):
+    """Mean over (sample, frame) rows of ``[B, C, F, ...]`` errors, each row normalized on its own.
+
+    A row sums its frame's errors over the channel and remaining axes, in
+    ``(..., C)`` order, and divides by its valid count plus ``eps``; the loss
+    is the mean over all rows. A ``[B, F]`` timestep weight scales each frame
+    and the valid mask zeroes cells before the sum. With ``patch`` set, the
+    prediction arrives as packed patch rows ``[1, B*f*h*w, p1*p2*p3*C]`` and
+    is unpatchified to the target's shape first.
+    """
+
+    eps: float = 1e-6
+    patch: tuple[int, int, int] | None = None
+
+    def check(self, loss: LossSpec) -> None:
+        if loss.broadcast.axes not in ((), ("frame",)) or loss.gate is not None:
+            raise ValueError(
+                f"LossSpec({loss.name!r}): FrameMean takes per-sample or per-frame weights and no gate")
+
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        target = inputs.target
+        prediction = inputs.prediction
+        if self.patch is not None:
+            batch, channels, frames, height, width = target.shape
+            p1, p2, p3 = self.patch
+            grid = prediction.reshape(batch, frames // p1, height // p2, width // p3, p1, p2, p3, channels)
+            prediction = grid.permute(0, 7, 1, 4, 2, 5, 3, 6).reshape(target.shape)
+        error = objective.unreduced(prediction, target)
+        if error.shape != target.shape or error.ndim < 3:
+            raise ValueError(f"FrameMean needs elementwise [B, C, F, ...] errors, got {tuple(error.shape)}")
+        if inputs.weight is not None:
+            weight = inputs.weight.to(device=error.device, dtype=error.dtype)
+            if weight.ndim == 1:
+                weight = weight[:, None]
+            error = error * weight.reshape(weight.shape[0], 1, weight.shape[1], *([1] * (error.ndim - 3)))
+        order = (0, 2, *range(3, error.ndim), 1)
+        if inputs.valid_mask is None:
+            rows = error.permute(order).flatten(0, 1).flatten(1)
+            count = torch.ones_like(rows).sum(dim=1)
+        else:
+            valid = inputs.valid_mask.to(device=error.device, dtype=error.dtype).expand_as(error)
+            rows = (error * valid).permute(order).flatten(0, 1).flatten(1)
+            count = valid.permute(order).flatten(0, 1).flatten(1).sum(dim=1)
+        return (rows.sum(dim=1) / (count + self.eps)).mean()
+
+
+@dataclass(frozen=True)
+class GridWeight(TimestepWeight):
+    """Per-timestep weight of a ``ShiftedGrid`` training grid (``ShiftedGrid.training_weight``)."""
+
+    preserves_timestep_axes: ClassVar[bool] = True
+
+    def check(self, sampler: TimestepSampler, *, loss: str) -> None:
+        if not isinstance(sampler.distribution, ShiftedGrid):
+            raise ValueError(
+                f"LossSpec({loss!r}): GridWeight reads the ShiftedGrid training grid, but the source stream "
+                f"draws from {type(sampler.distribution).__name__}")
+
+    def __call__(self, inputs: WeightInputs) -> Tensor:
+        return inputs.sampler.distribution.training_weight(inputs.t)
 
 
 def _require_all(condition: Tensor, message: str) -> None:

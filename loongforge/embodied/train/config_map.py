@@ -61,6 +61,7 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.data_configurat
 from loongforge.embodied.model.arch.factory import (
     FastwamConfig,
     InternW0DeltaConfig,
+    LingBotVAConfig,
     Vpp2Config,
 )
 
@@ -89,6 +90,12 @@ MODEL_SCHEMA = {
     ),
     "lingbot_va_libero": ModelSchema(
         "lingbot_va_libero.yaml", LingBotVAModelConfig, LingBotVADataConfig
+    ),
+    "lingbot_va_arch": ModelSchema(
+        "arch/lingbot_va_libero.yaml", LingBotVAConfig, LingBotVADataConfig
+    ),
+    "lingbot_va_arch_robotwin": ModelSchema(
+        "arch/lingbot_va_robotwin.yaml", LingBotVAConfig, LingBotVADataConfig
     ),
     "lingbot_vla_v2": ModelSchema(
         "lingbot_vla_v2.yaml", LingbotVLAV2ModelConfig, LingbotVLAV2DataConfig

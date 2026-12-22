@@ -44,6 +44,7 @@ class Phase(IntEnum):
     FUTURE = 3
     DELTA = 4
     ACTION = 5
+    ACTION_CONDITION = 6
 
 
 CONDITION: tuple[Phase, ...] = (Phase.ANCHOR, Phase.RECENT, Phase.CURRENT)

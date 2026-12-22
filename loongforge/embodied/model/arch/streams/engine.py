@@ -58,11 +58,15 @@ class AttentionGroup:
             stream lines up through
             ``StreamSpec.resolve_layer_index_map(num_layers)``.
         routes: Cross-stream KV routes inside this group.
+        shared_trunk: Adjacent streams that run through one set of layers as
+            a single token sequence; the first one owns the layers. Empty
+            means every stream runs its own layers.
     """
 
     streams: tuple[StreamSpec, ...]
     num_layers: int
     routes: tuple[KVRoute, ...] = ()
+    shared_trunk: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.streams:
@@ -103,6 +107,44 @@ class AttentionGroup:
                     f"{self.spec_of(route.dst).num_layers}. Route layer "
                     "indices are **local** layer indices, not joint ones"
                 )
+        if self.shared_trunk:
+            self._check_shared_trunk(names)
+
+    def _check_shared_trunk(self, names: list[str]) -> None:
+        trunk = self.shared_trunk
+        size = len(trunk)
+        if size < 2 or len(set(trunk)) != size or tuple(trunk) not in {
+                tuple(names[i:i + size]) for i in range(len(names))}:
+            raise ValueError(
+                f"AttentionGroup.shared_trunk {list(trunk)} must name at least two adjacent "
+                f"streams in stream order {names}")
+
+        def layer_shape(spec: StreamSpec) -> tuple[Any, ...]:
+            return (spec.residual_width, spec.num_heads, spec.head_dim, spec.num_layers, spec.layer_mapping,
+                    spec.participating_layers, spec.stride, spec.modulation_slots, spec.cross_kv_slots)
+
+        owner = self.spec_of(trunk[0])
+        for name in trunk[1:]:
+            if layer_shape(self.spec_of(name)) != layer_shape(owner):
+                raise ValueError(
+                    f"shared trunk member {name!r} differs from owner {owner.name!r} in width, heads, "
+                    "layers, modulation slots or cross-attention slots; members run through the owner's layers")
+        for route in self.routes:
+            if {route.src, route.dst} & set(trunk[1:]):
+                raise ValueError(
+                    f"KVRoute({route.src!r} -> {route.dst!r}) touches a non-owner shared trunk member; "
+                    f"route through the owner {owner.name!r}")
+
+    def merge_streams(self) -> AttentionGroup:
+        """Return the group with the shared trunk folded into its owner.
+
+        Returns:
+            A group without ``shared_trunk`` whose owner stands for every
+            member, in the owner's position.
+        """
+        rest = set(self.shared_trunk[1:])
+        return replace(self, streams=tuple(spec for spec in self.streams if spec.name not in rest),
+                       shared_trunk=())
 
     @property
     def head_dim(self) -> int:
@@ -642,7 +684,8 @@ class JointAttentionEngine:
                  block_size: int | None = None,
                  compiled_flex: bool = False,
                  flex_dense_fallback: bool = False,
-                 checkpoint_mixed_attn: bool = False) -> None:
+                 checkpoint_mixed_attn: bool = False,
+                 flex_kernel: Callable[..., Tensor] | None = None) -> None:
         """Configure the attention backend and optional execution policies.
 
         Args:
@@ -678,7 +721,12 @@ class JointAttentionEngine:
         self.flex_dense_fallback = flex_dense_fallback
         self._warned_dense_fallback = False
         self._checkpoint_mixed_attn = bool(checkpoint_mixed_attn)
-        self._compiled_flex = _get_compiled_flex_attention() if (backend == "flex" and compiled_flex) else None
+        if flex_kernel is not None and backend != "flex":
+            raise ValueError(f"JointAttentionEngine: flex_kernel needs backend='flex', got {backend!r}")
+        if flex_kernel is not None:
+            self._compiled_flex: Callable[..., Tensor] | None = flex_kernel
+        else:
+            self._compiled_flex = _get_compiled_flex_attention() if (backend == "flex" and compiled_flex) else None
 
     @property
     def checkpoint_mixed_attn(self) -> bool:
@@ -729,6 +777,10 @@ class JointAttentionEngine:
                 stream set.
         """
 
+        if group.shared_trunk:
+            return self._run_shared_trunk(
+                group, inputs, modules, plan, layout, conditions=conditions, timesteps=timesteps,
+                captures=captures, override=override, frozen_streams=frozen_streams, query_valid=query_valid)
         names = group.stream_names
         for label, got in (("inputs", set(inputs)), ("modules", set(modules))):
             if got != set(names):
@@ -825,6 +877,54 @@ class JointAttentionEngine:
         }
         assert_shape_signature(live, final)
         return EngineOutput(states=final, captured=captured)
+
+    def _run_shared_trunk(self, group: AttentionGroup, inputs: Mapping[str, Tensor],
+                          modules: Mapping[str, Any], plan: AttentionPlan, layout: TokenLayout, *,
+                          conditions: ConditionBus, timesteps: Mapping[str, Tensor | None],
+                          captures: Mapping[str, Sequence[int]] | None,
+                          override: LayerAttentionOverride | None, frozen_streams: Collection[str],
+                          query_valid: Mapping[str, Tensor] | None) -> EngineOutput:
+        """Run ``group.shared_trunk`` as one stream through its owner's layers, then split it back.
+
+        The members' segments are joined into the owner's, the members' prepared
+        states into one state (``merge_states`` of the owner), and the ordinary
+        path runs on that; ``split_state`` cuts the result at the members'
+        segment lengths, so trailing padding stays with the last member.
+        """
+        trunk = group.shared_trunk
+        owner = trunk[0]
+        if override is not None or set(frozen_streams) & set(trunk) or set(query_valid or {}) & set(trunk):
+            raise ValueError(
+                f"JointAttentionEngine: shared trunk {list(trunk)} supports no attention override, "
+                "frozen member or query_valid")
+        lengths = {name: layout.range_of(name).length for name in trunk}
+        merged = group.merge_streams()
+        merged_layout = layout.merge_segments(trunk, into=owner)
+        requested = dict(captures or {})
+        trunk_layers = tuple(sorted({layer for name in trunk for layer in requested.pop(name, ())}))
+        if trunk_layers:
+            requested[owner] = trunk_layers
+
+        def fold(values: Mapping[str, Any], joined: Any) -> dict[str, Any]:
+            return {name: joined if name == owner else values.get(name) for name in merged.stream_names}
+
+        output = self.run(
+            merged,
+            fold(inputs, {name: inputs[name] for name in trunk}),
+            fold(modules, _TrunkAdapter({name: modules[name] for name in trunk}, owner,
+                                        total=sum(lengths.values()))),
+            replace(plan, layout=merged_layout), merged_layout, conditions=conditions,
+            timesteps=fold(timesteps, {name: timesteps.get(name) for name in trunk}),
+            captures=requested, frozen_streams=frozen_streams, query_valid=query_valid)
+        states = dict(output.states)
+        states.update(modules[owner].split_state(states.pop(owner), lengths))
+        captured = {key: value for key, value in output.captured.items() if key[0] != owner}
+        for layer in trunk_layers:
+            parts = output.captured[(owner, layer)].split(tuple(lengths.values()), dim=1)
+            for name, part in zip(trunk, parts):
+                if layer in (captures or {}).get(name, ()):
+                    captured[(name, layer)] = part
+        return EngineOutput(states={name: states[name] for name in group.stream_names}, captured=captured)
 
     def _fold_all_valid_keys(self, plan: AttentionPlan, layout: TokenLayout) -> AttentionPlan:
         """Drop an all-True flex key mask once per run, before any per-layer restriction."""
@@ -930,6 +1030,30 @@ class JointAttentionEngine:
             )
         out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend)
         return sub_layout.split(out, dim=1)
+
+
+class _TrunkAdapter:
+    """Presents the members of a shared trunk to the engine as their owner's single stream."""
+
+    def __init__(self, members: Mapping[str, Any], owner: str, *, total: int) -> None:
+        self.members = members
+        self.owner = members[owner]
+        self.total = total
+
+    def prepare(self, inputs: Mapping[str, Tensor], *, timestep: Mapping[str, Tensor | None],
+                conditions: ConditionBus) -> StreamState:
+        states = {name: module.prepare(inputs[name], timestep=timestep[name], conditions=conditions)
+                  for name, module in self.members.items()}
+        return self.owner.merge_states(states, total=self.total)
+
+    def pre_attn(self, state: StreamState, *, local_layer_id: int) -> QKV:
+        return self.owner.pre_attn(state, local_layer_id=local_layer_id)
+
+    def post_attn(self, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
+        return self.owner.post_attn(state, attention, local_layer_id=local_layer_id)
+
+    def finalize(self, state: StreamState) -> StreamState:
+        return self.owner.finalize(state)
 
 
 def _mask_query_state(state: StreamState, mask: Tensor | None) -> StreamState:
