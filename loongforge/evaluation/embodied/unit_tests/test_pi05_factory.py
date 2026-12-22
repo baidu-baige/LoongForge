@@ -111,3 +111,15 @@ def test_batched_predict_action_forwards_image_mask():
     policy.predict_action_batch([_batch_payload(0), _batch_payload(1)])
 
     assert model.image_masks[-1] == [True, True, False]
+
+
+def test_robotwin_pi05_parallel_yaml_sets_use_bf16_false():
+    """robotwin_pi05_parallel.yaml must match robotwin_pi05.yaml with server.use_bf16=false."""
+    from pathlib import Path
+
+    from loongforge.evaluation.embodied.servers.eval_server_config import parse_eval_server_config
+
+    repo_root = Path(__file__).resolve().parents[4]
+    parallel_yaml = repo_root / "examples/pi05/eval/configs/robotwin/robotwin_pi05_parallel.yaml"
+    server_args, _ = parse_eval_server_config(str(parallel_yaml))
+    assert server_args.use_bf16 is False

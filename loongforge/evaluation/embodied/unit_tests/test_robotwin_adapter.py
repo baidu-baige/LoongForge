@@ -1333,3 +1333,134 @@ def test_merge_offline_expert_check_parts(tmp_path: pathlib.Path) -> None:
     out = pickle.loads((cache / "adjust_bottle.pkl").read_bytes())
     assert out["seeds"] == [1000, 1001, 1002, 1003, 1004, 1005]
     assert out["episode_info"]["1005"] == {"{A}": "obj1005"}
+
+
+def test_render_error_exit_zero_does_not_fabricate_episode(tmp_path: pathlib.Path) -> None:
+    """Official exit 0 with Render Error and no outputs must fail and emit zero records."""
+    import sys
+
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
+
+    robotwin = tmp_path / "RoboTwin"
+    (robotwin / "script").mkdir(parents=True)
+    (robotwin / "task_config").mkdir(parents=True)
+    (robotwin / "task_config" / "_eval_step_limit.yml").write_text("adjust_bottle: 300\n", encoding="utf-8")
+    (robotwin / "script" / "eval_policy.py").write_text(
+        'print("Render Error", flush=True)\n',
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"ok")
+    out_dir = tmp_path / "out"
+
+    args = robotwin_runner.build_argparser().parse_args([])
+    args.robotwin_path = str(robotwin)
+    args.robotwin_python = sys.executable
+    args.policy_ckpt_path = str(ckpt)
+    args.task_name = "adjust_bottle"
+    args.task_config = "demo_clean"
+    args.ckpt_setting = "render_err_test"
+    args.max_steps = 100
+    args.output_dir = str(out_dir)
+    args.step_limit_override = None
+
+    returncode = robotwin_runner.run_evaluation(args)
+    assert returncode == 1
+    results_path = out_dir / "results.jsonl"
+    assert not results_path.exists() or results_path.read_text(encoding="utf-8").strip() == ""
+
+
+def test_signal_crash_after_episode_preserves_record_and_returns_negative_code(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A simulator killed by a signal after finishing an episode preserves its record and signal code."""
+    import signal
+    import sys
+
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
+
+    robotwin = tmp_path / "RoboTwin"
+    (robotwin / "script").mkdir(parents=True)
+    (robotwin / "task_config").mkdir(parents=True)
+    (robotwin / "task_config" / "_eval_step_limit.yml").write_text("adjust_bottle: 300\n", encoding="utf-8")
+    (robotwin / "script" / "eval_policy.py").write_text(
+        "import os, pathlib, signal\n"
+        "res_dir = pathlib.Path('eval_result/adjust_bottle/"
+        "loongforge.evaluation.embodied.bridges.robotwin_policy/demo_clean/sig_test/2026-01-01')\n"
+        "res_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(res_dir / '_result.txt').write_text('1.0\\n', encoding='utf-8')\n"
+        "print('Success rate: 1/1 => 100.0%, current seed: 100001', flush=True)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n",
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"ok")
+    out_dir = tmp_path / "out"
+
+    args = robotwin_runner.build_argparser().parse_args([])
+    args.robotwin_path = str(robotwin)
+    args.robotwin_python = sys.executable
+    args.policy_ckpt_path = str(ckpt)
+    args.task_name = "adjust_bottle"
+    args.task_config = "demo_clean"
+    args.ckpt_setting = "sig_test"
+    args.max_steps = 100
+    args.output_dir = str(out_dir)
+    args.step_limit_override = None
+
+    returncode = robotwin_runner.run_evaluation(args)
+    assert returncode == -int(signal.SIGTERM)
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1
+    assert rows[0]["success"] == 1
+    assert rows[0]["returncode"] == -int(signal.SIGTERM)
+
+
+def test_render_error_ignores_stale_trace_in_reused_output_dir(tmp_path: pathlib.Path) -> None:
+    """Reused output dirs with a stale trace.json must not fabricate a failed episode on Render Error."""
+    import sys
+
+    from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
+
+    robotwin = tmp_path / "RoboTwin"
+    (robotwin / "script").mkdir(parents=True)
+    (robotwin / "task_config").mkdir(parents=True)
+    (robotwin / "task_config" / "_eval_step_limit.yml").write_text("adjust_bottle: 300\n", encoding="utf-8")
+    (robotwin / "script" / "eval_policy.py").write_text(
+        "import pathlib, time\n"
+        "stamp = f'2026-01-01-{time.time_ns()}'\n"
+        "res_dir = pathlib.Path('eval_result/adjust_bottle/"
+        "loongforge.evaluation.embodied.bridges.robotwin_policy/demo_clean/stale_trace') / stamp\n"
+        "res_dir.mkdir(parents=True, exist_ok=True)\n"
+        "print('Render Error', flush=True)\n",
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"ok")
+
+    for write_trace in (False, True):
+        out_dir = tmp_path / f"out_trace_{int(write_trace)}"
+        stale_trace = out_dir / "artifacts" / "robotwin" / "adjust_bottle" / "demo_clean" / "trace.json"
+        stale_trace.parent.mkdir(parents=True, exist_ok=True)
+        stale_trace.write_text(json.dumps({"steps": [{"step": 0}, {"step": 1}]}), encoding="utf-8")
+
+        args = robotwin_runner.build_argparser().parse_args([])
+        args.robotwin_path = str(robotwin)
+        args.robotwin_python = sys.executable
+        args.policy_ckpt_path = str(ckpt)
+        args.task_name = "adjust_bottle"
+        args.task_config = "demo_clean"
+        args.ckpt_setting = "stale_trace"
+        args.max_steps = 100
+        args.output_dir = str(out_dir)
+        args.step_limit_override = None
+        args.write_trace = write_trace
+
+        returncode = robotwin_runner.run_evaluation(args)
+        assert returncode == 1
+        results_path = out_dir / "results.jsonl"
+        assert not results_path.exists() or results_path.read_text(encoding="utf-8").strip() == ""
