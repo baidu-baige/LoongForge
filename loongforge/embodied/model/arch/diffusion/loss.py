@@ -396,14 +396,6 @@ class MaskedMean(Reducer):
         return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
 
 
-def _unpatchify_rows(rows: Tensor, like: Tensor, patch: tuple[int, int, int]) -> Tensor:
-    """Packed patch rows ``[1, B*f*h*w, p1*p2*p3*C]`` to ``like``'s ``[B, C, F, H, W]``."""
-    batch, channels, frames, height, width = like.shape
-    p1, p2, p3 = patch
-    grid = rows.reshape(batch, frames // p1, height // p2, width // p3, p1, p2, p3, channels)
-    return grid.permute(0, 7, 1, 4, 2, 5, 3, 6).reshape(like.shape)
-
-
 @dataclass(frozen=True)
 class FrameMean(Reducer):
     """Mean over (sample, frame) rows of ``[B, C, F, ...]`` errors, each row normalized on its own.
@@ -428,7 +420,10 @@ class FrameMean(Reducer):
         target = inputs.target
         prediction = inputs.prediction
         if self.patch is not None:
-            prediction = _unpatchify_rows(prediction, target, self.patch)
+            batch, channels, frames, height, width = target.shape
+            p1, p2, p3 = self.patch
+            grid = prediction.reshape(batch, frames // p1, height // p2, width // p3, p1, p2, p3, channels)
+            prediction = grid.permute(0, 7, 1, 4, 2, 5, 3, 6).reshape(target.shape)
         error = objective.unreduced(prediction, target)
         if error.shape != target.shape or error.ndim < 3:
             raise ValueError(f"FrameMean needs elementwise [B, C, F, ...] errors, got {tuple(error.shape)}")
