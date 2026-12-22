@@ -78,7 +78,7 @@ class GigaBrain07Sampler(_BlockShardSampler):
             num += take
         return np.concatenate(chunks).tolist()
 
-    def __iter__(self) -> Iterator[int]:
+    def _rank_indices(self) -> Iterator[int]:
         indices = self._epoch_indices()
         bs = self.batch_size
         for batch_idx, start in enumerate(range(0, self.total_size, bs)):

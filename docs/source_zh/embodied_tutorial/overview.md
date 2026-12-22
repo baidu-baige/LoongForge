@@ -468,7 +468,7 @@ GR00T N1.6 在 `--cuda-graph-impl none` 下支持 TensorWise。其本地每微�
 
 - 需要 `--distributed-strategy ddp`。TensorWise 会拒绝 `--zero-optimizer`、`--fp8`、`--init-on-meta` 以及 `--ddp-static-graph` 等依赖标准 DDP wrapper 的选项。
 - 保存 TensorWise 训练状态需要 `--save-format dcp` 并关闭 LoRA。恢复时保持相同的 world size、参数归属和通信精度。只保存了内部优化器状态的旧分片缺少 FP32 主权重，无法精确续训。只导出权重可用 `--no-save-training-state`。
-- 使用 `bf16_ef` 或 `bf16_ef_delta` 时，恢复会再次同步参数，计算副本可能与保存时不同。使用打乱顺序的 `StatefulDistributedSampler` 时，在首个 epoch 之后恢复也可能读到不同的下一批数据。
+- 使用 `bf16_ef` 或 `bf16_ef_delta` 时，恢复会再次同步参数，计算副本可能与保存时不同。
 - 模块 buffer（如 BatchNorm 统计量）不会同步。迁移模型到 tensor_wise 前请先确认这一点。
 
 ### 4.3 稳定性与运行时控制
