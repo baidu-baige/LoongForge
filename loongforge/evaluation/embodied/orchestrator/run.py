@@ -211,6 +211,12 @@ def _run_simplerenv_once(config: Dict[str, Any], config_path: str = "") -> Dict[
         server.stop()
 
 
+def _exit_code_from_returncode(returncode: int) -> int:
+    """Convert a subprocess returncode to a POSIX exit code (negative -> 128 + signal)."""
+    code = int(returncode)
+    return 128 - code if code < 0 else code
+
+
 def _run_robotwin_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run _run_robotwin_once."""
     from loongforge.evaluation.embodied.orchestrator.runners import robotwin_runner
@@ -232,7 +238,7 @@ def _run_robotwin_once(config: Dict[str, Any], config_path: str = "") -> Dict[st
         result = {"benchmark": "robotwin", "returncode": int(returncode), "output_dir": args.output_dir}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if returncode != 0:
-            raise SystemExit(returncode)
+            raise SystemExit(_exit_code_from_returncode(returncode))
         return result
 
     server = ManagedServer(_server_args(config, config_path))
@@ -242,7 +248,7 @@ def _run_robotwin_once(config: Dict[str, Any], config_path: str = "") -> Dict[st
         result = {"benchmark": "robotwin", "returncode": int(returncode), "output_dir": args.output_dir}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if returncode != 0:
-            raise SystemExit(returncode)
+            raise SystemExit(_exit_code_from_returncode(returncode))
         return result
     finally:
         server.stop()
@@ -310,7 +316,7 @@ def _run_robodojo_once(config: Dict[str, Any], config_path: str = "") -> Dict[st
         result = robodojo_runner.run_evaluation(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result["returncode"] != 0:
-            raise SystemExit(result["returncode"])
+            raise SystemExit(_exit_code_from_returncode(result["returncode"]))
         return result
     finally:
         server.stop()
@@ -388,10 +394,10 @@ def main() -> None:
             robotwin_runner.merge_offline_expert_check_scan(config)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         incomplete = not (result.get("validation") or {}).get("ok", True)
-        if incomplete or result.get("servers_given_up"):
-            # Coverage still incomplete after the repair rounds, or a server that could
-            # not be brought back: signal it so a pipeline does not read the partial
-            # score as a success.
+        if incomplete or result.get("servers_given_up") or result.get("crashed_units"):
+            # Coverage still incomplete after the repair rounds, a server that could
+            # not be brought back, or a worker process that crashed with a fatal signal:
+            # signal it so a pipeline does not read the run as a clean success.
             sys.exit(2)
         return
     results = []

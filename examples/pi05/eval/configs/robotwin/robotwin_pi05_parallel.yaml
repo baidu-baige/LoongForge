@@ -61,6 +61,7 @@ server:
   ckpt_path: /path/to/pi05_robotwin_ckpt
   dataset_statistics_path: /path/to/pi05_robotwin_ckpt/dataset_statistics.json
   tokenizer_path: /path/to/paligemma-3b-pt-224
+  use_bf16: false
   loongforge_root: /path/to/LoongForge
   # RoboTwin is GPU-sim and simulator-bound: requests arrive one at a time and
   # the queue never builds up, so the reference run disabled server batching.

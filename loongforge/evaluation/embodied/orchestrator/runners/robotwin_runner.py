@@ -888,7 +888,7 @@ def _collect_robotwin_artifacts(
         copied["result_txt"] = str(copied_result)
 
     trace_path = artifact_dir / "trace.json"
-    if trace_path.is_file():
+    if getattr(args, "write_trace", True) and trace_path.is_file():
         copied["trace_path"] = str(trace_path)
 
     video_dir = artifact_dir / "videos"
@@ -1155,13 +1155,13 @@ def _build_robotwin_records(
             )
         return records
 
-    # Fallback: no parseable episodes — one synthetic row (legacy-compatible shape).
     # Fallback: no parseable episodes.
-    if official_rate is None and int(returncode) != 0:
-        # The official process died before completing an episode (e.g. an
-        # uncaught UnStableError). Do not fabricate a model failure: return no
-        # record so the coordinator retries/repaire the shard instead of
-        # counting a fake 100-step episode.
+    if official_rate is None and (int(returncode) != 0 or traced_steps is None):
+        # The official process exited before completing an episode (e.g. an
+        # uncaught UnStableError, or a Render Error where RoboTwin exits 0
+        # without writing _result.txt or running any step). Do not fabricate a
+        # model failure: return no record so serial runs fail loudly and the
+        # coordinator retries/repairs the shard instead of counting a fake row.
         return []
     if official_rate is not None:
         success = int(official_rate > 0.0)
@@ -1190,7 +1190,7 @@ def _write_standard_outputs(
     returncode: int,
     artifacts: Dict[str, object],
     episode_time_sec: float,
-) -> None:
+) -> List[Dict[str, Any]]:
     """Write per-episode results.jsonl + summary CSVs (LIBERO-style aggregation)."""
     result_txt = None
     result_path = artifacts.get("result_txt")
@@ -1236,6 +1236,7 @@ def _write_standard_outputs(
         append_jsonl(output_dir / "results.jsonl", record)
     write_summary_csv(output_dir / "summary.csv", records)
     write_suite_summary_csv(output_dir / "suite_summary.csv", records)
+    return records
 
 
 def merge_offline_expert_check_scan(config: Dict[str, Any]) -> Optional[Dict[str, int]]:
@@ -1337,6 +1338,10 @@ def run_evaluation(args: argparse.Namespace) -> int:
 
         command = build_command(args, config_path, worker_eval_script)
         result_dirs_before = _robotwin_result_dirs(args)
+        if getattr(args, "write_trace", True):
+            # Remove any stale trace from an earlier attempt so only a trace
+            # written by this subprocess can be attributed to this run.
+            (_robotwin_artifact_dir(args) / "trace.json").unlink(missing_ok=True)
         log_path = output_dir / f"{args.task_name}_{args.task_config}_official_eval.log"
         with log_path.open("w", encoding="utf-8") as log_file:
             log_file.write("COMMAND: " + " ".join(command) + "\n")
@@ -1359,7 +1364,15 @@ def run_evaluation(args: argparse.Namespace) -> int:
                 returncode = 124
         result_dir = _new_robotwin_result_dir(args, result_dirs_before)
         artifacts = _collect_robotwin_artifacts(args, log_path, config_path, result_dir)
-        _write_standard_outputs(args, returncode, artifacts, time.time() - start_time)
+        records = _write_standard_outputs(args, returncode, artifacts, time.time() - start_time)
+        if returncode == 0 and not records and not getattr(args, "offline_expert_check_scan", None):
+            print(
+                f"[robotwin] official evaluator exited 0 but produced no episode records "
+                f"(see {artifacts.get('official_eval_log') or log_path})",
+                file=sys.stderr,
+                flush=True,
+            )
+            returncode = 1
         _cleanup_robotwin_work_files(args, log_path, config_path)
         print(
             json.dumps(
