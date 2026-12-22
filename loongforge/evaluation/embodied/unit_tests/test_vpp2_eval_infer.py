@@ -837,6 +837,8 @@ def test_robodojo_ee16_config_normalizer_and_seed_schedule(api):
     assert tuple(calls[0]["condition_video"].shape) == (1, 3, 9, 240, 416)
     assert tuple(calls[0]["proprio"].shape) == (1, 16)
     assert np.allclose(calls[0]["proprio"].numpy(), (0.3 - (-0.2)) / 0.25, atol=1e-5)
+    with pytest.raises(ValueError, match="24-step replan boundaries"):
+        model.predict_action([frames_9], ["wrapped"], state, None, episode_step=10)
 
 
 def test_robodojo_ee16_checkpoint_validation(api):

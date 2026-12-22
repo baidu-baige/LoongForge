@@ -146,22 +146,21 @@ class GenericPredictActionPolicy:
         # When the client owns the chunk it will not come back until the chunk is
         # exhausted. Caching server-side in that case would replay the *old*
         # chunk on the next request instead of running inference.
-        strict_step_cache = bool(self._metadata.get("strict_episode_step_cache", False))
-        step = int(episode_step) if strict_step_cache else 0
-        if strict_step_cache and disable_action_cache:
-            raise ValueError(
-                f"strict_episode_step_cache forbids disable_action_cache for episode {episode_id!r}"
-            )
         use_cache = not (disable_action_cache or return_action_chunk)
+        # In client-owned chunk mode (return_action_chunk=True), the bridge's
+        # ChunkSchedule owns the execution horizon (which may be shorter than
+        # the model's prediction horizon in receding-horizon control).
+        strict_step_check = bool(self._metadata.get("strict_episode_step_cache", False)) and not return_action_chunk
+        step = int(episode_step) if strict_step_check else 0
         with self._cache_lock:
             generation = self._cache_generation.get(episode_id, 0)
             cache_entry = self._chunk_cache.get(episode_id) if use_cache else None
-            step_bounds = self._chunk_step_bounds.get(episode_id) if strict_step_cache else None
+            step_bounds = self._chunk_step_bounds.get(episode_id) if strict_step_check else None
         if cache_entry is not None:
             chunk_index, chunk = cache_entry
             chunk_index += 1
             if chunk_index < chunk.shape[0]:
-                if strict_step_cache:
+                if strict_step_check:
                     chunk_start = step_bounds[0] if step_bounds is not None else 0
                     expected_step = chunk_start + chunk_index
                     if step != expected_step:
@@ -183,26 +182,26 @@ class GenericPredictActionPolicy:
                         "inference_latency_ms": None,
                         "request_id": self._request_id(episode_id, episode_step),
                     }
-                if strict_step_cache and step != 0:
+                if strict_step_check and step != 0:
                     raise ValueError(
                         f"strict_episode_step_cache: episode {episode_id!r} received stale step "
                         f"{step} after reset"
                     )
-            elif strict_step_cache:
+            elif strict_step_check:
                 chunk_start, chunk_len = step_bounds if step_bounds is not None else (0, int(chunk.shape[0]))
                 expected_replan = chunk_start + chunk_len
-                if step != expected_replan or (chunk_len > 0 and step % chunk_len != 0):
+                if step != expected_replan:
                     raise ValueError(
                         f"strict_episode_step_cache: episode {episode_id!r} expected replan step "
                         f"{expected_replan}, got {step}"
                     )
-        elif strict_step_cache:
-            if return_action_chunk and step_bounds is not None:
+        elif strict_step_check:
+            if step_bounds is not None:
                 chunk_start, chunk_len = step_bounds
                 expected_replan = chunk_start + chunk_len
-                if step != expected_replan or (chunk_len > 0 and step % chunk_len != 0):
+                if step != expected_replan:
                     raise ValueError(
-                        f"strict_episode_step_cache: episode {episode_id!r} expected chunk step "
+                        f"strict_episode_step_cache: episode {episode_id!r} expected step "
                         f"{expected_replan}, got {step}"
                     )
             elif step != 0:
@@ -227,7 +226,7 @@ class GenericPredictActionPolicy:
             **kwargs,
         )
         inference_latency_ms = (time.perf_counter() - start_time) * 1000.0
-        if use_cache or strict_step_cache:
+        if use_cache or strict_step_check:
             write_generation = arrival_generation if arrival_generation is not None else generation
             with self._cache_lock:
                 # A reset that landed while this inference was in flight must not
@@ -235,8 +234,9 @@ class GenericPredictActionPolicy:
                 if self._cache_generation.get(episode_id, 0) == write_generation:
                     if use_cache:
                         self._chunk_cache[episode_id] = (0, chunk)
-                    if strict_step_cache:
-                        self._chunk_step_bounds[episode_id] = (step, int(chunk.shape[0]))
+                    if strict_step_check:
+                        served_steps = int(chunk.shape[0]) if use_cache else 1
+                        self._chunk_step_bounds[episode_id] = (step, served_steps)
         return {
             "actions": chunk if return_action_chunk else chunk[0:1],
             "inference_latency_ms": inference_latency_ms,

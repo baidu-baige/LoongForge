@@ -2601,23 +2601,59 @@ def test_vpp2_ee16_strict_step_cache_and_fault_injection(monkeypatch):
         assert int(resp["actions"][0][2]) == s % 24
         steps[ep] += 1
 
-    # 3. Normal return_action_chunk (eval_batch=True) rollout and fault rejection.
-    policy.reset("ep_batch")
-    for s in (0, 24, 48):
+    # 3. Asymmetric server-cached schedule (first_chunk_len=8, subsequent chunk_len=24: 0 -> 8 -> 32 -> 56).
+    class _AsymmetricModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None, episode_id="default", episode_step=0):
+            length = 8 if int(episode_step) == 0 else 24
+            return np.full((length, 16), float(episode_step), dtype=np.float32)
+
+    asym_policy = GenericPredictActionPolicy(
+        model=_AsymmetricModel(),
+        metadata={"action_dim": 16, "strict_episode_step_cache": True, "supports_batching": False},
+        action_dim=16,
+    )
+    asym_policy.reset("ep_asym")
+    for s in range(60):
+        resp = asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym", episode_step=s, state=st)
+        expected_start = 0 if s < 8 else (8 if s < 32 else (32 if s < 56 else 56))
+        assert int(resp["actions"][0, 0]) == expected_start
+    # Replan boundary continuity still rejects out-of-order steps on asymmetric schedules.
+    asym_policy.reset("ep_asym_fault")
+    for s in range(32):
+        asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym_fault", episode_step=s, state=st)
+    with pytest.raises(ValueError, match="expected replan step 32"):
+        asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym_fault", episode_step=31, state=st)
+
+    # 4. Client-owned chunk mode (return_action_chunk=True): receding-horizon execution shorter than prediction horizon.
+    class _RHCModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None, episode_id="default", episode_step=0):
+            return np.full((50, 16), float(episode_step), dtype=np.float32)
+
+    rhc_policy = GenericPredictActionPolicy(
+        model=_RHCModel(),
+        metadata={"action_dim": 16, "strict_episode_step_cache": True, "supports_batching": False},
+        action_dim=16,
+    )
+    rhc_policy.reset("ep_rhc")
+    for s in (0, 10, 20, 30):
+        resp = rhc_policy.predict_action(
+            images=img, instructions=["p"], episode_id="ep_rhc", episode_step=s, state=st, return_action_chunk=True
+        )
+        assert resp["actions"].shape == (50, 16) and int(resp["actions"][0, 0]) == s
+
+    # 5. Server-side closed-loop disable_action_cache=True validates 1-step continuity without forbidding the flag.
+    policy.reset("ep_closed_loop")
+    for s in (0, 1, 2):
         resp = policy.predict_action(
-            images=img, instructions=["p"], episode_id="ep_batch", episode_step=s, state=st, return_action_chunk=True
+            images=img, instructions=["p"], episode_id="ep_closed_loop", episode_step=s, state=st, disable_action_cache=True
         )
-        assert resp["actions"].shape == (24, 16)
-    with pytest.raises(ValueError, match="strict_episode_step_cache"):
+        assert resp["actions"].shape == (1, 16) and resp["inference_latency_ms"] is not None
+    with pytest.raises(ValueError, match="expected step 3"):
         policy.predict_action(
-            images=img, instructions=["p"], episode_id="ep_batch", episode_step=48, state=st, return_action_chunk=True
-        )
-    with pytest.raises(ValueError, match="strict_episode_step_cache"):
-        policy.predict_action(
-            images=img, instructions=["p"], episode_id="ep_batch", episode_step=96, state=st, return_action_chunk=True
+            images=img, instructions=["p"], episode_id="ep_closed_loop", episode_step=4, state=st, disable_action_cache=True
         )
 
-    # 4. Fault injections: duplicate step, skipped step, duplicate chunk-end step, non-zero post-reset, disable_action_cache.
+    # 6. Server-cached fault injections: non-zero post-reset, duplicate step, skipped step, wrong replan step.
     policy.reset("ep_fault")
     with pytest.raises(ValueError, match="expected step 0"):
         policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=1, state=st)
@@ -2632,10 +2668,6 @@ def test_vpp2_ee16_strict_step_cache_and_fault_injection(monkeypatch):
         policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=23, state=st)
     with pytest.raises(ValueError, match="expected replan step 24"):
         policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=25, state=st)
-    with pytest.raises(ValueError, match="forbids disable_action_cache"):
-        policy.predict_action(
-            images=img, instructions=["p"], episode_id="ep_fault", episode_step=24, state=st, disable_action_cache=True
-        )
 
     # 5. Client-side top-level disable_action_cache=True must also be rejected for vpp2_ee16.
     class _DummyClient:

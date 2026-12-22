@@ -553,7 +553,12 @@ class VPP2InferModel:
             cond_video = pack_robodojo_condition_video(images).to(
                 device=self.core.device, dtype=torch.bfloat16
             )
-            replan_index = int(episode_step) // 24
+            step_int = int(episode_step)
+            if step_int < 0 or step_int % 24 != 0:
+                raise ValueError(
+                    f"VPP2 robodojo_ee16 requires non-negative 24-step replan boundaries, got episode_step={episode_step!r}"
+                )
+            replan_index = step_int // 24
             action_seed = int(self.config.seed + replan_index)
             video_seed = int(action_seed + 1000003)
             prediction = self.core.infer_action(
