@@ -28,7 +28,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Literal, Optional, Sequence
+from typing import Dict, Literal, Optional, Sequence
 
 import numpy as np
 import torch
@@ -287,6 +287,22 @@ def _get_gemma_config(variant: str) -> _GemmaConfig:
 # ═══════════════════════════════════════════════════════════════
 # compute_layer_complete (gradient checkpointing helper)
 # ═══════════════════════════════════════════════════════════════
+
+# TE blockwise FP8 requires tokens * batch divisible by 8. The action expert
+# sequence is the 50-step chunk, so a batch of 2 fails. Pad only that stream.
+_FP8_TOKEN_ALIGNMENT = 8
+
+
+def _fp8_token_pad(length: int) -> int:
+    remainder = length % _FP8_TOKEN_ALIGNMENT
+    return 0 if remainder == 0 else _FP8_TOKEN_ALIGNMENT - remainder
+
+
+def _uses_te_linear(module: nn.Module) -> bool:
+    return type(module).__name__ == "Linear" and type(module).__module__.startswith(
+        "transformer_engine"
+    )
+
 
 _FLEX_FP8_SAFE_KERNEL_OPTIONS = {
     "fwd_BLOCK_M": 64,
@@ -818,8 +834,20 @@ class PI05Pytorch(nn.Module):
             adarms_cond = self._apply_checkpoint(_time_mlp, time_emb)
 
         bsize, action_time_dim = action_emb.shape[:2]
+        token_pad = 0
+        expert_q = self.paligemma_with_expert.gemma_expert.model.layers[0].self_attn.q_proj
+        # Pad only when this rank's batch*tokens misses the TE blockwise rule.
+        # DDP batches that already divide evenly (for example 8 or 16 with the
+        # 50-step chunk) stay on the original unpadded path.
+        if _uses_te_linear(expert_q) and (bsize * action_time_dim) % _FP8_TOKEN_ALIGNMENT:
+            token_pad = _fp8_token_pad(action_time_dim)
+        if token_pad:
+            action_emb = F.pad(action_emb, (0, 0, 0, token_pad))
+            action_time_dim = action_emb.shape[1]
         pad_masks = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=timestep.device)
-        att_masks_list = [1] + ([0] * (self.config.chunk_size - 1))
+        if token_pad:
+            pad_masks[:, -token_pad:] = False
+        att_masks_list = [1] + ([0] * (self.config.chunk_size - 1)) + ([0] * token_pad)
         att_masks = torch.tensor(att_masks_list, dtype=action_emb.dtype, device=action_emb.device)
         att_masks = att_masks[None, :].expand(bsize, len(att_masks_list))
         return action_emb, pad_masks, att_masks, adarms_cond
@@ -846,6 +874,15 @@ class PI05Pytorch(nn.Module):
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        token_pad = suffix_embs.shape[1] - self.config.chunk_size
+        if token_pad > 0:
+            # Padded action tokens are alignment only. Keep them out of both
+            # queries and keys so they cannot change the real action outputs.
+            att_2d_masks = att_2d_masks.clone()
+            att_2d_masks[:, -token_pad:, :] = False
+            att_2d_masks[:, :, -token_pad:] = False
+            diagonal = torch.arange(att_2d_masks.shape[-1], device=att_2d_masks.device)
+            att_2d_masks[:, diagonal, diagonal] = True
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         # Only the joint path takes a BlockMask.  sample_actions/_denoise_step go through
         # HF and keep the additive tensor from _prepare_attention_masks_4d.
@@ -860,7 +897,10 @@ class PI05Pytorch(nn.Module):
             return suffix_out
 
         suffix_out = self._apply_checkpoint(_fwd, prefix_embs, suffix_embs, joint_mask, position_ids, adarms_cond)
-        suffix_out = suffix_out[:, -self.config.chunk_size:]
+        # Padding is appended, so the real action tokens are the leading chunk.
+        # The old trailing slice would drop the first padded tokens and score
+        # the dummy tokens against the real flow target.
+        suffix_out = suffix_out[:, :self.config.chunk_size]
         if hasattr(self, "_action_out_bundle_fn"):
             v_t = self._action_out_bundle_fn(suffix_out)
         else:
@@ -919,25 +959,30 @@ class PI05Pytorch(nn.Module):
             inputs_embeds=[None, suffix_embs], use_cache=False,
             adarms_cond=[None, adarms_cond],
         )
-        suffix_out = outputs_embeds[1][:, -self.config.chunk_size:].to(dtype=self.action_out_proj.weight.dtype)
+        suffix_out = outputs_embeds[1][:, :self.config.chunk_size].to(dtype=self.action_out_proj.weight.dtype)
         return self.action_out_proj(suffix_out)
 
     def load_pretrained(self, pretrained_path: str, strict: bool = True, device=None):
         """Load pretrained weights from safetensors checkpoint."""
         from pathlib import Path
-        from safetensors.torch import load_file
-        from loongforge.engines.torch.distributed.checkpoint import canonical_state_dict
+        from loongforge.engines.torch.distributed.checkpoint import load_verified_state_dict
+        from loongforge.engines.torch.distributed.fp8_checkpoint import (
+            read_checkpoint_state, insert_mapped_tensor,
+        )
 
         path = Path(pretrained_path)
         safetensors_file = path / "model.safetensors" if path.is_dir() else path
-        load_kwargs = {"device": str(device)} if device is not None else {}
-        original_state_dict = load_file(str(safetensors_file), **load_kwargs)
+        original_state_dict, packed_names = read_checkpoint_state(safetensors_file, device=device)
 
         _PREFIXES = ("model.architecture.pi05_model.", "architecture.pi05_model.", "model.")
         fixed = {}
+        packed_targets = set()
         for key, value in original_state_dict.items():
             # Older policy checkpoints contain both model.* and its pi05.* alias.
             if key.startswith("pi05.") and "model." + key[len("pi05."):] in original_state_dict:
+                other = original_state_dict["model." + key[len("pi05."):]]
+                if key in packed_names or not torch.equal(value, other.to(device=value.device, dtype=value.dtype)):
+                    raise RuntimeError(f"Pi05 checkpoint alias collision: {key}")
                 continue
             new_key = key
             for prefix in _PREFIXES:
@@ -947,17 +992,23 @@ class PI05Pytorch(nn.Module):
             new_key = new_key.replace(
                 "action_time_mlp_in.", "time_mlp_in."
             ).replace("action_time_mlp_out.", "time_mlp_out.")
-            if new_key.startswith("state_proj."):
+            if new_key.startswith("pi05."):
+                new_key = new_key[len("pi05."):]
+            if new_key.startswith("state_proj.") or new_key.endswith("._extra_state"):
+                if key in packed_names:
+                    raise RuntimeError(f"Pi05 unmapped FP8 weight: {key}")
                 continue
-            if new_key in ("model.paligemma_with_expert.paligemma.lm_head.weight",
-                           "paligemma_with_expert.paligemma.lm_head.weight"):
-                fixed["paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"] = value.clone()
-            fixed[new_key] = value
+            insert_mapped_tensor(fixed, new_key, value, key)
+            if key in packed_names:
+                packed_targets.add(new_key)
 
-        with canonical_state_dict(self):
-            missing, unexpected = self.load_state_dict(fixed, strict=strict)
-        assert not missing, f"Missing keys: {missing[:5]}"
-        assert not unexpected, f"Unexpected keys: {unexpected[:5]}"
+        embedding_key = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+        head_key = "paligemma_with_expert.paligemma.lm_head.weight"
+        # A published head-only checkpoint supplies the embedding fallback.
+        # Never overwrite an explicitly supplied embedding with the head.
+        if embedding_key not in fixed and head_key in fixed:
+            fixed[embedding_key] = fixed[head_key].clone()
+        load_verified_state_dict(self, fixed, strict=strict, packed_targets=packed_targets)
         return self
 
 
@@ -1180,40 +1231,29 @@ class PI05Policy(nn.Module):
             actions[..., :delta_dims] += anchor.unsqueeze(1)
         return actions.cpu().numpy()
 
-    @staticmethod
-    def default_fp8_targets() -> Dict[str, Any]:
-        """FP8 conversion targets: the whole model minus its fp32-critical layers.
+    supports_fp8_weight = True
 
-        The skip list is the module-key spelling of the two
-        ``_FP32_PARAM_SELECTORS`` lists (``PaliGemmaWithExpertModel`` and
-        ``PI05Pytorch``). Those layers are deliberately held in fp32 by
-        ``to_bfloat16_for_selected_params``, so converting them to te.Linear
-        would quantize exactly the tensors the model asks to keep at full
-        precision.
-
-        Only the action expert carries adaRMS conditioning (``use_adarms=[False,
-        True]``), so only its layernorms own a ``dense`` Linear; the PaliGemma
-        language-model layernorms have no Linear to skip and naming them here
-        would raise as an unmatched pattern.
-        """
-        expert = "model.paligemma_with_expert.gemma_expert.model"
-        vlm = "model.paligemma_with_expert.paligemma.model"
-        return {
-            "module_patterns": ["model"],
-            "skip_modules": [
-                # PaliGemmaWithExpertModel._FP32_PARAM_SELECTORS
-                f"{vlm}.vision_tower",
-                f"{vlm}.multi_modal_projector",
-                f"{expert}.layers.*.input_layernorm",
-                f"{expert}.layers.*.post_attention_layernorm",
-                f"{expert}.norm",
-                # PI05Pytorch._FP32_PARAM_SELECTORS
-                "model.action_in_proj",
-                "model.action_out_proj",
-                "model.time_mlp_in",
-                "model.time_mlp_out",
-            ],
-        }
+    # FP8 conversion targets: the whole model minus its fp32-critical layers.
+    # The skip list is the module-key spelling of the two ``_FP32_PARAM_SELECTORS``
+    # lists (PaliGemmaWithExpertModel and PI05Pytorch); those layers are held in
+    # fp32 by to_bfloat16_for_selected_params and must not be quantized. Only the
+    # action expert carries adaRMS conditioning, so only its layernorms own a
+    # ``dense`` Linear; the PaliGemma layernorms have none and naming them here
+    # would raise as an unmatched pattern.
+    fp8_module_patterns = ["model"]
+    fp8_skip_modules = [
+        # PaliGemmaWithExpertModel._FP32_PARAM_SELECTORS
+        "model.paligemma_with_expert.paligemma.model.vision_tower",
+        "model.paligemma_with_expert.paligemma.model.multi_modal_projector",
+        "model.paligemma_with_expert.gemma_expert.model.layers.*.input_layernorm",
+        "model.paligemma_with_expert.gemma_expert.model.layers.*.post_attention_layernorm",
+        "model.paligemma_with_expert.gemma_expert.model.norm",
+        # PI05Pytorch._FP32_PARAM_SELECTORS
+        "model.action_in_proj",
+        "model.action_out_proj",
+        "model.time_mlp_in",
+        "model.time_mlp_out",
+    ]
 
     def configure_fp8(self, training_args) -> None:
         """Install Pi05-only FlexAttention settings for TorchAO FP8."""

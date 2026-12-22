@@ -19,6 +19,8 @@ from .action_encoder import (
     swish,
 )
 from .wan2_1_submodule import (
+    _is_te_linear,
+    _te_token_pad,
     WanRMSNorm,
     rope_action_apply,
     WanLayerNorm,
@@ -45,6 +47,7 @@ import math
 import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
+
 
 _DREAMZERO_COMPILE_LOGGED = set()
 _DREAMZERO_BLOCK_NORM_MODULATE_IMPL_CACHE = {}
@@ -930,14 +933,21 @@ class CausalWanSelfAttention(nn.Module):
         n: int,
         d: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self._dreamzero_manual_self_attn_linear_bwd:
+        if self._dreamzero_manual_self_attn_linear_bwd and not any(_is_te_linear(m) for m in (self.q, self.k, self.v)):
             q_linear = _dreamzero_manual_linear_bwd(x, self.q.weight, self.q.bias)
             k_linear = _dreamzero_manual_linear_bwd(x, self.k.weight, self.k.bias)
             v_linear = _dreamzero_manual_linear_bwd(x, self.v.weight, self.v.bias)
         else:
-            q_linear = self.q(x)
-            k_linear = self.k(x)
-            v_linear = self.v(x)
+            real_tokens = x.shape[1]
+            qkv_pad = _te_token_pad(self.q, real_tokens)
+            qkv_in = F.pad(x, (0, 0, 0, qkv_pad)) if qkv_pad else x
+            q_linear = self.q(qkv_in)
+            k_linear = self.k(qkv_in)
+            v_linear = self.v(qkv_in)
+            if qkv_pad:
+                q_linear = q_linear[:, :real_tokens]
+                k_linear = k_linear[:, :real_tokens]
+                v_linear = v_linear[:, :real_tokens]
         q = self.norm_q(q_linear).view(b, s, n, d)
         k = self.norm_k(k_linear).view(b, s, n, d)
         v = v_linear.view(b, s, n, d)
@@ -1934,10 +1944,19 @@ class CausalWanSelfAttention(nn.Module):
         if use_context_parallel:
             x = head_to_sequence_parallel(x, cp_group)
         x = x.flatten(2)
-        if self._dreamzero_manual_self_attn_linear_bwd:
+        # TE blockwise wgrad needs the token count to be a multiple of 16.
+        # Wan2.2's 55 tokens/frame makes the block sequence 1000, which is
+        # divisible by 8 (forward passes) but not by 16. Pad only this linear.
+        real_tokens = x.shape[1]
+        o_pad = _te_token_pad(self.o, real_tokens)
+        if o_pad:
+            x = F.pad(x, (0, 0, 0, o_pad))
+        if self._dreamzero_manual_self_attn_linear_bwd and not _is_te_linear(self.o):
             x = _dreamzero_manual_linear_bwd(x, self.o.weight, self.o.bias)
         else:
             x = self.o(x)
+        if o_pad:
+            x = x[:, :real_tokens]
         return x, updated_kv_cache
 
 
@@ -2042,6 +2061,11 @@ class CausalWanAttentionBlock(nn.Module):
         )
 
     def _ffn_forward(self, x: torch.Tensor) -> torch.Tensor:
+        real_tokens = x.shape[1]
+        ffn_pad = _te_token_pad(self.ffn[0], real_tokens)
+        if ffn_pad:
+            y = self.ffn(F.pad(x, (0, 0, 0, ffn_pad)))
+            return y[:, :real_tokens]
         return self.ffn(x)
 
     def _forward_block(

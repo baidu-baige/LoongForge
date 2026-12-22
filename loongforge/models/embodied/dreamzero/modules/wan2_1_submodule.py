@@ -11,6 +11,7 @@ reference them.
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .attention import flash_attention
 from .rope_3d import (
@@ -35,6 +36,20 @@ __all__ = [
     'rope_apply',
     'rope_action_apply',
 ]
+
+
+def _is_te_linear(module):
+    # fully_shard dynamically subclasses the original Linear. Look up its
+    # ancestry without importing TE on ordinary BF16 installations.
+    return any(cls.__name__ == 'Linear' and cls.__module__.startswith('transformer_engine.')
+               for cls in type(module).__mro__)
+
+
+def _te_token_pad(module, tokens: int) -> int:
+    """Tokens to append so a TE blockwise GEMM leading dim is a multiple of 16."""
+    if not _is_te_linear(module):
+        return 0
+    return (-int(tokens)) % 16
 
 
 class WanRMSNorm(nn.Module):
@@ -156,7 +171,13 @@ class WanT2VCrossAttention(WanSelfAttention):
 
         # output
         x = x.flatten(2)
+        real_tokens = x.shape[1]
+        o_pad = _te_token_pad(self.o, real_tokens)
+        if o_pad:
+            x = F.pad(x, (0, 0, 0, o_pad))
         x = self.o(x)
+        if o_pad:
+            x = x[:, :real_tokens]
         return x
 
 
@@ -211,9 +232,22 @@ class WanI2VCrossAttention(WanSelfAttention):
         """
         context_img = context[:, :257]
         context = context[:, 257:]
+        # TE blockwise wgrad stores the token count as the GEMM leading
+        # dimension and rejects 257. Pad only the image-context linears, then
+        # crop before view so flash-attn still sees the real 257 tokens.
+        # BF16 nn.Linear is left untouched.
+        img_pad = _te_token_pad(self.k_img, context_img.shape[1])
+        if img_pad:
+            context_img = F.pad(context_img, (0, 0, 0, img_pad))
 
         b, n, d = x.size(0), self.num_heads, self.head_dim
-        q = self.norm_q(self.q(x)).view(b, -1, n, d)
+        real_tokens = x.shape[1]
+        q_pad = _te_token_pad(self.q, real_tokens)
+        q_in = F.pad(x, (0, 0, 0, q_pad)) if q_pad else x
+        q = self.norm_q(self.q(q_in))
+        if q_pad:
+            q = q[:, :real_tokens]
+        q = q.view(b, -1, n, d)
 
         if crossattn_cache is not None:
             if not crossattn_cache["is_init"]:
@@ -230,14 +264,26 @@ class WanI2VCrossAttention(WanSelfAttention):
             v = self.v(context).view(b, -1, n, d)
         x = flash_attention(q, k, v, k_lens=None)
 
-        k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
-        v_img = self.v_img(context_img).view(b, -1, n, d)
+        k_img = self.norm_k_img(self.k_img(context_img))
+        v_img = self.v_img(context_img)
+        if img_pad:
+            k_img = k_img[:, :257]
+            v_img = v_img[:, :257]
+        k_img = k_img.view(b, -1, n, d)
+        v_img = v_img.view(b, -1, n, d)
         img_x = flash_attention(q, k_img, v_img, k_lens=None)
 
         x = x.flatten(2)
         img_x = img_x.flatten(2)
         x = x + img_x
-        return self.o(x)
+        real_tokens = x.shape[1]
+        o_pad = _te_token_pad(self.o, real_tokens)
+        if o_pad:
+            x = F.pad(x, (0, 0, 0, o_pad))
+        x = self.o(x)
+        if o_pad:
+            x = x[:, :real_tokens]
+        return x
 
 
 WAN_CROSSATTENTION_CLASSES = {

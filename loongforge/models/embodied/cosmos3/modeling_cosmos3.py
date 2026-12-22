@@ -106,19 +106,23 @@ class Cosmos3(nn.Module):
 
     @staticmethod
     def fp8_unsupported_reason(backend: str = "te") -> str | None:
-        """Explain why the current pre-wrap TE conversion cannot handle Cosmos3.
+        """Primary FP8 storage still needs real weights before wrapping.
 
-        TorchAO can construct its Float8Linear shell on meta and reuse the
-        source parameters, so this TE-specific lifecycle restriction does not
-        automatically apply to the TorchAO backend.
+        Online TE and TorchAO only replace the Linear shell. Those parameters
+        stay on meta until ``materialize()`` and the DCP load run after FSDP.
         """
-        if backend != "te":
-            return None
-        return (
-            "Cosmos3 constructs its network on the meta device and materializes "
-            "weights only after FSDP wrapping; te.Linear conversion requires "
-            "materialized CUDA weights before wrapping"
-        )
+        return None
+
+    supports_fsdp_fp8_weight = True
+
+        # Convert the MoT generation-MLP GEMMs while keeping the rest in bf16.
+    # ``net.language_model.model.layers.*.mlp_moe_gen`` selects the
+    # generation-pathway MoE FFN (``gate_proj`` / ``up_proj`` / ``down_proj``)
+    # of every decoder block — the trainable ``_moe_gen`` compute. The frozen
+    # understanding pathway (attention and dense MLP), the generation
+    # adapters, and the ``lm_head`` stay out of FP8, matching the online-FP8
+    # recipe used for Cosmos3.
+    fp8_module_patterns = ["net.language_model.model.layers.*.mlp_moe_gen"]
 
     def __init__(self, config: Cosmos3ModelConfig):
         """__init__."""
@@ -271,7 +275,58 @@ class Cosmos3(nn.Module):
 
         # Resolve model subdir
         model_dir = os.path.join(path, "model")
+        metadata_path = os.path.join(model_dir, ".metadata")
 
+        if os.path.exists(metadata_path):
+            self._load_dcp(model_dir)
+            return
+
+        # Framework single-file format (safetensors, incl. packed FP8 weights).
+        resolved = None
+        for candidate in (
+            os.path.join(path, "model.safetensors"),
+            os.path.join(model_dir, "model.safetensors"),
+        ):
+            if os.path.isfile(candidate):
+                resolved = candidate
+                break
+        if resolved is None:
+            raise FileNotFoundError(
+                f"Cosmos3 checkpoint not found: expected {metadata_path} or a "
+                f"single-file model.safetensors under {path}"
+            )
+
+        from loongforge.engines.torch.distributed.fp8_checkpoint import read_checkpoint_state
+        from loongforge.engines.torch.distributed.checkpoint import load_verified_state_dict
+
+        state_dict, packed_names = read_checkpoint_state(resolved)
+        if packed_names:
+            # Packed training checkpoints include the trained action head.
+            load_verified_state_dict(
+                self, state_dict, strict=True, packed_targets=packed_names
+            )
+            logger.info("Cosmos3 packed checkpoint loaded from %s", resolved)
+            return
+        skip = self.keys_to_skip_loading or ()
+        filtered = {
+            k: v for k, v in state_dict.items()
+            if not (skip and any(s in k for s in skip))
+        }
+        result = load_verified_state_dict(self, filtered, strict=False)
+        if result.missing_keys:
+            logger.warning(
+                "Cosmos3 single-file load: %d missing keys (first 5: %s)",
+                len(result.missing_keys), result.missing_keys[:5],
+            )
+        if result.unexpected_keys:
+            logger.warning(
+                "Cosmos3 single-file load: %d unexpected keys (first 5: %s)",
+                len(result.unexpected_keys), result.unexpected_keys[:5],
+            )
+        logger.info("Cosmos3 single-file checkpoint loaded from %s", resolved)
+
+    def _load_dcp(self, model_dir: str):
+        """Load the original NVIDIA DCP checkpoint (``.metadata`` + shards)."""
         if 'pathlib._local' not in sys.modules:
             _local = types.ModuleType('pathlib._local')
             _local.PosixPath = _pathlib_mod.PosixPath

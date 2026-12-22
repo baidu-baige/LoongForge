@@ -7,7 +7,8 @@
 """Embodied training adapter for the native PyTorch LingBot-VA backend."""
 
 from collections import OrderedDict
-from typing import Any, Dict
+from pathlib import Path
+from typing import Dict
 
 import torch
 import torch.nn as nn
@@ -137,21 +138,14 @@ class LingBotVAEmbodiedModel(nn.Module):
             recompute_granularity=_cfg_get(cfg, "recompute_granularity", None),
         )
 
-    @staticmethod
-    def default_fp8_targets() -> Dict[str, Any]:
-        """Convert only FFN projections inside Wan transformer blocks.
-
-        Attention projections are intentionally kept in BF16. Quantization
-        noise in Q/K/V and attention output projections is amplified by the
-        softmax and then fed through the residual stream, which can produce a
-        large loss drift over the full training run. FFN GEMMs are the largest
-        remaining safe target and still provide most of the FP8 throughput
-        benefit.
-        """
-        return {
-            "module_patterns": ["model"],
-            "skip_modules": [],
-        }
+        # Convert only FFN projections inside Wan transformer blocks.
+    # Attention projections are intentionally kept in BF16. Quantization
+    # noise in Q/K/V and attention output projections is amplified by the
+    # softmax and then fed through the residual stream, which can produce a
+    # large loss drift over the full training run. FFN GEMMs are the largest
+    # remaining safe target and still provide most of the FP8 throughput
+    # benefit.
+    fp8_module_patterns = ["model.blocks.*.ffn"]
 
     @classmethod
     def from_pretrained(cls, cfg):
@@ -164,6 +158,34 @@ class LingBotVAEmbodiedModel(nn.Module):
 
     def load_pretrained(self, path: str, device=None):
         """Load sharded pretrained weights and optionally move the module."""
+        directory = Path(path).expanduser().resolve()
+        has_index = any(directory.glob("*.safetensors.index.json")) if directory.is_dir() else False
+        single = (directory / "model.safetensors").is_file()
+        if single and not has_index:
+            # Framework consolidated single-file checkpoint (possibly FSDP full-FP8):
+            # the generic reader dequantizes FP8 payload+scale and normalizes the
+            # "model." wrapper prefix before loading.
+            from loongforge.engines.torch.distributed.fp8_checkpoint import read_checkpoint_state
+            from loongforge.engines.torch.distributed.checkpoint import (
+                insert_mapped_tensor,
+                load_verified_state_dict,
+            )
+
+            sd, packed_names = read_checkpoint_state(directory / "model.safetensors")
+            model_sd = self.model.state_dict()
+            filtered = {}
+            packed_targets = set()
+            for k, v in sd.items():
+                key = k
+                if key not in model_sd and key.startswith("model.") and key[len("model."):] in model_sd:
+                    key = key[len("model."):]
+                insert_mapped_tensor(filtered, key, v, k)
+                if k in packed_names:
+                    packed_targets.add(key)
+            load_verified_state_dict(self.model, filtered, packed_targets=packed_targets)
+            if device is not None:
+                self.to(device)
+            return {}
         report = load_sharded_safetensors(self.model, path)
         if device is not None:
             self.to(device)

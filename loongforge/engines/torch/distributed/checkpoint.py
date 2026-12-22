@@ -49,7 +49,13 @@ from torch.distributed.checkpoint.state_dict import (
     set_state_dict,
 )
 from torch.distributed.fsdp import FSDPModule
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
+from .fp8_checkpoint import (
+    FP8_META_KEY,
+    pack_fp8_state_dict,
+    read_checkpoint_state,
+    insert_mapped_tensor,
+)
 from torch.distributed.tensor import DTensor
 
 from .context import DistributedContext
@@ -431,7 +437,85 @@ def _write_processor_config(path: str, data_cfg) -> None:
         json.dump({"processor_kwargs": processor_kwargs}, f, indent=2)
 
 
-def load_pretrained(model: nn.Module, checkpoint_path: str, ctx: DistributedContext) -> nn.Module:
+def load_verified_state_dict(model, state_dict, *, strict=False, packed_targets=()):
+    """Validate canonical coverage before load and verify checkpoint tensor equality."""
+    aliases = build_alias_map(model)
+    own = model.state_dict()
+    packed_targets = set(packed_targets)
+    canonical = {}
+    packed_canonical = set()
+    source_keys = {}
+    for key, value in state_dict.items():
+        if key.endswith("._extra_state") and key not in own:
+            continue  # TE-only runtime metadata, not a canonical model tensor.
+        target = aliases.get(key, key)
+        if key in packed_targets:
+            if target in packed_canonical:
+                raise RuntimeError(f"FP8 checkpoint alias mapping collision: {key} -> {target}")
+            packed_canonical.add(target)
+        if target in canonical:
+            if key in packed_targets or source_keys[target] in packed_targets:
+                raise RuntimeError(f"Packed/dense checkpoint alias collision: {key} -> {target}")
+            previous = canonical[target]
+            if not (
+                isinstance(value, torch.Tensor) and isinstance(previous, torch.Tensor)
+                and value.shape == previous.shape
+                and torch.equal(value, previous.to(device=value.device, dtype=value.dtype))
+            ):
+                raise RuntimeError(f"Conflicting tied checkpoint alias: {key} -> {target}")
+        else:
+            canonical[target] = value
+            source_keys[target] = key
+    expected = {key: value for key, value in own.items() if key not in aliases}
+    for key in packed_targets:
+        target = aliases.get(key, key)
+        if target not in canonical or target not in expected:
+            raise RuntimeError(f"FP8 weight was not mapped: {key}")
+    exact = strict or bool(packed_targets)
+    missing = set(expected) - set(canonical)
+    unexpected = set(canonical) - set(expected)
+    mismatched = [
+        key for key in canonical.keys() & expected.keys()
+        if isinstance(expected[key], torch.Tensor)
+        and (not isinstance(canonical[key], torch.Tensor) or expected[key].shape != canonical[key].shape)
+    ]
+    if exact and (missing or unexpected or mismatched):
+        raise RuntimeError(
+            f"Incomplete checkpoint load: missing={sorted(missing)}, "
+            f"unexpected={sorted(unexpected)}, shape-mismatched={sorted(mismatched)}"
+        )
+    if mismatched:
+        logger.warning(
+            "Skipped %d shape-mismatched checkpoint keys; first keys: %s",
+            len(mismatched), mismatched[:5],
+        )
+        canonical = {key: value for key, value in canonical.items() if key not in mismatched}
+    with canonical_state_dict(model):
+        result = model.load_state_dict(canonical, strict=exact)
+    if exact:
+        loaded = model.state_dict()
+        verified = 0
+        for key, source in canonical.items():
+            if not isinstance(source, torch.Tensor) or key.endswith("._extra_state"):
+                continue
+            target = loaded[key]
+            if not torch.equal(target, source.to(device=target.device, dtype=target.dtype)):
+                raise RuntimeError(f"Loaded tensor differs from checkpoint: {key}")
+            verified += 1
+        if strict:
+            logger.info(
+                "Resume model load verified: %d tensors equal; no missing, unexpected or shape-mismatched keys",
+                verified,
+            )
+        if packed_targets:
+            logger.info(
+                "FP8 load verified: %d packed weights mapped and equal to checkpoint",
+                len(packed_targets),
+            )
+    return result
+
+
+def load_pretrained(model: nn.Module, checkpoint_path: str, ctx: DistributedContext, *, strict: bool = False) -> nn.Module:
     """Load pretrained weights (call BEFORE DDP/FSDP wrapping).
 
     Only consumes consolidated single-file weights (``model.safetensors`` /
@@ -442,24 +526,20 @@ def load_pretrained(model: nn.Module, checkpoint_path: str, ctx: DistributedCont
         return model
 
     resolved = _resolve_file(checkpoint_path)
-    sd = _load_sd(resolved)
+    sd, packed_names = read_checkpoint_state(resolved)
 
-    # Filter out shape mismatches
+    # Normalize wrapper keys before canonical coverage/shape validation.
     model_sd = model.state_dict()
     filtered = {}
-    skipped = []
+    packed_targets = set()
     for k, v in sd.items():
-        if k in model_sd and model_sd[k].shape != v.shape:
-            skipped.append(k)
-        else:
-            filtered[k] = v
-
-    if skipped and ctx.is_main:
-        logger.warning(f"Skipped {len(skipped)} shape-mismatched keys")
-        for k in skipped[:5]:
-            logger.warning(f"  {k}")
-
-    model.load_state_dict(filtered, strict=False)
+        key = k
+        if key not in model_sd and key.startswith("model.") and key[len("model."):] in model_sd:
+            key = key[len("model."):]
+        insert_mapped_tensor(filtered, key, v, k)
+        if k in packed_names:
+            packed_targets.add(key)
+    load_verified_state_dict(model, filtered, strict=strict, packed_targets=packed_targets)
     if ctx.is_main:
         logger.info(f"Loaded pretrained: {checkpoint_path}")
     return model
@@ -602,12 +682,24 @@ def _save_legacy(
 ):
     """Save a rank0-consolidated full model or trainable LoRA tensors."""
     use_lora = bool(training_args.use_lora)
+    primary_shards = getattr(model, '_primary_fp8_shards', None)
     state_dict = _get_full_state_dict(
         model,
         ctx,
         ignore_frozen_params=use_lora,
-        cpu_offload=use_lora,
+        # FSDP full-FP8 keeps fp32 master + fp8 cache and gathers FP8 buffers, so
+        # offload the full state dict to CPU to keep peak GPU memory within one model.
+        cpu_offload=use_lora or bool(primary_shards),
     )
+
+    # FSDP full-FP8: persist the FP8 payload+scale instead of the fp32 master so
+    # the checkpoint round-trips to FP8 wire format (and reloads losslessly).
+    if primary_shards and not use_lora:
+        from loongforge.engines.torch.distributed.fsdp_utils.primary_te_storage import (
+            inject_primary_fp8,
+        )
+
+        state_dict = inject_primary_fp8(state_dict, primary_shards)
 
     if ctx.is_main:
         if use_lora:
@@ -639,7 +731,10 @@ def _save_legacy(
             gc.collect()
             torch.cuda.empty_cache()
         else:
-            torch.save(state_dict, os.path.join(path, "pytorch_model.pt"))
+            packed, fp8_info = pack_fp8_state_dict(state_dict)
+            if fp8_info:
+                logger.info("Packed %d FP8 weights as raw fp8 + block scales", len(fp8_info))
+            torch.save(packed, os.path.join(path, "pytorch_model.pt"))
 
     if training_args.save_training_state:
         _save_training_state(
@@ -791,7 +886,7 @@ def _resume_legacy(model, optimizer, scheduler, checkpoint_path, ctx, restore_rn
                 missing_state_count,
             )
     else:
-        optimizer.load_state_dict(state["optimizer"])
+        _load_local_optimizer_state_dict(optimizer, state["optimizer"])
         _move_fused_step_to_param_device(optimizer)
     if ctx.is_main:
         logger.info("optimizer resumed successfully")
@@ -843,6 +938,7 @@ def _save_dcp(
     model_sd, optim_sd = get_state_dict(
         model, optimizers=optimizers, options=options
     )
+    _reject_unsupported_dcp_fp8_state({"model": model_sd, "optim": optim_sd})
     state = {"model": model_sd}
     if optimizers:
         state["optim"] = optim_sd
@@ -941,6 +1037,7 @@ def _resume_dcp(model, optimizer, scheduler, checkpoint_path, ctx, restore_rng):
     # keys are simply not requested; aliases are refilled for the strict load.
     with canonical_state_dict(unwrap_model(model)):
         model_sd, optim_sd = get_state_dict(model, optimizers=optimizers, options=options)
+        _reject_unsupported_dcp_fp8_state({"model": model_sd, "optim": optim_sd})
 
         # 1) Model — strict. Load the DCP tensors into the UNWRAPPED module directly.
         # set_state_dict() mis-handles the DDP "module." prefix for this model's
@@ -1176,8 +1273,8 @@ def _get_full_state_dict(
 
 
 def _is_zero_optimizer(optimizer) -> bool:
-    """Check if optimizer is a ZeroRedundancyOptimizer."""
-    if _owns_local_state(optimizer):
+    """Identify sharded state, not merely support for complete local payloads."""
+    if getattr(optimizer, "_is_sharded_checkpoint_optimizer", False):
         return True
     from torch.distributed.optim import ZeroRedundancyOptimizer
     return isinstance(optimizer, ZeroRedundancyOptimizer) or getattr(
@@ -1193,11 +1290,52 @@ def _has_te_module(model) -> bool:
     )
 
 
+def _reject_unsupported_dcp_fp8_state(state, *, operation="DCP checkpoint") -> None:
+    """Reject FP8 state whose FSDP/DCP wire representation is not defined.
+
+    The legacy codec owns an explicit raw-data/scale representation. DCP would
+    otherwise serialize TE or float8 objects through implementation details
+    that are not a stable load ABI.
+    """
+    pending = [state]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, Mapping):
+            pending.extend(value.values())
+            continue
+        if isinstance(value, (list, tuple)):
+            pending.extend(value)
+            continue
+        type_name = type(value).__name__
+        fp8_dtypes = {
+            getattr(torch, name)
+            for name in (
+                "float8_e4m3fn",
+                "float8_e4m3fnuz",
+                "float8_e5m2",
+                "float8_e5m2fnuz",
+            )
+            if hasattr(torch, name)
+        }
+        if type_name.startswith(("Float8", "MXFP8")) or (
+            isinstance(value, torch.Tensor)
+            and value.dtype in fp8_dtypes
+        ):
+            raise RuntimeError(
+                f"{operation} does not support FP8 primary weights: "
+                "the FSDP/TE sharding ABI is unresolved. Use "
+                "--save-format=safetensors or --save-format=pt for the "
+                "supported raw FP8 codec."
+            )
+
+
 def _zero_optimizer_children(optimizer) -> list:
     """Return the ZeRO optimizers represented by an optimizer wrapper."""
     from torch.distributed.optim import ZeroRedundancyOptimizer
 
-    if isinstance(optimizer, ZeroRedundancyOptimizer) or _owns_local_state(optimizer):
+    if isinstance(optimizer, ZeroRedundancyOptimizer) or getattr(
+        optimizer, "_is_sharded_checkpoint_optimizer", False
+    ):
         return [optimizer]
     if getattr(optimizer, "_is_multi_dtype_zero_optimizer", False):
         children = optimizer._optimizers
@@ -1315,8 +1453,9 @@ def _save_zero_optimizer_state(path, optimizer, ctx, async_save: bool = False):
         # LR schedulers update ZeRO's public groups. The rank-local optimizer
         # can retain the previous step's LR until the next ZeRO update, so
         # checkpoint the public options that the next update will consume.
-        _copy_param_group_options(child.param_groups, child.optim.param_groups)
-        local_state.append(_local_optimizer_state_dict(_rank_local_optimizer(child)))
+        local_optimizer = _rank_local_optimizer(child)
+        _copy_param_group_options(child.param_groups, local_optimizer.param_groups)
+        local_state.append(_local_optimizer_state_dict(local_optimizer))
 
     rank_path = os.path.join(state_dir, f"rank_{ctx.rank}.pt")
     future = None
@@ -1388,7 +1527,9 @@ def _load_zero_optimizer_state(checkpoint_path, optimizer, ctx) -> None:
         )
     for child, state_dict in zip(children, local_state):
         _load_local_optimizer_state_dict(_rank_local_optimizer(child), state_dict)
-        _copy_param_group_options(child.optim.param_groups, child.param_groups)
+        _copy_param_group_options(
+            _rank_local_optimizer(child).param_groups, child.param_groups
+        )
 
 
 def _restore_zero_optimizer_lrs(optimizer, last_lrs) -> None:
@@ -1401,7 +1542,9 @@ def _restore_zero_optimizer_lrs(optimizer, last_lrs) -> None:
     for param_group, lr in zip(optimizer.param_groups, last_lrs):
         param_group["lr"] = lr
     for child in _zero_optimizer_children(optimizer):
-        _copy_param_group_options(child.param_groups, child.optim.param_groups)
+        _copy_param_group_options(
+            child.param_groups, _rank_local_optimizer(child).param_groups
+        )
 
 
 def _copy_param_group_options(source_groups, target_groups) -> None:
@@ -1442,7 +1585,7 @@ def _save_training_state(
         optimizer.consolidate_state_dict()
         optim_sd = optimizer.state_dict() if ctx.is_main else None
     else:
-        optim_sd = optimizer.state_dict()
+        optim_sd = _local_optimizer_state_dict(optimizer)
 
     local_rng = _capture_rank_rng(ctx)
     if ctx.is_distributed:
@@ -1478,12 +1621,18 @@ def _save_state_dict_safetensors(
     filepath: str,
     metadata: Optional[dict[str, str]] = None,
 ):
-    """Save state dict with safetensors, creating fresh tensors to avoid storage issues."""
+    """Save canonical weights, preserving supported FP8 primary data and scales."""
+    state_dict = {
+        key: value.full_tensor() if isinstance(value, DTensor) else value
+        for key, value in state_dict.items()
+    }
+    state_dict, fp8_info = pack_fp8_state_dict(state_dict)
+    if fp8_info:
+        metadata = {**(metadata or {}), FP8_META_KEY: json.dumps(fp8_info)}
+        logger.info("Packed %d FP8 weights as raw fp8 + block scales", len(fp8_info))
     clean_sd = {}
     for k, v in state_dict.items():
-        if isinstance(v, DTensor):
-            v = v.full_tensor()
-        clean_sd[k] = v.detach().cpu().clone()
+        clean_sd[k] = v.detach().cpu().clone(memory_format=torch.contiguous_format)
 
     save_file(clean_sd, filepath, metadata=metadata)
 
@@ -1502,6 +1651,4 @@ def _resolve_file(checkpoint_path: str) -> str:
 
 
 def _load_sd(path: str) -> dict:
-    if path.endswith(".safetensors"):
-        return load_file(path)
-    return torch.load(path, map_location="cpu", weights_only=True)
+    return read_checkpoint_state(path)[0]

@@ -13,13 +13,33 @@ only when the trainer enters ``te.fp8_autocast``.
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
 
+from loongforge.engines.torch.fp8_config import fp8_recipe_name
 from ..selection import FP8_GEMM_ALIGNMENT, resolve_linear_selection
 
 logger = logging.getLogger(__name__)
+
+
+def _fp8_model_init_ctx(fp8_weight_args):
+    """Allocate primary weights with the same recipe used for FP8 autocast."""
+    if fp8_weight_args is None:
+        return nullcontext()
+    from transformer_engine.pytorch import fp8_model_init
+
+    from .recipe import build_fp8_recipe
+
+    recipe = build_fp8_recipe(
+        fp8_recipe_name(fp8_weight_args), recipe_args=fp8_weight_args
+    )
+    return fp8_model_init(
+        enabled=True,
+        recipe=recipe,
+        preserve_high_precision_init_val=False,
+    )
 
 
 def convert_linear_to_te(
@@ -28,6 +48,7 @@ def convert_linear_to_te(
     raw_skip_modules: str | list[str] | None,
     min_dim: int,
     device: torch.device,
+    fp8_weight_args=None,
 ) -> int:
     """Replace ``nn.Linear`` under the selected subtrees with ``te.Linear``.
 
@@ -72,7 +93,15 @@ def convert_linear_to_te(
     # like quantization error while being pure RNG misalignment. Forking keeps
     # the conversion invisible to the RNG stream so an FP8/bf16 A/B stays
     # comparable without a reseed workaround.
+    #
+    # fork_rng(devices=[cuda]) only protects the CUDA generator. Flow-matching
+    # models draw their diffusion timestep from the CPU RNG (Beta.sample), so a
+    # conversion path that also touches the CPU RNG (e.g. TE primary-weight init)
+    # would desynchronise the timestep sequence while leaving the CUDA noise
+    # sequence intact. Restore the CPU RNG explicitly so conversion is invisible
+    # to both streams.
     fork_devices = [device] if device.type == "cuda" else []
+    cpu_rng_state = torch.random.get_rng_state()
     with torch.random.fork_rng(devices=fork_devices):
         for module_key in selected_keys:
             if module_key in skipped_keys:
@@ -88,7 +117,8 @@ def convert_linear_to_te(
             # Replace at the qualified path so ordinary attributes, ModuleList,
             # and ModuleDict descendants all preserve the model's public shape.
             model.set_submodule(
-                module_key, _build_te_linear(te_linear_cls, linear, device)
+                module_key,
+                _build_te_linear(te_linear_cls, linear, device, fp8_weight_args),
             )
             if type(model.get_submodule(module_key)) is nn.Linear:
                 raise RuntimeError(
@@ -98,6 +128,7 @@ def convert_linear_to_te(
             converted_keys.append(module_key)
             converted += 1
 
+    torch.random.set_rng_state(cpu_rng_state)
     logger.info(
         "Converted nn.Linear to te.Linear: converted=%d skipped_by_pattern=%d "
         "below_min_dim=%d unaligned=%d (min_dim=%d, alignment=%d)",
@@ -123,27 +154,38 @@ def _build_te_linear(
     te_linear_cls,
     linear: nn.Linear,
     device: torch.device,
+    fp8_weight_args=None,
 ) -> nn.Module:
     """Build the replacement while preserving the original parameter contract.
 
-    The master weight remains in ``weight.dtype``; copying it into ``te.Linear``
-    does not permanently quantize the checkpoint. TE creates and updates its FP8
-    representations and scaling state when executing under ``fp8_autocast``.
+    Online mode retains high-precision storage. Primary mode allocates FP8
+    weights and preserves the exact source separately for master initialization.
     """
     weight = linear.weight
-    if weight.device.type == "meta":
+    on_meta = weight.device.type == "meta"
+    if on_meta and fp8_weight_args is not None:
         raise RuntimeError(
-            "FP8 conversion cannot copy weights off the meta device; "
-            "--fp8 and --init-on-meta are incompatible."
+            "FP8 primary weights cannot be allocated from a meta Linear; "
+            "--fp8-param 1 still requires materialized weights before conversion."
         )
+    build_device = weight.device if on_meta else device
 
-    te_linear = te_linear_cls(
-        linear.in_features,
-        linear.out_features,
-        bias=linear.bias is not None,
-        device=device,
-        params_dtype=weight.dtype,
-    )
+    # Without primary storage this is a no-op: preserve online FP8 behavior.
+    with _fp8_model_init_ctx(fp8_weight_args):
+        te_linear = te_linear_cls(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            device=build_device,
+            params_dtype=weight.dtype,
+        )
+    if on_meta:
+        # The source has no storage yet. Keep the replacement on meta so FSDP
+        # can shard it and the model's materialize()/checkpoint load fills it.
+        te_linear.weight.requires_grad_(weight.requires_grad)
+        if linear.bias is not None:
+            te_linear.bias.requires_grad_(linear.bias.requires_grad)
+        return te_linear
     # te.Linear's random initialization is immediately overwritten. The caller
     # wraps construction in fork_rng so even the discarded initialization cannot
     # perturb diffusion/flow-matching noise sequences.
@@ -151,6 +193,12 @@ def _build_te_linear(
         te_linear.weight.copy_(weight)
         if linear.bias is not None:
             te_linear.bias.copy_(linear.bias)
+    # Preserve the exact source, not dequantized FP8 or TE's discarded random
+    # initialization. The master optimizer consumes and frees this stash.
+    if fp8_weight_args is not None and weight.requires_grad:
+        te_linear.weight._pretrained_hp = (
+            weight.detach().to(device=te_linear.weight.device).clone()
+        )
     # Preserve the freeze decisions made by _freeze_modules / the model itself,
     # which already ran by the time wrap_model gets here.
     te_linear.weight.requires_grad_(weight.requires_grad)

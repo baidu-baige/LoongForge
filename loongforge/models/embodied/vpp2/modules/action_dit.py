@@ -3,6 +3,7 @@
 import os
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from typing import Any, Dict, Optional
 
 from logging import getLogger as get_logger
@@ -17,6 +18,20 @@ from .wan_video_dit import (
 )
 
 logger = get_logger(__name__)
+
+# TE stores FP8 wgrad activations as [K, batch, tokens], so the token count is
+# the GEMM leading dimension and must be divisible by 16.
+_FP8_TOKEN_ALIGNMENT = 16
+
+
+def _fp8_token_pad(length: int) -> int:
+    return (-int(length)) % _FP8_TOKEN_ALIGNMENT
+
+
+def _uses_fp8_linear(module: nn.Module) -> bool:
+    return type(module).__name__ == "Linear" and type(module).__module__.startswith(
+        "transformer_engine"
+    )
 
 
 class ActionHead(nn.Module):
@@ -442,6 +457,29 @@ class ActionDiT(nn.Module):
         t_mod = pre_state["t_mod"]
         freqs = pre_state["freqs"]
         context_mask = pre_state["context_mask"]
+        real_len = x.shape[1]
+        pad = _fp8_token_pad(real_len) if self._needs_fp8_token_padding() else 0
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
+            total = x.shape[1]
+            # Real tokens cannot see padding. Padding attends only to itself so
+            # its softmax stays defined; those outputs are discarded below.
+            self_attn_mask = torch.zeros(
+                x.shape[0], total, total, dtype=torch.bool, device=x.device
+            )
+            self_attn_mask[:, :real_len, :real_len] = True
+            diagonal = torch.arange(total, device=x.device)
+            self_attn_mask[:, diagonal, diagonal] = True
+            if context_mask is not None:
+                context_mask = F.pad(context_mask, (0, 0, 0, pad), value=False)
+                context_mask[:, real_len:, 0] = True
+            if freqs.shape[0] < x.shape[1]:
+                raise ValueError(
+                    f"Padded action length {x.shape[1]} exceeds RoPE cache {self.freqs.shape[0]}."
+                )
+            freqs = self.freqs[: x.shape[1]].view(x.shape[1], 1, -1).to(x.device)
+        else:
+            self_attn_mask = None
 
         for block in self.blocks:
             if self.use_gradient_checkpointing:
@@ -453,8 +491,20 @@ class ActionDiT(nn.Module):
                     t_mod,
                     freqs,
                     context_mask=context_mask,
+                    self_attn_mask=self_attn_mask,
                 )
             else:
-                x = block(x, context, t_mod, freqs, context_mask=context_mask)
+                x = block(
+                    x, context, t_mod, freqs,
+                    context_mask=context_mask, self_attn_mask=self_attn_mask,
+                )
+        if pad:
+            x = x[:, :real_len]
 
         return self.post_dit(x, pre_state)
+
+    def _needs_fp8_token_padding(self) -> bool:
+        for block in self.blocks:
+            if any(_uses_fp8_linear(module) for module in block.modules()):
+                return True
+        return False

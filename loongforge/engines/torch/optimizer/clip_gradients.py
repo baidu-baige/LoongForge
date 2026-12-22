@@ -98,3 +98,33 @@ def clean_nan_gradients(model: nn.Module):
                 else param.grad
             )
             torch.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0, out=grad)
+
+
+def debug_layer_grad_norms(model: nn.Module, topk: int = 30):
+    """Return per-parameter gradient L2 norms for divergence diagnosis.
+
+    Used by the ``LF_DEBUG_LAYER_GRAD`` trainer escape hatch to locate which
+    layer's gradient explodes to inf/nan. FSDP2 gradients are DTensors, so the
+    norm is taken on the local shard (sufficient to spot the offending layer —
+    the exploding shard carries an inf/huge norm locally). Returns a list of
+    ``(name, norm, is_finite)`` tuples: every non-finite layer is included
+    first (sorted by name), followed by the ``topk`` largest finite layers in
+    descending norm.
+    """
+    inf_rows = []
+    finite_rows = []
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            continue
+        grad = (
+            param.grad.to_local()
+            if isinstance(param.grad, DTensor)
+            else param.grad
+        )
+        if not torch.isfinite(grad).all():
+            inf_rows.append((name, float("inf"), False))
+        else:
+            finite_rows.append((name, float(grad.norm()), True))
+    inf_rows.sort(key=lambda r: r[0])
+    finite_rows.sort(key=lambda r: (r[1], r[0]), reverse=True)
+    return inf_rows + finite_rows[:topk]

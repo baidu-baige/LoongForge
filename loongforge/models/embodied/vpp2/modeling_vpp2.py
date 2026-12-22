@@ -169,12 +169,7 @@ class VPP2Model(LiberoActionModel):
             enable(model.video_expert)
         return model
 
-    @staticmethod
-    def default_fp8_targets() -> dict[str, Any]:
-        return {
-            "module_patterns": ["video_expert.blocks", "action_expert.blocks"],
-            "skip_modules": [],
-        }
+    fp8_module_patterns = ["video_expert.blocks", "action_expert.blocks"]
 
     @staticmethod
     def default_lora_targets() -> dict[str, Any]:
@@ -483,7 +478,7 @@ class _VPP2JointModel(VPP2):
 
     config_class = VPP2ModelConfig
     _no_split_modules = VPP2Model._no_split_modules
-    default_fp8_targets = staticmethod(VPP2Model.default_fp8_targets)
+    fp8_module_patterns = VPP2Model.fp8_module_patterns
     default_lora_targets = staticmethod(VPP2Model.default_lora_targets)
     load_pretrained = VPP2Model.load_pretrained
     on_train_begin = VPP2Model.on_train_begin

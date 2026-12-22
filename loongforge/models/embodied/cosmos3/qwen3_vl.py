@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
@@ -354,7 +355,21 @@ class Qwen3VLTextMLP(nn.Module):
 
     def forward(self, x):
         """Forward pass through the gated MLP."""
+        real = x.shape[0]
+        # TE blockwise FP8 checks the forward token count against 8, but the
+        # weight gradient stores that count as the GEMM leading dimension and
+        # needs 16. Pad only this path and drop the extra rows afterwards.
+        gate = self.gate_proj
+        pad = 0
+        # FSDP2 dynamically subclasses the wrapped TE Linear.
+        if any(cls.__name__ == "Linear" and cls.__module__.startswith("transformer_engine")
+               for cls in type(gate).__mro__):
+            pad = (-real) % 16
+        if pad:
+            x = F.pad(x, (0, 0, 0, pad))
         down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        if pad:
+            down_proj = down_proj[:real]
         return down_proj
 
 

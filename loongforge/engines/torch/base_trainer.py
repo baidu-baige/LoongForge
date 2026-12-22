@@ -39,6 +39,7 @@ from loongforge.engines.torch.utils.runtime import (
     Profiler,
 )
 from loongforge.engines.torch.optimizer import get_grad_norm
+from loongforge.engines.torch.optimizer.clip_gradients import debug_layer_grad_norms
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +205,13 @@ class BaseTrainer(ABC):
                 f"Point --output-dir to a run whose checkpoints/ directory contains "
                 f"a checkpoint, or drop --resume to start from scratch."
             )
+            if not training_args.init_on_meta:
+                # Meta-built models (e.g. Cosmos3) need real weights before the
+                # resume load, which verifies tensors with torch.equal on the
+                # model's own (otherwise meta) parameters.
+                materialize = getattr(self.model, "materialize", None)
+                if callable(materialize):
+                    materialize(self.ctx.device, training_args.dtype)
             with log_stage(
                 "ckpt",
                 start_msg=f"resume requested: dir=={latest_path}",
@@ -212,6 +220,13 @@ class BaseTrainer(ABC):
                 self._handle_resume(latest_path, latest_step, latest_epoch)
         elif training_args.pretrained_checkpoint:
             if not training_args.init_on_meta:
+                # Meta-built models (e.g. Cosmos3) only materialize post-wrap in
+                # the --init-on-meta path. The eager path needs real weights
+                # before both the pretrained load and the pre-wrap FP8 Linear
+                # conversion, so materialize here first.
+                materialize = getattr(self.model, "materialize", None)
+                if callable(materialize):
+                    materialize(self.ctx.device, training_args.dtype)
                 with log_stage(
                     "ckpt",
                     start_msg=f"loading pretrained: {training_args.pretrained_checkpoint}",
@@ -258,6 +273,20 @@ class BaseTrainer(ABC):
             # 8. Optimizer + scheduler. DDP/FSDP build after wrapping;
             # DeepSpeed needs the client optimizer before engine initialization.
             self.optimizer = self._build_optimizer()
+            primary_shards = getattr(self.model, '_primary_fp8_shards', None)
+            if primary_shards:
+                def refresh_primary_shards(optimizer, args, kwargs):
+                    for shard in primary_shards:
+                        shard.refresh()
+                    # torch's DCP `_init_optim_state` runs a dummy `optim.step()`
+                    # during resume with no forward/all-gather; only warn then,
+                    # never raise, so optimizer-state restore can complete.
+                    if not any(shard.gathers for shard in primary_shards):
+                        logger.warning(
+                            'Optimizer step ran with no FP8 parameter gathered; '
+                            'this is expected during checkpoint resume state restore.'
+                        )
+                self.optimizer.register_step_post_hook(refresh_primary_shards)
             self.lr_scheduler = self._build_scheduler()
 
         if training_args.distributed_strategy == "deepspeed":
@@ -486,7 +515,15 @@ class BaseTrainer(ABC):
         # Subclasses may override _run_forward_backward_block to take over the
         # zero_grad + forward + backward + grad sync block (e.g. for CUDA graph
         # runners that manage these steps internally).
+        if os.environ.get("LF_DEBUG_ANOMALY") == "1":
+            torch.autograd.set_detect_anomaly(True)
         log_dict = self._run_forward_backward_block()
+
+        if os.environ.get("LF_DEBUG_LAYER_GRAD") == "1":
+            for name, norm, finite in debug_layer_grad_norms(self.model):
+                logger.info(
+                    "DEBUG_LAYER_GRAD %s norm=%.6g finite=%s", name, norm, finite
+                )
 
         if self._step_loss_is_nan:
             self.nan_iterations += 1

@@ -19,14 +19,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Dict
 
 import numpy as np
 import os
 import torch
 
 from pathlib import Path
-from safetensors.torch import load_file
 from transformers import PreTrainedModel
 from .modeling_florence2 import Florence2ForConditionalGeneration
 from .transformer import SoftPromptedTransformer
@@ -273,18 +272,13 @@ class XVLAPolicy(torch.nn.Module):
         self._tokenize_transform = None
         self._image_transform = None
 
-    @staticmethod
-    def default_fp8_targets() -> Dict[str, Any]:
-        """Convert only the action transformer's attention and MLP blocks.
+    supports_fp8_weight = True
 
-        The Florence VLM is initialized in fp32, while the action projections
-        can be domain-aware custom linears. Restricting the default to the
-        transformer blocks avoids changing either precision contract.
-        """
-        return {
-            "module_patterns": ["model.transformer.blocks"],
-            "skip_modules": [],
-        }
+        # Convert only the action transformer's attention and MLP blocks.
+    # The Florence VLM is initialized in fp32, while the action projections
+    # can be domain-aware custom linears. Restricting the default to the
+    # transformer blocks avoids changing either precision contract.
+    fp8_module_patterns = ["model.transformer.blocks"]
 
     def _prepare_inputs(self, batch) -> Dict[str, torch.Tensor]:
         """Map an XVLAProcessor-style batch dict into XVLA model forward arguments.
@@ -545,20 +539,21 @@ class XVLAPolicy(torch.nn.Module):
         self._processor_path = str(path.parent if path.is_file() else path) \
             if self._processor_path is None else self._processor_path
         safetensors_file = path / "model.safetensors" if path.is_dir() else path
-        load_kwargs = {"device": str(device)} if device is not None else {}
-        state_dict = load_file(str(safetensors_file), **load_kwargs)
+        from loongforge.engines.torch.distributed.checkpoint import load_verified_state_dict
+        from loongforge.engines.torch.distributed.fp8_checkpoint import (
+            read_checkpoint_state, insert_mapped_tensor,
+        )
+        state_dict, packed_names = read_checkpoint_state(safetensors_file, device=device)
 
         # Align checkpoint keys with this policy's "model." wrapper prefix.
         own_keys = set(self.state_dict().keys())
-        needs_prefix = any(
-            (not k.startswith("model.")) and (f"model.{k}" in own_keys)
-            for k in state_dict
-        )
-        if needs_prefix:
-            state_dict = {
-                (k if k.startswith("model.") else f"model.{k}"): v
-                for k, v in state_dict.items()
-            }
+        mapped, packed_targets = {}, set()
+        for key, value in state_dict.items():
+            target = key if key in own_keys else f"model.{key}" if f"model.{key}" in own_keys else key
+            insert_mapped_tensor(mapped, target, value, key)
+            if key in packed_names:
+                packed_targets.add(target)
+        state_dict = mapped
 
         # Florence2 shares one embedding table across `model.shared` and the
         # encoder's `embed_tokens` (see Florence2LanguageModel._tie_weights).
@@ -573,7 +568,9 @@ class XVLAPolicy(torch.nn.Module):
         if shared_key in state_dict and encoder_emb_key not in state_dict:
             state_dict[encoder_emb_key] = state_dict[shared_key]
 
-        missing, unexpected = self.load_state_dict(state_dict, strict=strict)
+        missing, unexpected = load_verified_state_dict(
+            self, state_dict, strict=strict, packed_targets=packed_targets,
+        )
         if missing:
             print(f"[xvla] load_pretrained missing keys ({len(missing)}): {missing[:5]}")
         if unexpected:

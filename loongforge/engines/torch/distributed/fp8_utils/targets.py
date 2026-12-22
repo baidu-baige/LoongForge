@@ -33,7 +33,19 @@ def get_default_fp8_targets(model: nn.Module) -> Optional[dict[str, Any]]:
         ``skip_modules``: Optional patterns excluded from the positive
             selection, typically used when a broad target contains fp32-critical
             projections.
+
+    Models declare the policy either as the declarative ``fp8_module_patterns``
+    / ``fp8_skip_modules`` class attributes (preferred) or, for policies that
+    need to be computed at runtime, the legacy ``default_fp8_targets()``
+    callable. The attribute form is read first; the callable remains as a
+    fallback for backward compatibility.
     """
+    patterns = getattr(model, "fp8_module_patterns", None)
+    if patterns is not None:
+        return {
+            "module_patterns": patterns,
+            "skip_modules": getattr(model, "fp8_skip_modules", None) or [],
+        }
     provider = getattr(model, "default_fp8_targets", None)
     return provider() if callable(provider) else None
 
@@ -61,15 +73,7 @@ def resolve_fp8_targets(model: nn.Module, training_args) -> tuple[Any, Any]:
     # unsafe (for example, weights that remain on meta until after FSDP).
     backend = getattr(training_args, "fp8_backend", "te")
     unsupported = getattr(model, "fp8_unsupported_reason", None)
-    if callable(unsupported):
-        try:
-            reason = unsupported(backend)
-        except TypeError:
-            # Keep compatibility with model providers that implement the
-            # original zero-argument hook.
-            reason = unsupported()
-    else:
-        reason = unsupported
+    reason = unsupported(backend) if callable(unsupported) else unsupported
     if reason:
         raise ValueError(
             f"--fp8 is not supported by {type(model).__name__}: {reason}"
@@ -87,7 +91,7 @@ def resolve_fp8_targets(model: nn.Module, training_args) -> tuple[Any, Any]:
     if not module_patterns:
         raise ValueError(
             "--fp8 is enabled but no FP8 module patterns were resolved. Define "
-            f"{type(model).__name__}.default_fp8_targets() or pass "
-            "--fp8-module-patterns."
+            f"{type(model).__name__}.fp8_module_patterns (or legacy "
+            "default_fp8_targets()) or pass --fp8-module-patterns."
         )
     return module_patterns, skip_modules

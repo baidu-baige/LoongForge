@@ -151,6 +151,7 @@ class DreamZeroPolicy(PreTrainedPolicy):
     """
 
     config_class = DreamZeroConfig
+    supports_fsdp_fp8_weight = True
     name = "dreamzero"
 
     def __init__(
@@ -199,18 +200,11 @@ class DreamZeroPolicy(PreTrainedPolicy):
             ],
         }
 
-    @staticmethod
-    def default_fp8_targets() -> dict[str, Any]:
-        """Convert the Causal Wan transformer blocks while keeping heads in bf16.
-
-        The block subtree contains the large attention and FFN ``nn.Linear``
-        modules. Embodiment-specific encoders use custom category-aware linears
-        and the zero-initialized output head is deliberately left untouched.
-        """
-        return {
-            "module_patterns": ["action_head.model.blocks"],
-            "skip_modules": [],
-        }
+        # Convert the Causal Wan transformer blocks while keeping heads in bf16.
+    # The block subtree contains the large attention and FFN ``nn.Linear``
+    # modules. Embodiment-specific encoders use custom category-aware linears
+    # and the zero-initialized output head is deliberately left untouched.
+    fp8_module_patterns = ["action_head.model.blocks.*.ffn"]
 
     @staticmethod
     def lora_requires_pretrained_checkpoint() -> bool:
@@ -262,6 +256,21 @@ class DreamZeroPolicy(PreTrainedPolicy):
         ctx: DistributedContext,
     ) -> None:
         """Apply one-time DreamZero FSDP initialization compatibility rounding."""
+        if self.config.backbone_variant == "wan22_5b" and getattr(self, "_primary_fp8_shards", None):
+            from transformer_engine.pytorch import Linear
+            from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
+
+            def floor_backward_scales(module, inputs, output):
+                # TE creates or reuses these quantizers during forward. Backward
+                # holds references to them. Near-zero gradients need a normal
+                # inverse scale for the blockwise FP8 backward GEMMs.
+                for quantizer in module.quantizers.get("scaling_bwd", ()):
+                    if isinstance(quantizer, Float8BlockQuantizer):
+                        quantizer.amax_epsilon = max(quantizer.amax_epsilon, 1e-30)
+
+            for module in self.action_head.model.blocks.modules():
+                if isinstance(module, Linear):
+                    module.register_forward_hook(floor_backward_scales)
         del args
         if optimizer is None or self._initial_param_rounding_done:
             return
