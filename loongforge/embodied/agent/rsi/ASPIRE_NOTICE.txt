@@ -10,9 +10,6 @@ pinned sources.
 LoongForge modification notice
 
 Only the sha256_file and unguarded_reduction functions identified in SKILLS.md
-are copied or adapted from ASPIRE. The topic-based method promotion in
-methods.py follows the documented iterative-debugging workflow without copying
-code. The referenced third_party submodules and
-configs/dependency-lock.json belong to the upstream ASPIRE distribution.
-LoongForge adapts these helpers for program skill verification and advisory
-validation under Apache License 2.0, included in the repository root LICENSE.
+are copied or adapted from ASPIRE.
+Knowledge Skills follow the ASPIRE topic-based iterative-debugging design.
+No ASPIRE code was copied into knowledge.py.

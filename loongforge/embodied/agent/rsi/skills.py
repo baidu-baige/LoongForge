@@ -22,7 +22,6 @@ from typing import Any
 from loongforge.embodied.agent.planners.llm import text_part
 from loongforge.embodied.agent.rsi import evolve
 from loongforge.embodied.agent.rsi.attribute import VersionReport
-from loongforge.embodied.agent.rsi import subskills
 from loongforge.embodied.agent.rsi.experience import report_problem, source_digest
 
 logger = logging.getLogger(__name__)
@@ -114,7 +113,7 @@ def _card(data: dict) -> dict:
     return {**card, "id": source_digest(ast.dump(function))}
 
 
-def discover(llm: Any, task: str, source: str, report: VersionReport, api_doc: str, *, demonstrations=None) -> dict | None:
+def discover(llm: Any, task: str, source: str, report: VersionReport, api_doc: str) -> dict | None:
     """Extract one portable procedure supported by the successful program."""
     system = (
         "Extract one reusable robot subskill from the successful Python program and its development runs. "
@@ -132,12 +131,6 @@ def discover(llm: Any, task: str, source: str, report: VersionReport, api_doc: s
     evidence = [
         {"trial": episode.line(), "stdout": episode.stdout[-1500:]} for episode in report.valid if episode.success
     ]
-    if demonstrations is not None:
-        if len({row["layout"] for row in demonstrations}) < subskills.MIN_DEMOS:
-            raise ValueError("insufficient independent subskill demonstrations")
-        system = system.replace("successful Python program", "Python program with measured partial successes")
-        system += "\n" + subskills.INSTRUCTION
-        evidence = demonstrations
     data = json.dumps({"task": task, "program": source, "evidence": evidence[:5]}, ensure_ascii=False)
     messages = [{"role": "system", "content": system}, {"role": "user", "content": [text_part(data)]}]
     for attempt in range(3):
@@ -191,8 +184,7 @@ def prompt_context(cards: list[dict], *, verification: bool = False) -> str:
         return ""
     instruction = (
         "Write a fresh complete driver for this task using the proposed helper as written. "
-        "It must call the helper for the actual subgoal. Pass the original api object directly, never a proxy. "
-        "For grasp-and-lift, let the helper open, close and lift, then resume the task in the driver.\n"
+        "It must call the helper for the actual subgoal. Pass the original api object directly, never a proxy.\n"
         if verification
         else "Use a verified helper only when its trigger and limits fit the current task.\n"
     )
@@ -336,14 +328,12 @@ class SkillLibrary:
         function.body.pop(index)
         if source_digest(ast.dump(function)) != card["id"]:
             raise ValueError("verification helper source differs from proposed helper")
-        physical = "demonstrations" in origin
-        assess = subskills.assessment if physical else verification_assessment
-        assessment = assess(report, layouts, driver, card["id"])
+        assessment = verification_assessment(report, layouts, driver, card["id"])
         if assessment["verdict"] != "verified" or assessment["skill"]["disposition"] != "sound":
             raise ValueError(assessment["reason"])
         entry = {
             **card,
-            "schema": 2 if physical else 1,
+            "schema": 1,
             "context": self.context,
             "origin": origin,
             "exposure": exposure,
@@ -351,8 +341,6 @@ class SkillLibrary:
             "assessment": assessment,
             "driver_sha256": source_digest(driver),
         }
-        if physical:
-            subskills.validate_card(entry)
         payload = json.dumps(entry, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
         if len(payload) > MAX_ENTRY:
             raise ValueError("skill evidence exceeds catalog entry size limit")
@@ -384,7 +372,7 @@ class SkillLibrary:
                 if source_digest(raw) != path.stem:
                     continue
                 entry = json.loads(raw)
-                if entry["schema"] not in (1, 2) or entry["context"] != self.context:
+                if entry["schema"] != 1 or entry["context"] != self.context:
                     continue
                 if set(entry["exposure"].get(task, [])) & set(reserved):
                     continue
@@ -393,9 +381,7 @@ class SkillLibrary:
                     continue
                 cases = entry["verification"]["layouts"].values()
                 assessment = entry.get("assessment", {})
-                if entry["schema"] == 2:
-                    subskills.validate_card(entry)
-                elif (
+                if (
                     len(cases) != VERIFIER_TRIALS
                     or assessment.get("verdict") != "verified"
                     or assessment.get("skill", {}).get("disposition") != "sound"

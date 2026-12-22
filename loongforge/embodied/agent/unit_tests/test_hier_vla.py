@@ -206,31 +206,31 @@ def test_planner_vla_then_move_eef_fallback_with_fresh_frames(tmp_path):
     assert infer.call_args_list[0].kwargs["episode_id"] == infer.call_args_list[1].kwargs["episode_id"]
 
 
-def test_method_guides_bounded_sys1_with_live_feedback(tmp_path):
-    method_id = "a" * 64
+def test_knowledge_guides_bounded_sys1_with_live_feedback(tmp_path):
+    knowledge_id = "a" * 64
     procedure = dict(
-        id=method_id, topic="grasp", derivation="llm", name="Lift a bowl", trigger="Gripper above the bowl",
-        steps=["Close and check the lift."], failure_recovery="Re-observe the target.", limits="Clear the rim.",
+        id=knowledge_id, topic="grasp", code="api.state()", why="Observe the grip", name="Lift a bowl", trigger="Gripper above the bowl",
+        steps="Close and check the lift.", failure_recovery="Re-observe the target.", limits="Clear the rim.",
     )
     library = Mock()
     library.retrieve.return_value = [procedure]
     infer = Mock(return_value={"actions": chunk()})
     llm = ScriptedLLM([
-        {"tool_calls": [call("vla_act", method_id="unknown", max_steps=1)]},
-        {"tool_calls": [call("vla_act", method_id=method_id, max_steps=201)]},
-        {"tool_calls": [call("vla_act", method_id=method_id, instruction="lift the bowl", max_steps=1)]},
-        {"tool_calls": [call("vla_act", method_id=method_id, max_steps=1)]},
+        {"tool_calls": [call("vla_act", knowledge_id="unknown", max_steps=1)]},
+        {"tool_calls": [call("vla_act", knowledge_id=knowledge_id, max_steps=201)]},
+        {"tool_calls": [call("vla_act", knowledge_id=knowledge_id, instruction="lift the bowl", max_steps=1)]},
+        {"tool_calls": [call("vla_act", knowledge_id=knowledge_id, max_steps=1)]},
     ])
     result = ToolCallPlanner(
-        llm, max_turns=2, vla_policies=VLAPolicyClient(infer=infer), method_library=library,
+        llm, max_turns=2, vla_policies=VLAPolicyClient(infer=infer), knowledge_library=library,
     ).run(JointRobot(), SPEC, Recorder(tmp_path))
-    assert method_id in llm.sent[0][0]["content"]
+    assert knowledge_id in llm.sent[0][0]["content"]
     assert library.retrieve.call_args.args[1:] == ("stack_bowls", [0], 3)
     assert result.steps == 2 and infer.call_count == 2
-    assert result.extra["methods_retrieved"] == result.extra["methods_used"] == [method_id]
+    assert result.extra["knowledge_retrieved"] == result.extra["knowledge_used"] == [knowledge_id]
     assert "error" in json.loads(llm.sent[1][-1]["content"])
     assert "error" in json.loads(llm.sent[2][-1]["content"])
-    assert json.loads(llm.sent[3][-2]["content"])["method_id"] == method_id
+    assert json.loads(llm.sent[3][-2]["content"])["knowledge_id"] == knowledge_id
     assert any(part["type"] == "image" for part in llm.sent[3][-1]["content"])
     assert "lift the bowl" in infer.call_args_list[0].kwargs["instructions"][0]
     assert infer.call_args_list[1].kwargs["episode_step"] == 1

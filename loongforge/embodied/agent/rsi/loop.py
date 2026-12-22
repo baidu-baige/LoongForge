@@ -56,7 +56,7 @@ from typing import Any, Dict, List, Optional
 
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig, ModelSubstituted
-from loongforge.embodied.agent.rsi import evolve, gate, subskills
+from loongforge.embodied.agent.rsi import evolve, gate
 from loongforge.embodied.agent.rsi.adapters import feedback_metadata, get_adapter
 from loongforge.embodied.agent.rsi.attribute import VersionReport, collect
 from loongforge.embodied.agent.rsi.split import format_layouts, make_split, parse_layouts
@@ -127,33 +127,41 @@ class Loop:
         self.skill_uses: Dict[str, List[str]] = {}
         self.skill_tokens = {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0}
         self.skill_verify = parse_layouts(getattr(args, "skill_verify", ""))
-        self.physical_verification = len(self.skill_verify) == subskills.TRIALS
-        self.transfer_layouts = parse_layouts(getattr(args, "transfer_layouts", ""))
-        self.method_verify = parse_layouts(getattr(args, "method_verify", ""))
-        self.demonstrations = {}
-        self.method_library = None
-        self.methods = []
-        self.method_uses = {}
-        method_dir = getattr(args, "method_library", None)
+        self.knowledge_verify = parse_layouts(getattr(args, "knowledge_verify", ""))
+        self.until_knowledge = getattr(args, "until_knowledge", False)
+        if self.until_knowledge:
+            from loongforge.embodied.agent.rsi.knowledge import MIN_DEV_LAYOUTS
+
+            if not self.knowledge_verify or len(self.split.dev) < MIN_DEV_LAYOUTS:
+                raise SystemExit("--until-knowledge requires --knowledge-verify and at least ten development layouts")
+            if not args.experience_dir:
+                args.experience_dir = str(self.out / "experience")
+        self.knowledge_target = getattr(args, "knowledge_transfer_task", None)
+        self.knowledge_target_layouts = parse_layouts(getattr(args, "knowledge_transfer_layouts", ""))
+        self.knowledge_min_rate = getattr(args, "knowledge_min_rate", 0.6)
+        if not 0 < self.knowledge_min_rate <= 1:
+            raise SystemExit("--knowledge-min-rate must be in (0, 1]")
+        if self.knowledge_target or self.knowledge_target_layouts:
+            if (not self.knowledge_verify or not self.knowledge_target or self.knowledge_target == args.task
+                    or len(self.knowledge_target_layouts) != 10):
+                raise SystemExit("knowledge transfer requires --knowledge-verify, a different target and ten distinct target layouts")
+        self.knowledge_library = None
+        self.knowledge = []
+        self.knowledge_uses = {}
+        self.knowledge_usage = dict(self.skill_tokens)
+        knowledge_dir = getattr(args, "knowledge_library", None)
         skill_dir = getattr(args, "skill_library", None)
         if self.skill_verify and (
-            not skill_dir or len(self.skill_verify) not in (5, subskills.TRIALS)
+            not skill_dir or len(self.skill_verify) != 5
             or set(self.skill_verify) & set(self.split.dev + self.split.holdout)
         ):
-            raise SystemExit("error: --skill-verify requires --skill-library and ten independent layouts")
-        target = getattr(args, "transfer_task", None)
-        if target or self.transfer_layouts or self.method_verify:
-            if not self.physical_verification or not target or target == args.task or len(self.transfer_layouts) != 5:
-                raise SystemExit("error: transfer requires --skill-verify, a different --transfer-task and five --transfer-layouts")
-            if self.method_verify and (not method_dir or set(self.method_verify) & set(self.transfer_layouts)):
-                raise SystemExit("error: --method-verify requires a method library and fresh target layouts")
-        if self.skill_verify and method_dir and not self.method_verify:
-            raise SystemExit("error: method generation requires paired transfer and --method-verify layouts")
-        if self.physical_verification and not args.experience_dir:
-            args.experience_dir = str(self.out / "experience")
-        if self.skill_verify and not self.physical_verification:
-            logger.warning("Five-layout legacy whole-task evaluation selected. Use ten layouts for subskill discovery.")
-        if (getattr(args, "experience_dir", None) or skill_dir or method_dir or getattr(args, "audit_model_calls", False)) and any(
+            raise SystemExit("error: --skill-verify requires --skill-library and exactly five independent layouts")
+        if self.knowledge_verify and (not knowledge_dir or len(self.knowledge_verify) != 5 or
+                set(self.knowledge_verify) & set(self.split.dev + self.split.holdout + self.skill_verify)):
+            raise SystemExit("--knowledge-verify requires --knowledge-library and five fresh layouts")
+        if knowledge_dir and (self.out / "knowledge_verification").exists():
+            raise SystemExit("knowledge verification needs a fresh output directory")
+        if (getattr(args, "experience_dir", None) or skill_dir or knowledge_dir or getattr(args, "audit_model_calls", False)) and any(
             (self.out / name).exists() for name in ("programs", "runs", "evolve", "best.py", "lineage.jsonl", "summary.json")
         ):
             raise SystemExit("error: runs using memory need a fresh --out; old results must not validate new source")
@@ -166,20 +174,20 @@ class Loop:
             self.skill_library = SkillLibrary(Path(skill_dir), context)
             self.skill_cards = self.skill_library.retrieve(
                 f"{args.task}\n{self.adapter.recipe(args.task) or ''}", task=args.task,
-                reserved=self.split.holdout + self.skill_verify, limit=args.skill_top_k,
+                reserved=self.split.holdout + self.skill_verify + self.knowledge_verify, limit=args.skill_top_k,
             )
-        if method_dir:
-            from loongforge.embodied.agent.rsi.methods import MethodLibrary
+        if knowledge_dir:
+            from loongforge.embodied.agent.rsi.knowledge import KnowledgeLibrary
             from loongforge.embodied.agent.rsi.skills import compatibility
 
-            if args.method_top_k < 0:
-                raise SystemExit("error: --method-top-k must be nonnegative")
-            self.method_library = MethodLibrary(Path(method_dir), compatibility(
+            if args.knowledge_top_k < 0:
+                raise SystemExit("error: --knowledge-top-k must be nonnegative")
+            self.knowledge_library = KnowledgeLibrary(Path(knowledge_dir), compatibility(
                 self.adapter, args.depth, args.experience_context,
             ))
-            self.methods = self.method_library.retrieve(
+            self.knowledge = self.knowledge_library.retrieve(
                 f"{args.task}\n{self.adapter.recipe(args.task) or ''}", args.task,
-                self.split.holdout + self.skill_verify, args.method_top_k,
+                self.split.holdout + self.skill_verify + self.knowledge_verify, args.knowledge_top_k,
             )
         for name in ("programs", "runs", "evolve"):
             (self.out / name).mkdir(parents=True, exist_ok=True)
@@ -233,7 +241,7 @@ class Loop:
         self.demos = []
         if args.demos:
             demos = self.adapter.load_demos(Path(args.demos), args.suite, args.task)
-            if self.experience is not None or self.skill_library is not None or self.method_library is not None:
+            if self.experience is not None or self.skill_library is not None or self.knowledge_library is not None:
                 # Keep holdout layouts out of the program writer's demonstrations.
                 demos = [demo for demo in demos if demo.layout in self.split.dev]
             self.demos = self.adapter.select_demos(demos, args.max_demos)
@@ -377,15 +385,15 @@ class Loop:
 
             self._check_experience_contract()
             entries = self.experience.retrieve(
-                limit=self.args.experience_top_k, exclude_source=best_source, reserved=self.skill_verify,
+                limit=self.args.experience_top_k, exclude_source=best_source, reserved=self.skill_verify + self.knowledge_verify,
             )
             optional["experience_text"] = prompt_context(entries)
             self._exposure = merge_exposure(self._exposure, *(entry_exposure(entry) for entry in entries))
-        if self.methods:
+        if self.knowledge:
             from loongforge.embodied.agent.rsi.experience import merge_exposure
 
-            self._exposure = merge_exposure(self._exposure, *(entry["exposure"] for entry in self.methods))
-            optional["methods"] = self.methods
+            self._exposure = merge_exposure(self._exposure, *(entry["exposure"] for entry in self.knowledge))
+            optional["knowledge"] = self.knowledge
         if self.skill_cards:
             from loongforge.embodied.agent.rsi.experience import merge_exposure
 
@@ -410,11 +418,12 @@ class Loop:
                 if self.experience is not None else [],
                 "skills_retrieved": [entry["id"] for entry in self.skill_cards],
                 "skills_bundled": proposal.skill_ids,
-                "methods_retrieved": [entry["id"] for entry in self.methods],
-                "methods_reported": proposal.method_ids,
+                "knowledge_retrieved": [entry["id"] for entry in self.knowledge],
+                "knowledge_reported": proposal.knowledge_ids,
             }, indent=2), encoding="utf-8")
-        if self.methods:
-            self.method_uses[str(version)] = proposal.method_ids
+        if self.knowledge:
+            self.knowledge_uses[str(version)] = proposal.knowledge_feedback
+            (self.out / "knowledge_report.json").write_text(json.dumps(self.knowledge_uses, indent=2))
         if proposal.driver is not None:
             (self.out / "evolve" / f"v{version:03d}_driver.py").write_text(proposal.driver)
             self.skill_uses[str(version)] = proposal.skill_ids
@@ -463,20 +472,6 @@ class Loop:
         self._experience_records.append(entry["id"])
         self._record_artifact("experience", self.experience.directory / f"{entry['id']}.json",
                               id=entry["id"], version=version, status=entry["status"], accepted=decision.accept)
-        if self.physical_verification and entry["status"] != "invalid":
-            observations = []
-            for episode in report.valid:
-                try:
-                    lift = subskills.observe(episode, self._experience_sources[version])
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    logger.warning("invalid development trace v%d layout %d: %s", version, episode.layout, exc)
-                    continue
-                if lift:
-                    lift.update(version=version, experience_id=entry["id"])
-                    observations.append(lift)
-                    self.demonstrations[episode.layout] = lift
-            with (self.out / "subskills.jsonl").open("a") as log:
-                log.write(json.dumps({"version": version, "action": subskills.ACTION, "observations": observations}) + "\n")
 
     def _proposal(self, stage, task, directory, **options):
         directory.mkdir(parents=True, exist_ok=True)
@@ -488,7 +483,8 @@ class Loop:
             )
         finally:
             for key in self.skill_tokens:
-                self.skill_tokens[key] += getattr(client.usage, key) - before[key]
+                usage = self.knowledge_usage if stage.startswith("knowledge_") else self.skill_tokens
+                usage[key] += getattr(client.usage, key) - before[key]
             if getattr(client, "served_model", None):
                 self.served.add(client.served_model)
         (directory / "prompt.txt").write_text(proposal.prompt_text)
@@ -515,67 +511,13 @@ class Loop:
                 break
         return report
 
-    def _transfer(self, card):
-        task = self.args.transfer_task
-        layouts = self.transfer_layouts
-        if set(card["exposure"].get(task, [])) & set(layouts + self.method_verify):
-            raise ValueError("target layouts already exposed to skill")
-        directory = self.out / "skill_transfer"
-        control = self._proposal("transfer_control", task, directory / "control",
-                                 experience_text=subskills.control_instruction(card))
-        control_source, control_id, treatment_source = subskills.replace_helper(control.source, card)
-        baseline = self._blind_eval(directory / "control", task, layouts, control_source)
-        treatment = self._blind_eval(directory / "skill", task, layouts, treatment_source)
-        transfer = subskills.paired(baseline, treatment)
-        transfer.update(task=task, skill_id=card["id"],
-                        measured_layouts=[ep.layout for ep in treatment.valid
-                                          if subskills.observe(ep, treatment_source, card["id"])],
-                        control_measured_layouts=[ep.layout for ep in baseline.valid
-                                                  if subskills.observe(ep, control_source, control_id)])
-        transfer["passed"] = subskills.transfer_passed(transfer, card["id"], self.args.task)
-        path = directory / "transfer.json"
-        path.write_text(json.dumps(transfer, indent=2))
-        self._record_artifact("skill_transfer", path, id=card["id"], passed=transfer["passed"])
-        return transfer
-
-    def _method_test(self, method):
-        task = self.args.transfer_task
-        if set(method["exposure"].get(task, [])) & set(self.method_verify):
-            raise ValueError("method has seen target test layouts")
-        directory = self.out / "method_test"
-        pairs = []
-        for index in range(1, 4):
-            reports = {}
-            for arm in ("control", "method"):
-                name = f"pair{index}_{arm}"
-                target = directory / name
-                proposal = self._proposal(name, task, target, methods=[method] if arm == "method" else None)
-                if (method["id"] in proposal.prompt_text) != (arm == "method"):
-                    raise ValueError("unexpected method exposure")
-                reports[arm] = self._blind_eval(target, task, self.method_verify, proposal.source)
-            comparison = subskills.paired(reports["control"], reports["method"])
-            comparison.update(pair=index, reported=proposal.method_ids)
-            pairs.append(comparison)
-            path = directory / f"pair{index}.json"
-            path.write_text(json.dumps(comparison, indent=2))
-            self._record_artifact("method_pair", path, id=method["id"], pair=index)
-        return pairs
-
     def _discover_skill(self, version: int, report: VersionReport) -> dict:
         from loongforge.embodied.agent.rsi import skills
         from loongforge.embodied.agent.rsi.experience import report_problem, source_digest
 
         args = self.args
-        demonstrations = list(self.demonstrations.values())
-        if report_problem(report, self.split.dev) or (not self.physical_verification and not report.successes):
+        if report_problem(report, self.split.dev) or not report.successes:
             return {"status": "skipped", "reason": "insufficient development evidence"}
-        if self.physical_verification and len(demonstrations) < subskills.MIN_DEMOS:
-            return {"status": "skipped", "reason": "requires measured grasp_lift in three distinct development layouts",
-                    "demonstrations": demonstrations}
-        # A rolled-back program may contain a useful lift even when the best task program does not.
-        if self.physical_verification and version not in {row["version"] for row in demonstrations}:
-            version = max(row["version"] for row in demonstrations)
-            report = collect(self.out / "runs" / f"v{version:03d}", args.suite, args.task, self.split.dev, version)
         source = self.program_path(version).read_text()
         if any(ep.record.get("program_sha") != source_digest(source)[:12] for ep in report.valid):
             return {"status": "skipped", "reason": "development program hash mismatch"}
@@ -586,7 +528,7 @@ class Loop:
         try:
             card = skills.discover(llm, args.task, source, report, self.adapter.api_doc(
                 depth=args.depth, max_asks=0, max_help=0,
-            ), **({"demonstrations": demonstrations} if self.physical_verification else {}))
+            ))
             if card is None:
                 return {"status": "skipped", "reason": "no portable subskill proposed"}
             proposal_path = directory / "proposal.json"
@@ -601,7 +543,6 @@ class Loop:
             if getattr(llm, "served_model", None):
                 self.served.add(llm.served_model)
 
-        assess = subskills.assessment if self.physical_verification else skills.verification_assessment
         attempts = []
         feedback = {}
         for attempt in range(1, 3):
@@ -614,7 +555,7 @@ class Loop:
                 )
                 evidence = self._blind_eval(evidence_dir, args.task, self.skill_verify, verification.source)
                 result["evidence"] = evidence.to_dict()
-                assessment = assess(evidence, self.skill_verify, verification.source, card["id"])
+                assessment = skills.verification_assessment(evidence, self.skill_verify, verification.source, card["id"])
                 result.update(status=assessment["verdict"], assessment=assessment, reason=assessment["reason"])
             except (evolve.EvolveError, evolve.LLMError) as exc:
                 result.update(status="proposal_failed", reason=str(exc))
@@ -625,8 +566,7 @@ class Loop:
             shutil.copyfile(attempt_report, evidence_dir / "verification_report.json")
             self._record_artifact("skill_verification", attempt_report, id=card["id"], attempt=attempt, status=result["status"])
             attempts.append({"attempt": attempt, **result})
-            # The physical benchmark stays blind. Legacy driver repair uses its original five layouts.
-            if self.physical_verification or result["status"] not in ("verified", "refuted"):
+            if result["status"] not in ("verified", "refuted"):
                 break
             if result["status"] == "verified" and assessment["skill"]["disposition"] == "sound":
                 break
@@ -655,8 +595,7 @@ class Loop:
             published = self.skill_library.publish(
                 card, evidence, self.skill_verify, verification.source,
                 origin={"task": args.task, "suite": args.suite, "env_seed": args.env_seed, "version": version,
-                        "program_sha256": source_digest(source), "evidence_dir": str(evidence_dir),
-                        **({"demonstrations": demonstrations} if self.physical_verification else {})},
+                        "program_sha256": source_digest(source), "evidence_dir": str(evidence_dir)},
                 exposure={task: sorted(layouts) for task, layouts in exposure.items()},
             )
         except (OSError, ValueError, TypeError, KeyError, SyntaxError) as exc:
@@ -665,48 +604,32 @@ class Loop:
         card_path = self.skill_library.directory / f"{sha256(card_bytes).hexdigest()}.json"
         self._record_artifact("skill", card_path, id=card["id"], version=version, evidence_dir=str(evidence_dir),
                               source_program_sha256=published["origin"]["program_sha256"])
-        if self.transfer_layouts:
-            try:
-                transfer = self._transfer(published)
-                result["transfer"] = transfer
-                if not transfer["passed"]:
-                    return {**result, "status": "published", "method_skipped": "skill transfer failed"}
-                published = {**published, "transfer": transfer}
-            except (evolve.EvolveError, evolve.LLMError, ValueError, OSError, SyntaxError, KeyError, TypeError) as exc:
-                return {**result, "status": "published", "transfer_error": str(exc)}
-        if self.method_library is not None and self.transfer_layouts:
-            llm = self._model_client("method_derivation")
-            before = {key: getattr(llm.usage, key) for key in self.skill_tokens}
-            try:
-                record = self.method_library.derive(llm, published)
-                if record is not None:
-                    result["method"] = {key: record[key] for key in ("id", "topic", "revision")}
-                    method_path = self.method_library.directory / record["topic"] / f"{record['id']}.md"
-                    if not method_path.is_file():
-                        method_path = self.method_library.directory / method_path.name
-                    self._record_artifact("method", method_path, id=record["id"], source_skill_id=card["id"],
-                                          source_skill_file_sha256=card_path.stem, evidence_dir=str(evidence_dir))
-                    result["method_test"] = self._method_test(record)
-                else:
-                    result["method_skipped"] = "no portable procedure proposed"
-            except (evolve.EvolveError, evolve.LLMError, ValueError, TypeError, KeyError, OSError) as exc:
-                logger.warning("method publication failed: %s", exc)
-                result["method_error"] = str(exc)
-            finally:
-                for key in self.skill_tokens:
-                    self.skill_tokens[key] += getattr(llm.usage, key) - before[key]
-                if getattr(llm, "served_model", None):
-                    self.served.add(llm.served_model)
         return {**result, "status": "published"}
 
     def _decide(self, best: Optional[VersionReport], candidate: VersionReport) -> gate.Decision:
-        if self.experience is not None or self.skill_library is not None or self.method_library is not None:
+        if self.experience is not None or self.skill_library is not None or self.knowledge_library is not None:
             from loongforge.embodied.agent.rsi.experience import report_problem
 
             problem = report_problem(candidate, self.split.dev)
             if problem:
                 return gate.Decision(False, f"incomplete/invalid development evidence: {problem}")
         return gate.decide(best, candidate)
+
+    def _discover_knowledge(self, version, report, cycle=None):
+        from loongforge.embodied.agent.rsi.knowledge import discover
+
+        root = self.out / "knowledge_verification"
+        if cycle is not None:
+            root = root / f"cycle_{cycle:04d}"
+        try:
+            results = discover(self, version, report, root=root)
+        except (ValueError, TypeError, OSError, evolve.EvolveError, evolve.LLMError) as exc:
+            results = [{"status": "void", "reason": str(exc)}]
+        if cycle is not None:
+            entry = {"cycle": cycle, "best_version": version, "directory": str(root), "results": results}
+            with (self.out / "knowledge_cycles.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return results
 
     # ---- driver ----
 
@@ -725,7 +648,7 @@ class Loop:
             plan = self.write_version(version, None, None, [])
         best_report = self.evaluate(version, self.split.dev)
         best_version = version
-        if self.experience is not None or self.skill_library is not None or self.method_library is not None:
+        if self.experience is not None or self.skill_library is not None or self.knowledge_library is not None:
             baseline = self._decide(None, best_report)
             self._archive_experience(version, best_report, plan, baseline)
             if not baseline.accept:
@@ -748,8 +671,16 @@ class Loop:
 
         rejected: List[evolve.Attempt] = []
         rounds_done = 0
-        for round_index in range(1, args.rounds + 1):
-            if best_report.valid and best_report.successes == len(self.split.dev) and best_report.max_help == 0:
+        discovery = None
+        while self.until_knowledge or rounds_done < args.rounds:
+            round_index = rounds_done + 1
+            if self.until_knowledge:
+                discovery = self._discover_knowledge(best_version, best_report, cycle=round_index)
+                if any(item["status"] == "published" for item in discovery):
+                    break
+                logger.info("knowledge cycle %d: %s; continuing development", round_index,
+                            [item["status"] for item in discovery])
+            elif best_report.valid and best_report.successes == len(self.split.dev) and best_report.max_help == 0:
                 logger.info("every dev layout succeeds without the model; stopping before round %d", round_index)
                 break
             version += 1
@@ -764,10 +695,16 @@ class Loop:
                 self.caps[version] = 0
             try:
                 plan = self.write_version(version, best_version, best_report, rejected)
-            except evolve.EvolveError as exc:
-                logger.error("round %d: no new version (%s); stopping", round_index, exc)
+            except (evolve.EvolveError, evolve.LLMError) as exc:
+                if not self.until_knowledge and not isinstance(exc, evolve.EvolveError):
+                    raise
+                logger.error("round %d: no new version (%s)", round_index, exc)
                 self.record({"version": version, "round": round_index, "parent": best_version, "error": str(exc)})
                 version -= 1
+                if self.until_knowledge:
+                    rounds_done = round_index
+                    time.sleep(30)
+                    continue
                 break
             report = self.evaluate(version, self.split.dev)
             decision = self._decide(best_report, report)
@@ -840,11 +777,17 @@ class Loop:
                     json.dumps(summary["skills"]["discovery"], indent=2, ensure_ascii=False)
                 )
                 summary["served_models"] = sorted(self.served)
-        if self.method_library is not None:
-            summary["methods"] = {
-                "retrieved": [{key: entry[key] for key in ("id", "topic", "name", "origin")} for entry in self.methods],
-                "reported_by_version": self.method_uses,
+        if self.knowledge_library is not None:
+            summary["knowledge"] = {
+                "retrieved": [{key: entry[key] for key in ("id", "topic", "name", "origin")} for entry in self.knowledge],
+                "reported_by_version": self.knowledge_uses,
             }
+            if self.knowledge_verify:
+                if discovery is None:
+                    discovery = self._discover_knowledge(best_version, best_report)
+                summary["knowledge"]["discovery"] = discovery
+                summary["served_models"] = sorted(self.served)
+                summary["knowledge"]["usage"] = self.knowledge_usage
         summary["seconds"] = round(time.time() - started, 1)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         logger.info("done: best is v%03d (%s), %.0fs", best_version, best_report.headline(), summary["seconds"])
@@ -870,11 +813,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skill-library", help="shared directory of verified program helpers")
     parser.add_argument("--skill-top-k", type=int, default=3, help="maximum related helpers per proposal, 0 disables retrieval")
     parser.add_argument(
-        "--skill-verify", default="", help="ten independent layouts for measured grasp-and-lift verification"
+        "--skill-verify", default="", help="five independent layouts for whole-task skill verification"
     )
-    parser.add_argument("--transfer-task", help="similar target task for paired skill transfer")
-    parser.add_argument("--transfer-layouts", default="", help="five target layouts for paired transfer")
-    parser.add_argument("--method-verify", default="", help="fresh target layouts for text-only paired evaluation")
+    parser.add_argument("--until-knowledge", action="store_true",
+                        help="override --rounds and continue development until a knowledge card is published")
+    parser.add_argument("--knowledge-min-rate", type=float, default=0.6,
+                        help="minimum success fraction over at least ten distinct development layouts")
+    parser.add_argument("--knowledge-transfer-task", help="related target task for paired knowledge evaluation")
+    parser.add_argument("--knowledge-transfer-layouts", default="", help="ten fresh target layouts shared by both arms")
+    parser.add_argument("--knowledge-verify", default="", help="five independent source layouts for knowledge reproduction")
     parser.add_argument(
         "--skill-verifier-device-id", type=int, default=None,
         help="GPU/device for the independent verifier, separate from task evaluation when available",
@@ -890,14 +837,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="local-unversioned",
         help="deployment/calibration label; change it after external simulator, robot or perception changes",
     )
-    parser.add_argument("--method-library", help="shared topic-based Markdown methods")
-    parser.add_argument("--method-top-k", type=int, default=3, help="maximum methods shown per proposal")
+    parser.add_argument("--knowledge-library", help="independent topic-based knowledge library")
+    parser.add_argument("--knowledge-top-k", type=int, default=3, help="maximum knowledge shown per proposal")
     parser.add_argument("--seed-program", default=None, help="start from this program instead of a model-written v1")
     parser.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--api-style", choices=("chat", "responses"), default=None,
-                        help="API surface for program, skill and method generation (default: the preset's)")
+                        help="API surface for program, skill and knowledge generation (default: the preset's)")
     parser.add_argument("--audit-model-calls", action="store_true",
                         help="save model request payloads and outcomes by RSI stage under --out/model_calls")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")

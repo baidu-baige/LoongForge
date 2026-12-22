@@ -10,45 +10,24 @@ Enable discovery and verification in an existing RSI command with these options.
 
 ```bash
 python -m loongforge.embodied.agent.rsi.loop \
-  --task stack_blocks --dev 0-4 --skill-verify 5-14 --holdout 15-19 \
+  --task stack_blocks --dev 0-4 --skill-verify 5-9 --holdout 10-14 \
   --model gpt-6.3-astra --api-style responses --max-asks 0 \
-  --transfer-task stack_blocks_random --transfer-layouts 0-4 \
-  --method-library runs/shared_methods --method-verify 5-9 \
   --skill-library runs/shared_skills \
   --experience-context robodojo-arx-rgb-v1 \
   --out runs/blocks_discovery
 ```
 
-### Measured grasp and lift
+### Candidate extraction
 
-With ten independent `--skill-verify` layouts, each evaluated development
-version is archived in `--experience-dir` (default `OUT/experience`).
-`subskills.jsonl` maps the measured lifts to the experience IDs, program hashes
-and trace files. Three distinct development layouts must show the same action.
-Failed tasks and rolled-back versions can supply evidence. The model extracts
-one helper from a program with measured lift evidence.
+The best development version must complete the task at least once. All configured
+layouts must have valid results and matching program hashes. The model receives
+that program and up to five successful episode summaries with their output tails.
+It can decline or propose one standalone helper. After static checks, the loop
+saves the candidate in `skill_verification/proposal.json` before running the verifier.
 
-The RoboDojo measurement uses normalized gripper opening and measured wrist
-height. It looks for an open gripper (at least 0.8), a close command (at most
-0.02), an obstructed grip (0.05–0.70) and a lift of at least 5 cm with opening
-drift at most 0.08. This is a proxy for retaining an object. Object identity
-and placement require separate checks. A fresh driver gets one blind pass,
-with infrastructure retries using the identical program. Only the first
-invocation per layout counts. The helper must report success and still hold
-the lifted grip at return. Eight measured passes publish a schema 2 card.
-Whole-task successes are reported separately.
+### Whole-task verification
 
-`--transfer-task` selects a similar target. The model writes a control policy
-with a matching helper signature. The treatment substitutes the frozen helper.
-Both run on the same five `--transfer-layouts`. Four measured treatment lifts,
-five judged pairs and zero lost whole-task successes enable method derivation.
-`skill_transfer/transfer.json` records both arms. `--method-verify` runs three
-fresh control/text-only program pairs on disjoint target layouts. Each
-`method_test/pairN.json` reports gains, losses and the actual denominators.
-
-### Legacy whole-task verification
-
-Five `--skill-verify` layouts select the legacy whole-task protocol. These must be disjoint from development and
+Choose five distinct `--skill-verify` layouts disjoint from development and
 holdout. The verifier runs the proposed driver with zero runtime model calls and records
 both task completion and every invocation of the proposed helper. A verification attempt
 is `verified` when at least four of the five layouts finish successfully and all evidence
@@ -137,11 +116,9 @@ evidence. It can be enabled alongside `--skill-library`. Skill discovery and
 verification have their own model usage totals in the run summary. Store writes
 and generated programs run in the same trusted local environment as ProgramPlanner.
 
-## Shared topic methods
+## Independent knowledge
 
-Published cards can be indexed as topic-based Markdown methods that carry the
-card's evidence and layout exposure. The program writer and the `hier` planner
-use them as guidance; see [shared methods](METHODS.md).
+See [Knowledge Skills](KNOWLEDGE.md). No skill card is required.
 
 ## ASPIRE source attribution
 
@@ -154,8 +131,7 @@ procedure from `.claude/skills/iterative-debugging/main-agent-prompt.md` and
 from `.claude/skills/iterative-debugging/scripts/lint_skills.py` at that revision.
 The hash helper uses a Path annotation. The reduction check emits advisory
 messages. ProgramAPI helper validation, bundling, catalog storage, retrieval and
-RSI integration are adapted for LoongForge. `methods.py` follows the same
-workflow's per-topic Markdown promotion without copying code; see METHODS.md. The Apache-2.0 license is included
+RSI integration are adapted for LoongForge. The Apache-2.0 license is included
 in the repository root. NVIDIA's attribution is preserved in `skills.py` and
 `ASPIRE_NOTICE.txt`.
 
