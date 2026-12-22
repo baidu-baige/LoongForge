@@ -590,3 +590,17 @@ RoboTwin 官方流程会先跑专家 rollout 过滤不可解场景，可缓存�
 2. **消费**：`benchmark.offline_expert_check: <dir>` 跳过专家分支、按索引取 seed；`start_seed` 仍是 seed 值，不用于索引；
 3. **失效**：缓存只在**生成它的环境**有效。「环境」指完整计算栈：GPU 型号、驱动与 CUDA 版本、Python 与依赖版本（torch、SAPIEN/svulkan、cuRobo）、benchmark 资产以及任务/场景定义。GPU 或驱动变化可能改变 seed 的稳定性，异地生成的缓存可能放入一个本地不稳定的 seed。当前实现**不记录也不校验环境摘要**，上述任一项变化都必须重新扫描，缓存应视为某一机器配置的产物；
 4. **stale 回退**：消费时遇到本地不稳定的 seed 不会让单元失败，而是对**该集**改用官方专家流程，并换一个**计划外**的 seed（按 shard 取残差类，两个 stale 的 shard 不会撞到同一个），取第一个被专家接受且本进程还没用过的候选，然后把新 seed 写回本 unit 的计划并重跑这一集。日志依次是 `CACHE STALE` → `candidate N rejected: <原因>` → `REPLACED seed X -> Y`。原因分两类且都计数：`UnStableError` 是场景建不出来，`expert-unsolved` 是场景建好了但专家解不了。**连续 3 个候选失败**分两种情况：本进程一集都没跑成 → 判定进程坏了、立即退出；已经跑成过 → 只跳过这一集，chunk 其余继续。替换集跑在计划 seed 范围之外，validation 会计为 `unexpected`，但仍计入聚合成功率。
+
+### 8.7 RoboCasa365 多任务评测（`target50`）
+
+RoboCasa365（`v1.0.1` / `robosuite v1.5.2`，Panda-Omron 12-DoF 移动操作）按 `benchmark.name: robocasa365` 接入，支持官方 50 任务多任务协议 `target50`（`atomic_seen` 18 + `composite_seen` 16 + `composite_unseen` 16，每任务 50 集，共 2,500 集）：
+
+1. **步数上限（Horizon）**：`robocasa v1.0.1` 的 `get_task_horizon` 已内置 1.5× 延长（最长任务 `SearingMeat` / `ArrangeBreadBasket` 为 4,350 步），配置中 `benchmark.max_steps: 0` 即直接采用官方步数上限，切勿重复乘以 1.5。
+2. **模型输入契约差异**：
+   - `GR00T-N1.6`：`embodiment_tag: robocasa365_panda_omron`（映射到 `new_embodiment` 投影头 10）、相机顺序 `[wrist, left, right]`（`view_layout: robocasa365_wrist_first`）、16 维状态 `[eef_pos, eef_rot, gripper_qpos, base_pos, base_rot]`（`state_encoding: robocasa365_groot16d`）、`chunk_execute_steps: 8`。
+   - `π0.5`：相机顺序 `[left, wrist, right]`（`view_layout: robocasa365`，`openpi_image_size: 224`，`siglip`，`empty_cameras: 0`）、16 维状态 `[eef_pos, eef_rot, base_pos, base_rot, gripper_qpos]`（`state_encoding: robocasa365_16d`）、`eval_normalization_mode: mean_std`、`chunk_execute_steps: 5`、`use_bf16: false`。
+3. **并行加速与调度**：RoboCasa365 已完整接入 LoongForge 并行评测框架（`pools.gpu_sim.n_sims_per_server` 多仿真并发、`scene_snapshots` 场景 RNG 快照 + `episode_offset` 集级分片、`plan_order: lpt_long` 长任务细粒度优先派发、`skip_intra_chunk_obs` chunk 内跳渲染、`sim_cpu_threads: 1` 及 `server.batching` 动态组批）；runner 内置无头 EGL 上下文清理保护并按 `run.cuda_visible_devices` 绑定 `MUJOCO_EGL_DEVICE_ID`。
+4. **示例配置与汇总**：参见 `examples/gr00t_n1_6/eval/configs/robocasa365/`、`examples/pi05/eval/configs/robocasa365/`、详细说明 [robocasa365.md](../../source/embodied_tutorial/eval_docs/benchmarks/robocasa365.md) 及 `python -m loongforge.evaluation.embodied.metrics.robocasa365_report`。
+5. **离线单步对齐与全量验证（8 卡，`target50` 共 2,500 集）**：离线单步动作对齐 `GR00T-N1.6` `cos_sim = 0.999991`（变长指令 `B=2` 动态组批 `cos_sim >= 0.999974`），`π0.5` 对齐 JAX 官方实现 `cos_sim = 0.999705` 且 prompt 完全一致；在 8 卡 `n_sims_per_server: 12`（96 并发、755 分片、`lpt_long` + `skip_intra_chunk_obs` + `server.batching`）下两模型均达成 `2,500/2,500` 零缺失/零重复/零基础设施失败通过：
+   - **`GR00T-N1.6`**（`seed=42`）：Overall **`22.52%`**（`563/2,500`，95% CI `[20.93%, 24.20%]`，Atomic-Seen `54.78%` / Composite-Seen `7.00%` / Composite-Unseen `1.75%`），与官方榜 `21.9%`（逐任务 `stats.json` 按 30 集/任务均值为 `21.93%`）的 50 任务配对差为 `+0.59 ± 1.85 pp`；端到端耗时 **`7,947.3 s`（2.21 h）**，相比同机单卡单仿真基线（`46,895.1 s` / 13.03 h，`21.76%`）实现 **`5.90×`** 加速。
+   - **`π0.5`**（`seed=7`）：Overall **`16.68%`**（`417/2,500`，95% CI `[15.27%, 18.19%]`，Atomic-Seen `39.33%` / Composite-Seen `6.63%` / Composite-Unseen `1.25%`），与官方榜 `16.9%`（`39.6% / 7.1% / 1.2%`）仅差 `-0.22 pp`；端到端耗时 **`10,861.3 s`（3.02 h）**。

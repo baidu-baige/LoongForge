@@ -337,6 +337,62 @@ def _run_molmospaces_once(config: Dict[str, Any], config_path: str = "") -> Dict
         server.stop()
 
 
+def _run_robocasa365_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
+    """Run one RoboCasa365 task shard or a sequential ``benchmark.tasks`` list."""
+    from loongforge.evaluation.embodied.adapters.robocasa365 import resolve_robocasa365_tasks
+    from loongforge.evaluation.embodied.orchestrator.runners import robocasa365_runner
+
+    args = robocasa365_runner.build_argparser().parse_args([])
+    args = robocasa365_runner._apply_config(args, config)
+    args.config = config_path
+    args.raw_config = config
+    benchmark_cfg = config.get("benchmark") or {}
+    if str(args.task_name or "").strip():
+        tasks = [str(args.task_name).strip()]
+    else:
+        tasks = resolve_robocasa365_tasks(benchmark_cfg.get("tasks"), "")
+    if not tasks:
+        raise ValueError("task name must be set by benchmark.task_name or benchmark.tasks in YAML")
+
+    server = ManagedServer(_server_args(config, config_path))
+    try:
+        server.start()
+        if len(tasks) == 1:
+            args.task_name = tasks[0]
+            result = robocasa365_runner.run_evaluation(args)
+        else:
+            runs = []
+            for task in tasks:
+                task_args = argparse.Namespace(**vars(args))
+                task_args.task_name = task
+                runs.append(robocasa365_runner.run_evaluation(task_args))
+            results_jsonl = pathlib.Path(args.output_dir) / "results.jsonl"
+            if results_jsonl.is_file():
+                all_records = [
+                    json.loads(line)
+                    for line in results_jsonl.read_text(encoding="utf-8").splitlines()
+                    if line.strip().startswith("{")
+                ]
+                if all_records:
+                    robocasa365_runner._write_standard_outputs(
+                        args.output_dir, all_records, append_results=False
+                    )
+            total_eps = sum(int(item["episodes"]) for item in runs)
+            total_succ = sum(int(item["successes"]) for item in runs)
+            result = {
+                "benchmark": "robocasa365",
+                "tasks": [item["task_name"] for item in runs],
+                "episodes": total_eps,
+                "successes": total_succ,
+                "success_rate": (total_succ / total_eps) if total_eps else 0.0,
+                "runs": runs,
+            }
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return result
+    finally:
+        server.stop()
+
+
 def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     """Run _run_once."""
     family = _benchmark_family(config)
@@ -356,6 +412,8 @@ def _run_once(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         return _run_robodojo_once(config, config_path)
     if family == "molmospaces":
         return _run_molmospaces_once(config, config_path)
+    if family == "robocasa365":
+        return _run_robocasa365_once(config, config_path)
     raise AssertionError(f"unreachable benchmark family: {family}")
 
 

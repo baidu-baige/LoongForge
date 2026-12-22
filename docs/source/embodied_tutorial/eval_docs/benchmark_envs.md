@@ -206,3 +206,34 @@ Used by:
 examples/pi05/eval/configs/maniskill/*.yaml
 ```
 
+## RoboCasa365
+
+Runtime Python:
+
+```text
+/path/to/envs/robocasa365_sim/bin/python
+```
+
+Selected dependency versions:
+
+```text
+python          3.11
+robocasa        1.0.1
+robosuite       1.5.2
+mujoco          3.3.1
+gymnasium       1.1.1
+numpy           2.2.5
+opencv-python   4.11.0.86
+websockets      >=12.0
+msgpack         1.1.0
+pyyaml          6.0.2
+```
+
+Headless evaluation runs under `MUJOCO_GL=egl` with automatic EGL thread-state guards applied by `loongforge/evaluation/embodied/orchestrator/runners/robocasa365/runtime_patches.py`. See the [RoboCasa365 page](benchmarks/robocasa365.md) for asset setup and model contracts.
+
+Used by:
+
+```text
+examples/gr00t_n1_6/eval/configs/robocasa365/*.yaml
+examples/pi05/eval/configs/robocasa365/*.yaml
+```

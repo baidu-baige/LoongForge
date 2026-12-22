@@ -1,0 +1,62 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Single-GPU smoke test: pi0.5 on RoboCasa365 OpenDrawer (5 episodes).
+# Replace every /path/to/... placeholder before use.
+
+benchmark:
+  name: robocasa365
+  task_name: OpenDrawer
+  split: pretrain
+  episodes_per_task: 5
+  num_envs: 1
+  max_steps: 0
+  terminate_on_success: true
+  return_action_chunk: true
+
+model:
+  backend: loongforge
+  model_type: pi05
+  name: pi05-robocasa365
+  action_dim: 12
+  state_dim: 16
+  action_horizon: 50
+  max_action_dim: 32
+  max_state_dim: 32
+  view_layout: robocasa365
+  state_encoding: robocasa365_16d
+  action_encoding: panda_omron_12d
+  openpi_image_size: 224
+  empty_cameras: 0
+  eval_image_normalize_mode: siglip
+  eval_normalization_mode: mean_std
+
+server:
+  host: 127.0.0.1
+  port: 61320
+  health_port: 61321
+  start_timeout_sec: 1200
+  python: /path/to/envs/loongforge/bin/python
+  random_init: false
+  ckpt_path: /path/to/pi05_robocasa365_pytorch
+  tokenizer_path: /path/to/paligemma-3b-pt-224
+  dataset_statistics_path: /path/to/pi05_robocasa365_pytorch/dataset_statistics.json
+  chunk_execute_steps: 5
+  use_bf16: false
+  loongforge_root: /path/to/LoongForge
+  log: /path/to/output/robocasa365_pi05_smoke/policy_server.log
+
+env:
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /path/to/LoongForge
+
+run:
+  seed: 7
+  output_dir: /path/to/output/robocasa365_pi05_smoke
+  cuda_visible_devices: "0"
+  timestamped_output: false
+
+timeouts:
+  policy_call_ms: 180000
+  per_step_sec: 300
+  per_episode_sec: 1800

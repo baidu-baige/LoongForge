@@ -59,7 +59,7 @@ from loongforge.evaluation.embodied.orchestrator.validation import (
 
 PORT_STRIDE = 20
 DEFAULT_PORT_BASE = 6000  # outside the kernel ephemeral range (10000-61000), see docs §4
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo", "robolab"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo", "robolab", "robocasa365"}
 PLACEMENT_MODES = {"co_locate", "separate"}
 UNITS_PER_SLOT = 4  # shards per worker slot: slack so fast slots can steal work
 DEFAULT_MAX_RETRIES = 2  # episode-level infra retries (episode_error / timeouts) per unit
@@ -414,10 +414,53 @@ def _launch_unit(
     )
 
 
+def _can_split_episode_offset(
+    shard: Dict[str, Any],
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when an ``episode_offset`` shard may safely be split during repair.
+
+    Under ``env_seed_mode == "per_task"`` without ``scene_snapshot_dir``, splitting a
+    task into ``episode_offset > 0`` sub-shards either fails validation (RoboCasa365)
+    or silently replays scenes with an unadvanced RNG stream (LIBERO).
+    """
+    patch = ((shard.get("overrides") or {}).get("benchmark") or {})
+    bench = ((config or {}).get("benchmark") or {})
+    suite = patch.get("suite")
+    suite_override = (
+        (bench.get("suite_overrides") or {}).get(suite) or {}
+        if suite is not None
+        else {}
+    )
+    snapshot_dir = (
+        patch.get("scene_snapshot_dir")
+        or suite_override.get("scene_snapshot_dir")
+        or bench.get("scene_snapshot_dir")
+    )
+    if str(snapshot_dir or "").strip():
+        return True
+
+    raw_mode = patch.get("env_seed_mode")
+    if raw_mode is None:
+        raw_mode = suite_override.get("env_seed_mode")
+    if raw_mode is None:
+        raw_mode = bench.get("env_seed_mode")
+    if raw_mode is None:
+        if (
+            str(bench.get("name") or "").strip().lower() == "robocasa365"
+            or ("task_name" in patch and "suite" not in patch)
+        ):
+            raw_mode = "per_task"
+        else:
+            raw_mode = "per_episode"
+    return str(raw_mode).strip().lower() != "per_task"
+
+
 def _repair_shards(
     shard: Dict[str, Any],
     chunk: int,
     slots: Optional[List[int]] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Split a short shard into ``chunk``-episode units for the repair rounds.
 
@@ -438,7 +481,9 @@ def _repair_shards(
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
     if "offline_expert_check_offset" in patch:      # RoboTwin consume: cache index
         offset_key, count_key = "offline_expert_check_offset", "test_num"
-    elif "episode_offset" in patch:                 # LIBERO episode shard
+    elif "episode_offset" in patch:                 # LIBERO / RoboCasa365 episode shard
+        if not _can_split_episode_offset(shard, config):
+            return [copy.deepcopy(shard)]
         offset_key, count_key = "episode_offset", "episodes_per_task"
     elif "start_seed" in patch:                     # RoboTwin without a cache
         offset_key, count_key = "start_seed", "test_num"
@@ -1093,7 +1138,9 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                     slots_missing = _missing_slots(
                         shard_id, int(shard.get("expected") or 0), all_shards, records
                     )
-                    all_shards.extend(_repair_shards(shard, repair_chunk, slots=slots_missing))
+                    all_shards.extend(
+                        _repair_shards(shard, repair_chunk, slots=slots_missing, config=config)
+                    )
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,

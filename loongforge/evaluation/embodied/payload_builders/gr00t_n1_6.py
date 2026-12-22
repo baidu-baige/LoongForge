@@ -20,6 +20,7 @@ the LIBERO adapter's ``action_from_canonical`` consumes as a flat 7D array.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -166,6 +167,37 @@ def _encode_robodojo_joint14(state_raw: Dict[str, Any]) -> Optional[np.ndarray]:
     return joint
 
 
+def _encode_robocasa365_groot16d(state_raw: Dict[str, Any]) -> np.ndarray:
+    """RoboCasa365 GR00T-N1.6 16D state: [eef_pos(3), eef_rot(4), gripper_qpos(2), base_pos(3), base_rot(4)]."""
+    required = (
+        ("end_effector_position_relative", 3),
+        ("end_effector_rotation_relative", 4),
+        ("gripper_qpos", 2),
+        ("base_position", 3),
+        ("base_rotation", 4),
+    )
+    parts = []
+    for key, dim in required:
+        val = state_raw.get(key)
+        if val is None:
+            raise ValueError(f"robocasa365_groot16d requires canonical state_raw[{key!r}]")
+        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+        if arr.size != dim:
+            raise ValueError(f"robocasa365_groot16d expects {key!r} of dim {dim}, got {arr.size}")
+        parts.append(arr)
+    return np.concatenate(parts, axis=0).astype(np.float32)
+
+
+def _pack_images_robocasa365_wrist_first(images_by_cam: Dict[str, Optional[np.ndarray]]) -> list[np.ndarray]:
+    """RoboCasa365 GR00T-N1.6 camera order: [wrist, left, right]."""
+    wrist = images_by_cam.get("wrist")
+    left = images_by_cam.get("left")
+    right = images_by_cam.get("right")
+    if wrist is None or left is None or right is None:
+        raise ValueError("view_layout 'robocasa365_wrist_first' needs 'wrist', 'left', and 'right' views")
+    return [np.asarray(wrist), np.asarray(left), np.asarray(right)]
+
+
 @register_payload_builder("gr00tn1d6")
 class GrootN1d6PayloadBuilder(PayloadBuilder):
     """GR00T-N1.6 client-side payload assembly."""
@@ -173,14 +205,19 @@ class GrootN1d6PayloadBuilder(PayloadBuilder):
     # Capability declarations (YAML-overridable via type annotations).
     #
     # Supported ``state_encoding`` values:
-    #   ``libero_ee_euler`` — LIBERO 8D raw state [pos(3), euler(3), grip, grip]
-    #   ``simpler_widowx``  — SimplerEnv WidowX 8D raw state [pos(3), euler(3), pad, grip]
-    #   ``robodojo_joint14`` — RoboDojo 14D raw joints [left 6 + grip, right 6 + grip]
-    #   ``""``              — no state kwarg emitted
+    #   ``libero_ee_euler``      — LIBERO 8D raw state [pos(3), euler(3), grip, grip]
+    #   ``simpler_widowx``       — SimplerEnv WidowX 8D raw state [pos(3), euler(3), pad, grip]
+    #   ``robodojo_joint14``     — RoboDojo 14D raw joints [left 6 + grip, right 6 + grip]
+    #   ``robocasa365_groot16d`` — RoboCasa365 16D [eef_pos(3), eef_rot(4), grip(2), base_pos(3), base_rot(4)]
+    #   ``""``                   — no state kwarg emitted
     state_encoding: str = "libero_ee_euler"
     action_encoding: str = "axis_angle"  # x,y,z + roll,pitch,yaw + gripper
     action_dim: int = 7
     action_horizon: int = 16
+    # Camera packing: ``""`` = default _pack_images; ``robocasa365_wrist_first`` = [wrist, left, right].
+    view_layout: str = ""
+    # Optional text formalization matching Gr00tN1d6Processor (lowercase + strip punctuation).
+    formalize_language: bool = False
 
     def _encode_state(self, canonical: Dict[str, Any]) -> Optional[np.ndarray]:
         """Encode ``canonical.state_raw`` per ``self.state_encoding``."""
@@ -196,11 +233,18 @@ class GrootN1d6PayloadBuilder(PayloadBuilder):
             if state is None:
                 raise ValueError("robodojo_joint14 needs canonical state_raw['joint']; refusing a zero proprio")
             return state
+        if self.state_encoding == "robocasa365_groot16d":
+            return _encode_robocasa365_groot16d(state_raw)
         raise ValueError(f"Unsupported gr00tn1d6 state_encoding: {self.state_encoding!r}")
 
     def build(self, canonical: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         """Return the kwargs consumed by ``GrootN1d6Policy.predict_action``."""
-        images = _pack_images(canonical["images"])
+        if self.view_layout == "robocasa365_wrist_first":
+            images = _pack_images_robocasa365_wrist_first(canonical["images"])
+        elif not self.view_layout:
+            images = _pack_images(canonical["images"])
+        else:
+            raise ValueError(f"Unsupported gr00tn1d6 view_layout: {self.view_layout!r}")
         if self.state_encoding == "simpler_widowx":
             # Official WidowXBridgeEnv resizes the view to 256x256 before the
             # model. The remaining letterbox-pad + 95%-center-crop step (matching
@@ -212,8 +256,11 @@ class GrootN1d6PayloadBuilder(PayloadBuilder):
                 cv2.resize(np.asarray(img), (256, 256)) if img is not None else img
                 for img in images
             ]
+        instruction = str(canonical["instruction"])
+        if self.formalize_language:
+            instruction = re.sub(r"[^\w\s]", "", instruction.lower())
         return {
             "images": images,
-            "instructions": [str(canonical["instruction"])],
+            "instructions": [instruction],
             "state": self._encode_state(canonical),
         }
