@@ -6,13 +6,20 @@
 import argparse
 import json
 import random
-from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from examples.embodied.hier_distill.train_joint_episode import JointEpisodes, build_trainer, save_weights
+from examples.embodied.hier_distill.train_joint_episode import (
+    BACKWARD_MODES,
+    JointEpisodes,
+    add_training_arguments,
+    build_trainer,
+    save_weights,
+    training_order,
+    validate_training_arguments,
+)
 
 ARMS = {"episode": None, "turn": None, "recovery": (0.7, 0.2, 0.0)}
 
@@ -89,28 +96,28 @@ def summarize(results):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for key in ("manifest", "output-dir", "sys1-checkpoint", "sys1-tokenizer", "sys2-model"):
-        p.add_argument("--" + key, required=True, type=Path)
+    add_training_arguments(p)
+    p.set_defaults(sys1_microbatch=4, sys2_max_pixels=64 * 28 * 28, history_observations=4)
     p.add_argument("--arms", nargs="+", default=["turn", "recovery", "episode"], choices=ARMS)
-    p.add_argument("--history-observations", type=int, default=4)
-    p.add_argument("--sys2-max-pixels", type=int, default=64*28*28)
-    p.add_argument("--sys1-microbatch", type=int, default=4)
-    p.add_argument("--seed", type=int, default=42)
-    p.set_defaults(sys1_lr=2.5e-5, sys2_lr=2e-5, sys2_weight=0.5, sys1_weight=0.5, lora_rank=8, epochs=1)
+    p.add_argument("--backward-mode", nargs="+", choices=BACKWARD_MODES, default=["separate"],
+                   help="Run one mode or compare both from the same weights for each arm")
     args = p.parse_args()
-    if len(args.arms) != len(set(args.arms)):
-        p.error("Each arm may be requested only once")
-    if args.history_observations < 2 or min(args.sys1_microbatch, args.sys2_max_pixels) < 1:
-        p.error("Use at least two observation blocks and positive microbatch and pixel limits")
+    validate_training_arguments(p, args)
+    modes = args.backward_mode
+    if len(modes) != len(set(modes)) or len(args.arms) != len(set(args.arms)):
+        p.error("Specify each arm and backward mode at most once")
     if not 0 <= args.seed < 2**32:
         p.error("Use a 32-bit unsigned seed")
+    if args.sys1_mix is not None and "recovery" not in args.arms:
+        p.error("--sys1-mix requires the recovery arm")
+    recovery_mix = tuple(args.sys1_mix or ARMS["recovery"])
+    args.backward_mode = modes[0]
     root = args.output_dir
     val = JointEpisodes(args.manifest, split="val", reduction="source", history_observations=args.history_observations)
     seed_all(args.seed)
-    # Recovery is the only arm that excludes the first RPC after a takeover.
-    # Validate its eligibility before any GPU work or partial comparison output.
+    # Check the recovery weights before any GPU work or partial comparison output.
     if "recovery" in args.arms:
-        train = JointEpisodes(args.manifest, reduction="source", mix=ARMS["recovery"],
+        train = JointEpisodes(args.manifest, reduction="source", mix=recovery_mix,
                               history_observations=args.history_observations)
     else:
         train = JointEpisodes(args.manifest, reduction="turn", history_observations=args.history_observations)
@@ -134,29 +141,29 @@ def main():
 
     record("init", {"val": evaluate(trainer, val)})
     for arm in args.arms:
-        args.output_dir = root / arm
-        args.output_dir.mkdir()
-        args.sys1_mix = ARMS[arm]
-        args.loss_reduction = arm if arm != "recovery" else "source"
+        args.sys1_mix = recovery_mix if arm == "recovery" else None
+        args.loss_reduction = "source" if arm == "recovery" else arm
         dataset = JointEpisodes(args.manifest, reduction=args.loss_reduction, mix=args.sys1_mix,
                                 history_observations=args.history_observations)
         if [ep.episode_id for ep in dataset] != ordered_ids:
             raise RuntimeError("Training episode order differs between arms")
         trainer.dataset = dataset
-        reset_arm(trainer.optimizer, params, initial)
-        order = list(range(len(dataset)))
-        random.Random(args.seed).shuffle(order)
-        for step, key in enumerate(order, 1):
-            seed_all(args.seed + step)
-            metrics = trainer.train_episode(trainer.get_batch(key))
-            if step == 1:
-                updated = [not torch.equal(p, v) for p, v in zip(probes, before)]
-                if not all(updated) or min(metrics["grad_norm"]) <= 0:
-                    raise RuntimeError("Missing branch gradient or unchanged parameter")
-                metrics.update(sys2_updated=True, sys1_updated=True)
-            record(arm, {"step": step, **metrics})
-        save_weights(args.output_dir, trainer, args, len(dataset))
-        record(arm, {"val": evaluate(trainer, val)})
+        for mode in modes:
+            args.backward_mode = trainer.backward_mode = mode
+            args.output_dir = root / mode / arm if len(modes) > 1 else root / arm
+            args.output_dir.mkdir(parents=True)
+            reset_arm(trainer.optimizer, params, initial)
+            for step, key in enumerate(training_order(range(len(dataset)), args), 1):
+                seed_all(args.seed + step)
+                metrics = trainer.train_episode(trainer.get_batch(key))
+                if step == 1:
+                    updated = [not torch.equal(p, v) for p, v in zip(probes, before)]
+                    if not all(updated) or min(metrics["grad_norm"]) <= 0:
+                        raise RuntimeError("Missing branch gradient or unchanged parameter")
+                    metrics.update(sys2_updated=True, sys1_updated=True)
+                record(arm, {"step": step, **metrics})
+            save_weights(args.output_dir, trainer, args, step)
+            record(arm, {"backward_mode": mode, "val": evaluate(trainer, val)})
 
 
 if __name__ == "__main__":

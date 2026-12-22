@@ -14,14 +14,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import Dataset
 
 from examples.embodied.hier_distill.get_distill_batch import Decisions, collate_decisions
-from examples.embodied.hier_distill.preference import paired_samples, preference_loss, read_preferences
+from examples.embodied.hier_distill.preference import paired_samples, preference_loss, read_preferences, response_ce
 from examples.embodied.hier_distill.source_loss import DEFAULT_MIX, SOURCES, add_sources
 from examples.embodied.hier_distill.turn_loss import TurnPlan, build_plan, read_credits
 from loongforge.embodied.data.datasets.robodojo_replay import HORIZON, JOINT_DIM, RoboDojoReplayDataset
+
+
+BACKWARD_MODES = ("separate", "joint")
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,11 @@ class JointEpisodes(Dataset):
 
 class JointEpisodeTrainer:
     def __init__(self, dataset, sys2, sys1, prepare_decision, prepare_actions, optimizer,
-                 sys2_weight, sys1_weight, sys1_microbatch, device, preferences=None, pref_weight=0.1, dpo_beta=0.1):
+                 sys2_weight, sys1_weight, sys1_microbatch, device, preferences=None, pref_weight=0.1, dpo_beta=0.1,
+                 backward_mode="separate"):
+        if backward_mode not in BACKWARD_MODES:
+            raise ValueError(f"Unknown backward mode: {backward_mode}")
+        self.backward_mode = backward_mode
         self.dataset = dataset
         self.sys2, self.sys1 = sys2, sys1
         self.prepare_decision, self.prepare_actions = prepare_decision, prepare_actions
@@ -111,7 +118,13 @@ class JointEpisodeTrainer:
             raise ValueError(f"No effective Sys2 labels in {episode.episode_id} decision {i}")
         return batch, positions, labels[positions + 1]
 
+    def _action_loss(self, batch, _actions):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+            mean, _ = self.sys1(batch)
+        return mean.float()
+
     def train_episode(self, episode):
+        joint = self.backward_mode == "joint"
         plan = episode.plan
         if plan is None:
             # Preserve the original token and element means.
@@ -127,28 +140,31 @@ class JointEpisodeTrainer:
             groups = plan.actions
 
         self.optimizer.zero_grad(set_to_none=True)
-        sums = torch.zeros(2, device=self.device)
+        ce = torch.zeros((), device=self.device)
+        fm = torch.zeros_like(ce)
+        pref = torch.zeros_like(ce)
         n_tokens = n_decisions = n_rows = 0
-        for (batch, positions, target), w in decisions:
-            batch = {key: value.to(self.device) for key, value in batch.items()}
-            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                logits = self.sys2(**batch, logits_to_keep=positions.to(self.device), use_cache=False).logits
-                ce_sum = F.cross_entropy(logits[0].float(), target.to(self.device), reduction="sum")
+        for item, w in decisions:
+            target = item[2]
+            ce_sum = response_ce(self.sys2, item, self.device, checkpointed=joint)
             scale = w / target.numel() if plan is not None else w
-            (ce_sum * (self.sys2_weight * scale)).backward()
-            sums[0] += ce_sum.detach() * scale
+            if not joint:
+                (ce_sum * (self.sys2_weight * scale)).backward()
+                ce_sum = ce_sum.detach()
+            ce = ce + ce_sum * scale
             n_tokens += target.numel()
             n_decisions += 1
-            del batch, logits, ce_sum
+            del item, ce_sum
 
         pairs = self.preferences.get(episode.episode_id, ()) if self.pref_weight else ()
-        pref = sums.new_zeros(())
         for i, rejected in pairs:
             samples = paired_samples(episode.decisions[i], rejected)
             prepared_pair = tuple(self._prepare(episode, i, sample) for sample in samples)
-            loss = preference_loss(self.sys2, prepared_pair, self.device, self.dpo_beta)
-            (loss * (self.sys2_weight * self.pref_weight / len(pairs))).backward()
-            pref += loss.detach() / len(pairs)
+            loss = preference_loss(self.sys2, prepared_pair, self.device, self.dpo_beta, checkpointed=joint)
+            if not joint:
+                (loss * (self.sys2_weight * self.pref_weight / len(pairs))).backward()
+                loss = loss.detach()
+            pref = pref + loss / len(pairs)
             del samples, prepared_pair, loss
 
         sourced = bool(plan and plan.kinds)
@@ -164,22 +180,30 @@ class JointEpisodeTrainer:
             for start in range(0, len(group), self.sys1_microbatch):
                 indices = group[start:start + self.sys1_microbatch]
                 batch = self.prepare_actions([self.dataset.replay[i] for i in indices]).to(self.device)
-                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
-                    mean, _ = self.sys1(batch)
                 scale = weight * len(indices) / len(group)
-                (mean.float() * (self.sys1_weight * scale)).backward()
-                sums[1] += mean.detach().float() * scale
+                # Pi05PreparedBatch is a dataclass. Pass its tensor explicitly so checkpoint
+                # discovers the CUDA device and restores the flow-matching noise on replay.
+                actions = getattr(batch, "actions", batch)
+                if joint:
+                    mean = checkpoint(self._action_loss, batch, actions, use_reentrant=False, preserve_rng_state=True)
+                else:
+                    mean = self._action_loss(batch, actions)
+                    (mean * (self.sys1_weight * scale)).backward()
+                    mean = mean.detach()
+                fm = fm + mean * scale
                 if sourced:
-                    source_sums[source] += mean.detach().float() * scale
+                    source_sums[source] += mean.detach() * scale
                 n_rows += len(indices)
-                del batch, mean
+                del actions, batch, mean
 
-        sys2_ce, sys1_loss = sums.tolist()
-        pref_value = pref.item() if pairs else 0.0
-        sys2_loss = sys2_ce + self.pref_weight * pref_value
-        total = self.sys2_weight * sys2_loss + self.sys1_weight * sys1_loss
+        decision_loss = ce + self.pref_weight * pref
+        objective = self.sys2_weight * decision_loss + self.sys1_weight * fm
+        total = objective.detach().item()
         if not math.isfinite(total):
             raise FloatingPointError(f"Non-finite loss in {episode.episode_id}")
+        if joint:
+            objective.backward()
+        sys2_ce, sys1_loss, pref_value, sys2_loss = torch.stack((ce, fm, pref, decision_loss)).detach().tolist()
         # Clip each branch separately; don't let one branch rescale the other's gradients.
         norms = [torch.nn.utils.clip_grad_norm_(group["params"], 1.0, error_if_nonfinite=True).item()
                  for group in self.optimizer.param_groups]
@@ -191,11 +215,33 @@ class JointEpisodeTrainer:
                 stats[name + "_weight"] = mass
                 stats[name + "_loss"] = value / mass if mass else None
         reduction = "source" if sourced else ("turn" if plan else "episode")
-        return dict(episode=episode.episode_id, reduction=reduction, **stats,
+        return dict(episode=episode.episode_id, reduction=reduction, backward_mode=self.backward_mode, **stats,
                     sys2_rows=n_decisions, sys2_tokens=n_tokens,
                     sys1_rows=n_rows, sys1_action_elements=n_rows * HORIZON * JOINT_DIM,
                     sys1_turns=len(groups) if plan else None,
                     sys2_loss=sys2_loss, sys1_loss=sys1_loss, episode_loss=total, grad_norm=norms)
+
+
+def load_sys2_adapter(sys2, directory):
+    """Warm-start the trainable adapter without merging it into the frozen DPO reference."""
+    from safetensors.torch import load_file
+
+    config = json.loads((directory / "adapter_config.json").read_text())
+    expected = sys2.peft_config["default"]
+    if (config["peft_type"] != "LORA" or config["r"] != expected.r
+            or config["lora_alpha"] != expected.lora_alpha or config.get("use_rslora") or config.get("use_dora")
+            or config.get("rank_pattern") or config.get("alpha_pattern")):
+        raise ValueError("Stage 1 adapter must match the Qwen LoRA rank and scaling")
+    state = load_file(str(directory / "adapter_model.safetensors"))
+    # PEFT may also restore base-model biases or saved modules. Those would change the DPO reference.
+    if not state or any(not key.endswith((".lora_A.weight", ".lora_B.weight")) for key in state):
+        raise ValueError("Stage 1 adapter must contain only LoRA A/B weights")
+
+    from peft import set_peft_model_state_dict
+
+    result = set_peft_model_state_dict(sys2, state)
+    if result.unexpected_keys or any("lora_" in key for key in result.missing_keys):
+        raise ValueError("Stage 1 adapter does not match the Qwen attention layers")
 
 
 def build_trainer(args, dataset):
@@ -224,6 +270,8 @@ def build_trainer(args, dataset):
         task_type=TaskType.CAUSAL_LM, r=args.lora_rank, lora_alpha=2 * args.lora_rank,
         target_modules=r".*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)",
     ))
+    if getattr(args, "sys2_adapter", None) is not None:
+        load_sys2_adapter(sys2, Path(args.sys2_adapter))
     sys2.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     sys2.train()
     print("Loaded Sys2 Qwen2.5-VL + LoRA", flush=True)
@@ -249,6 +297,7 @@ def build_trainer(args, dataset):
         lambda rows: collate_actions([transform(row) for row in rows]), optimizer,
         args.sys2_weight, args.sys1_weight, args.sys1_microbatch, device,
         preferences, getattr(args, "pref_weight", 0.1), getattr(args, "dpo_beta", 0.1),
+        backward_mode=getattr(args, "backward_mode", "separate"),
     )
 
 
@@ -268,18 +317,13 @@ def save_weights(output, trainer, args, step):
     (directory / "recipe.json").write_text(json.dumps(settings, indent=2) + "\n")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_training_arguments(parser):
     for key in ("manifest", "sys2-model", "sys1-checkpoint", "sys1-tokenizer", "output-dir"):
         parser.add_argument(f"--{key}", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--history-observations", type=int, help="Keep first and most recent user blocks (min 2)")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=None)
-    parser.add_argument("--episode", help="Restrict to a named training episode for debugging")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--loss-reduction", choices=("episode", "turn", "source"), default="episode")
-    parser.add_argument("--history-observations", type=int, help="Keep first and most recent user blocks (min 2)")
-    parser.add_argument("--sys1-mix", type=float, nargs=3, default=None, metavar=("NORMAL", "RECOVERY", "HANDOFF"))
-    parser.add_argument("--turn-weights", type=Path, help="Optional training-only JSON keyed by decision id")
     parser.add_argument("--preferences", type=Path, help="Reviewed same-state training pairs in JSONL")
     parser.add_argument("--pref-weight", type=float, default=0.1)
     parser.add_argument("--dpo-beta", type=float, default=0.1)
@@ -290,21 +334,52 @@ def main():
     parser.add_argument("--sys1-microbatch", type=int, default=2)
     parser.add_argument("--sys2-max-pixels", type=int, default=256 * 28 * 28)
     parser.add_argument("--lora-rank", type=int, default=8)
+    parser.add_argument("--sys2-adapter", type=Path, help="Warm-start a matching Stage 1 Qwen LoRA directory")
+    parser.add_argument("--sys1-mix", type=float, nargs=3, metavar=("NORMAL", "RECOVERY", "HANDOFF"))
+
+
+def validate_training_arguments(parser, args):
+    positive = (args.epochs, args.sys1_microbatch, args.sys2_max_pixels, args.lora_rank,
+                args.sys2_weight, args.sys1_weight, args.sys2_lr, args.sys1_lr, args.dpo_beta)
+    if (not all(math.isfinite(v) and v > 0 for v in positive)
+            or (args.max_steps is not None and args.max_steps < 1) or getattr(args, "save_every", 0) < 0):
+        parser.error("epochs, batch size, pixel limit, LoRA rank, weights, DPO beta, LRs and max steps must be positive")
+    if not math.isfinite(args.pref_weight) or args.pref_weight < 0:
+        parser.error("--pref-weight must be nonnegative and finite")
+    if args.history_observations is not None and args.history_observations < 2:
+        parser.error("--history-observations must be at least 2")
+
+
+def training_order(indices, args):
+    """Restart the same deterministic schedule for every run, including truncated epochs."""
+    order = list(indices)
+    rng = random.Random(args.seed)
+    step = 0
+    for _ in range(args.epochs):
+        rng.shuffle(order)
+        for index in order:
+            yield index
+            step += 1
+            if args.max_steps is not None and step >= args.max_steps:
+                return
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_training_arguments(parser)
+    parser.add_argument("--backward-mode", choices=BACKWARD_MODES, default="separate",
+                        help="Backpropagate each weighted term or the entire episode once (joint)")
+    parser.add_argument("--episode", help="Restrict to a named training episode for debugging")
+    parser.add_argument("--loss-reduction", choices=("episode", "turn", "source"), default="episode")
+    parser.add_argument("--turn-weights", type=Path, help="Optional training-only JSON keyed by decision id")
     parser.add_argument("--save-every", type=int, default=0, help="Periodic weight export; 0 disables periodic saves")
     parser.add_argument("--no-save", action="store_true", help="Do not export weights, including at end")
     parser.add_argument("--verify-update", action="store_true", help="Check both models change on the first step")
     args = parser.parse_args()
-    positive = (args.epochs, args.sys1_microbatch, args.sys2_max_pixels, args.lora_rank,
-                args.sys2_weight, args.sys1_weight, args.sys2_lr, args.sys1_lr, args.dpo_beta)
-    if (not all(math.isfinite(v) and v > 0 for v in positive)
-            or (args.max_steps is not None and args.max_steps < 1) or args.save_every < 0):
-        parser.error("epochs, batch size, pixel limit, LoRA rank, weights, DPO beta, LRs and max steps must be positive")
-    if not math.isfinite(args.pref_weight) or args.pref_weight < 0:
-        parser.error("--pref-weight must be nonnegative and finite")
+    validate_training_arguments(parser, args)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or not torch.cuda.is_available():
         parser.error("Use one CUDA training process; distributed training is not supported")
     torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
     if args.sys1_mix is not None and args.loss_reduction != "source":
         parser.error("--sys1-mix requires --loss-reduction source")
     args.sys1_mix = args.sys1_mix or DEFAULT_MIX
@@ -324,28 +399,21 @@ def main():
     before = [p.detach().clone() for p in probes]
     step = last_save = 0
     with (args.output_dir / "metrics.jsonl").open("x") as log:
-        for _ in range(args.epochs):
-            rng.shuffle(order)
-            for index in order:
-                metrics = trainer.train_episode(trainer.get_batch(index))
-                step += 1
-                if step == 1 and args.verify_update:
-                    changed = [not torch.equal(p, old) for p, old in zip(probes, before)]
-                    # AdamW weight decay alone can change a probe even with zero task gradient.
-                    if not all(changed) or not all(norm > 0 for norm in metrics["grad_norm"]):
-                        raise RuntimeError(f"Expected both models to receive gradients and update: {metrics}")
-                    metrics.update(sys2_updated=True, sys1_updated=True)
-                record = json.dumps(dict(step=step, **metrics), allow_nan=False)
-                print(record, flush=True)
-                log.write(record + "\n")
-                log.flush()
-                if not args.no_save and args.save_every and step % args.save_every == 0:
-                    save_weights(args.output_dir, trainer, args, step)
-                    last_save = step
-                if args.max_steps is not None and step >= args.max_steps:
-                    break
-            if args.max_steps is not None and step >= args.max_steps:
-                break
+        for step, index in enumerate(training_order(order, args), 1):
+            metrics = trainer.train_episode(trainer.get_batch(index))
+            if step == 1 and args.verify_update:
+                changed = [not torch.equal(p, old) for p, old in zip(probes, before)]
+                # AdamW weight decay alone can change a probe even with zero task gradient.
+                if not all(changed) or not all(norm > 0 for norm in metrics["grad_norm"]):
+                    raise RuntimeError(f"Expected both models to receive gradients and update: {metrics}")
+                metrics.update(sys2_updated=True, sys1_updated=True)
+            record = json.dumps(dict(step=step, **metrics), allow_nan=False)
+            print(record, flush=True)
+            log.write(record + "\n")
+            log.flush()
+            if not args.no_save and args.save_every and step % args.save_every == 0:
+                save_weights(args.output_dir, trainer, args, step)
+                last_save = step
     if not args.no_save and step != last_save:
         save_weights(args.output_dir, trainer, args, step)
 

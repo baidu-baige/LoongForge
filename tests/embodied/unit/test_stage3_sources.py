@@ -194,7 +194,7 @@ class PreferenceTest(TestCase):
         self.assertAlmostEqual(policy.grad.item(), -0.1)
         self.assertIsNone(ref.grad)
 
-    def run_step(self, enabled, mix=DEFAULT_MIX):
+    def run_step(self, enabled, mix=DEFAULT_MIX, mode="separate"):
         q, pi = Policy(), Flow()
         replay = torch.tensor([0.2, 0.3, 0.4, 0.55, 0.65])
         plan = TurnPlan((1.,), tuple(zip(((0, 1, 2), (3,), (4,)), mix)), ("normal", "recovery", "handoff"))
@@ -207,7 +207,7 @@ class PreferenceTest(TestCase):
 
         trainer = JointEpisodeTrainer(SimpleNamespace(replay=replay), q, pi, make, torch.stack, opt,
                                       0.5, 0.5, 2, torch.device("cpu"),
-                                      {"train": [(0, self.bad)]} if enabled else {}, 0.3, 0.2)
+                                      {"train": [(0, self.bad)]} if enabled else {}, 0.3, 0.2, backward_mode=mode)
         result = trainer.train_episode(episode)
         self.assertTrue(q.training and q.enabled)
         self.assertEqual(result["preference_pairs"], int(enabled))
@@ -226,3 +226,11 @@ class PreferenceTest(TestCase):
         _, q2, p2 = self.run_step(False, (0.5, 0.3, 0.2))
         self.assertEqual(q, q2)
         self.assertNotAlmostEqual(p, p2)
+
+    def test_joint_includes_preferences_and_all_action_sources(self):
+        separate, q, p = self.run_step(True)
+        joint, jq, jp = self.run_step(True, mode="joint")
+        for key in ("episode_loss", "sys2_ce", "preference_loss", "sys1_loss", "handoff_loss", "recovery_loss"):
+            self.assertAlmostEqual(separate[key], joint[key], places=6)
+        self.assertAlmostEqual(q, jq, places=6)
+        self.assertAlmostEqual(p, jp, places=6)

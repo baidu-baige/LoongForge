@@ -1,6 +1,6 @@
 # RoboDojo Sys2 + Sys1 局级联合训练
 
-首版使用单张 CUDA 卡、一个 PyTorch 进程和一个 `JointEpisodeTrainer`。Sys2 是 Transformers 的 Qwen2.5-VL（训练语言 attention 的 LoRA），Sys1 是 LoongForge 原生 π0.5（训练 action expert 和动作相关投影）。不启动两套独立 trainer，也不需要先打包 WebDataset。
+Stage 3 在单张 CUDA 卡上训练 Qwen2.5-VL 的语言注意力 LoRA（Sys2）和 π0.5 的动作专家与投影层（Sys1）。单组训练用 [train_joint_episode.py](train_joint_episode.py)，多组对照用 [compare_joint_episode.py](compare_joint_episode.py)。
 
 ## 1. 准备输入和环境
 
@@ -49,26 +49,32 @@ CUDA_VISIBLE_DEVICES=0 python -m examples.embodied.hier_distill.train_joint_epis
   --output-dir ./outputs/joint_smoke --max-steps 1 --no-save --verify-update
 ```
 
-加 `--episode episode_XXXXX` 可指定 manifest 里的某个 train 局；真实验收批里的 `insert_tubes/init0` 对应 `episode_00027`，其他批次以 `index.json` 为准。它应产出一条 `metrics.jsonl`，包含 `sys2_rows=2`、`sys1_rows=30`、`sys1_action_elements=4200`，以及 `sys2_updated=true`、`sys1_updated=true`。默认两个分支各乘 0.5，`episode_loss` 应等于 `0.5*sys2_loss + 0.5*sys1_loss`。
-
-单卡真实权重验收：该局的 Sys2 有效 token 数为 72，Sys2 loss `0.308039`，Sys1 loss `0.333525`，联合 loss `0.320782`；一次更新后 Qwen LoRA 和 π0.5 动作投影参数都变了。这是链路验收，不是模型效果指标。
+用 `--episode episode_XXXXX` 指定训练局。检查 `metrics.jsonl` 中的 `sys2_updated` 和 `sys1_updated` 是否均为 `true`。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python -m examples.embodied.hier_distill.train_joint_episode \
   --manifest "$MANIFEST" --sys2-model "$SYS2_MODEL" \
   --sys1-checkpoint "$SYS1_CHECKPOINT" --sys1-tokenizer "$SYS1_TOKENIZER" \
-  --output-dir ./outputs/joint_train --epochs 3 \
+  --output-dir ./outputs/joint_train --backward-mode separate --epochs 3 \
   --sys2-weight 0.5 --sys1-weight 0.5 \
   --sys2-lr 2e-5 --sys1-lr 2.5e-5 --sys1-microbatch 2 --save-every 10
 ```
 
-输出目录每次必须是新目录。每 epoch 按种子洗牌；`--max-steps` 数的是局级更新，不是动作步。显存紧张时可将 `--sys1-microbatch` 改为 1，或降低 `--sys2-max-pixels`（单图像素预算）。当前仅支持单进程单卡，不要用多进程 `torchrun` 启动。
+每次使用新输出目录。`--max-steps` 限制总更新次数，每局更新一次。显存紧张时可降低 `--sys1-microbatch` 或 `--sys2-max-pixels`。
+
+两个入口默认新建 LoRA。接续 Stage 1 时，加 `--sys2-adapter "$S1_ADAPTER" --lora-rank 8`，让 `S1_ADAPTER` 指向包含 `adapter_config.json` 和 `adapter_model.safetensors` 的 PEFT 目录。使用同一 Qwen 基座，rank 按实际值填写。适配器文件只包含语言模型注意力层 Q、K、V、O 投影的 LoRA A/B 权重，alpha 为 rank 的两倍。
 
 ## 5. 读 loss 和权重产物
 
-- `get_batch()` 返回一个 episode 的两侧样本引用。Sys2 逐决策前向，只监督最后一条有效 assistant 回复和结束符，使用 `--tool-only` 时仅保留工具调用及结束符；交叉熵总和除以整局有效目标 token 数。Sys1 分 microbatch 前向，原生 π0.5 flow-matching 误差总和除以整局完整段的有效动作元素数（完整段数 × 10 × 14）。
-- 每个 microbatch 反传前已经乘本分支权重并除以整局分母。两侧全部完成才执行一次 `optimizer.step()`，产出一个局级 `episode_loss`。不把两个分支的标签拼接，也不让动作 loss 穿过 `vla_act`；Sys1 用录制时的实际指令，不执行当前 Qwen 新生成的指令。
-- 两个模型用独立的优化器参数组、学习率和梯度裁剪。loss 权重定义目标值及裁剪前的梯度缩放，不等同于 AdamW 两侧参数更新量的比例。
+每局的目标为 `episode_loss = sys2_weight × sys2_loss + sys1_weight × sys1_loss`。两个权重默认均为 0.5。默认的 `episode` 聚合方式对 Sys2 有效回答的目标 token 平均交叉熵，对 Sys1 所有完整动作段的 10 × 14 个元素平均流匹配误差。
+
+| `--backward-mode` | 反向传播时机 | 显存和计算 |
+|---|---|---|
+| `separate`（默认） | 每条决策、每个偏好对、每个动作小批次分别加权反向，累积梯度 | 逐项释放计算图 |
+| `joint` | 汇总整局加权损失，调用一次 `backward()` | 保留整局输入，反向时重算激活并复用前向噪声，长轨迹可能占用更多显存 |
+
+两种方式都对 Sys2、Sys1 分别按范数 1.0 裁剪，再调用一次 `optimizer.step()`。Sys1 使用录制指令，梯度不会穿过工具调用传给 Sys2。两种方式的目标相同，混合精度下梯度累加顺序可能导致数值差异。
+
 - 默认最后另存一个 `step-XXXXXX/`；`--save-every N` 增加周期保存，`--no-save` 禁用权重导出。目录包含 `sys2_adapter/`（与原 Qwen 基座一起加载）、`sys1_trainable.safetensors`（先按相同配置加载原 Torch π0.5，再向 `PI05Policy` 加载训练参数）和 `recipe.json`（命令参数与归一化统计）。这些是权重增量，不能用于恢复 optimizer 或 sampler 的进度；原始基座需保留。
 
 下游加载时，Sys2 用 `PeftModel.from_pretrained(qwen_base, step_dir / "sys2_adapter")`，工具调用沿用训练模板。Sys1 先按本脚本配置初始化 `PI05Policy` 并调用 `policy.model.load_pretrained(base_path)`，再用 `policy.load_state_dict(load_file(step_dir / "sys1_trainable.safetensors"), strict=False)` 加载增量；只应缺少没保存的冻结参数，不应有 unexpected keys。推理端需沿用 `recipe.json` 的动作统计做反归一化，输出仍是 14 维绝对关节/夹爪命令，不做 delta 还原。
@@ -89,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 python -m examples.embodied.hier_distill.train_joint_epis
 
 示例仅说明格式，不代表此轮应降权。执行失败需先区分调度、执行、外部异常，不能由分数未变推断错误。未使用权重时无需额外文件。权重应绑定当前导出的数据版本，重导后核对 id。此功能不提供在线反馈或自动标注。日志的 sys2_rows 和 sys1_rows 只计入实际监督的样本，turn 模式的 sys1_turns 记录参与更新的调用数。
 
-## 7. 分开训练普通动作、纠偏和交接
+## 7. 按来源加权普通动作、纠偏和交接
 
 使用新的成功局导出目录，保留可访问的原始轨迹。执行以下命令生成额外的索引和监督。额外文件按局生成，已存在时停止，恢复运行时可针对未处理的局使用单独的 index 文件。选定划分后固定该 manifest 做所有对照，训练集的完整 VLA 和纠偏动作一起拟合归一化统计，验证集不参与。
 
@@ -117,7 +123,7 @@ python -m examples.embodied.hier_distill.train_joint_episode \
 - 从干预结束点倒推不重叠的完整窗口，丢弃不足 10 步的前缀，标签可跨同一连续干预内的运动调用。沿用干预前 VLA 的实际任务指令。教师动作说明和未来图像不作为输入。请检查每局 loopengine_replay/recovery.json 中的指令、时间区间、局部证据和过滤原因。额外图像、状态和命令保存在同目录 recovery.npz。
 - 默认系数为 0.7、0.2、0.1。每局只对有有效监督、系数为正的组重新归一化。没有交接时为 7/9、2/9、0。只有普通动作时为 1、0、0。分组后置零会移除该组，普通组不会重新计入交接首段。对照原始全量 VLA 可用 turn 模式。
 - 可传 --turn-weights 改变组内 VLA 调用的相对权重，normal 与 handoff 分别归一化，recovery 仍按干预等权。日志中各组的 *_rows、*_weight 和 *_loss 分别记录实际训练段数、局内系数和组内平均误差。无监督的组记为 null。source 模式的 sys1_turns 统计参与的组内单元数，包括干预，同一次 VLA 可以拆成交接和普通两部分。
-- Sys2 的 CE 沿用按轮平均。Sys1 和 Sys2 独立反传、分别裁剪，每局同步更新一次。离线记录的动作只更新 Sys1。三类系数是实验初值，调参时同时查看普通任务和纠偏任务的固定验证集指标。
+- Sys2 的 CE 沿用按轮平均。两种反向方式均支持按来源加权。离线记录的动作只更新 Sys1。三类系数是实验初值，调参时同时查看普通任务和纠偏任务的固定验证集指标。
 
 ## 8. 可选同状态偏好训练
 
@@ -132,7 +138,7 @@ python -m examples.embodied.hier_distill.train_joint_episode \
 
 代码复用同一条历史及同一批图像，只替换末轮工具调用。要求已录制的纯工具回答是优选项，以兼容 CE。摘要能检查标签绑定的输入有没有改变，不能验证候选执行质量。被屏蔽的决策、跨划分 id、重复或相同回答均拒绝。
 
-对最后回答和结束符求条件 log 概率之和。令 Δ 为优选与次选的对数概率之差。冻结参考为本轮传入的 Qwen 基座，关闭新增 LoRA 并在 no_grad 下计算。若要从 Stage 1 的 SFT 权重开始，请传入已合并的基座。每局对有效对的 `-logsigmoid(beta * (Δpolicy - Δref))` 求均值。Sys2 目标为 `sys2_ce + pref_weight * preference_loss`，每对实际参与反传，只更新 Sys2。没有偏好对的局仍按 CE 更新，日志中 preference_pairs 为 0，preference_loss 为 null。单路径轨迹无法直接给出这个偏好标签。
+对最后回答和结束符求条件 log 概率之和。令 Δ 为优选与次选的对数概率之差。冻结参考为 `--sys2-model` 指定的 Qwen 基座。计算参考概率时关闭 LoRA 并使用 `no_grad`。通过 `--sys2-adapter` 加载的 Stage 1 权重只用于待训练模型。每局对有效对的 `-logsigmoid(beta * (Δpolicy - Δref))` 求均值。Sys2 目标为 `sys2_ce + pref_weight * preference_loss`，每对实际参与反传，只更新 Sys2。没有偏好对的局仍按 CE 更新，日志中 preference_pairs 为 0，preference_loss 为 null。单路径轨迹无法直接给出这个偏好标签。
 
 ## 9. 多工具轨迹和外部验证集
 
@@ -155,18 +161,28 @@ python -m examples.embodied.hier_distill.prepare_pi05_replay_manifest \
 
 长历史可在联合训练命令加 `--history-observations 4`，保留系统消息、首个用户交互块和含当前观测的最近三个块。以 user 消息为分界，块内的工具调用和回复一起保留。该参数下限为 2，默认保留全部历史。偏好样本的输入摘要需使用同样的历史设置。
 
-## 10. 用同一份验证集对照三种训练方式
+## 10. 对照损失和反向方式
 
-需要第 7 节或第 9 节带纠偏索引的 manifest，以及一块可用 GPU。下面的命令会先验证初始基座，再依次运行 Turn、Turn 加纠偏、Episode。只跑部分组可缩短 `--arms` 列表。每组从相同的初始参数、空的 AdamW 状态开始，使用相同的训练局顺序和每一步的随机种子。每局更新一次，每组一个 epoch。需预留一份可训练参数的主机内存和每组三类产物的磁盘空间。
+使用第 7 或第 9 节生成的 `source_manifest.json`，其中需同时包含训练局和验证局。以下命令固定按轮平均，从相同权重出发，对比分别反向和联合反向。
 
 ```bash
 python -m examples.embodied.hier_distill.compare_joint_episode \
   --manifest "$EXPORT_DIR/source_manifest.json" --sys2-model "$SYS2_MODEL" \
   --sys1-checkpoint "$SYS1_CHECKPOINT" --sys1-tokenizer "$SYS1_TOKENIZER" \
-  --output-dir ./outputs/paired_sft --arms turn recovery episode \
+  --output-dir ./outputs/paired_sft --arms turn --backward-mode separate joint \
   --seed 42 --sys1-microbatch 4 --history-observations 4 --sys2-max-pixels 50176
 ```
 
-- `recovery` 组的普通动作权重为 0.7，纠偏动作为 0.2，交接动作为 0。按本局实际存在的组重新归一化。若有符合交接条件的首段，该组仍将其移出普通组并赋零权重。此时与 Turn 相比还包含移除交接首段的影响。如果某局只有交接段能参与训练，脚本会在加载模型前报告该局路径。可将该局从所有组的训练清单中一并排除后重新生成统计，或只运行不含 recovery 的对照。
-- 在新输出目录的 `results.jsonl` 按 tag 读取初始值、各组逐步训练日志和最终验证。每组权重和配方保存在对应子目录。验证时所有组沿用相同的分组，Sys2 按有效回答等权，Sys1 在每个来源内按动作段等权，沿用四个固定噪声种子 701 至 704。每组的 `val` 包含逐局结果，`episode_mean` 仅对有该项监督的局等权平均，无样本的组记录为 null。
-- 比较相同验证项的变化，勿直接比较不同训练目标的总 loss。验证只覆盖录制好的成功局，真实成功率需用环境闭环评测。
+| 要比较的内容 | 参数 |
+|---|---|
+| 整局平均、按轮平均、按来源加权 | `--arms episode turn recovery` |
+| 三种损失各跑两种反向方式，共六组 | `--arms episode turn recovery --backward-mode separate joint` |
+| 仅调整 `recovery` 组的普通、纠偏、交接权重 | `--arms recovery --sys1-mix 0.7 0.2 0.1` |
+
+对照入口的 `recovery` 默认使用 `0.7 0.2 0`。交接首段从普通组移出，权重为零时不参与训练。若某局只剩零权重的动作，脚本会在加载模型前报错。单组入口的 `--loss-reduction source` 默认使用 `0.7 0.2 0.1`，复现时请显式对齐。
+
+每组重置参数和 AdamW 状态，复用训练顺序、逐步随机种子及验证噪声。两入口均可设置 `--epochs`（默认 1）、`--max-steps`、`--sys2-lr`、`--sys1-lr`、`--sys2-weight`、`--sys1-weight`、`--lora-rank` 和第 8 节的偏好参数。
+
+- `results.jsonl` 中 `init` 是训练前的共用验证结果。按 `tag` 和 `backward_mode` 找到各组的训练和验证记录。
+- 同时跑两种反向方式时，权重和 `recipe.json` 保存到 `<反向方式>/<组名>/step-XXXXXX/`。只跑一种时沿用 `<组名>/step-XXXXXX/`。
+- `val` 记录每局的 Sys2 回答平均交叉熵及各动作来源的 Sys1 平均误差（噪声种子 701 至 704）。`episode_mean` 只对有该项监督的局取平均。任务得分和成功率需另跑闭环仿真。

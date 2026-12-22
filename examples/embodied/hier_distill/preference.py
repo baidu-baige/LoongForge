@@ -10,6 +10,7 @@ from collections import defaultdict
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def state_sha256(row, root):
@@ -75,14 +76,24 @@ def dpo_loss(policy_gap, reference_gap, beta):
     return -F.logsigmoid(beta * (policy_gap - reference_gap.detach()))
 
 
-def preference_loss(model, prepared, device, beta):
-    """Sum final-response log probabilities, including EOS. Reference never requires grad."""
-    def logp(item):
-        batch, positions, target = item
-        inputs = {k: v.to(device) for k, v in batch.items()}
+def response_ce(model, item, device, *, checkpointed=False):
+    """Sum cross-entropy over one final response, including EOS."""
+    def forward(inputs, positions, target):
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            logits = model(**inputs, logits_to_keep=positions.to(device), use_cache=False).logits
-            return -F.cross_entropy(logits[0].float(), target.to(device), reduction="sum")
+            logits = model(**inputs, logits_to_keep=positions, use_cache=False).logits
+            return F.cross_entropy(logits[0].float(), target, reduction="sum")
+
+    batch, positions, target = item
+    args = ({k: v.to(device) for k, v in batch.items()}, positions.to(device), target.to(device))
+    if checkpointed:
+        return checkpoint(forward, *args, use_reentrant=False, preserve_rng_state=True)
+    return forward(*args)
+
+
+def preference_loss(model, prepared, device, beta, *, checkpointed=False):
+    """Only recompute policy activations. The reference never requires grad."""
+    def logp(item):
+        return -response_ce(model, item, device, checkpointed=checkpointed and torch.is_grad_enabled())
 
     chosen, rejected = prepared
     if torch.equal(chosen[2], rejected[2]):

@@ -37,7 +37,7 @@ class Pi(torch.nn.Module):
 
 
 class TurnGradientTest(TestCase):
-    def run_case(self, size, plan):
+    def run_case(self, size, plan, mode="separate"):
         decisions = [([-100, 0], [1, 2]), ([-100, 1, 0, 1], [2, 3, 4, 5])]
         episode = Episode("episode", decisions, (0, 1, 2, 3), plan)
         q, pi = Qwen(), Pi()
@@ -48,7 +48,7 @@ class TurnGradientTest(TestCase):
         trainer = JointEpisodeTrainer(
             SimpleNamespace(replay=replay), q, pi,
             lambda x: {"labels": torch.tensor([x[0]]), "input_ids": torch.tensor([x[1]])},
-            torch.stack, opt, 0.3, 0.7, size, torch.device("cpu"),
+            torch.stack, opt, 0.3, 0.7, size, torch.device("cpu"), backward_mode=mode,
         )
         # Reference expression materializes every token and action element at once.
         logits = q.theta * torch.arange(1, 5)
@@ -68,11 +68,13 @@ class TurnGradientTest(TestCase):
         return result, grads
 
     def test_unequal_turns_and_tail_microbatch(self):
-        for size in (1, 2, 4):
-            with self.subTest(size=size):
-                result, _ = self.run_case(size, TurnPlan((0.5, 0.5), (((0,), 0.5), ((1, 2, 3), 0.5))))
-                self.assertEqual(result["sys1_action_elements"], 560)
-                self.assertEqual(result["sys1_turns"], 2)
+        plan = TurnPlan((0.5, 0.5), (((0,), 0.5), ((1, 2, 3), 0.5)))
+        for mode in ("separate", "joint"):
+            for size in (1, 2, 4):
+                with self.subTest(mode=mode, size=size):
+                    result, _ = self.run_case(size, plan, mode)
+                    self.assertEqual(result["sys1_action_elements"], 560)
+                    self.assertEqual(result["sys1_turns"], 2)
 
     def test_credit_changes_only_the_selected_branch(self):
         actions = (((0,), 0.25), ((1, 2, 3), 0.75))
