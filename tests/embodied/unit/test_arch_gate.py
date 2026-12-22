@@ -44,6 +44,7 @@ from loongforge.embodied.model.arch.streams.blocks import (
     QwenVLEncoderConfig,
     qwen_vl_encoder as qwen_vl_encoder_module,
 )
+from loongforge.embodied.model.arch.factory.base import resolve_dtype
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 from loongforge.embodied.model.arch.heads.flow import NormLinearHead, build_flow_head
 from loongforge.embodied.data.datasets.internw0_delta.transforms.internw0_delta_transform import (
@@ -64,6 +65,7 @@ from loongforge.embodied.model.arch.factory import (ArchModelConfig,
 from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
 from loongforge.embodied.model.arch.diffusion.timesteps import UniformShift
 from loongforge.embodied.model.arch.spec.core import Spec
+from loongforge.embodied.model.arch.streams.source_cache import CachedSourceRows
 from loongforge.embodied.model.arch.spec.overrides import StreamShift, resolve_diffusion
 from loongforge.embodied.model.arch.spec.world import WorldModelSpec
 from loongforge.embodied.model.registry import MODEL_REGISTRY
@@ -770,7 +772,8 @@ def test_provider_kwargs_stops_at_the_family_fields(model_name):
         "fastwam": {"inference_steps", "action_width", "proprio_dim"},
         "vpp2": {"video_prefix_frames", "inference_steps", "proprio_dim"},
         "internw0_delta": {"rope_base_dtype", "inference_steps", "proprio_dim",
-                            "action_vlm_context_width", "cached_video_only", "online_vlm"},
+                            "action_vlm_context_width", "cached_video_only", "online_vlm",
+                            "vae_scale_dtype"},
     }
     assert set(kwargs) <= topology[model_name]
 
@@ -875,10 +878,8 @@ def test_direct_invalid_spec_fails_before_any_missing_rank_local_tower_is_planne
             name: replace(source, rank_local=True, path_field=None)
             for name, source in Vpp2ArchModel.tower_sources.items()
         }
-
-        @classmethod
-        def tower_options_for(cls, name, config, *, encoder):
-            pytest.fail("invalid topology reached tower construction")
+        # Planning a tower would fail on this field before the spec check.
+        tower_config_fields = {"vae": {"path": "no_such_field"}}
 
     core = Vpp2ArchModel.build_core(tiny_spec("vpp2"))
     with pytest.raises(ValueError, match="invalid test topology"):
@@ -892,17 +893,13 @@ def test_direct_construction_checks_all_missing_local_towers_before_loading():
             for name, source in Vpp2ArchModel.tower_sources.items()
         }
 
-        @classmethod
-        def tower_options_for(cls, name, config, *, encoder):
-            if name == "image_encoder":
-                raise ValueError("invalid image options")
-            return {}
+        tower_config_fields = {"image_encoder": {"path": "no_such_field"}}
 
     def unexpected_vae(**kwargs):
         pytest.fail("first local tower was loaded before validating the second")
 
     spec = replace_video_stream(stub_towers(tiny_spec("vpp2"), {}), source_encoder=Spec(unexpected_vae))
-    with pytest.raises(ValueError, match="invalid image options"):
+    with pytest.raises(ValueError, match="tower 'image_encoder' option 'path'.*'no_such_field'"):
         LocalTowers(Vpp2Config(), LocalTowers.build_core(spec))
 
 
@@ -923,51 +920,74 @@ def test_direct_construction_checks_required_local_towers_before_loading():
     WithRequiredText(cfg, core, **towers, text=nn.Identity())
 
 
-def test_preprocessing_tower_uses_the_declared_condition_name_and_stays_local_to_the_shell():
-    class WithText(Vpp2ArchModel):
-        def prepare_sample(self, sample, device):
-            return sample
+_TEXT_CACHE = CachedSourceRows(
+    indices_key="text_miss_indices", images_key="text_miss_images", view_mask_key="text_miss_view_mask",
+    prompts_key="text_miss_prompts", view_names_key="text_miss_view_names", hit_key="text_hit")
 
+
+def test_cached_source_tower_uses_the_declared_condition_name_and_stays_local_to_the_shell():
     calls = []
 
     def build_text(*, spec, device, dtype):
         calls.append((device, dtype))
-        return nn.Linear(2, 2, device=device, dtype=dtype)
+        encoder = nn.Linear(2, 2, device=device, dtype=dtype)
+        encoder.context_dim = spec.condition("text").width
+        return encoder
 
     cfg = Vpp2Config(dtype="float32")
     base = stub_towers(tiny_spec("vpp2"), {})
     spec = replace(base, conditions=tuple(
-        replace(c, preprocess_source=True, source_encoder=Spec(build_text)) if c.name == "text" else c
+        replace(c, source_cache=_TEXT_CACHE, source_encoder=Spec(build_text)) if c.name == "text" else c
         for c in base.conditions
     ))
-    with pytest.raises(ValueError, match="prepare_sample"):
-        Vpp2ArchModel.build_towers(cfg, spec)
-    towers = WithText.build_towers(cfg, spec)
-    model = WithText(cfg, WithText.build_core(spec), **towers)
+    towers = Vpp2ArchModel.build_towers(cfg, spec)
+    model = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **towers)
     model.train()
     assert calls == [(torch.device("cpu"), torch.float32)]
     assert not towers["text"].training and not towers["text"].weight.requires_grad
     assert not any(k.startswith("text.") for k in model.state_dict())
-    assert set(WithText.build_towers(cfg, base)) == {"vae", "image_encoder"}
+    assert set(Vpp2ArchModel.build_towers(cfg, base)) == {"vae", "image_encoder"}
+    with pytest.raises(ValueError, match="'text' declares a source encoder that was not built"):
+        Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **{**towers, "text": None})
+    narrow = nn.Linear(2, 2)
+    narrow.context_dim = 2
+    with pytest.raises(ValueError, match="'text' encoder context_dim 2 does not match"):
+        Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **{**towers, "text": narrow})
 
 
-def test_preprocessing_cannot_rebind_the_family_clip_condition():
-    class WithPreprocessing(Vpp2ArchModel):
-        def prepare_sample(self, sample, device):
-            return sample
-
+def test_cached_source_cannot_rebind_the_family_clip_condition():
     spec = tiny_spec("vpp2")
     spec = replace(spec, conditions=tuple(
-        replace(c, preprocess_source=True) if c.name == "clip_image" else c for c in spec.conditions
+        replace(c, source_cache=replace(_TEXT_CACHE), mask_key="clip_mask") if c.name == "clip_image" else c
+        for c in spec.conditions
     ))
     with pytest.raises(ValueError, match="clip_image.*family tower"):
-        WithPreprocessing(Vpp2Config(), WithPreprocessing.build_core(spec), clip_image=None)
+        Vpp2ArchModel(Vpp2Config(), Vpp2ArchModel.build_core(spec), clip_image=None)
 
 
-@pytest.mark.parametrize("value", ["false", 0, None])
-def test_preprocessing_flag_requires_a_boolean(value):
-    with pytest.raises(ValueError, match="preprocess_source.*bool"):
-        replace(tiny_spec("vpp2").condition("text"), preprocess_source=value)
+@pytest.mark.parametrize("field", ["source_key", "mask_key", "width"])
+def test_cached_source_requires_the_keys_and_width_it_fills(field):
+    text = tiny_spec("vpp2").condition("text")
+    with pytest.raises(ValueError, match="source cache requires source_key, mask_key and width"):
+        replace(text, source_cache=_TEXT_CACHE, **{field: None})
+
+
+def test_cached_source_validates_the_rows_before_the_core_runs():
+    cfg = Vpp2Config(dtype="float32")
+    base = stub_towers(tiny_spec("vpp2"), {})
+    spec = replace(base, conditions=tuple(
+        replace(c, source_cache=_TEXT_CACHE) if c.name == "text" else c for c in base.conditions))
+    shell = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **Vpp2ArchModel.build_towers(cfg, spec))
+    batch = pixel_batch(shell)
+    encoded = shell.encode_batch(batch)
+    assert torch.equal(encoded["context"], batch["context"])
+    width = spec.condition("text").width
+    with pytest.raises(ValueError, match=f"context must have shape.*D={width}"):
+        shell.encode_batch({**batch, "context": batch["context"][..., :1]})
+    with pytest.raises(ValueError, match="text_hit must have shape"):
+        shell.encode_batch({**batch, "text_hit": torch.ones(1, 2, dtype=torch.bool)})
+    with pytest.raises(RuntimeError, match="'text' cache misses require a source encoder"):
+        shell.encode_batch({**batch, "text_miss_indices": torch.zeros(1, dtype=torch.long)})
 
 
 def test_build_towers_injects_the_weight_path_the_family_config_carries():
@@ -990,8 +1010,8 @@ def test_vpp2_condition_shares_the_declared_video_encoder():
     assert cond.source_encoder_stream == "video" and cond.source_encoder is None
     with pytest.raises(ValueError, match="source_encoder_stream.*mutually exclusive"):
         replace(cond, source_encoder=Spec(StubVAE))
-    with pytest.raises(ValueError, match="preprocessing cannot share"):
-        replace(cond, preprocess_source=True)
+    with pytest.raises(ValueError, match="source cache cannot share"):
+        replace(cond, source_cache=_TEXT_CACHE)
     cfg = Vpp2Config(dtype="float32")
     shell = Vpp2ArchModel(cfg, Vpp2ArchModel.build_core(spec), **Vpp2ArchModel.build_towers(cfg, spec))
     encoded = shell.encode_batch(pixel_batch(shell))
@@ -1506,9 +1526,17 @@ def test_internw0_core_options_preserve_family_and_stream_settings():
     assert core.blocks["video"].rope_base_dtype == torch.bfloat16
     assert core.blocks["action"].rope_base_dtype == torch.float64
     assert core.engine.checkpoint_mixed_attn
-    defaults = WithCustomNorm.core_options_for(None)
-    assert "checkpoint_mixed_attn" not in defaults["engine_options"]
-    assert defaults["block_options"]["video"] == {"qk_norm": False}
+    defaults = WithCustomNorm.build_core(tiny_spec("internw0_delta"))
+    assert not defaults.engine.checkpoint_mixed_attn
+    assert isinstance(defaults.blocks["video"].blocks[0].self_attn.norm_q, nn.Identity)
+
+
+def test_declared_config_fields_must_exist_on_the_config():
+    class MissingEngineField(InternW0DeltaArchModel):
+        engine_option_fields = {"checkpoint_mixed_attn": "no_such_field"}
+
+    with pytest.raises(ValueError, match="engine option 'checkpoint_mixed_attn'.*'no_such_field'"):
+        MissingEngineField.build_core(tiny_spec("internw0_delta"), config=InternW0DeltaConfig())
 
 
 def test_online_vlm_requires_an_action_slot():
@@ -1713,6 +1741,14 @@ def test_internw0_tower_sources_inherit_family_and_prefer_vae_weight_path():
     assert seen == {"path": "/explicit", "require_weights": True, "strict": True}
     InternW0DeltaArchModel.build_towers(InternW0DeltaConfig(model_id="/fallback"), spec)
     assert seen == {"path": "/fallback", "require_weights": False, "strict": False}
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bf16"])
+def test_internw0_spec_declares_the_vae_scale_dtype_of_the_model(dtype):
+    vae = InternW0DeltaConfig(dtype=dtype).build_spec().stream("video").source_encoder
+    assert vae.impl is towers.build_wan_vae
+    assert vae.params == {"scale_dtype": resolve_dtype(dtype)}
+    assert InternW0DeltaConfig(dtype=dtype, cached_video_only=True).build_spec().stream("video").source_encoder is None
 
 
 def test_internw0_build_towers_uses_the_encoder_declared_on_the_vlm_condition():

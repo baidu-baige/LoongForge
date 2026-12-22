@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import Tensor
 
-from ...batch_inputs import BatchInputHook
+from ...batch_inputs import BatchInputs, DeclaresBatchInputs
 
 if TYPE_CHECKING:
     from .modeling import LingBotVAArchModel
@@ -52,7 +52,19 @@ class _ActionLossMask:
         return _action_valid(batch, raw)
 
 
-ACTION_VALUE_MASK = BatchInputHook(_action_valid, ((ACTION_MASK_KEY, torch.bool),))
+@dataclass(frozen=True)
+class _ActionValueMask(DeclaresBatchInputs):
+    """Action value mask applied before noising, read from ``ACTION_MASK_KEY``."""
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return ((ACTION_MASK_KEY, torch.bool),)
+
+    def __call__(self, batch: Mapping[str, Any], raw: Tensor) -> Tensor | None:
+        return _action_valid(batch, raw)
+
+
+ACTION_VALUE_MASK = _ActionValueMask()
 ACTION_LOSS_MASK = _ActionLossMask()
 
 

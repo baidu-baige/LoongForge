@@ -25,7 +25,8 @@ The per-family layer lives in ``factory/families/``. A family base declares
 how its core is built (``core_options``, e.g. the engine), which frozen towers
 it has (``tower_sources``), and implements ``encode_batch`` / ``forward``; a
 model package under ``factory/<model_name>/`` then adds only its registry
-key, its ``config_cls`` and its ``transfer`` table.
+key, its ``config_cls``, its ``transfer`` table and class-attribute
+declarations such as ``tower_config_fields``.
 
 Three families are planned, one of which exists:
 
@@ -60,7 +61,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
-                    Sequence, Tuple)
+                    Sequence, Tuple, Union)
 
 import torch
 from torch import Tensor, nn
@@ -452,14 +453,34 @@ class ArchCore(Protocol):
         """One training step on an encoded batch: ``(loss, metrics)``."""
 
 
+ConfigFields = Union[str, Tuple[str, ...]]
+"""One config field, or fallback fields read in order."""
+
+
+def _config_value(config: ArchModelConfig, fields: ConfigFields, what: str) -> Any:
+    """Read ``fields`` off ``config``; a tuple yields its first non-empty value or ``""``."""
+    names = (fields,) if isinstance(fields, str) else fields
+    values = []
+    for field_name in names:
+        try:
+            values.append(getattr(config, field_name))
+        except AttributeError as error:
+            raise ValueError(
+                f"{what} references config field {field_name!r}, missing from {type(config).__name__}"
+            ) from error
+    if isinstance(fields, str):
+        return values[0]
+    return next((value for value in values if value), "")
+
+
 @dataclass(frozen=True)
 class TowerSource:
     """Where one frozen tower is declared in the spec.
 
     Exactly one of ``stream`` / ``condition`` names the spec entry whose
     ``source_encoder`` builds the tower; ``path_field`` names the config field
-    holding its weights, or is ``None`` when the model supplies its own
-    options. A non-``required`` tower is ``None`` when the entry
+    holding its weights, or is ``None`` when the model declares its options
+    in ``ArchModelBase.tower_config_fields``. A non-``required`` tower is ``None`` when the entry
     is absent, disabled, or declares no ``source_encoder``. A rank-local
     encoder belongs to preprocessing and stays outside the sharded parameter
     tree and checkpoints. It receives the rank's device and model dtype at
@@ -474,7 +495,8 @@ class TowerSource:
 
     def __post_init__(self) -> None:
         if self.rank_local and self.path_field is not None:
-            raise ValueError("rank_local towers must declare path_field=None and supply their own options")
+            raise ValueError("rank_local towers must declare path_field=None and take their options "
+                             "from tower_config_fields")
         if (self.stream is None) == (self.condition is None):
             raise ValueError(
                 "TowerSource names exactly one of stream= or condition=")
@@ -563,6 +585,15 @@ class ArchModelBase(nn.Module, ABC):
     zero_metrics: Tuple[str, ...] = ()
     """Metric names published as a scalar zero, for dashboards that expect
     a term this training stage does not compute."""
+    tower_config_fields: Mapping[str, Mapping[str, ConfigFields]] = {}
+    """``tower name -> {constructor kwarg -> config field}``.
+
+    A tuple of fields passes the first non-empty value, or ``""`` when all are
+    empty. These options override the ``TowerSource.path_field`` path.
+    """
+    engine_option_fields: Mapping[str, str] = {}
+    """``engine option -> config field``, merged into ``core_options["engine_options"]``
+    when the core is built from a config."""
 
     def __init__(self, config: ArchModelConfig, core: ArchCore | None = None,
                  **towers: Optional[nn.Module]) -> None:
@@ -673,7 +704,7 @@ class ArchModelBase(nn.Module, ABC):
         """Keep all declared frozen towers in ``eval`` through ``train()``."""
         super().train(mode)
         for name, source in self.tower_sources.items():
-            tower = self._rank_local_towers.get(name) if source.rank_local else getattr(self, name)
+            tower = self.rank_local_tower(name) if source.rank_local else getattr(self, name)
             if tower is not None:
                 tower.eval()
         return self
@@ -707,28 +738,28 @@ class ArchModelBase(nn.Module, ABC):
         """The built spec. Single source for geometry, conditions and losses."""
         return self.core.spec
 
-    @classmethod
-    def tower_options_for(cls, name: str, config: ArchModelConfig, *, encoder: Spec) -> Optional[Dict[str, Any]]:
-        """Return constructor options, or None to omit an optional tower."""
-        return {}
-
-    @classmethod
-    def core_options_for(cls, config: Optional[ArchModelConfig]) -> Dict[str, Any]:
-        """Return ``core_cls.from_spec`` options, optionally specialized by ``config``."""
-        return dict(cls.core_options)
+    def rank_local_tower(self, name: str) -> Optional[nn.Module]:
+        """The rank-local frozen encoder ``name``, or ``None`` when it was not built."""
+        return self._rank_local_towers.get(name)
 
     @classmethod
     def build_core(cls, spec: WorldModelSpec, *, config: Optional[ArchModelConfig] = None) -> ArchCore:
         """Assemble the core for one built spec via ``core_cls.from_spec``.
 
-        Runs ``spec_checks`` first, then forwards ``core_options_for(config)``
-        and the model's ``frozen_streams`` / ``active_streams`` (when set) to
-        ``from_spec`` so invalid specs fail before a single parameter is
-        allocated.
+        Runs ``spec_checks`` first, then forwards ``core_options`` with the
+        ``engine_option_fields`` read from ``config`` and the model's
+        ``frozen_streams`` / ``active_streams`` (when set) to ``from_spec`` so
+        invalid specs fail before a single parameter is allocated.
         """
         for check in cls.spec_checks:
             check(spec)
-        options: Dict[str, Any] = dict(cls.core_options_for(config))
+        options: Dict[str, Any] = dict(cls.core_options)
+        if config is not None and cls.engine_option_fields:
+            options["engine_options"] = {
+                **options.get("engine_options", {}),
+                **{option: _config_value(config, field_name, f"engine option {option!r}")
+                   for option, field_name in cls.engine_option_fields.items()},
+            }
         if cls.frozen_streams is not None:
             options["frozen_streams"] = cls.frozen_streams
         if cls.active_streams is not None:
@@ -804,11 +835,10 @@ class ArchModelBase(nn.Module, ABC):
                 f"{name!r} from {source.where}, which declares no source_encoder")
         if encoder is None:
             return None
-        options = cls.tower_options_for(name, cfg, encoder=encoder)
-        if options is None:
-            if source.required:
-                raise ValueError(f"Cannot omit required tower {name!r}")
-            return None
+        options = {
+            option: _config_value(cfg, fields, f"tower {name!r} option {option!r}")
+            for option, fields in cls.tower_config_fields.get(name, {}).items()
+        }
         kwargs: Dict[str, Any] = {"spec": spec}
         if path is not None:
             kwargs["path"] = path

@@ -32,9 +32,6 @@ from loongforge.embodied.data.datasets.transforms.registry import TransformBuild
 from loongforge.embodied.model.arch.factory.internw0_delta import spec as internw0_delta_spec_module
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
-from loongforge.embodied.model.arch.factory.internw0_delta.preprocess import (
-    _materialize_vlm_batch,
-)
 from loongforge.embodied.model.arch.streams.blocks import (
     QwenVLEncoderConfig,
     qwen_vl_encoder as qwen_vl_encoder_module,
@@ -99,7 +96,8 @@ def _materialize(batch, encoder):
     if encoder is not None:
         encoder.eval()
     condition = _tiny_spec(action_vlm_context_width=4).condition("vlm")
-    _materialize_vlm_batch(batch, encoder=encoder, condition=condition, device=torch.device("cpu"), dtype=torch.float32)
+    condition.source_cache.materialize(
+        batch, encoder=encoder, condition=condition, device=torch.device("cpu"), dtype=torch.float32)
 
 
 def test_all_hits_and_materialized_false_hits_do_not_call_encoder():
@@ -390,7 +388,7 @@ def test_bad_vlm_width_rejected_before_encoding(loader, miss):
     batch.vlm_context_cache = torch.zeros(1, batch.vlm_mask_cache.shape[1], 5)
     with pytest.raises(ValueError, match="vlm_context_cache.*D=4"):
         _encode_batch(model, batch)
-    assert len(loader) == 1 and not model.vlm.calls
+    assert len(loader) == 1 and not model.rank_local_tower("vlm").calls
 
 
 def test_vlm_uses_declared_cache_keys_for_both_hits_and_misses(loader):
@@ -404,7 +402,7 @@ def test_vlm_uses_declared_cache_keys_for_both_hits_and_misses(loader):
         for cond in base.conditions
     ))
     model = InternW0DeltaArchModel(cfg, InternW0DeltaArchModel.build_core(spec, config=cfg), vae=nn.Identity())
-    assert len(loader) == 1 and model.vlm is loader[0][-1]
+    assert len(loader) == 1 and model.rank_local_tower("vlm") is loader[0][-1]
     sample = _latent_shell_sample(model, masked=False)
     rows = _collate([_hit(i) if i % 2 else _miss(i) for i in range(6)]).to_sample()
     rows["custom_context"] = rows.pop("vlm_context_cache")
@@ -423,7 +421,7 @@ def test_online_encoder_is_built_once_before_first_batch_and_stays_out_of_checkp
     model = _model()
     assert len(loader) == 1
     encoder = loader[0][-1]
-    assert model.vlm is encoder and not encoder.calls
+    assert model.rank_local_tower("vlm") is encoder and not encoder.calls
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
     assert encoder not in model.modules()
     assert all(p is not encoder.weight for p in model.parameters())
@@ -440,12 +438,12 @@ def test_online_encoder_is_built_once_before_first_batch_and_stays_out_of_checkp
     assert torch.equal(rng, torch.random.get_rng_state())
 
     cached = _model(InternW0DeltaConfig(dtype="float32", action_vlm_context_width=4))
-    assert cached.vlm is None and len(loader) == 1
+    assert cached.rank_local_tower("vlm") is None and len(loader) == 1
     assert set(model.state_dict()) == set(cached.state_dict())
     model.load_state_dict(cached.state_dict(), strict=True)
     cached.load_state_dict(model.state_dict(), strict=True)
     _encode_batch(cached, _collate([_hit(0)]))
-    with pytest.raises(RuntimeError, match="Online VLM cache misses require"):
+    with pytest.raises(RuntimeError, match=r"'vlm' cache misses require.*action_vlm_encoder\.model_path"):
         _encode_batch(cached, _collate([_miss(0)]))
     assert len(loader) == 1
 
@@ -453,21 +451,21 @@ def test_online_encoder_is_built_once_before_first_batch_and_stays_out_of_checkp
 def test_vlm_width_mismatch_fails_at_model_construction(loader):
     cfg = InternW0DeltaConfig(dtype="float32", action_vlm_context_width=5,
                              action_vlm_encoder=QwenVLEncoderConfig(model_path="/fake/online-vlm"))
-    with pytest.raises(ValueError, match="hidden width 4 does not match action width 5"):
+    with pytest.raises(ValueError, match="context_dim 4 does not match the condition width 5"):
         _model(cfg)
     assert len(loader) == 1 and not loader[0][-1].calls
 
 
 def test_model_moves_existing_vlm_with_precision_changes(loader):
     model = _model()
-    first = model.vlm
+    first = model.rank_local_tower("vlm")
     rng = torch.random.get_rng_state().clone()
     model.to(dtype=torch.bfloat16)
-    assert model.vlm is first and first.weight.dtype == torch.bfloat16
+    assert model.rank_local_tower("vlm") is first and first.weight.dtype == torch.bfloat16
     result = _encode_batch(model, _collate([_miss(1)]))
     assert result["vlm_context_cache"].dtype == torch.bfloat16
     model.float()
-    assert model.vlm is first and first.weight.dtype == torch.float32
+    assert model.rank_local_tower("vlm") is first and first.weight.dtype == torch.float32
     assert len(loader) == 1 and torch.equal(rng, torch.random.get_rng_state())
 
 
@@ -497,7 +495,7 @@ def test_fsdp_storage_cast_preserves_batch_and_rank_local_precision(loader, init
     policy = _wrap_for_precision_test(model, unshard=unshard)
     assert next(model.core.parameters()).dtype == torch.float32
     assert policy.param_dtype == (torch.bfloat16 if unshard is None else torch.float32)
-    assert model.vlm.weight.dtype == torch.bfloat16
+    assert model.rank_local_tower("vlm").weight.dtype == torch.bfloat16
     batch = _encode_batch(model, _collate([_miss(1)]))
     assert batch["action"].dtype == batch["vlm_context_cache"].dtype == policy.param_dtype
     assert len(loader) == 1
@@ -537,9 +535,9 @@ def test_train_begin_places_unbound_rank_local_tower_on_training_device(loader):
     ctx = DistributedContext()
     ctx.device = torch.device("meta")
     model.on_train_begin(ctx=ctx)
-    assert model.vlm.weight.device == ctx.device
-    assert model.vlm.weight.dtype == torch.bfloat16
-    assert not model.vlm.training and not model.vlm.weight.requires_grad
+    encoder = model.rank_local_tower("vlm")
+    assert encoder.weight.device == ctx.device and encoder.weight.dtype == torch.bfloat16
+    assert not encoder.training and not encoder.weight.requires_grad
     assert next(model.core.parameters()).device.type == "cpu"
 
 
@@ -561,15 +559,15 @@ def test_failed_vlm_initialization_preserves_rng(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RNG requires a GPU")
 def test_model_vlm_device_change_preserves_cpu_and_cuda_rng(loader):
     model = _model()
-    encoder = model.vlm
+    encoder = model.rank_local_tower("vlm")
     device = torch.device("cuda", torch.cuda.current_device())
     cpu_rng = torch.random.get_rng_state().clone()
     cuda_rng = torch.cuda.get_rng_state(device).clone()
     model.to(device=device)
-    assert model.vlm is encoder and encoder.weight.device == device
+    assert model.rank_local_tower("vlm") is encoder and encoder.weight.device == device
     _encode_batch(model, _collate([_miss(0)]))
     model.cpu()
-    assert model.vlm is encoder and encoder.weight.device.type == "cpu"
+    assert model.rank_local_tower("vlm") is encoder and encoder.weight.device.type == "cpu"
     assert len(loader) == 1
     assert torch.equal(cpu_rng, torch.random.get_rng_state())
     assert torch.equal(cuda_rng, torch.cuda.get_rng_state(device))
@@ -657,7 +655,7 @@ def test_online_tower_matches_real_community_qwen_dispatch_with_tiny_hf_backend(
     assert "Task: pick object" in processors[0].texts[0]
     assert view_labels in processors[0].texts[0]
     torch.testing.assert_close(processors[0].images[0], torch.full((3, 8, 12), first_pixel), rtol=0, atol=0)
-    encoder = model.vlm
+    encoder = model.rank_local_tower("vlm")
     assert not encoder.training and all(not p.requires_grad for p in encoder.parameters())
 
 

@@ -89,9 +89,6 @@ class DualStreamWanBase(ArchModelBase):
     prepare_sample: Optional[Callable[..., Mapping[str, Any]]] = None
     """Optional pre-encoding sample hook ``fn(model, sample, device) -> sample``."""
 
-    condition_transform: Optional[Callable[..., Tensor]] = None
-    """Optional non-tower condition hook ``fn(model, cond_spec, value, sample, device) -> Tensor``."""
-
     passthrough_keys: Tuple[str, ...] = ()
     """Boolean masks needed by shell checks when the spec does not already forward them."""
 
@@ -106,10 +103,8 @@ class DualStreamWanBase(ArchModelBase):
         if cls.allow_latent_video and spec.stream("video").source_encoder is None:
             sources["vae"] = replace(sources["vae"], required=False)
         for cond in spec.conditions:
-            if not cond.enabled or not cond.preprocess_source:
+            if not cond.enabled or cond.source_cache is None:
                 continue
-            if cls.prepare_sample is None:
-                raise ValueError(f"Condition {cond.name!r} requires a prepare_sample hook")
             if cond.name in sources or any(source.condition == cond.name for source in sources.values()):
                 raise ValueError(f"Condition {cond.name!r} conflicts with a family tower")
             sources[cond.name] = TowerSource(
@@ -120,8 +115,22 @@ class DualStreamWanBase(ArchModelBase):
                  **towers: nn.Module | None) -> None:
         super().__init__(config, core, **towers)
         # Bind names only. Registering a shared module twice would duplicate
-        # its checkpoint keys. Rank-local encoders run in prepare_sample.
+        # its checkpoint keys. Rank-local encoders fill source caches.
         self._pixel_towers: dict[str, str] = {}
+        self._cached_conditions = tuple(
+            cond for cond in self.spec.conditions if cond.enabled and cond.source_cache is not None)
+        for cond in self._cached_conditions:
+            # A source-cache encoder reports its output width as ``context_dim``.
+            encoder = self.rank_local_tower(cond.name)
+            if encoder is None:
+                if cond.source_encoder is not None:
+                    raise ValueError(
+                        f"Condition {cond.name!r} declares a source encoder that was not built. "
+                        f"Use from_pretrained(config) or pass {cond.name}=encoder")
+            elif encoder.context_dim != cond.width:
+                raise ValueError(
+                    f"Condition {cond.name!r} encoder context_dim {encoder.context_dim} "
+                    f"does not match the condition width {cond.width}")
         for cond in self.spec.conditions:
             if not cond.enabled:
                 continue
@@ -193,9 +202,14 @@ class DualStreamWanBase(ArchModelBase):
         geometry = self.spec.geometry
         # Pixel-only shells follow the input video and can use a parameterless core.
         device = (next(self.core.parameters()).device
-                  if self.prepare_sample is not None or self.allow_latent_video else None)
+                  if self.prepare_sample is not None or self.allow_latent_video or self._cached_conditions
+                  else None)
         if self.prepare_sample is not None:
             sample = self.prepare_sample(sample, device)
+        for cond in self._cached_conditions:
+            sample = cond.source_cache.fill(
+                sample, condition=cond, encoder=self.rank_local_tower(cond.name),
+                batch_size=self._require(sample, "action").shape[0], device=device, dtype=self._dtype)
         if self.allow_latent_video:
             if self.target_latents is None:
                 raise RuntimeError(
@@ -327,8 +341,8 @@ class DualStreamWanBase(ArchModelBase):
         """Materialise the raw input of one condition slot.
 
         Pixel towers consume the clips selected by ``condition_clips``. Other
-        conditions come from the sample or ``prepare_sample``, including
-        precomputed CLIP features. Trainable encoders run in core step 2.
+        conditions come from the sample, ``prepare_sample`` or a filled
+        source cache, including precomputed CLIP features. Trainable encoders run in core step 2.
 
         Args:
             cond_spec: The ``ConditionSpec`` being materialised.
@@ -348,8 +362,12 @@ class DualStreamWanBase(ArchModelBase):
         if tower is None or (tower == "image_encoder" and sample.get(cond_spec.source_key) is not None):
             raw_cond = self._require(sample, cond_spec.source_key).to(
                 device=device, dtype=self._dtype)
-            if self.condition_transform is not None:
-                raw_cond = self.condition_transform(cond_spec, raw_cond, sample, device)
+            if cond_spec.value_mask is not None:
+                valid = cond_spec.value_mask(sample, raw_cond)
+                if valid is not None:
+                    # Mask the full sequence before selecting a step: the encoder
+                    # then reads a strided view, as the community implementations do.
+                    raw_cond = raw_cond.masked_fill(~valid, 0.0)
             if cond_spec.encoder is not None and raw_cond.ndim == 3:
                 # The token encoder takes ``[B, source_width]``; the collator
                 # repeats proprioception over the action horizon, so take the

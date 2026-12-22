@@ -72,5 +72,6 @@ class InternW0DeltaConfig(DualStreamWanConfig):
             "action_vlm_context_width": self.action_vlm_context_width,
             "cached_video_only": self.cached_video_only,
             "online_vlm": self.has_online_vlm,
+            "vae_scale_dtype": dtype,
         }
         return {name: value for name, value in kwargs.items() if value is not None}

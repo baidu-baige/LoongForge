@@ -1283,7 +1283,7 @@ def test_internw0_respects_core_loss_group_and_collator_pool_count_without_onlin
             model.encode_batch({**batch, field: [1]})
     with pytest.raises(TypeError, match="action_loss_weighted_valid_cells_pool"):
         model.encode_batch({**batch, "action_loss_weighted_valid_cells_pool": [1]})
-    assert model.vlm is None
+    assert model.rank_local_tower("vlm") is None
 
 
 def test_shell_accepts_zero_pool_columns_across_training_and_eval():
