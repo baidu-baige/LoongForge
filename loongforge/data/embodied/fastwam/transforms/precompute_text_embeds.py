@@ -49,6 +49,8 @@ from typing import Iterable
 
 import torch
 
+from loongforge.data.embodied.datasets import lerobot_metadata
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -79,37 +81,27 @@ def _read_jsonl(path: Path) -> Iterable[dict]:
 
 
 def _tasks_from_lerobot_root(root: Path) -> list[str]:
-    """Collect task strings from a LeRobot dataset root's meta/tasks.jsonl."""
-    task_paths = []
-    direct_tasks_path = root / "meta" / "tasks.jsonl"
-    if direct_tasks_path.exists():
-        task_paths.append(direct_tasks_path)
+    """Collect v2 JSONL or v3 Parquet tasks from one dataset or its immediate children."""
+    meta = root / "meta"
+    if (meta / "tasks.jsonl").is_file() or (meta / "tasks.parquet").is_file():
+        sources = [meta]
     else:
-        task_paths.extend(sorted(root.glob("*/meta/tasks.jsonl")))
+        sources = sorted(root.glob("*/meta"))
 
-    if not task_paths:
-        return []
-
-    tasks = []
-    for tasks_path in task_paths:
-        for item in _read_jsonl(tasks_path):
-            task = item.get("task") or item.get("instruction") or item.get("prompt")
-            if task is not None:
-                tasks.append(str(task))
-    return tasks
+    return [task for source in sources for task in lerobot_metadata.read_source_task_texts(source.parent)]
 
 
 def _tasks_from_file(path: Path) -> list[str]:
     """Load task strings from a plain text or JSONL prompt file."""
     if path.suffix == ".jsonl":
         tasks = []
+        keys = ("task", "instruction", "prompt", "text")
         for item in _read_jsonl(path):
-            if isinstance(item, dict):
-                task = item.get("task") or item.get("instruction") or item.get("prompt") or item.get("text")
-            else:
-                task = item
-            if task is not None:
-                tasks.append(str(task))
+            values = (item.get(key) for key in keys) if isinstance(item, dict) else (item,)
+            for task in values:
+                if task is not None and str(task).strip():
+                    tasks.append(str(task))
+                    break
         return tasks
 
     with path.open("r", encoding="utf-8") as handle:
@@ -122,7 +114,7 @@ def _collect_tasks(dataset_roots: list[Path], prompt_files: list[Path], prompts:
     for root in dataset_roots:
         root_tasks = _tasks_from_lerobot_root(root)
         if not root_tasks:
-            logger.warning("No tasks found under %s/meta/tasks.jsonl or %s/*/meta/tasks.jsonl", root, root)
+            logger.warning("No tasks.jsonl or tasks.parquet entries found under %s", root)
         tasks.extend(root_tasks)
     for path in prompt_files:
         tasks.extend(_tasks_from_file(path))
@@ -331,7 +323,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dataset-root",
         action="append",
         default=[],
-        help="LeRobot dataset root with meta/tasks.jsonl. Can be repeated.",
+        help="LeRobot root with meta/tasks.jsonl or meta/tasks.parquet. Can be repeated.",
     )
     parser.add_argument(
         "--prompt-file",

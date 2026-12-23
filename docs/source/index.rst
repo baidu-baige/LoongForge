@@ -72,6 +72,7 @@ A modular, scalable, and highly efficient training framework for language, multi
 
    advance/support_new_model
    advance/phyai_quickstart
+   advance/parity_alignment_guide
 
 .. toctree::
    :maxdepth: 1

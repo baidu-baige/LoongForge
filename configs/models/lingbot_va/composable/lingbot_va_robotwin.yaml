@@ -1,0 +1,42 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+model:
+  model_type: lingbot_va_composable
+  # Nominal geometry: every step takes its frame count and latent grid from the
+  # batch, so these values only size the construction-time layout checks and
+  # the head widths. ``action_dim`` is the packed action width and must equal
+  # ``data.action_dim``; ``latent_channels`` is the VAE latent width.
+  # ``patch_size`` stays at the GeometrySpec default ``(1, 2, 2)``.
+  # ``num_frames: 5`` gives ``1 + (5 - 1) / 4 = 2`` latent frames, and
+  # ``action_horizon: 8`` gives ``8 / 2 = 4`` action steps per latent frame.
+  geometry:
+    frame_height: 256
+    frame_width: 256
+    num_frames: 5
+    latent_channels: 48
+    action_horizon: 8
+    action_video_freq_ratio: 4
+    action_dim: 30
+  diffusion:
+    video:
+      shift: 5.0
+    action:
+      shift: 1.0
+
+data:
+  dataset_path: null
+  empty_emb_path: null
+  obs_cam_keys: [observation.images.cam_high, observation.images.cam_left_wrist, observation.images.cam_right_wrist]
+  inverse_used_action_channel_ids: [0,1,2,3,4,5,6,8,9,10,11,12,13,14,16,16,16,16,16,16,16,16,16,16,16,16,16,16,7,15]
+  norm_q01: [-0.06172713458538055,-3.6716461181640625e-05,-0.08783501386642456,-1,-1,-1,-1,-0.3547105032205582,-1.3113021850585938e-06,-0.11975435614585876,-1,-1,-1,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+  norm_q99: [0.3462600058317184,0.39966784834861746,0.14745532035827624,1,1,1,1,0.034201726913452024,0.39142737388610793,0.1792279863357542,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1]
+  cfg_prob: 0.1
+  env_type: robotwin_tshape
+  revision: v2.1
+  video_backend: pyav
+  action_dim: 30
+  latent_dir_name: latents
+  metadata_filename: info.json
+  allow_missing_lerobot: false
+  pad_to_multiple: 1

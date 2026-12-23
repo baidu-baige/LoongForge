@@ -136,6 +136,7 @@ class VPP2KeyMappingTransform(BaseTransform):
 
 
 @register_transform_builder("vpp2")
+@register_transform_builder("vpp2_composable")
 def build_vpp2_transforms(ctx: TransformBuilderContext):
     """Build VPP2 transforms from typed config fields."""
     if ctx.data_cfg.pipeline:
