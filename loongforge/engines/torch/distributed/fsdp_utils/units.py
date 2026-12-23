@@ -9,6 +9,7 @@ import logging
 from dataclasses import dataclass
 
 import torch.nn as nn
+from torch.distributed.fsdp import FSDPModule
 
 from ..utils import unwrap_checkpoint_module
 from .inspection import group_numel_by_dtype, is_valid_fsdp_wrap_target
@@ -260,6 +261,10 @@ def resolve_container_runs(
         current_unit_dtype = None
 
         for child in container.children():
+            # A primary-FP8 Linear already owns a private FSDP group (see
+            # primary_te_storage.install_primary_linears); never re-shard it.
+            if isinstance(child, FSDPModule):
+                continue
             cls = type(unwrap_checkpoint_module(child))
             numel_by_dtype = group_numel_by_dtype(child, ignored_params)
             numel = sum(numel_by_dtype.values())
@@ -343,6 +348,9 @@ def resolve_wrap_modules(
     targets: dict[str, nn.Module] = {}
     for path, module in model.named_modules():
         if not path:
+            continue
+        # A primary-FP8 Linear already owns a private FSDP group; never re-shard it.
+        if isinstance(module, FSDPModule):
             continue
         # The checkpoint wrapper, not its inner module, is the FSDP boundary.
         if _CHECKPOINT_INNER_ATTR in path.split("."):

@@ -63,6 +63,8 @@ CHUNK_START_OBS_ONLY_ENV = "LOONGFORGE_ROBODOJO_CHUNK_START_OBS_ONLY"
 # Internal-only render-sync stride env var; deploy.py defaults internally to 1 and
 # this runner does not expose it as a user YAML option.
 CHUNK_OBS_RENDER_STRIDE_ENV = "LOONGFORGE_ROBODOJO_CHUNK_OBS_RENDER_STRIDE"
+# Bridges whose policy needs every 25-Hz in-chunk observation for temporal history conditioning.
+_PER_STEP_HISTORY_BRIDGES = frozenset({"vpp2_ee16"})
 # benchmark.sim_patches: patches applied inside the RoboDojo sim process.
 # The hardware-independent set is on by default: it changes no call order and no episode
 # result, and its fingerprint check refuses to run against an unexpected RoboDojo version.
@@ -226,10 +228,11 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
             )
         if skip_val is None:
             skip_val = bool(legacy_val)
+    needs_per_step_obs = getattr(args, "action_bridge", "") in _PER_STEP_HISTORY_BRIDGES
     if skip_val is None:
         # Only the batched loop has in-chunk observations to drop; follow eval_batch unless
-        # configured otherwise.
-        skip_val = bool(getattr(args, "eval_batch", False))
+        # configured otherwise or the bridge requires per-step history observations.
+        skip_val = bool(getattr(args, "eval_batch", False)) and not needs_per_step_obs
     else:
         skip_val = bool(skip_val)
     args.skip_intra_chunk_obs = skip_val
@@ -240,6 +243,24 @@ def _apply_config(args: argparse.Namespace, config: Dict[str, Any]) -> argparse.
             "benchmark.skip_intra_chunk_obs (deprecated alias: benchmark.chunk_start_obs_only) "
             "needs benchmark.eval_batch"
         )
+    if args.skip_intra_chunk_obs and needs_per_step_obs:
+        raise ValueError(
+            "benchmark.skip_intra_chunk_obs (deprecated alias: benchmark.chunk_start_obs_only) "
+            f"cannot be enabled for action_bridge={args.action_bridge!r}: "
+            "per-step 25-Hz observation history is required"
+        )
+    if getattr(args, "action_bridge", "") == "vpp2_ee16":
+        if getattr(args, "sim_patches", None) is None:
+            args.sim_patches = []
+        if args.first_chunk_len is None:
+            args.first_chunk_len = 24
+        if args.chunk_len is None:
+            args.chunk_len = 24
+        if int(args.first_chunk_len) != 24 or int(args.chunk_len) != 24:
+            raise ValueError(
+                "vpp2_ee16 requires first_chunk_len=24 and chunk_len=24, "
+                f"got first_chunk_len={args.first_chunk_len!r}, chunk_len={args.chunk_len!r}"
+            )
     return args
 
 
@@ -303,7 +324,9 @@ def ensure_plugin(robodojo_root: pathlib.Path, batch: bool = False) -> pathlib.P
     for filename, content in files.items():
         path = package / filename
         if not path.is_file() or path.read_text(encoding="utf-8") != content:
-            path.write_text(content, encoding="utf-8")
+            tmp = path.with_name(f".{filename}.tmp.{os.getpid()}")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, path)
     return package
 
 
@@ -537,6 +560,7 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
     skip_obs = getattr(args, "skip_intra_chunk_obs", None)
     if skip_obs is None:
         skip_obs = getattr(args, "chunk_start_obs_only", False)
+    env.pop(CHUNK_START_OBS_ONLY_ENV, None)
     if skip_obs:
         # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
         # has no access to the deploy config.
@@ -565,6 +589,9 @@ def start_policy_server(args: argparse.Namespace, deploy_cfg_path: pathlib.Path,
     if getattr(args, "kit_unit_output_dir", ""):
         env["PYTHONPATH"] = f"{args.kit_unit_output_dir}:{env['PYTHONPATH']}"
     env["CUDA_VISIBLE_DEVICES"] = ""
+    if getattr(args, "action_bridge", "") == "vpp2_ee16":
+        for _thread_var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env.setdefault(_thread_var, "1")
     command = [
         args.policy_python,
         str(robodojo_root / "XPolicyLab" / "setup_policy_server.py"),
@@ -1421,7 +1448,8 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         args.run_id = f"lf_{args.task_name}_s{args.seed}_{stamp}_{os.getpid()}"
     if not args.additional_info:
-        args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type=joint"
+        action_type = "ee" if getattr(args, "action_bridge", "") == "vpp2_ee16" else "joint"
+        args.additional_info = f"ckpt_name={pathlib.Path(args.policy_ckpt_path).name or 'loongforge'},action_type={action_type}"
 
     ensure_plugin(robodojo_root, batch=bool(getattr(args, "eval_batch", False)))
     deploy_cfg_path = output_dir / "xpolicylab_deploy.yml"

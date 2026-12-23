@@ -6,7 +6,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    from loongforge.models.embodied.composable.factory.lingbot_va.config import LingBotVAConfig
+    from loongforge.training.torch_args import TrainingArgs
 
 
 @dataclass(frozen=True)
@@ -28,3 +32,25 @@ class LingBotVADataConfig:
     metadata_filename: str = "info.json"
     allow_missing_lerobot: bool = False
     pad_to_multiple: int = 1
+
+
+def resolve_lingbot_va_composable_model_config(
+    training_args: Optional[TrainingArgs],
+    model_cfg: LingBotVAConfig,
+    data_cfg: LingBotVADataConfig,
+) -> LingBotVAConfig:
+    """Reject a model whose packed action width differs from the dataset's.
+
+    The width is read from the built spec, so a YAML that omits
+    ``model.geometry.action_dim`` is checked against the provider default.
+
+    Raises:
+        ValueError: If ``model.geometry.action_dim != data.action_dim``.
+    """
+    model_width = model_cfg.build_spec().geometry.action_dim
+    if model_width != data_cfg.action_dim:
+        raise ValueError(
+            f"{model_cfg.model_type}: model.geometry.action_dim={model_width} differs from "
+            f"data.action_dim={data_cfg.action_dim}; both name the packed action width"
+        )
+    return model_cfg

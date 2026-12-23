@@ -10,6 +10,11 @@
 #   TRAIN_ITERS=50 bash run_vpp2_sft_ddp_finetune.sh           # override via env
 #   bash run_vpp2_sft_ddp_finetune.sh --train-iters 500        # override a training param
 #   bash run_vpp2_sft_ddp_finetune.sh model.action_horizon=16  # override model:/data: fields
+#
+# Composable model (``Vpp2Model``): ``--model-name vpp2`` also selects the
+# composable implementation when ``--config-file`` points at a recipe under
+# ``composable/``. Its launcher and different recipe live in
+# ``examples/vpp2/finetuning/composable/run_vpp2_sft_ddp_finetune.sh``.
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 

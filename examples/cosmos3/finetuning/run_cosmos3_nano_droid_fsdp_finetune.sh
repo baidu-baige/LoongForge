@@ -71,9 +71,12 @@ SAVE_INTERVAL=${SAVE_INTERVAL:-0}
 SEED=${SEED:-42}
 export PYTHONHASHSEED=$SEED
 export COSMOS3_TV_TRANSFORMS=v2
+# Online FP8 conversion needs real weights before FSDP wrapping, so a smoke
+# can set INIT_ON_META=0. The default keeps the meta-init FSDP recipe.
+INIT_ON_META=${INIT_ON_META:-1}
+COMPILE_MODEL=${COMPILE_MODEL:-true}
 
 TRAINING_ARGS=(
-    --init-on-meta
     --training-phase sft
     --train-iters "$TRAIN_ITERS"
     --per-device-batch-size "$PER_DEVICE_BATCH_SIZE"
@@ -98,6 +101,9 @@ TRAINING_ARGS=(
     --save-interval "$SAVE_INTERVAL"
     --pretrained-checkpoint "$CHECKPOINT_PATH"
 )
+if [[ "$INIT_ON_META" == "1" ]]; then
+    TRAINING_ARGS=(--init-on-meta "${TRAINING_ARGS[@]}")
+fi
 
 DISTRIBUTED_TRAINING_ARGS=(
     --distributed-strategy fsdp
@@ -134,7 +140,7 @@ PYTHONPATH=$LOONGFORGE_PATH:${PYTHONPATH:-} \
     "${TRAINING_ARGS[@]}" \
     "model.qwen3_vl_path=$TOKENIZER_PATH" \
     "model.vae_path=$VAE_PATH" \
-    "model.compile_model=true" \
+    "model.compile_model=$COMPILE_MODEL" \
     "data.use_image_augmentation=true" \
     "data.colorjitter_on_gpu=true" \
     "${DISTRIBUTED_TRAINING_ARGS[@]}" \

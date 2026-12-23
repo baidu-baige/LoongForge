@@ -204,6 +204,8 @@ class BaseTrainer(ABC):
                 f"Point --output-dir to a run whose checkpoints/ directory contains "
                 f"a checkpoint, or drop --resume to start from scratch."
             )
+            if not training_args.init_on_meta:
+                self._materialize_for_load(training_args)
             with log_stage(
                 "ckpt",
                 start_msg=f"resume requested: dir=={latest_path}",
@@ -212,6 +214,7 @@ class BaseTrainer(ABC):
                 self._handle_resume(latest_path, latest_step, latest_epoch)
         elif training_args.pretrained_checkpoint:
             if not training_args.init_on_meta:
+                self._materialize_for_load(training_args)
                 with log_stage(
                     "ckpt",
                     start_msg=f"loading pretrained: {training_args.pretrained_checkpoint}",
@@ -258,6 +261,11 @@ class BaseTrainer(ABC):
             # 8. Optimizer + scheduler. DDP/FSDP build after wrapping;
             # DeepSpeed needs the client optimizer before engine initialization.
             self.optimizer = self._build_optimizer()
+            from loongforge.engines.torch.fp8.primary_te_storage import (
+                register_primary_refresh,
+            )
+
+            register_primary_refresh(self.optimizer, self.model, logger)
             self.lr_scheduler = self._build_scheduler()
 
         if training_args.distributed_strategy == "deepspeed":
@@ -666,6 +674,14 @@ class BaseTrainer(ABC):
         """
         return get_grad_norm(self.model)
 
+    def _materialize_for_load(self, training_args) -> None:
+        """Prepare the model before loading weights (overridable).
+
+        Embodied meta-built models materialize parameters on the training device
+        so the verified loader can compare tensors before wrapping.
+        """
+        return None
+
     @abstractmethod
     def _load_pretrained(self, path: str):
         """Load pretrained weights."""
@@ -746,7 +762,7 @@ class BaseTrainer(ABC):
         standard finetune path and the CUDA-graph runner each wrap their own
         forward, and ``te.fp8_autocast`` has to enclose the whole model call.
         """
-        from loongforge.engines.torch.distributed.fp8_utils import resolve_fp8_forward_ctx
+        from loongforge.engines.torch.fp8 import resolve_fp8_forward_ctx
 
         return resolve_fp8_forward_ctx(self.training_args)
 

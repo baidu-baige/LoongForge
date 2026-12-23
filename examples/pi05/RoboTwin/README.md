@@ -97,13 +97,18 @@ The finetuned checkpoint is released at [LoongForge/Loongforge-pi05-RoboTwin](ht
 hf download LoongForge/Loongforge-pi05-RoboTwin --local-dir /path/to/pi05_robotwin_finetuned
 ```
 
-### 4.1 Launch
+### 4.1 Evaluation Protocol
+
+Results are reported under RoboTwin's official protocol: each task uses its own step limit from `task_config/_eval_step_limit.yml` (400–1,700 steps). Enable it with `benchmark.use_official_step_limits: true`; `benchmark.max_steps` is then ignored. Easy and Hard are selected with `benchmark.task_config`: `demo_clean` for Easy, `demo_randomized` for Hard.
+
+### 4.2 Launch
 
 Edit [`examples/pi05/eval/configs/robotwin/robotwin_pi05.yaml`](../eval/configs/robotwin/robotwin_pi05.yaml) and fill in the `/path/to/...` placeholders:
 
 - `benchmark.task_name`: any of the 50 RoboTwin-2.0 tasks (e.g., `adjust_bottle`)
-- `benchmark.task_config`: `demo_clean`
+- `benchmark.task_config`: `demo_clean` (Easy) or `demo_randomized` (Hard)
 - `benchmark.episodes_per_task`: `100` (full benchmark) or `10` (quick check)
+- `benchmark.use_official_step_limits`: `true` (template default; `max_steps` is ignored while it is on)
 - `server.python`: Python binary of the LoongForge environment
 - `server.ckpt_path`: path to the finetuned checkpoint directory (your own `$OUTPUT_DIR/checkpoints/steps_<N>`, or the downloaded release checkpoint)
 - `server.dataset_statistics_path`: path to `pi05_robotwin2_dataset_stats.json` (or the `dataset_statistics.json` shipped with the release checkpoint)
@@ -112,7 +117,7 @@ Edit [`examples/pi05/eval/configs/robotwin/robotwin_pi05.yaml`](../eval/configs/
 - `env.robotwin_root`: path to the RoboTwin-2.0 repository root
 - `env.robotwin_python`: Python binary of the RoboTwin simulator environment
 
-Then launch evaluation via [`examples/pi05/eval/run_robotwin_eval.sh`](../eval/run_robotwin_eval.sh):
+Then launch evaluation via [`examples/pi05/eval/run_robotwin_eval.sh`](../eval/run_robotwin_eval.sh). This runs one task per launch.
 
 ```bash
 export REPO_ROOT=/path/to/LoongForge
@@ -122,75 +127,95 @@ export CONFIG=examples/pi05/eval/configs/robotwin/robotwin_pi05.yaml
 bash examples/pi05/eval/run_robotwin_eval.sh
 ```
 
+To sweep all 50 tasks in one run, use the parallel template [`robotwin_pi05_parallel.yaml`](../eval/configs/robotwin/robotwin_pi05_parallel.yaml) (`tasks: all`, one policy server per GPU). It already sets `use_official_step_limits: true`.
+
+```bash
+export CONFIG=examples/pi05/eval/configs/robotwin/robotwin_pi05_parallel.yaml
+bash examples/pi05/eval/run_robotwin_eval_parallel.sh
+```
+
+The parallel template returns one action chunk per request and skips camera rendering inside a chunk, so its per-episode results are not bit-identical to the serial run. On the Easy sweep it measures 86.6% against 86.26% for the serial run; see the comment at the top of the config.
+
 Results (`results.jsonl` and `summary.csv`) are written to `run.output_dir`.
 
-### 4.2 Results
+### 4.3 Results
 
 #### Overall Summary
 
-Evaluated on RoboTwin-2.0 (`demo_clean`, 50 tasks × 100 episodes = 5,000 episodes total, `start_seed=100000`):
+Official step limits, 50 tasks × 100 episodes = 5,000 episodes per setting, `start_seed=100000`:
 
-| Setting | Tasks | Successful Episodes | Mean Success Rate |
-| --- | :---: | :---: | :---: |
-| `demo_clean` | 50 | 3,878 / 5,000 | **77.56%** |
+| Setting | Tasks | Successful Episodes | Mean Success Rate | Baseline |
+| --- | :---: | :---: | :---: | :---: |
+| Easy (`demo_clean`) | 50 | 4,313 / 5,000 | **86.26%** | 81.46% |
+| Hard (`demo_randomized`) | 50 | 4,274 / 5,000 | **85.48%** | 84.02% |
 
 #### Per-Task Breakdown
 
-| Task | Successful Episodes | Success Rate |
-| --- | :---: | :---: |
-| `adjust_bottle` | 96 / 100 | 96.0% |
-| `beat_block_hammer` | 93 / 100 | 93.0% |
-| `blocks_ranking_rgb` | 0 / 100 | 0.0% |
-| `blocks_ranking_size` | 1 / 100 | 1.0% |
-| `click_alarmclock` | 80 / 100 | 80.0% |
-| `click_bell` | 93 / 100 | 93.0% |
-| `dump_bin_bigbin` | 87 / 100 | 87.0% |
-| `grab_roller` | 100 / 100 | 100.0% |
-| `handover_block` | 72 / 100 | 72.0% |
-| `handover_mic` | 91 / 100 | 91.0% |
-| `hanging_mug` | 50 / 100 | 50.0% |
-| `lift_pot` | 97 / 100 | 97.0% |
-| `move_can_pot` | 92 / 100 | 92.0% |
-| `move_pillbottle_pad` | 83 / 100 | 83.0% |
-| `move_playingcard_away` | 98 / 100 | 98.0% |
-| `move_stapler_pad` | 67 / 100 | 67.0% |
-| `open_laptop` | 79 / 100 | 79.0% |
-| `open_microwave` | 16 / 100 | 16.0% |
-| `pick_diverse_bottles` | 89 / 100 | 89.0% |
-| `pick_dual_bottles` | 92 / 100 | 92.0% |
-| `place_a2b_left` | 97 / 100 | 97.0% |
-| `place_a2b_right` | 92 / 100 | 92.0% |
-| `place_bread_basket` | 90 / 100 | 90.0% |
-| `place_bread_skillet` | 93 / 100 | 93.0% |
-| `place_burger_fries` | 95 / 100 | 95.0% |
-| `place_can_basket` | 62 / 100 | 62.0% |
-| `place_cans_plasticbox` | 85 / 100 | 85.0% |
-| `place_container_plate` | 97 / 100 | 97.0% |
-| `place_dual_shoes` | 90 / 100 | 90.0% |
-| `place_empty_cup` | 99 / 100 | 99.0% |
-| `place_fan` | 89 / 100 | 89.0% |
-| `place_mouse_pad` | 76 / 100 | 76.0% |
-| `place_object_basket` | 86 / 100 | 86.0% |
-| `place_object_scale` | 90 / 100 | 90.0% |
-| `place_object_stand` | 96 / 100 | 96.0% |
-| `place_phone_stand` | 92 / 100 | 92.0% |
-| `place_shoe` | 98 / 100 | 98.0% |
-| `press_stapler` | 91 / 100 | 91.0% |
-| `put_bottles_dustbin` | 0 / 100 | 0.0% |
-| `put_object_cabinet` | 78 / 100 | 78.0% |
-| `rotate_qrcode` | 90 / 100 | 90.0% |
-| `scan_object` | 92 / 100 | 92.0% |
-| `shake_bottle` | 99 / 100 | 99.0% |
-| `shake_bottle_horizontally` | 100 / 100 | 100.0% |
-| `stack_blocks_three` | 0 / 100 | 0.0% |
-| `stack_blocks_two` | 98 / 100 | 98.0% |
-| `stack_bowls_three` | 0 / 100 | 0.0% |
-| `stack_bowls_two` | 91 / 100 | 91.0% |
-| `stamp_seal` | 65 / 100 | 65.0% |
-| `turn_switch` | 71 / 100 | 71.0% |
-| **Average (50 Tasks)** | **3,878 / 5,000** | **77.56%** |
+Each cell is the number of successful episodes out of 100, which is also the success rate in percent.
 
-### 4.3 Rollout Examples
+| Task | Step limit | Easy | Hard |
+| --- | :---: | :---: | :---: |
+| `adjust_bottle` | 400 | 98 | 100 |
+| `beat_block_hammer` | 400 | 96 | 89 |
+| `blocks_ranking_rgb` | 1200 | 98 | 97 |
+| `blocks_ranking_size` | 1200 | 83 | 82 |
+| `click_alarmclock` | 400 | 84 | 90 |
+| `click_bell` | 400 | 92 | 89 |
+| `dump_bin_bigbin` | 600 | 92 | 88 |
+| `grab_roller` | 400 | 100 | 100 |
+| `handover_block` | 800 | 62 | 60 |
+| `handover_mic` | 600 | 91 | 89 |
+| `hanging_mug` | 900 | 43 | 49 |
+| `lift_pot` | 400 | 98 | 99 |
+| `move_can_pot` | 400 | 86 | 92 |
+| `move_pillbottle_pad` | 400 | 84 | 82 |
+| `move_playingcard_away` | 400 | 100 | 98 |
+| `move_stapler_pad` | 400 | 56 | 58 |
+| `open_laptop` | 700 | 80 | 94 |
+| `open_microwave` | 1500 | 57 | 50 |
+| `pick_diverse_bottles` | 400 | 88 | 85 |
+| `pick_dual_bottles` | 400 | 92 | 88 |
+| `place_a2b_left` | 400 | 98 | 94 |
+| `place_a2b_right` | 400 | 98 | 92 |
+| `place_bread_basket` | 700 | 93 | 88 |
+| `place_bread_skillet` | 500 | 88 | 88 |
+| `place_burger_fries` | 500 | 96 | 96 |
+| `place_can_basket` | 700 | 61 | 57 |
+| `place_cans_plasticbox` | 800 | 95 | 78 |
+| `place_container_plate` | 400 | 99 | 98 |
+| `place_dual_shoes` | 600 | 93 | 89 |
+| `place_empty_cup` | 500 | 100 | 99 |
+| `place_fan` | 400 | 81 | 81 |
+| `place_mouse_pad` | 400 | 81 | 78 |
+| `place_object_basket` | 700 | 81 | 84 |
+| `place_object_scale` | 400 | 85 | 87 |
+| `place_object_stand` | 400 | 99 | 96 |
+| `place_phone_stand` | 400 | 93 | 98 |
+| `place_shoe` | 500 | 95 | 98 |
+| `press_stapler` | 400 | 90 | 90 |
+| `put_bottles_dustbin` | 1700 | 70 | 60 |
+| `put_object_cabinet` | 700 | 78 | 83 |
+| `rotate_qrcode` | 400 | 88 | 87 |
+| `scan_object` | 500 | 88 | 94 |
+| `shake_bottle` | 700 | 100 | 99 |
+| `shake_bottle_horizontally` | 700 | 100 | 99 |
+| `stack_blocks_three` | 1200 | 95 | 91 |
+| `stack_blocks_two` | 800 | 99 | 98 |
+| `stack_bowls_three` | 1200 | 61 | 65 |
+| `stack_bowls_two` | 900 | 91 | 94 |
+| `stamp_seal` | 400 | 67 | 72 |
+| `turn_switch` | 400 | 70 | 62 |
+| **Average (50 Tasks)** | | **86.26%** | **85.48%** |
+
+#### Earlier Results (LeRobot Protocol)
+
+Earlier versions of this guide reported results under the evaluation protocol of LeRobot 0.5.2 (unreleased development version, the `main` branch between v0.5.1 and v0.6.0, which added RoboTwin). That protocol caps every task at 300 steps, so tasks with an official limit of 1,200 steps or more rarely succeed. To reproduce it, set `use_official_step_limits: false` and keep `max_steps: 300` in `robotwin_pi05.yaml`.
+
+| Setting | Successful Episodes | LoongForge | Baseline |
+| --- | :---: | :---: | :---: |
+| Easy (`demo_clean`), 300 steps | 3,878 / 5,000 | 77.56% | 67.91% |
+
+### 4.4 Rollout Examples
 
 | `adjust_bottle` | `grab_roller` |
 | :---: | :---: |

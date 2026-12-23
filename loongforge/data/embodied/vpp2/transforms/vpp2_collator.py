@@ -45,6 +45,7 @@ class VPP2PreparedBatch(PreparedBatch):
 
 
 @register_preprocessor("vpp2")
+@register_preprocessor("vpp2_composable")
 class VPP2Preprocessor(BasePreprocessor):
     """Stack already-normalized VPP2 samples without changing context dtype."""
 
