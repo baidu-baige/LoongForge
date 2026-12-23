@@ -36,7 +36,6 @@ from loongforge.embodied.data.datasets.internw0_delta.transforms.fields import (
     InternW0PosttrainFields,
 )
 from loongforge.embodied.model.arch.factory.internw0_delta.config import InternW0DeltaConfig
-from loongforge.embodied.model.arch.factory.internw0_delta.preprocess import _materialize_vlm_batch
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +156,7 @@ def test_vlm_preserves_camera_names_raw_pixels_and_each_camera_current_padding()
 
     sample = batch.to_sample()
     condition = InternW0DeltaConfig(action_vlm_context_width=4).build_spec().condition("vlm")
-    _materialize_vlm_batch(
+    condition.source_cache.materialize(
         sample, encoder=Encoder(), condition=condition, device=torch.device("cpu"), dtype=torch.float32,
     )
     assert seen[0][0] == ["image|wrist_image"]

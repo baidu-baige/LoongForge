@@ -29,8 +29,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
-from loongforge.embodied.model.arch.pairs import keys_of, value_of
+from loongforge.embodied.model.arch.pairs import value_of
 from loongforge.embodied.model.arch.diffusion.loss import FrameDeltaTarget
 from loongforge.embodied.model.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
 from loongforge.embodied.model.arch.heads.flow import (
@@ -400,28 +399,17 @@ def test_auxiliary_outputs_match_the_declared_delta_and_teacher_targets():
         assert prediction.shape == target.shape
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_plain_and_wrapped_frame_delta_targets_build_a_direct_norm_linear_head(wrapped):
+def test_frame_delta_target_builds_a_direct_norm_linear_head():
     spec = _tiny_spec()
     delta = spec.head("future_delta")
     term, = spec.losses_of(head=delta.name)
-    def target(stream):
-        fn = FrameDeltaTarget(stream=stream, frame_start=2)
-        if not wrapped:
-            return fn
-        inner = BatchInputHook(fn, (("aux_pad", torch.bool),))
-        return BatchInputHook(inner, (("extra", None),))
 
     with pytest.raises(ValueError, match="unknown stream"):
-        replace(spec, losses=(replace(term, target_fn=target("invalid")),))
-    term = replace(term, target_fn=target("video"))
+        replace(spec, losses=(replace(term, target_fn=FrameDeltaTarget(stream="invalid", frame_start=2)),))
+    term = replace(term, target_fn=FrameDeltaTarget(stream="video", frame_start=2))
     head = replace(delta, impl=Spec(NormLinearHead, {"output_groups": 2}))
     core = InternW0DeltaArchModel.build_core(replace(spec, heads=(head,), losses=(term,)))
     assert core.heads[delta.name].output_groups == 2
-    if wrapped:
-        assert value_of(core.spec.batch_inputs, "aux_pad") == torch.bool
-        assert "extra" in keys_of(core.spec.batch_inputs)
-        assert value_of(core.spec.batch_inputs, "extra") is None
 
 
 def test_other_targets_do_not_inherit_the_future_delta_projection_contract():

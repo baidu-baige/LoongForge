@@ -20,14 +20,16 @@ Covers the four Lane C v2 §1.17 contracts:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Any
 
 import pytest
 import torch
 
 from loongforge.embodied.model.arch import LossMaskBuilder
-from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
+from loongforge.embodied.model.arch.batch_inputs import BatchInputs, DeclaresBatchInputs
 from loongforge.embodied.model.arch.pairs import keys_of, pairs, value_of
 from loongforge.embodied.model.arch.broadcast import BroadcastSpec
 from loongforge.embodied.model.arch.builder import WorldModel
@@ -56,6 +58,21 @@ from loongforge.embodied.model.arch.spec import WorldModelSpec
 from loongforge.embodied.model.arch.streams.spec import StreamSpec
 from tests.embodied.unit.test_arch_blocks import tiny_spec
 from tests.embodied.unit.test_arch_world_model import BATCH, fake_batch, world
+
+
+@dataclass(frozen=True)
+class DeclaredHook(DeclaresBatchInputs):
+    """Test hook that forwards to ``fn`` and declares ``inputs``."""
+
+    fn: Callable[..., Any]
+    inputs: BatchInputs
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return self.inputs
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.fn(*args, **kwargs)
 
 
 def _non_diffusion_spec(
@@ -726,25 +743,10 @@ def test_reducer_chooses_unreduced_error_and_per_frame_weights():
     assert torch.allclose(loss, expected)
 
 
-def test_a_mapping_of_batch_inputs_fails_at_the_spec_dtype_check():
-    with pytest.raises(ValueError, match="invalid dtype 'y' for batch input 'x'"):
-        replace(tiny_spec("vpp2"), attention_masks=BatchInputHook(tuple, {"xy": torch.bool}))
-
-
-def test_batch_input_hook_snapshots_ordered_inputs():
-    inputs = [("count", None), ("count", torch.bool)]
-    hook = BatchInputHook(tuple, inputs)
-    clone = BatchInputHook(tuple, tuple(inputs))
-    assert clone == hook
-    assert hash(clone) == hash(hook)
-    assert clone != BatchInputHook(tuple, tuple(reversed(inputs)))
-    inputs.clear()
-    assert hook.batch_inputs == (("count", None), ("count", torch.bool))
+def test_one_hook_cannot_declare_two_dtype_policies_for_a_key():
+    hook = DeclaredHook(tuple, (("count", None), ("count", torch.bool)))
     with pytest.raises(ValueError, match="count.*None.*torch.bool"):
         replace(tiny_spec("vpp2"), attention_masks=hook)
-    inner = BatchInputHook(lambda *args: None, (("field", torch.float32),))
-    with pytest.raises(ValueError, match="field.*torch.float32.*torch.bool"):
-        replace(tiny_spec("vpp2"), attention_masks=BatchInputHook(inner, (("field", torch.bool),)))
 
 
 @pytest.fixture
@@ -777,13 +779,13 @@ def test_spec_collects_batch_input_policies_and_target_keys(pooled_mean):
                 reducer=reducer,
             ),
         ),
-        attention_masks=BatchInputHook(
+        attention_masks=DeclaredHook(
             lambda batch, spec, layout, clean_streams: (None, {}),
             (("context_mask", torch.bool), ("memory_pad", torch.bool)),
         ),
         diffusion=replace(base.diffusion, stream_noising=(
             ("action", StreamNoising(
-                value_mask=BatchInputHook(noiser, (("aux_is_pad", torch.bool), ("canvas", torch.bool))),
+                value_mask=DeclaredHook(noiser, (("aux_is_pad", torch.bool), ("canvas", torch.bool))),
             )),
         )),
     )
@@ -841,7 +843,7 @@ def test_explicit_targets_take_precedence_over_legacy_masks_at_construction():
     assert updated.target_keys == ("new_target",)
     assert value_of(updated.batch_inputs, "teacher") == torch.bool
     assert value_of(updated.batch_inputs, "context_mask") == torch.bool
-    hook = BatchInputHook(lambda *args: None, (("teacher", torch.bool),))
+    hook = DeclaredHook(lambda *args: None, (("teacher", torch.bool),))
     with pytest.raises(ValueError, match="teacher.*attention_masks.*target_key"):
         replace(spec, attention_masks=hook)
 
@@ -849,7 +851,7 @@ def test_explicit_targets_take_precedence_over_legacy_masks_at_construction():
 @pytest.mark.parametrize("dtype", (torch.float32, None))
 def test_batch_input_conflict_with_stream_mask_names_both_sources(dtype):
     base = tiny_spec("vpp2")
-    hook = BatchInputHook(lambda *args: None, (("action_is_pad", dtype),))
+    hook = DeclaredHook(lambda *args: None, (("action_is_pad", dtype),))
     with pytest.raises(ValueError, match="action_is_pad.*loss_masks.*attention_masks"):
         replace(base, attention_masks=hook)
 
@@ -872,7 +874,7 @@ def test_hook_batch_inputs_cannot_claim_keys_with_existing_encoding(source):
         "target_key": "teacher_action",
     }
     key = keys[source]
-    hook = BatchInputHook(lambda *args: None, ((key, None),))
+    hook = DeclaredHook(lambda *args: None, ((key, None),))
     loss = LossSpec(name="action_flow", head="action_flow", target_key="teacher_action")
     with pytest.raises(ValueError, match=f"batch input {key!r}.*attention_masks.*{source}"):
         replace(base, losses=(loss,), attention_masks=hook)
@@ -1004,7 +1006,7 @@ def test_derived_target_can_declare_a_batch_input_on_the_wan_shell():
     from test_arch_gate import make_shell, pixel_batch
 
     base = tiny_spec("vpp2")
-    target = BatchInputHook(
+    target = DeclaredHook(
         lambda batch, clean, spec: clean["action"] * batch["scale"],
         (("scale", torch.float32),),
     )

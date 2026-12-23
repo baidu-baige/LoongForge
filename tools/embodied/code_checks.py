@@ -283,6 +283,8 @@ REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
         "reads back a tower registered in __init__",
     ("factory/base.py", "ArchModelBase.build_towers", "getattr"):
         "the checkpoint path field named by TowerSource.path_field",
+    ("factory/base.py", "_config_value", "getattr"):
+        "the config fields named by tower_config_fields and engine_option_fields",
     ("factory/base.py", "ArchModelBase._sample_at_step", "hasattr"):
         "accepts both a batch object with to_sample and a plain mapping",
     ("spec/__init__.py", "<module>", "__getattr__"):

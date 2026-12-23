@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from loongforge.embodied.model.arch.batch_inputs import BatchInputHook
 from loongforge.embodied.model.arch.builder import DiffusionDraw, WorldModel
 from vpp2_action_reference import (
     WanActionScheduler,
@@ -22,6 +21,7 @@ from loongforge.embodied.model.arch.factory.vpp2.preprocess import (
 from loongforge.embodied.model.arch.diffusion.loss import WeightRamp
 from loongforge.embodied.model.arch.diffusion.spec import StreamNoising
 from test_arch_blocks import tiny_spec
+from test_arch_losses import DeclaredHook
 from test_arch_world_model import fake_batch
 
 
@@ -218,7 +218,7 @@ def test_runtime_rejects_invalid_action_masks(invalid):
 
 def _spec_with_action_loss_pad_input(dtype):
     spec = tiny_spec("vpp2")
-    mask = BatchInputHook(
+    mask = DeclaredHook(
         lambda batch, raw: ~batch["action_loss_is_pad"].unsqueeze(-1),
         (("action_loss_is_pad", dtype),),
     )
@@ -245,7 +245,7 @@ def _spec_without_default_masks():
 @pytest.mark.parametrize("dtype", (None, torch.float32))
 def test_shell_mask_types_are_checked_even_without_default_masks(key, dtype):
     spec = _spec_without_default_masks()
-    mask = BatchInputHook(lambda batch, raw: batch[key], ((key, dtype),))
+    mask = DeclaredHook(lambda batch, raw: batch[key], ((key, dtype),))
     spec = replace(spec, diffusion=replace(
         spec.diffusion, stream_noising=(("action", StreamNoising(value_mask=mask)),),
     ))
