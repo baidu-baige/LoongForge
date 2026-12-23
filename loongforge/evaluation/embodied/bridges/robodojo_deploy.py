@@ -53,8 +53,13 @@ def eval_one_episode(TASK_ENV, model_client):
         obs = TASK_ENV.get_obs()
         while True:
             out = model_client.call(func_name="get_action", obs=obs)
-            for action in out["actions"]:
+            actions = out["actions"]
+            update_in_chunk = bool(out.get("update_obs_in_chunk", False))
+            for action_idx, action in enumerate(actions):
                 TASK_ENV.take_action(action)
+                if update_in_chunk and action_idx != len(actions) - 1:
+                    step_obs = TASK_ENV.get_obs()
+                    model_client.call(func_name="update_obs", obs=step_obs)
             per_action = out.get("end_check", "action") == "action"
             if (per_action and TASK_ENV.is_episode_end()) or out["chunk_end"]:
                 break

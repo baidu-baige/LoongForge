@@ -384,7 +384,7 @@ def test_example_configs_match_official_lingbot_va_settings():
 
 
 def test_bridge_wiring_is_known():
-    assert set(robodojo_policy._BRIDGE_WIRING) == {"lingbot_va_joint30", "pi05_joint14", "xvla_ee20", "fastwam_joint14", "gr00t_n17_joint14", "gr00t_n16_joint14", "dreamzero_joint14", "pi05_sf_joint14"}
+    assert set(robodojo_policy._BRIDGE_WIRING) == {"lingbot_va_joint30", "pi05_joint14", "xvla_ee20", "fastwam_joint14", "gr00t_n17_joint14", "gr00t_n16_joint14", "dreamzero_joint14", "pi05_sf_joint14", "vpp2_ee16"}
     assert set(robodojo_policy._EPISODE_END_CHECK) <= set(robodojo_policy._BRIDGE_WIRING)
     assert json.loads(json.dumps(LINGBOT_VA_JOINT_CHANNELS)) == LINGBOT_VA_JOINT_CHANNELS
 
@@ -1322,11 +1322,14 @@ def test_normal_robodojo_retry_keeps_original_worker_config(tmp_path):
     assert coordinator._resolve_placement(config)[4] is True  # a GPU-sim family: sims pinned
 
 
-def test_runner_skip_intra_chunk_obs_switch(tmp_path):
+def test_runner_skip_intra_chunk_obs_switch(monkeypatch, tmp_path):
     args = _runner_args(tmp_path)
     args.run_id, args.eval_batch, args.skip_intra_chunk_obs = "rid", True, False
+    monkeypatch.setenv(robodojo_runner.CHUNK_START_OBS_ONLY_ENV, "1")
+    args.sim_env = {robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "1"}
     assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
     args.skip_intra_chunk_obs = True
+    args.sim_env = {robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "0"}
     assert robodojo_runner.sim_client_env(args)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
     config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls",
                             "skip_intra_chunk_obs": True, "eval_batch": False}}
@@ -2318,3 +2321,819 @@ def test_result_complete_accepts_a_refilled_layout(tmp_path):
               "details": {"0": {"layout_id": 0, "success": True, "score": 1.0},
                           "1": {"layout_id": 50, "success": False, "score": 0.4}}}
     assert robodojo_runner.result_complete(args, result)
+
+
+# ── VPP2 RoboDojo EE16 (25-Hz stride-25 history + eval_batch compatibility) ─
+def test_ee16_adapter_roundtrip():
+    from loongforge.evaluation.embodied.adapters import robodojo as robodojo_adapter
+    adapter = robodojo_adapter.RoboDojoAdapter(task_name="put_bottles_into_dustbin", seed=1, action_space="ee16")
+    obs = _ee_obs(11)
+    canonical = adapter.obs_to_canonical(obs, {"instruction": "put bottles", "episode_id": "ep0", "episode_step": 0})
+    for key in ("left_ee_pose", "left_gripper", "right_ee_pose", "right_gripper"):
+        assert key in canonical["state_raw"]
+    vec = np.arange(16, dtype=np.float32) * 0.1
+    act = adapter.action_from_canonical(vec)
+    assert np.allclose(act["left_ee_pose"], vec[0:7])
+    assert np.allclose(act["left_ee_joint_state"], vec[7:8])
+    assert np.allclose(act["right_ee_pose"], vec[8:15])
+    assert np.allclose(act["right_ee_joint_state"], vec[15:16])
+    with pytest.raises(ValueError, match="16"):
+        robodojo_adapter.ee16_to_action_dict(np.zeros(14, dtype=np.float32))
+
+
+def test_vpp2_ee16_runner_chunk_start_obs_only_guard(monkeypatch, tmp_path):
+    def parse(benchmark, *, sim_env=None):
+        config = {
+            "benchmark": {"name": "robodojo", "task_name": "put_bottles_into_dustbin", **benchmark},
+            "env": {
+                "robodojo_root": str(tmp_path / "robodojo"),
+                "loongforge_root": str(tmp_path / "loongforge"),
+                **({"sim_env": sim_env} if sim_env is not None else {}),
+            },
+            "run": {"run_id": "rid"},
+        }
+        return robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
+
+    monkeypatch.setenv(robodojo_runner.CHUNK_START_OBS_ONLY_ENV, "1")
+    for eval_batch in (True, False):
+        args = parse(
+            {"action_bridge": "vpp2_ee16", "eval_batch": eval_batch, "first_chunk_len": 24, "chunk_len": 24},
+            sim_env={robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "1"},
+        )
+        assert args.skip_intra_chunk_obs is False
+        assert args.chunk_start_obs_only is False
+        assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
+    with pytest.raises(ValueError, match="skip_intra_chunk_obs"):
+        parse({"action_bridge": "vpp2_ee16", "eval_batch": True, "skip_intra_chunk_obs": True, "first_chunk_len": 24, "chunk_len": 24})
+    with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"):
+        with pytest.raises(ValueError, match="skip_intra_chunk_obs"):
+            parse({"action_bridge": "vpp2_ee16", "eval_batch": True, "chunk_start_obs_only": True, "first_chunk_len": 24, "chunk_len": 24})
+
+
+def test_vpp2_ee16_single_and_batch_history_parity_73_steps(monkeypatch):
+    """Both eval_batch=False and eval_batch=True feed identical 9-frame 25-Hz windows at steps 0,24,48,72."""
+    from loongforge.evaluation.embodied.payload_builders.vpp2 import VPP2_PROMPT_TEMPLATE
+
+    captured_single = {}
+    captured_batch = {}
+
+    class _FakeClient:
+        def __init__(self, store, **_kwargs):
+            self.store = store
+            self.resets = []
+
+        def reset(self, episode_id):
+            self.resets.append(episode_id)
+
+        def predict_action(self, *, episode_id, episode_step, disable_action_cache=False, return_action_chunk=False, **kwargs):
+            assert disable_action_cache is False
+            if return_action_chunk:
+                self.store[int(episode_step)] = (
+                    [np.array(f, copy=True) for f in kwargs["images"]],
+                    list(kwargs["instructions"]),
+                    np.array(kwargs["state"], copy=True),
+                )
+                return {"ok": True, "data": {"actions": np.zeros((24, 16), dtype=np.float32), "inference_latency_ms": 1.0}}
+            if int(episode_step) % 24 == 0:
+                self.store[int(episode_step)] = (
+                    [np.array(f, copy=True) for f in kwargs["images"]],
+                    list(kwargs["instructions"]),
+                    np.array(kwargs["state"], copy=True),
+                )
+            return {"ok": True, "data": {"actions": np.zeros((1, 16), dtype=np.float32), "inference_latency_ms": 1.0 if int(episode_step) % 24 == 0 else None}}
+
+    def _make_obs(step: int) -> dict:
+        obs = _ee_obs(100 + step)
+        # Encode step uniquely into pixels so any wrong history index fails equality immediately.
+        for cam_i, cam in enumerate(("cam_head", "cam_left_wrist", "cam_right_wrist")):
+            arr = np.full((60, 80, 3), (step * 3 + cam_i * 7) % 256, dtype=np.uint8)
+            obs["vision"][cam]["color"] = arr
+        obs["instruction"] = "put bottles into dustbin"
+        obs["env_idx"] = 0
+        return obs
+
+    base_cfg = {
+        "action_bridge": "vpp2_ee16",
+        "task_name": "put_bottles_into_dustbin",
+        "seed": 1,
+        "env_cfg_type": "arx_x5",
+        "first_chunk_len": 24,
+        "chunk_len": 24,
+        "lf_host": "127.0.0.1",
+        "lf_port": 62201,
+    }
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", lambda **kw: _FakeClient(captured_single, **kw))
+    single_model = robodojo_policy.RoboDojoPolicyModel(base_cfg)
+    single_model.reset()
+    for chunk_start in (0, 24, 48, 72):
+        out = single_model.get_action(_make_obs(chunk_start))
+        assert len(out["actions"]) == 24 and out["chunk_end"] is True and out["update_obs_in_chunk"] is True
+        if chunk_start < 72:
+            for inner in range(1, 24):
+                single_model.update_obs(_make_obs(chunk_start + inner))
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", lambda **kw: _FakeClient(captured_batch, **kw))
+    batch_model = robodojo_policy.RoboDojoPolicyModel(base_cfg)
+    batch_model.reset()
+    for chunk_start in (0, 24, 48, 72):
+        batch_model.update_obs_batch([_make_obs(chunk_start)])
+        out = batch_model.get_action_batch([0])
+        assert len(out) == 1 and len(out[0]) == 24
+        if chunk_start < 72:
+            for inner in range(1, 24):
+                batch_model.update_obs_batch([_make_obs(chunk_start + inner)])
+
+    assert sorted(captured_single) == [0, 24, 48, 72]
+    assert sorted(captured_batch) == [0, 24, 48, 72]
+    for s in (0, 24, 48, 72):
+        imgs_s, instr_s, state_s = captured_single[s]
+        imgs_b, instr_b, state_b = captured_batch[s]
+        assert instr_s == instr_b == [VPP2_PROMPT_TEMPLATE.format(task="put bottles into dustbin")]
+        assert np.array_equal(state_s, state_b)
+        assert len(imgs_s) == len(imgs_b) == 9
+        for a, b in zip(imgs_s, imgs_b):
+            assert a.shape == (240, 416, 3) and a.dtype == np.uint8
+            assert np.array_equal(a, b)
+    # At step 48, offset -25 is step 23 (an in-chunk step from chunk 0), distinct from anchor (step 0) and step 48.
+    frames_48 = captured_batch[48][0]
+    assert not np.array_equal(frames_48[-2], frames_48[0])
+    assert not np.array_equal(frames_48[-2], frames_48[-1])
+
+    # Simulated chunk_start_obs_only=True skip must fail fast instead of silently shifting history.
+    bad_model = robodojo_policy.RoboDojoPolicyModel(base_cfg)
+    bad_model.reset()
+    bad_model.update_obs_batch([_make_obs(0)])
+    bad_model.get_action_batch([0])
+    bad_model.update_obs_batch([_make_obs(24)])
+    with pytest.raises(RuntimeError, match="skip_intra_chunk_obs"):
+        bad_model.get_action_batch([0])
+
+
+def test_vpp2_ee16_history_parity_1201_steps_and_reset(monkeypatch):
+    """Verify stride-25 9-frame history across two LCM(24,25)=600 cycles (1,201 steps) and post-reset."""
+    from loongforge.evaluation.embodied.payload_builders.vpp2 import VPP2PayloadBuilder
+
+    # Lightweight deterministic encoder to verify exact frame indices across 1,502 steps rapidly.
+    def _tag_tshape(head, left, right):
+        out = np.zeros((4, 4, 3), dtype=np.uint8)
+        out[0, 0] = head[0, 0]
+        return out
+
+    monkeypatch.setattr(
+        "loongforge.evaluation.embodied.payload_builders.vpp2.compose_robodojo_tshape_uint8",
+        _tag_tshape,
+    )
+
+    captured_single = {}
+    captured_batch = {}
+
+    class _FakeClient:
+        def __init__(self, store, **_kwargs):
+            self.store = store
+            self.episode_idx = -1
+
+        def reset(self, episode_id):
+            self.episode_idx += 1
+
+        def predict_action(self, *, episode_id, episode_step, disable_action_cache=False, return_action_chunk=False, **kwargs):
+            assert disable_action_cache is False
+            step = int(episode_step)
+            if return_action_chunk:
+                self.store[(self.episode_idx, step)] = [tuple(int(x) for x in f[0, 0]) for f in kwargs["images"]]
+                return {"ok": True, "data": {"actions": np.zeros((24, 16), dtype=np.float32), "inference_latency_ms": 1.0}}
+            if step % 24 == 0:
+                self.store[(self.episode_idx, step)] = [tuple(int(x) for x in f[0, 0]) for f in kwargs["images"]]
+            return {
+                "ok": True,
+                "data": {"actions": np.zeros((1, 16), dtype=np.float32), "inference_latency_ms": 1.0 if step % 24 == 0 else None},
+            }
+
+    def _make_obs(ep_idx: int, step: int) -> dict:
+        obs = _ee_obs(step % 32)
+        pixel = np.array([step // 256, step % 256, ep_idx], dtype=np.uint8)
+        arr = np.broadcast_to(pixel, (8, 8, 3)).copy()
+        for cam in ("cam_head", "cam_left_wrist", "cam_right_wrist"):
+            obs["vision"][cam]["color"] = arr
+        obs["instruction"] = "swap blocks"
+        obs["env_idx"] = 0
+        return obs
+
+    base_cfg = {
+        "action_bridge": "vpp2_ee16",
+        "task_name": "swap_blocks",
+        "seed": 1,
+        "env_cfg_type": "arx_x5",
+        "first_chunk_len": 24,
+        "chunk_len": 24,
+        "lf_host": "127.0.0.1",
+        "lf_port": 62201,
+    }
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", lambda **kw: _FakeClient(captured_single, **kw))
+    single_model = robodojo_policy.RoboDojoPolicyModel(base_cfg)
+    for ep_idx, n_steps in ((0, 1201), (1, 301)):
+        single_model.reset()
+        for chunk_start in range(0, n_steps, 24):
+            out = single_model.get_action(_make_obs(ep_idx, chunk_start))
+            assert len(out["actions"]) == 24 and out["update_obs_in_chunk"] is True
+            for inner in range(1, 24):
+                if chunk_start + inner < n_steps:
+                    single_model.update_obs(_make_obs(ep_idx, chunk_start + inner))
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", lambda **kw: _FakeClient(captured_batch, **kw))
+    batch_model = robodojo_policy.RoboDojoPolicyModel(base_cfg)
+    for ep_idx, n_steps in ((0, 1201), (1, 301)):
+        batch_model.reset()
+        for chunk_start in range(0, n_steps, 24):
+            batch_model.update_obs_batch([_make_obs(ep_idx, chunk_start)])
+            out = batch_model.get_action_batch([0])
+            assert len(out) == 1 and len(out[0]) == 24
+            for inner in range(1, min(24, n_steps - chunk_start)):
+                batch_model.update_obs_batch([_make_obs(ep_idx, chunk_start + inner)])
+
+    assert sorted(captured_single) == sorted(captured_batch)
+    # Check critical replan points spanning eviction (>177) and both LCM(24,25)=600 phase cycles.
+    for critical in (0, 24, 168, 192, 216, 576, 600, 624, 1176, 1200):
+        assert (0, critical) in captured_single
+    assert (1, 0) in captured_single and (1, 288) in captured_single
+    for (ep_idx, t), got_single in captured_single.items():
+        got_batch = captured_batch[(ep_idx, t)]
+        assert got_single == got_batch
+        expected_steps = [0] + [max(0, t - 25 * k) for k in range(7, -1, -1)]
+        expected_tags = [(s // 256, s % 256, ep_idx) for s in expected_steps]
+        assert got_single == expected_tags
+    # Confirm bounded history deque never leaks beyond 177 frames.
+    assert isinstance(single_model.payload_builder, VPP2PayloadBuilder)
+    assert len(single_model.payload_builder._history) <= 177
+
+
+def test_vpp2_ee16_strict_step_cache_and_fault_injection(monkeypatch):
+    """Strict episode_step cache validation enforces exact chunk slots, 4-way isolation, and rejects faults."""
+    from loongforge.evaluation.embodied.servers.loongforge_policy import GenericPredictActionPolicy
+
+    class _StubModel:
+        def __init__(self):
+            self.calls = []
+
+        def predict_action(self, images, instructions, state=None, dataset_stats=None, episode_id="default", episode_step=0):
+            call_idx = len(self.calls)
+            self.calls.append((episode_id, int(episode_step)))
+            chunk = np.zeros((24, 16), dtype=np.float32)
+            chunk[:, 0] = float(call_idx)
+            chunk[:, 1] = float(episode_step)
+            chunk[:, 2] = np.arange(24, dtype=np.float32)
+            return chunk
+
+    stub = _StubModel()
+    policy = GenericPredictActionPolicy(
+        model=stub,
+        metadata={"action_dim": 16, "strict_episode_step_cache": True, "supports_batching": False},
+        action_dim=16,
+    )
+    img = [np.zeros((4, 4, 3), dtype=np.uint8)]
+    st = np.zeros(16, dtype=np.float32)
+
+    # 1. Normal 73-step single-env rollout: inference only at 0, 24, 48, 72.
+    policy.reset("ep_seq")
+    for step in range(73):
+        resp = policy.predict_action(images=img, instructions=["p"], episode_id="ep_seq", episode_step=step, state=st)
+        act = resp["actions"][0]
+        assert int(act[1]) == (step // 24) * 24
+        assert int(act[2]) == step % 24
+        assert (resp["inference_latency_ms"] is not None) == (step % 24 == 0)
+    assert [s for ep, s in stub.calls if ep == "ep_seq"] == [0, 24, 48, 72]
+
+    # 2. 4-way interleaved clients with independent async resets.
+    steps = {f"c{i}": 0 for i in range(4)}
+    for ep in steps:
+        policy.reset(ep)
+    rng = np.random.default_rng(123)
+    for _ in range(240):
+        ep = f"c{int(rng.integers(0, 4))}"
+        if steps[ep] > 0 and rng.random() < 0.08:
+            policy.reset(ep)
+            steps[ep] = 0
+        s = steps[ep]
+        resp = policy.predict_action(images=img, instructions=["p"], episode_id=ep, episode_step=s, state=st)
+        assert int(resp["actions"][0][1]) == (s // 24) * 24
+        assert int(resp["actions"][0][2]) == s % 24
+        steps[ep] += 1
+
+    # 3. Asymmetric server-cached schedule (first_chunk_len=8, subsequent chunk_len=24: 0 -> 8 -> 32 -> 56).
+    class _AsymmetricModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None, episode_id="default", episode_step=0):
+            length = 8 if int(episode_step) == 0 else 24
+            return np.full((length, 16), float(episode_step), dtype=np.float32)
+
+    asym_policy = GenericPredictActionPolicy(
+        model=_AsymmetricModel(),
+        metadata={"action_dim": 16, "strict_episode_step_cache": True, "supports_batching": False},
+        action_dim=16,
+    )
+    asym_policy.reset("ep_asym")
+    for s in range(60):
+        resp = asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym", episode_step=s, state=st)
+        expected_start = 0 if s < 8 else (8 if s < 32 else (32 if s < 56 else 56))
+        assert int(resp["actions"][0, 0]) == expected_start
+    # Replan boundary continuity still rejects out-of-order steps on asymmetric schedules.
+    asym_policy.reset("ep_asym_fault")
+    for s in range(32):
+        asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym_fault", episode_step=s, state=st)
+    with pytest.raises(ValueError, match="expected replan step 32"):
+        asym_policy.predict_action(images=img, instructions=["p"], episode_id="ep_asym_fault", episode_step=31, state=st)
+
+    # 4. Client-owned chunk mode (return_action_chunk=True): receding-horizon execution shorter than prediction horizon.
+    class _RHCModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None, episode_id="default", episode_step=0):
+            return np.full((50, 16), float(episode_step), dtype=np.float32)
+
+    rhc_policy = GenericPredictActionPolicy(
+        model=_RHCModel(),
+        metadata={"action_dim": 16, "strict_episode_step_cache": True, "supports_batching": False},
+        action_dim=16,
+    )
+    rhc_policy.reset("ep_rhc")
+    for s in (0, 10, 20, 30):
+        resp = rhc_policy.predict_action(
+            images=img, instructions=["p"], episode_id="ep_rhc", episode_step=s, state=st, return_action_chunk=True
+        )
+        assert resp["actions"].shape == (50, 16) and int(resp["actions"][0, 0]) == s
+
+    # 5. Server-side closed-loop disable_action_cache=True validates 1-step continuity without forbidding the flag.
+    policy.reset("ep_closed_loop")
+    for s in (0, 1, 2):
+        resp = policy.predict_action(
+            images=img, instructions=["p"], episode_id="ep_closed_loop", episode_step=s, state=st, disable_action_cache=True
+        )
+        assert resp["actions"].shape == (1, 16) and resp["inference_latency_ms"] is not None
+    with pytest.raises(ValueError, match="expected step 3"):
+        policy.predict_action(
+            images=img, instructions=["p"], episode_id="ep_closed_loop", episode_step=4, state=st, disable_action_cache=True
+        )
+
+    # 6. Server-cached fault injections: non-zero post-reset, duplicate step, skipped step, wrong replan step.
+    policy.reset("ep_fault")
+    with pytest.raises(ValueError, match="expected step 0"):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=1, state=st)
+    policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=0, state=st)
+    with pytest.raises(ValueError, match="expected step 1"):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=0, state=st)
+    with pytest.raises(ValueError, match="expected step 1"):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=5, state=st)
+    for s in range(1, 24):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=s, state=st)
+    with pytest.raises(ValueError, match="expected replan step 24"):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=23, state=st)
+    with pytest.raises(ValueError, match="expected replan step 24"):
+        policy.predict_action(images=img, instructions=["p"], episode_id="ep_fault", episode_step=25, state=st)
+
+    # 5. Client-side top-level disable_action_cache=True must also be rejected for vpp2_ee16.
+    class _DummyClient:
+        def __init__(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", _DummyClient)
+    with pytest.raises(ValueError, match="disable_action_cache"):
+        robodojo_policy.RoboDojoPolicyModel({
+            "action_bridge": "vpp2_ee16",
+            "task_name": "swap_blocks",
+            "seed": 1,
+            "env_cfg_type": "arx_x5",
+            "first_chunk_len": 24,
+            "chunk_len": 24,
+            "lf_host": "127.0.0.1",
+            "lf_port": 62201,
+            "disable_action_cache": True,
+        })
+
+
+def test_vpp2_ee16_instruction_extraction_and_action_trace_serializable(monkeypatch, tmp_path):
+    """Verify VPP2 prompt extraction parity and float32/JSONL trace round-trip of EE16 action dicts."""
+    from loongforge.evaluation.embodied.adapters import robodojo as robodojo_adapter
+    from loongforge.evaluation.embodied.payload_builders.vpp2 import VPP2_PROMPT_TEMPLATE
+
+    captured = []
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def reset(self, episode_id):
+            pass
+
+        def predict_action(self, *, episode_id, episode_step, disable_action_cache=False, return_action_chunk=False, **kwargs):
+            assert return_action_chunk is True
+            captured.append(list(kwargs["instructions"]))
+            rng = np.random.default_rng(episode_step + 7)
+            act = rng.standard_normal((24, 16)).astype(np.float32)
+            return {"ok": True, "data": {"actions": act, "inference_latency_ms": 1.0}}
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", _FakeClient)
+    model = robodojo_policy.RoboDojoPolicyModel({
+        "action_bridge": "vpp2_ee16",
+        "task_name": "swap_blocks",
+        "seed": 1,
+        "env_cfg_type": "arx_x5",
+        "first_chunk_len": 24,
+        "chunk_len": 24,
+        "lf_host": "127.0.0.1",
+        "lf_port": 62201,
+        "trace_dir": str(tmp_path),
+    })
+
+    assert model._extract_instruction({"task_instruction": "  swap blocks  ", "instruction": "ignored"}) == "swap blocks"
+    assert model._extract_instruction({"instruction": np.str_("  pick cup ")}) == "pick cup"
+    assert model._extract_instruction({"instructions": ["first task", "second"]}) == "first task"
+    assert model._extract_instruction({"instruction": "   "}) == "follow the instruction"
+    assert model._extract_instruction({}) == "follow the instruction"
+
+    # End-to-end get_action + JSONL trace serialization (must remain JSON-serializable without ndarray TypeError).
+    model.reset()
+    obs = _ee_obs(1)
+    obs["instruction"] = "  swap blocks  "
+    out = model.get_action(obs)
+    model.on_trial_end()
+    assert captured == [[VPP2_PROMPT_TEMPLATE.format(task="swap blocks")]]
+    trace_files = list(tmp_path.glob("*.jsonl"))
+    assert len(trace_files) == 1
+    row = json.loads(trace_files[0].read_text(encoding="utf-8").strip().splitlines()[0])
+    assert row["instruction"] == "swap blocks"
+    assert set(row["env_action"]) == {"left_ee_pose", "left_ee_joint_state", "right_ee_pose", "right_ee_joint_state"}
+
+    # Exact float32 ndarray parity with official policy/VPP2/model.py across 500 random EE16 vectors.
+    rng = np.random.default_rng(42)
+    for _ in range(500):
+        vec = rng.standard_normal(16).astype(np.float32)
+        act = robodojo_adapter.ee16_to_action_dict(vec)
+        for key, shape in (
+            ("left_ee_pose", (7,)),
+            ("left_ee_joint_state", (1,)),
+            ("right_ee_pose", (7,)),
+            ("right_ee_joint_state", (1,)),
+        ):
+            assert isinstance(act[key], np.ndarray) and act[key].dtype == np.float32 and act[key].shape == shape
+        rebuilt = np.concatenate([
+            act["left_ee_pose"],
+            act["left_ee_joint_state"],
+            act["right_ee_pose"],
+            act["right_ee_joint_state"],
+        ])
+        assert np.array_equal(rebuilt, vec)
+
+
+def test_vpp2_ee16_official_deploy_loop_and_runner_defaults(monkeypatch):
+    """Verify 1:1 call-order parity with official VPP2/deploy.py and official-aligned runner defaults."""
+    from loongforge.evaluation.embodied.bridges import robodojo_deploy
+
+    class _MockEnv:
+        def __init__(self, end_at: int):
+            self.end_at = end_at
+            self.step_cnt = 0
+            self.ended = False
+            self.events = []
+
+        def is_episode_end(self):
+            self.events.append(("is_end", self.step_cnt, self.ended))
+            return self.ended
+
+        def get_obs(self):
+            self.events.append(("get_obs", self.step_cnt))
+            obs = _ee_obs(self.step_cnt)
+            obs["instruction"] = "swap blocks"
+            return obs
+
+        def take_action(self, action):
+            assert isinstance(action["left_ee_pose"], np.ndarray) and action["left_ee_pose"].dtype == np.float32
+            self.events.append(("take_action", self.step_cnt, self.ended))
+            if not self.ended:
+                self.step_cnt += 1
+                if self.step_cnt >= self.end_at:
+                    self.ended = True
+
+    def _official_eval_one_episode(env, chunk_fn):
+        while not env.is_episode_end():
+            env.get_obs()
+            actions = chunk_fn()
+            for idx, act in enumerate(actions):
+                env.take_action(act)
+                if idx != len(actions) - 1:
+                    env.get_obs()
+
+    class _FakeClient:
+        def __init__(self, **_kwargs):
+            self.steps = []
+
+        def reset(self, episode_id):
+            pass
+
+        def predict_action(self, *, episode_id, episode_step, disable_action_cache=False, return_action_chunk=False, **kwargs):
+            assert return_action_chunk is True and disable_action_cache is False
+            self.steps.append(int(episode_step))
+            return {"ok": True, "data": {"actions": np.zeros((24, 16), dtype=np.float32), "inference_latency_ms": 1.0}}
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", _FakeClient)
+    model = robodojo_policy.RoboDojoPolicyModel({
+        "action_bridge": "vpp2_ee16",
+        "task_name": "swap_blocks",
+        "seed": 1,
+        "env_cfg_type": "arx_x5",
+        "first_chunk_len": 24,
+        "chunk_len": 24,
+        "lf_host": "127.0.0.1",
+        "lf_port": 62201,
+    })
+
+    class _DirectClient:
+        def call(self, func_name=None, obs=None):
+            if func_name == "reset":
+                return model.reset()
+            if func_name == "update_obs":
+                return model.update_obs(obs)
+            if func_name == "get_action":
+                return model.get_action(obs)
+            raise AssertionError(func_name)
+
+    zero_chunk = [
+        {
+            "left_ee_pose": np.zeros(7, dtype=np.float32),
+            "left_ee_joint_state": np.zeros(1, dtype=np.float32),
+            "right_ee_pose": np.zeros(7, dtype=np.float32),
+            "right_ee_joint_state": np.zeros(1, dtype=np.float32),
+        }
+        for _ in range(24)
+    ]
+    for end_at in (1, 13, 23, 24, 25, 48, 73):
+        env_lf = _MockEnv(end_at)
+        env_off = _MockEnv(end_at)
+        robodojo_deploy.eval_one_episode(env_lf, _DirectClient())
+        _official_eval_one_episode(env_off, lambda: zero_chunk)
+        assert env_lf.events == env_off.events, f"call-order mismatch for end_at={end_at}"
+
+    # Verify vpp2_ee16 defaults sim_patches=[] and parallel config produces exact 222 shards.
+    args = robodojo_runner._apply_config(
+        robodojo_runner.build_argparser().parse_args([]),
+        {"benchmark": {"name": "robodojo", "task_name": "swap_blocks", "action_bridge": "vpp2_ee16", "first_chunk_len": 24, "chunk_len": 24}},
+    )
+    assert args.sim_patches == []
+    cfg_dir = pathlib.Path(__file__).resolve().parents[4] / "examples/vpp2/eval/configs/robodojo"
+    cfg = yaml.safe_load((cfg_dir / "robodojo_all_tasks_parallel.yaml").read_text(encoding="utf-8"))
+    assert cfg["benchmark"]["skip_intra_chunk_obs"] is False
+    assert cfg["benchmark"]["sim_patches"] == []
+    assert cfg["env"]["sim_env"] == {"OMP_NUM_THREADS": "6"}
+    assert cfg["server"]["warmup"] is False
+    assert cfg["model"]["video_dit_config"]["use_gradient_checkpointing"] is False
+    assert cfg["model"]["action_dit_config"]["use_gradient_checkpointing"] is False
+    shards = plan_robodojo(cfg, 32)
+    assert len(shards) == 222 and sum(s["expected"] for s in shards) == 2100
+
+    single_cfg = yaml.safe_load((cfg_dir / "put_bottles_into_dustbin.yaml").read_text(encoding="utf-8"))
+    assert single_cfg["benchmark"]["skip_intra_chunk_obs"] is False
+    assert single_cfg["benchmark"]["sim_patches"] == []
+    assert single_cfg["env"]["sim_env"] == {"OMP_NUM_THREADS": "6"}
+    assert single_cfg["server"]["warmup"] is False
+    assert single_cfg["model"]["video_dit_config"]["use_gradient_checkpointing"] is False
+    assert single_cfg["model"]["action_dit_config"]["use_gradient_checkpointing"] is False
+
+
+def test_vpp2_ee16_warm_reset_clears_history_and_matches_fresh_policy(monkeypatch):
+    """Verify reset() immediately clears builder/decoder state and warm-reused episodes match cold starts bit-for-bit."""
+    from loongforge.evaluation.embodied.bridges import robodojo_deploy
+
+    def _make_recorder():
+        calls = []
+
+        class _RecordingClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def reset(self, episode_id):
+                pass
+
+            def predict_action(self, *, episode_id, episode_step, disable_action_cache=False, return_action_chunk=False, **kwargs):
+                assert return_action_chunk is True
+                def _freeze(val):
+                    if isinstance(val, np.ndarray):
+                        return val.copy()
+                    if isinstance(val, dict):
+                        return {k: _freeze(v) for k, v in val.items()}
+                    if isinstance(val, (list, tuple)):
+                        return [_freeze(v) for v in val]
+                    return val
+
+                calls.append({
+                    "episode_step": episode_step,
+                    "disable_action_cache": disable_action_cache,
+                    "kwargs": _freeze(kwargs),
+                })
+                rng = np.random.default_rng(1000 + episode_step)
+                act = rng.standard_normal((24, 16)).astype(np.float32)
+                return {"ok": True, "data": {"actions": act, "inference_latency_ms": 0.5}}
+
+        return calls, _RecordingClient
+
+    class _SeqEnv:
+        def __init__(self, end_at: int, seed_offset: int):
+            self.end_at = end_at
+            self.seed_offset = seed_offset
+            self.step_cnt = 0
+            self.ended = False
+            self.actions = []
+
+        def is_episode_end(self):
+            return self.ended
+
+        def get_obs(self):
+            obs = _ee_obs(self.seed_offset + self.step_cnt)
+            obs["instruction"] = f"task {self.seed_offset}"
+            return obs
+
+        def take_action(self, action):
+            self.actions.append({k: np.asarray(v).copy() for k, v in action.items()})
+            if not self.ended:
+                self.step_cnt += 1
+                if self.step_cnt >= self.end_at:
+                    self.ended = True
+
+    class _DirectBridgeClient:
+        def __init__(self, model):
+            self._m = model
+
+        def call(self, func_name, obs=None):
+            fn = getattr(self._m, func_name)
+            return fn() if obs is None else fn(obs)
+
+    cfg = {
+        "action_bridge": "vpp2_ee16",
+        "task_name": "swap_blocks",
+        "seed": 1,
+        "env_cfg_type": "arx_x5",
+        "first_chunk_len": 24,
+        "chunk_len": 24,
+        "lf_host": "127.0.0.1",
+        "lf_port": 62201,
+    }
+    warm_calls, warm_cls = _make_recorder()
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", warm_cls)
+    warm_model = robodojo_policy.RoboDojoPolicyModel(cfg)
+    warm_client = _DirectBridgeClient(warm_model)
+
+    episodes = [(13, 10), (48, 200), (205, 500)]
+    warm_actions = []
+    for end_at, seed_offset in episodes:
+        # Mirror RoboDojo double-reset across warm-reused episodes.
+        warm_model.reset()
+        assert warm_model.episode_id is None
+        assert warm_model.episode_step == 0
+        assert warm_model.payload_builder._anchor_frame is None
+        assert len(warm_model.payload_builder._history) == 0
+        env = _SeqEnv(end_at, seed_offset)
+        robodojo_deploy.eval_one_episode(env, warm_client)
+        warm_actions.append(env.actions)
+
+    cold_calls, cold_cls = _make_recorder()
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", cold_cls)
+    cold_actions = []
+    for end_at, seed_offset in episodes:
+        fresh_model = robodojo_policy.RoboDojoPolicyModel(cfg)
+        env = _SeqEnv(end_at, seed_offset)
+        robodojo_deploy.eval_one_episode(env, _DirectBridgeClient(fresh_model))
+        cold_actions.append(env.actions)
+
+    assert len(warm_calls) == len(cold_calls) and len(warm_calls) == 1 + 2 + 9
+    def _assert_bit_equal(a, b):
+        if isinstance(a, np.ndarray):
+            assert isinstance(b, np.ndarray) and a.dtype == b.dtype and np.array_equal(a, b)
+        elif isinstance(a, dict):
+            assert isinstance(b, dict) and set(a) == set(b)
+            for k in a:
+                _assert_bit_equal(a[k], b[k])
+        elif isinstance(a, list):
+            assert isinstance(b, list) and len(a) == len(b)
+            for x, y in zip(a, b):
+                _assert_bit_equal(x, y)
+        else:
+            assert a == b
+
+    for w, c in zip(warm_calls, cold_calls):
+        assert w["episode_step"] == c["episode_step"]
+        assert w["disable_action_cache"] == c["disable_action_cache"]
+        _assert_bit_equal(w["kwargs"], c["kwargs"])
+    for w_ep, c_ep in zip(warm_actions, cold_actions):
+        assert len(w_ep) == len(c_ep)
+        for wa, ca in zip(w_ep, c_ep):
+            assert set(wa) == set(ca)
+            for k in wa:
+                assert np.array_equal(wa[k], ca[k])
+
+
+def test_ensure_plugin_atomic_write_leaves_no_tmp_files(tmp_path):
+    """ensure_plugin writes atomically via temp file + os.replace and leaves no stale temp files."""
+    pkg = robodojo_runner.ensure_plugin(tmp_path, batch=False)
+    assert (pkg / "model.py").is_file()
+    assert (pkg / "deploy.py").is_file()
+    assert list(pkg.glob("*.tmp.*")) == []
+    # Second call is idempotent and leaves no temp artifacts.
+    pkg2 = robodojo_runner.ensure_plugin(tmp_path, batch=False)
+    assert pkg2 == pkg
+    assert list(pkg.glob("*.tmp.*")) == []
+
+
+def test_start_policy_server_thread_defaults_scoped_to_vpp2_ee16(monkeypatch, tmp_path):
+    """Only vpp2_ee16 defaults bridge CPU thread counts to 1; other bridges and explicit user values stay intact."""
+    thread_vars = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    captured_envs = []
+
+    def _fake_popen(_cmd, *, env, **_kw):
+        captured_envs.append(dict(env))
+        return object()
+
+    monkeypatch.setattr(robodojo_runner.subprocess, "Popen", _fake_popen)
+    for var in thread_vars:
+        monkeypatch.delenv(var, raising=False)
+
+    base_args = _runner_args(tmp_path)
+    deploy_cfg = tmp_path / "deploy.yml"
+    deploy_cfg.write_text("eval_batch: false\n", encoding="utf-8")
+
+    # 1. Non-VPP2 bridge inherits unset thread env vars unchanged.
+    base_args.action_bridge = "xvla_ee20"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "xvla.log")
+    for var in thread_vars:
+        assert var not in captured_envs[-1]
+
+    # 2. vpp2_ee16 defaults unset thread env vars to "1".
+    base_args.action_bridge = "vpp2_ee16"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "vpp2_default.log")
+    for var in thread_vars:
+        assert captured_envs[-1][var] == "1"
+
+    # 3. Explicit user env values are never overwritten for either bridge.
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.setenv("MKL_NUM_THREADS", "8")
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "vpp2_user.log")
+    assert captured_envs[-1]["OMP_NUM_THREADS"] == "4"
+    assert captured_envs[-1]["MKL_NUM_THREADS"] == "8"
+    assert captured_envs[-1]["OPENBLAS_NUM_THREADS"] == "1"
+
+    base_args.action_bridge = "xvla_ee20"
+    robodojo_runner.start_policy_server(base_args, deploy_cfg, tmp_path / "xvla_user.log")
+    assert captured_envs[-1]["OMP_NUM_THREADS"] == "4"
+    assert captured_envs[-1]["MKL_NUM_THREADS"] == "8"
+    assert "OPENBLAS_NUM_THREADS" not in captured_envs[-1]
+
+
+def test_vpp2_ee16_validates_chunk_lengths_before_launch(monkeypatch):
+    """vpp2_ee16 defaults omitted chunk lengths to 24/24 and rejects any non-24 schedule in runner and bridge."""
+    def parse(benchmark):
+        config = {"benchmark": {"name": "robodojo", "task_name": "swap_blocks", "action_bridge": "vpp2_ee16", **benchmark}}
+        return robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
+
+    args_default = parse({})
+    assert args_default.first_chunk_len == 24 and args_default.chunk_len == 24
+
+    for first, rest in ((10, 10), (32, 32), (24, 10), (10, 24)):
+        with pytest.raises(ValueError, match="first_chunk_len=24 and chunk_len=24"):
+            parse({"first_chunk_len": first, "chunk_len": rest})
+
+    class _DummyClient:
+        def __init__(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr("loongforge.evaluation.embodied.transport.PolicyClient", _DummyClient)
+    for first, rest in ((10, 10), (32, 32)):
+        with pytest.raises(ValueError, match="first_chunk_len=24 and chunk_len=24"):
+            robodojo_policy.RoboDojoPolicyModel({
+                "action_bridge": "vpp2_ee16",
+                "task_name": "swap_blocks",
+                "seed": 1,
+                "env_cfg_type": "arx_x5",
+                "first_chunk_len": first,
+                "chunk_len": rest,
+                "lf_host": "127.0.0.1",
+                "lf_port": 62201,
+            })
+
+
+def test_generic_policy_non_strict_mode_does_not_coerce_episode_step():
+    """GenericPredictActionPolicy skips int(episode_step) unless strict_episode_step_cache is enabled."""
+    from loongforge.evaluation.embodied.servers.loongforge_policy import GenericPredictActionPolicy
+
+    class _DummyModel:
+        def predict_action(self, images, instructions, state=None, dataset_stats=None):
+            return np.zeros((4, 7), dtype=np.float32)
+
+    policy = GenericPredictActionPolicy(
+        model=_DummyModel(),
+        metadata={"action_dim": 7},
+        action_dim=7,
+    )
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    for non_int_step in (None, "step_label"):
+        policy.reset("ep0")
+        resp = policy.predict_action(
+            images=[img],
+            instructions=["pick cup"],
+            episode_id="ep0",
+            episode_step=non_int_step,
+            state=np.zeros(7, dtype=np.float32),
+        )
+        assert resp["actions"].shape == (1, 7)
