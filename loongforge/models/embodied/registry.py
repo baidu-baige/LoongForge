@@ -33,16 +33,26 @@ def register_model(model_type: str):
 
 
 def _auto_import_model_modules():
-    """Auto-import all sub-packages under loongforge/models/embodied/ to trigger @register_model decorators."""
+    """Auto-import all sub-packages under loongforge/models/embodied/ to trigger @register_model decorators.
+
+    A package registers through ``<pkg>/modeling_<pkg>.py``. A package that
+    hosts several registry keys (``arch``) has no such file and registers
+    through ``<pkg>/factory/__init__.py`` instead.
+    """
     import loongforge.models.embodied as _model_pkg
     import os
 
     model_dir = os.path.dirname(_model_pkg.__file__)
     for _, pkg_name, is_pkg in pkgutil.iter_modules([model_dir]):
         if is_pkg and pkg_name not in ("compose", "export", "modules", "__pycache__"):
-            try:
+            if not os.path.isfile(os.path.join(model_dir, pkg_name, f"modeling_{pkg_name}.py")) and os.path.isfile(
+                os.path.join(model_dir, pkg_name, "factory", "__init__.py")
+            ):
+                modeling_mod = f"loongforge.models.embodied.{pkg_name}.factory"
+            else:
                 # import modeling_<pkg_name>.py to trigger registration
                 modeling_mod = f"loongforge.models.embodied.{pkg_name}.modeling_{pkg_name}"
+            try:
                 importlib.import_module(modeling_mod)
             except ImportError as exc:
                 # Lazy import: keeps the module-level ``register_model``

@@ -453,6 +453,10 @@ class _LearningRateArgs:
                     "its peak."
         },
     )
+    lr_warmup_start_factor: Optional[float] = field(
+        default=None,
+        metadata={"help": "Initial peak-LR fraction for linear_warmup_cosine_annealing; defaults to 1 / warmup steps."},
+    )
     lr_decay_iters: Optional[int] = field(
         default=None,
         metadata={
@@ -1840,6 +1844,10 @@ def validate(training_args, model_cfg, data_cfg):
     lr_schedule_steps = int(training_args.lr_decay_iters or training_args.train_iters)
     if training_args.lr_decay_start_iters < 0:
         raise ValueError("--lr-decay-start-iters must be non-negative")
+    # Lazy: the scheduler module imports transformers.
+    from loongforge.engines.torch.optimizer.lr_scheduler import resolve_warmup_start_factor
+
+    resolve_warmup_start_factor(training_args)
     if training_args.lr_decay_style == "cosine_decay_with_warmup" and training_args.custom_lr_lambda:
         raise ValueError(
             "--custom-lr-lambda does not apply to --lr-decay-style=cosine_decay_with_warmup"
@@ -2195,6 +2203,14 @@ def _load_config_class(primary_module: str, alternate_module: str, *, model_fami
     return candidates.pop()
 
 
+def _import_catalog_ref(ref: str) -> Any:
+    """Import a ``"module:attribute"`` reference named by a catalog entry."""
+    module_name, _, attribute = ref.partition(":")
+    if not attribute:
+        raise ValueError(f"Catalog reference {ref!r} must have the form 'module:attribute'.")
+    return getattr(import_module(module_name), attribute)
+
+
 def parse_train_args():
     """Parse CLI + YAML into (TrainingArgs, ModelConfig, DataConfig) instances."""
     parser = build_arg_parser()
@@ -2226,18 +2242,22 @@ def parse_train_args():
     if model_spec.engine != TrainingEngine.TORCH:
         raise ValueError(f"Model {model_name!r} does not use Torch config types")
     model_family = model_spec.model_family
-    package_name = model_spec.yaml_file.partition("/")[0]
-    model_package = f"loongforge.models.embodied.{package_name}"
-    data_package = f"loongforge.data.embodied.{package_name}"
-    model_class = _load_config_class(
-        f"{model_package}.model_configuration_{package_name}",
-        f"{model_package}.modeling_configuration_{package_name}",
-        model_family=model_family,
-    )
-    data_class = _load_config_class(
-        f"{data_package}.data_configuration_{package_name}",
-        f"{data_package}.transforms.data_configuration_{package_name}",
-    )
+    if model_spec.model_config_cls is not None:
+        model_class = _import_catalog_ref(model_spec.model_config_cls)
+        data_class = _import_catalog_ref(model_spec.data_config_cls)
+    else:
+        package_name = model_spec.yaml_file.partition("/")[0]
+        model_package = f"loongforge.models.embodied.{package_name}"
+        data_package = f"loongforge.data.embodied.{package_name}"
+        model_class = _load_config_class(
+            f"{model_package}.model_configuration_{package_name}",
+            f"{model_package}.modeling_configuration_{package_name}",
+            model_family=model_family,
+        )
+        data_class = _load_config_class(
+            f"{data_package}.data_configuration_{package_name}",
+            f"{data_package}.transforms.data_configuration_{package_name}",
+        )
     yaml_cfg = OmegaConf.load(config_path)
 
     # ── 3. ModelConfig / DataConfig: structured schema ← YAML section ──
@@ -2279,6 +2299,8 @@ def parse_train_args():
     training_args = OmegaConf.to_object(training_dc)
     model_cfg = OmegaConf.to_object(model_dc)
     data_cfg = OmegaConf.to_object(data_dc)
+    if model_spec.resolve_model_config is not None:
+        model_cfg = _import_catalog_ref(model_spec.resolve_model_config)(training_args, model_cfg, data_cfg)
 
     # ── 7. Store globally + return ──
     set_training_args(training_args)

@@ -149,6 +149,7 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
 
 
 @register_sampler_builder("lingbot_va")
+@register_sampler_builder("lingbot_va_arch")
 def build_lingbot_va_distributed_sampler(context: SamplerBuilderContext):
     """Return the accepted rank-balanced sampler when enabled."""
     dataset = context.dataset

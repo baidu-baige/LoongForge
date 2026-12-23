@@ -63,6 +63,7 @@ class FastWAMPreparedBatch(PreparedBatch):
 
 
 @register_preprocessor("fastwam")
+@register_preprocessor("fastwam_arch")
 class FastWAMPreprocessor(BasePreprocessor):
     """Collate LeRobot-style samples into upstream FastWAM sample dicts."""
 

@@ -1,0 +1,80 @@
+# VPP2 — dual-stream (video + action) world model on the five-layer ``arch`` spec.
+#
+# Launch:
+#   torchrun ... loongforge/train.py --model-name vpp2_arch --training-phase sft \
+#       --pretrained-checkpoint <vpp2 .pt>
+#
+# No line below says "this is VPP2": model identity has a single source, the
+# ``--model-name vpp2_arch`` launch argument. It selects this file plus ``Vpp2Config``
+# through ``models/catalog.py``, and ``Vpp2Config.model_type`` is what picks
+# the provider. Topology (stream count, visibility, condition table, loss terms)
+# is Python code in ``models/embodied/arch/factory/vpp2/spec.py`` and is not
+# reachable from here — this file only moves numbers.
+#
+# Trainable DiT weights are NOT named here either; they arrive via
+# ``--pretrained-checkpoint``, which the launcher already owns
+# (``training/torch_args.py``). ``model_id`` below is the *encoder* stack only
+# (Wan VAE + CLIP image encoder), which the shell builds eagerly.
+
+model:
+  # Wan2.1 generation: 16 latent channels, /8 spatial stride. The geometry
+  # section states the same two facts; the shell cross-checks them so a mismatch
+  # fails at build time instead of as a latent-grid shape error.
+  model_id: Wan-AI/Wan2.1-I2V-14B-480P
+  dtype: bfloat16
+
+  # Token count of the cached text embeddings = length of the ``text``
+  # cross-attention slot. Must match the cache under
+  # ``data.text_embedding_cache_dir``.
+  tokenizer_max_len: 128
+
+  geometry:
+    # ``num_frames`` is the number of *pixel* frames the VAE sees. Master's data
+    # package counts raw frames and samples every
+    # ``data.action_video_freq_ratio``-th one, so this must equal the number of
+    # observation indices that ``data.num_frames`` yields: 65 raw frames at
+    # ratio 4 give 17. Latent frames are then ``1 + (17 - 1) / 4 = 5``.
+    frame_height: 224
+    frame_width: 224
+    num_frames: 17
+    num_views: 2            # two cameras, concatenated along width
+    action_horizon: 32
+    action_video_freq_ratio: 4
+    action_dim: 7           # LIBERO: 6-DoF eef delta + gripper
+
+  streams:
+    video:  {residual_width: 5120, num_heads: 40, head_dim: 128, num_layers: 40, ffn_width: 13824}
+    action: {residual_width: 512,  num_heads: 40, head_dim: 128, num_layers: 40, ffn_width: 2048}
+
+  # Formal parameter of the ``noise_gated_history`` visibility rule: how many
+  # leading video frames the action stream may attend to. There is no
+  # ``visibility:`` section — the rule itself is code, only its argument is a
+  # knob.
+  video_prefix_frames: 3
+
+  # Only ``action`` appears. The video stream is not disabled; its timestep
+  # distribution has no tunable scalar (the provider pins it to
+  # ``Constant(1.0)``, i.e. pure noise), and a section key with nothing to set
+  # would be inert.
+  diffusion:
+    action: {shift: 5.0}
+
+  heads: {video_flow: {weight: 0.0}, action_flow: {weight: 1.0}}
+
+  inference_steps: 10
+  proprio_dim: 8
+
+data:
+  # Master's VPP2 data package counts *raw* frames and samples every
+  # ``action_video_freq_ratio``-th one, so 65 at ratio 4 yields the 17 pixel
+  # frames ``model.geometry.num_frames`` declares.
+  num_frames: 65
+  action_video_freq_ratio: 4
+  image_size: 224
+  # Must equal model.tokenizer_max_len; the cache file name carries the length.
+  context_len: 128
+  # Pre-computed text embeddings. The transform hashes each prompt and expects
+  # ``<sha256>.t5_len128.<tag>.pt``.
+  text_embedding_cache_dir: ${oc.env:VPP2_ASSETS_ROOT,/workspace/vpp2/vpp2_assets}/text_cache_real
+  text_embedding_cache_tag: wan21i2v14b480p
+  norm_stats_path: ${oc.env:VPP2_ASSETS_ROOT,/workspace/vpp2/vpp2_assets}/libero/dataset_stats.json

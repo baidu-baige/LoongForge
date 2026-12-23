@@ -39,6 +39,7 @@ class LingBotVAPreparedBatch(PreparedBatch):
 
 
 @register_preprocessor("lingbot_va")
+@register_preprocessor("lingbot_va_arch")
 class LingBotVAPreprocessor(BasePreprocessor):
     """Batch-level LingBot-VA preprocessor backed by the existing collator."""
 
