@@ -1322,11 +1322,14 @@ def test_normal_robodojo_retry_keeps_original_worker_config(tmp_path):
     assert coordinator._resolve_placement(config)[4] is True  # a GPU-sim family: sims pinned
 
 
-def test_runner_skip_intra_chunk_obs_switch(tmp_path):
+def test_runner_skip_intra_chunk_obs_switch(monkeypatch, tmp_path):
     args = _runner_args(tmp_path)
     args.run_id, args.eval_batch, args.skip_intra_chunk_obs = "rid", True, False
+    monkeypatch.setenv(robodojo_runner.CHUNK_START_OBS_ONLY_ENV, "1")
+    args.sim_env = {robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "1"}
     assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
     args.skip_intra_chunk_obs = True
+    args.sim_env = {robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "0"}
     assert robodojo_runner.sim_client_env(args)[robodojo_runner.CHUNK_START_OBS_ONLY_ENV] == "1"
     config = {"benchmark": {"name": "robodojo", "task_name": "stack_bowls",
                             "skip_intra_chunk_obs": True, "eval_batch": False}}
@@ -2338,14 +2341,28 @@ def test_ee16_adapter_roundtrip():
         robodojo_adapter.ee16_to_action_dict(np.zeros(14, dtype=np.float32))
 
 
-def test_vpp2_ee16_runner_chunk_start_obs_only_guard():
-    def parse(benchmark):
-        config = {"benchmark": {"name": "robodojo", "task_name": "put_bottles_into_dustbin", **benchmark}}
+def test_vpp2_ee16_runner_chunk_start_obs_only_guard(monkeypatch, tmp_path):
+    def parse(benchmark, *, sim_env=None):
+        config = {
+            "benchmark": {"name": "robodojo", "task_name": "put_bottles_into_dustbin", **benchmark},
+            "env": {
+                "robodojo_root": str(tmp_path / "robodojo"),
+                "loongforge_root": str(tmp_path / "loongforge"),
+                **({"sim_env": sim_env} if sim_env is not None else {}),
+            },
+            "run": {"run_id": "rid"},
+        }
         return robodojo_runner._apply_config(robodojo_runner.build_argparser().parse_args([]), config)
 
-    args = parse({"action_bridge": "vpp2_ee16", "eval_batch": True, "first_chunk_len": 24, "chunk_len": 24})
-    assert args.skip_intra_chunk_obs is False
-    assert args.chunk_start_obs_only is False
+    monkeypatch.setenv(robodojo_runner.CHUNK_START_OBS_ONLY_ENV, "1")
+    for eval_batch in (True, False):
+        args = parse(
+            {"action_bridge": "vpp2_ee16", "eval_batch": eval_batch, "first_chunk_len": 24, "chunk_len": 24},
+            sim_env={robodojo_runner.CHUNK_START_OBS_ONLY_ENV: "1"},
+        )
+        assert args.skip_intra_chunk_obs is False
+        assert args.chunk_start_obs_only is False
+        assert robodojo_runner.CHUNK_START_OBS_ONLY_ENV not in robodojo_runner.sim_client_env(args)
     with pytest.raises(ValueError, match="skip_intra_chunk_obs"):
         parse({"action_bridge": "vpp2_ee16", "eval_batch": True, "skip_intra_chunk_obs": True, "first_chunk_len": 24, "chunk_len": 24})
     with pytest.warns(DeprecationWarning, match="chunk_start_obs_only"):

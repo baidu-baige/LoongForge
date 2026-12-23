@@ -560,6 +560,7 @@ def sim_client_env(args: argparse.Namespace) -> Dict[str, str]:
     skip_obs = getattr(args, "skip_intra_chunk_obs", None)
     if skip_obs is None:
         skip_obs = getattr(args, "chunk_start_obs_only", False)
+    env.pop(CHUNK_START_OBS_ONLY_ENV, None)
     if skip_obs:
         # The generated deploy.py reads it from the environment: the plugin is stdlib-only and
         # has no access to the deploy config.
