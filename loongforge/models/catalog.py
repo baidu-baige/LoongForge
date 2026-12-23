@@ -90,6 +90,7 @@ class EmbodiedModelFamilies(_BaseFamilies):
     WALL_OSS_0_5 = "wall_oss_0_5"
     VPP2 = "vpp2"
     GIGA_BRAIN07 = "giga_brain07"
+    INTERNW0_DELTA = "internw0_delta"
 
 
 def get_all_model_families() -> List[str]:
@@ -108,6 +109,49 @@ class ModelSpec:
     engine: str
     model_family: str
     yaml_file: str
+    model_config_cls: str | None = None
+    data_config_cls: str | None = None
+    resolve_model_config: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class TorchConfigBinding:
+    """Torch catalog entry that names its config classes instead of deriving them from the YAML path.
+
+    Class and hook references are ``"module:attribute"`` strings, imported only
+    when the entry is parsed, so the catalog stays free of model imports.
+
+    Attributes:
+        yaml_file: Default YAML path relative to ``configs/models``.
+        model_config_cls: Model config dataclass.
+        data_config_cls: Data config dataclass.
+        resolve_model_config: Optional ``(training_args, model_cfg, data_cfg) -> model_cfg``
+            hook run after the frozen configs are built.
+    """
+
+    yaml_file: str
+    model_config_cls: str
+    data_config_cls: str
+    resolve_model_config: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComposableTorchBinding:
+    """One public name bound to both a legacy YAML and a composable entry.
+
+    Stored under the model's original family key, so the catalog registers no
+    separate family for the composable implementation. ``model_family`` is the
+    provider's ``MODEL_TYPE`` returned when the composable entry is selected.
+
+    Attributes:
+        model_family: Model family (provider ``MODEL_TYPE``) of the composable implementation.
+        legacy_yaml: Legacy default YAML path relative to ``configs/models``.
+        composable: Composable config binding.
+    """
+
+    model_family: str
+    legacy_yaml: str
+    composable: TorchConfigBinding
 
 
 class TrainingEngine:
@@ -267,8 +311,42 @@ MODEL_CONFIG_REGISTRY = {
     },
     TrainingEngine.TORCH: {
         EmbodiedModelFamilies.LINGBOT_VA: {
-            "lingbot_va_robotwin": "lingbot_va/lingbot_va_robotwin.yaml",
-            "lingbot_va_libero": "lingbot_va/lingbot_va_libero.yaml",
+            "lingbot_va_robotwin": ComposableTorchBinding(
+                model_family="lingbot_va_composable",
+                legacy_yaml="lingbot_va/lingbot_va_robotwin.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="lingbot_va/composable/lingbot_va_robotwin.yaml",
+                    model_config_cls=(
+                        "loongforge.models.embodied.composable.factory.lingbot_va.config:LingBotVAConfig"
+                    ),
+                    data_config_cls=(
+                        "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va:"
+                        "LingBotVADataConfig"
+                    ),
+                    resolve_model_config=(
+                        "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va:"
+                        "resolve_lingbot_va_composable_model_config"
+                    ),
+                ),
+            ),
+            "lingbot_va_libero": ComposableTorchBinding(
+                model_family="lingbot_va_composable",
+                legacy_yaml="lingbot_va/lingbot_va_libero.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="lingbot_va/composable/lingbot_va_libero.yaml",
+                    model_config_cls=(
+                        "loongforge.models.embodied.composable.factory.lingbot_va.config:LingBotVAConfig"
+                    ),
+                    data_config_cls=(
+                        "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va:"
+                        "LingBotVADataConfig"
+                    ),
+                    resolve_model_config=(
+                        "loongforge.data.embodied.lingbot_va.transforms.data_configuration_lingbot_va:"
+                        "resolve_lingbot_va_composable_model_config"
+                    ),
+                ),
+            ),
         },
         EmbodiedModelFamilies.LINGBOT_VLA_V2: {
             "lingbot_vla_v2": "lingbot_vla_v2/lingbot_vla_v2.yaml",
@@ -286,7 +364,19 @@ MODEL_CONFIG_REGISTRY = {
             "xvla": "xvla/xvla.yaml",
         },
         EmbodiedModelFamilies.FASTWAM: {
-            "fastwam": "fastwam/fastwam.yaml",
+            "fastwam": ComposableTorchBinding(
+                model_family="fastwam_composable",
+                legacy_yaml="fastwam/fastwam.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="fastwam/composable/fastwam.yaml",
+                    model_config_cls=(
+                        "loongforge.models.embodied.composable.factory.fastwam.config:FastwamConfig"
+                    ),
+                    data_config_cls=(
+                        "loongforge.data.embodied.fastwam.transforms.data_configuration_fastwam:FastWAMDataConfig"
+                    ),
+                ),
+            ),
         },
         EmbodiedModelFamilies.GR00T_N1_7: {
             "gr00t_n1_7": "gr00t_n1_7/gr00t_n1_7.yaml",
@@ -307,26 +397,107 @@ MODEL_CONFIG_REGISTRY = {
             "wall_oss_0_5": "wall_oss_0_5/wall_oss_0_5.yaml",
         },
         EmbodiedModelFamilies.VPP2: {
-            "vpp2": "vpp2/vpp2.yaml",
+            "vpp2": ComposableTorchBinding(
+                model_family="vpp2_composable",
+                legacy_yaml="vpp2/vpp2.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="vpp2/composable/vpp2.yaml",
+                    model_config_cls=(
+                        "loongforge.models.embodied.composable.factory.vpp2.config:Vpp2Config"
+                    ),
+                    data_config_cls=(
+                        "loongforge.data.embodied.vpp2.transforms.data_configuration_vpp2:VPP2DataConfig"
+                    ),
+                ),
+            ),
         },
         EmbodiedModelFamilies.GIGA_BRAIN07: {
             "giga_brain07": "giga_brain07/giga_brain07.yaml",
+        },
+        # Composable-only model (``models/embodied/composable``). The YAML layout
+        # says nothing about the config classes, so the entry names them
+        # explicitly.
+        EmbodiedModelFamilies.INTERNW0_DELTA: {
+            "internw0_delta": TorchConfigBinding(
+                yaml_file="internw0_delta/composable/internw0_delta.yaml",
+                model_config_cls=(
+                    "loongforge.models.embodied.composable.factory.internw0_delta.config:InternW0DeltaConfig"
+                ),
+                data_config_cls=(
+                    "loongforge.data.embodied.internw0_delta.transforms."
+                    "data_configuration_internw0_delta:InternW0DataConfig"
+                ),
+                resolve_model_config=(
+                    "loongforge.data.embodied.internw0_delta.transforms."
+                    "data_configuration_internw0_delta:resolve_internw0_model_config"
+                ),
+            ),
         },
     },
 }
 
 
-def get_model_spec(model_name: str) -> ModelSpec:
-    """Resolve a public model name to its engine, family, and default YAML."""
+_COMPOSABLE_DIR = "composable"
+
+
+def _is_composable(config_file: str | Path) -> bool:
+    """Return whether a config path lies under a directory named ``composable``."""
+    return _COMPOSABLE_DIR in Path(config_file).parent.parts
+
+
+def get_composable_model_families() -> List[str]:
+    """Return the model families selected by the composable bindings in the catalog."""
+    families = []
+    for models in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].values():
+        for entry in models.values():
+            if isinstance(entry, ComposableTorchBinding) and entry.model_family not in families:
+                families.append(entry.model_family)
+    return families
+
+
+def get_model_spec(model_name: str, config_file: str | None = None) -> ModelSpec:
+    """Resolve a public model name to its engine, family, and default YAML.
+
+    A Torch name may hold a legacy YAML and a composable binding under its
+    original family key. ``config_file`` under a directory named
+    ``composable`` selects the composable binding and its model family; any
+    other path, or none, selects the legacy YAML. A name with a single binding
+    ignores ``config_file``.
+
+    Raises:
+        KeyError: The name is not registered.
+        ValueError: The name is registered in more than one family.
+    """
     name = model_name.lower()
     for engine, families in MODEL_CONFIG_REGISTRY.items():
         lookup_name = name.replace("-", "_") if engine == TrainingEngine.TORCH else name
-        for model_family, models in families.items():
-            yaml_file = models.get(lookup_name)
-            if yaml_file is not None:
-                return ModelSpec(engine=engine, model_family=model_family, yaml_file=yaml_file)
+        matches = [(family, models[lookup_name]) for family, models in families.items() if lookup_name in models]
+        if not matches:
+            continue
+        if len(matches) > 1:
+            raise ValueError(
+                f"model_name {model_name!r} is registered in families "
+                f"{[family for family, _ in matches]}; expected exactly one."
+            )
+        model_family, entry = matches[0]
+        if isinstance(entry, ComposableTorchBinding):
+            if config_file is not None and _is_composable(config_file):
+                model_family = entry.model_family
+                entry = entry.composable
+            else:
+                entry = entry.legacy_yaml
+        if isinstance(entry, TorchConfigBinding):
+            return ModelSpec(
+                engine=engine,
+                model_family=model_family,
+                yaml_file=entry.yaml_file,
+                model_config_cls=entry.model_config_cls,
+                data_config_cls=entry.data_config_cls,
+                resolve_model_config=entry.resolve_model_config,
+            )
+        return ModelSpec(engine=engine, model_family=model_family, yaml_file=entry)
     available = sorted(
-        name for families in MODEL_CONFIG_REGISTRY.values() for models in families.values() for name in models
+        {name for families in MODEL_CONFIG_REGISTRY.values() for models in families.values() for name in models}
     )
     raise KeyError(
         f"Unknown model_name {model_name!r}. Register it in "

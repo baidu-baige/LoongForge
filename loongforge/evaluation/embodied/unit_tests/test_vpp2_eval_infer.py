@@ -768,3 +768,378 @@ def test_existing_core_seeded_noise_and_euler_schedule_without_weights(api):
     model.predict_action(_images(), ["prompt"], np.zeros(8))
     torch.testing.assert_close(noise["video"], first_video, rtol=0, atol=0)
     assert len(timesteps) == 10
+
+
+# ── VPP2 RoboDojo EE16 inference wrapper & factory tests ──────────────────
+def _robodojo_stats() -> dict:
+    return {
+        "action": {"default": {
+            "global_mean": [0.1] * 16,
+            "global_std": [0.5] * 16,
+            "global_min": [-1.0] * 16,
+            "global_max": [1.0] * 16,
+        }},
+        "state": {"default": {
+            "global_mean": [-0.2] * 16,
+            "global_std": [0.25] * 16,
+            "global_min": [-1.0] * 16,
+            "global_max": [1.0] * 16,
+        }},
+    }
+
+
+def _robodojo_cfg(api):
+    return api.infer.VPP2InferConfig(
+        protocol="robodojo_ee16",
+        skip_dit_load_from_pretrain=False,
+        action_dim=16,
+        proprio_dim=16,
+        action_horizon=32,
+        chunk_execute_steps=24,
+        sigma_shift=1.0,
+        seed=1,
+        video_seed=1000004,
+        video_dit_config=api.infer._robodojo_video_config(),
+        action_dit_config=api.infer._robodojo_action_config(),
+    )
+
+
+def test_robodojo_ee16_config_normalizer_and_seed_schedule(api):
+    calls = []
+
+    class _FakeCore:
+        device = torch.device("cpu")
+
+        def infer_action(self, **kwargs):
+            calls.append(kwargs)
+            return {"action": torch.full((1, 32, 16), 2.0, dtype=torch.float32)}
+
+    cfg = _robodojo_cfg(api)
+    model = api.infer.VPP2InferModel(_FakeCore(), cfg, _robodojo_stats())
+    frames_9 = [np.full((240, 416, 3), i * 10, dtype=np.uint8) for i in range(9)]
+    state = np.full(16, 0.3, dtype=np.float32)
+
+    out0 = model.predict_action([frames_9], ["wrapped"], state, None, episode_step=0)
+    out24 = model.predict_action([frames_9], ["wrapped"], state, None, episode_step=24)
+    out48 = model.predict_action([frames_9], ["wrapped"], state, None, episode_step=48)
+    # Warmup path: 3 raw HWC views tiled x9
+    raw3 = [np.zeros((224, 224, 3), dtype=np.uint8) for _ in range(3)]
+    out_w = model.predict_action([raw3], ["warmup"], np.zeros(16, dtype=np.float32), None, episode_step=0)
+
+    assert out0.shape == (24, 16) and out24.shape == (24, 16) and out48.shape == (24, 16) and out_w.shape == (24, 16)
+    # z-score denorm: 2.0 * 0.5 + 0.1 = 1.1 (no binary gripper post-processing!)
+    assert np.allclose(out0, 1.1, atol=1e-5)
+    assert [(c["seed"], c["video_seed"], c["sigma_shift"], c["num_inference_steps"]) for c in calls[:3]] == [
+        (1, 1000004, 1.0, 10),
+        (2, 1000005, 1.0, 10),
+        (3, 1000006, 1.0, 10),
+    ]
+    assert tuple(calls[0]["condition_video"].shape) == (1, 3, 9, 240, 416)
+    assert tuple(calls[0]["proprio"].shape) == (1, 16)
+    assert np.allclose(calls[0]["proprio"].numpy(), (0.3 - (-0.2)) / 0.25, atol=1e-5)
+    with pytest.raises(ValueError, match="24-step replan boundaries"):
+        model.predict_action([frames_9], ["wrapped"], state, None, episode_step=10)
+
+
+def test_robodojo_ee16_checkpoint_validation(api):
+    _robodojo_action_config = api.infer._robodojo_action_config
+    _robodojo_video_config = api.infer._robodojo_video_config
+    validate_robodojo_checkpoints = api.infer.validate_robodojo_checkpoints
+
+    good_action = {
+        "step": 100000,
+        "format": "vpp2_wan21_action_v1",
+        "action_expert": {"action_encoder.weight": torch.zeros(1024, 16)},
+        "proprio_encoder": {"weight": torch.zeros(4096, 16)},
+        "video_checkpoint": {"path": "video.pt"},
+        "resolved_config": {
+            "data": {"train": {
+                "video_size": [240, 416],
+                "video_resize_mode": "direct",
+                "condition_history_frames": 8,
+                "condition_history_stride": 25,
+                "action_horizon": 32,
+                "condition_include_episode_first": True,
+                "condition_history_target_prefix": True,
+                "processor": {
+                    "action_output_dim": 16,
+                    "proprio_output_dim": 16,
+                    "norm_default_mode": "z-score",
+                    "use_stepwise_action_norm": False,
+                },
+            }},
+            "model": {
+                "proprio_dim": 16,
+                "action_visible_video_frames": 5,
+                "video_dit_config": _robodojo_video_config(),
+                "action_dit_config": _robodojo_action_config(),
+            },
+        },
+    }
+    good_video = {"step": 100000, "format": "wan21_video_v1", "dit": {"w": torch.zeros(1)}}
+    validate_robodojo_checkpoints(good_action, good_video)
+
+    bad_video = {**good_video, "step": 10000}
+    with pytest.raises(ValueError, match="100k"):
+        validate_robodojo_checkpoints(good_action, bad_video)
+
+
+def test_robodojo_ee16_tshape_composition_matches_official_policy(api):
+    """Bit-exact check of compose_robodojo_tshape_uint8 vs official video-prediction-policy-2."""
+    compose_robodojo_tshape_uint8 = api.payload.compose_robodojo_tshape_uint8
+
+    root_env = os.environ.get("VPP2_OFFICIAL_ROOT", "")
+    official_src = Path(root_env) / "src" if root_env else None
+    if official_src is None or not (official_src / "vpp2" / "policy.py").is_file():
+        pytest.skip("set VPP2_OFFICIAL_ROOT to a video-prediction-policy-2 checkout for official parity")
+    sys.path.insert(0, str(official_src))
+    try:
+        from vpp2.policy import _normalized_to_uint8, compose_training_condition
+    finally:
+        if sys.path and sys.path[0] == str(official_src):
+            sys.path.pop(0)
+
+    rng = np.random.default_rng(7)
+    head = rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+    left = rng.integers(0, 256, size=(240, 320, 3), dtype=np.uint8)
+    right = rng.integers(0, 256, size=(240, 320, 3), dtype=np.uint8)
+
+    lf_u8 = compose_robodojo_tshape_uint8(head, left, right)
+    off_bf16 = compose_training_condition(head, left, right).to(torch.bfloat16)
+    off_u8 = _normalized_to_uint8(off_bf16).permute(1, 2, 0).numpy()
+    assert np.array_equal(lf_u8, off_u8)
+
+
+def test_robodojo_ee16_factory_enables_strict_step_cache(api, monkeypatch):
+    """VPP2ModelFactory enables strict_episode_step_cache for robodojo_ee16 and leaves original2000 untouched."""
+    Args = sys.modules["loongforge.evaluation.embodied.servers.eval_server_config"].EvalServerArgs
+    monkeypatch.setattr(api.factory.VPP2InferModel, "from_pretrained", lambda *a, **kw: FakeCore())
+
+    rd_cfg = _robodojo_cfg(api)
+    rd_cfg.model_id = "/offline/wan"
+    rd_cfg.video_checkpoint_path = "/offline/video.pt"
+    rd_cfg.dataset_statistics_path = "/offline/stats.json"
+    rd_args = Args(model_type="vpp2", ckpt_path="/offline/action.pt", device="cpu", chunk_execute_steps=24)
+    rd_spec = api.factory.VPP2ModelFactory.build(rd_cfg, rd_args)
+    assert rd_spec.metadata["strict_episode_step_cache"] is True
+
+    lib_cfg = api.infer.VPP2InferConfig(
+        model_id="/offline/wan", video_checkpoint_path="/offline/video.pt",
+        dataset_statistics_path="/offline/stats.json",
+    )
+    lib_args = Args(model_type="vpp2", ckpt_path="/offline/action.pt", device="cpu", chunk_execute_steps=10)
+    lib_spec = api.factory.VPP2ModelFactory.build(lib_cfg, lib_args)
+    assert lib_spec.metadata["strict_episode_step_cache"] is False
+
+
+def test_robodojo_ee16_disables_gradient_checkpointing_and_mixed_attn_ckpt(api, monkeypatch):
+    """robodojo_ee16 forces gradient checkpointing and mixed-attn checkpointing off to match official policy.py."""
+    assert api.infer._robodojo_video_config()["use_gradient_checkpointing"] is False
+    assert api.infer._robodojo_action_config()["use_gradient_checkpointing"] is False
+
+    # Config validation still accepts legacy YAML with use_gradient_checkpointing=True.
+    v_true = {**api.infer._robodojo_video_config(), "use_gradient_checkpointing": True}
+    a_true = {**api.infer._robodojo_action_config(), "use_gradient_checkpointing": True}
+    cfg = api.infer.VPP2InferConfig(
+        protocol="robodojo_ee16",
+        skip_dit_load_from_pretrain=False,
+        model_id="/offline/wan",
+        video_checkpoint_path="/offline/video.pt",
+        dataset_statistics_path="/offline/stats.json",
+        tokenizer_model_id="/offline/wan/google/umt5-xxl",
+        action_dim=16,
+        proprio_dim=16,
+        chunk_execute_steps=24,
+        sigma_shift=1.0,
+        num_video_frames=17,
+        seed=1,
+        video_seed=1000004,
+        video_dit_config=v_true,
+        action_dit_config=a_true,
+    )
+
+    constructor_calls = []
+
+    class _FakeRobodojoCore:
+        def __init__(self):
+            self.action_expert = SimpleNamespace(load_state_dict=lambda *a, **k: None)
+            self.proprio_encoder = SimpleNamespace(load_state_dict=lambda *a, **k: None)
+
+        def to(self, *_a, **_k):
+            return self
+
+        def eval(self):
+            return self
+
+    core = _FakeRobodojoCore()
+    vpp2_mod = ModuleType(f"{MODEL}.modules.vpp2")
+
+    class _FakeVPP2:
+        @classmethod
+        def from_wan21_14b_pretrained(cls, **kwargs):
+            constructor_calls.append(kwargs)
+            return core
+
+    vpp2_mod.VPP2 = _FakeVPP2
+    monkeypatch.setitem(sys.modules, vpp2_mod.__name__, vpp2_mod)
+    monkeypatch.setattr(api.infer, "require_local_path", lambda value, *a, **k: Path(value))
+    monkeypatch.setattr(api.infer, "validate_robodojo_checkpoints", lambda *a, **k: None)
+    monkeypatch.setattr(api.norm, "load_dataset_stats_from_json", lambda _p: _robodojo_stats())
+    monkeypatch.setattr(
+        torch,
+        "load",
+        lambda path, **kw: (
+            {"action_expert": {}, "proprio_encoder": {}}
+            if str(path) == "/offline/action.pt"
+            else {"dit": {}}
+        ),
+    )
+    api.infer.VPP2InferModel.from_pretrained(
+        cfg, checkpoint_path="/offline/action.pt", stats_path="/offline/stats.json", device="cpu",
+    )
+    assert len(constructor_calls) == 1
+    kwargs = constructor_calls[0]
+    assert kwargs["video_dit_config"]["use_gradient_checkpointing"] is False
+    assert kwargs["action_dit_config"]["use_gradient_checkpointing"] is False
+    assert kwargs["mot_checkpoint_mixed_attn"] is False
+
+
+def test_loongforge_server_warmup_flag_toggle(monkeypatch, tmp_path):
+    """loongforge_server.main respects server.warmup=false and defaults to running warmup when omitted."""
+    import sys as _sys
+    import yaml as _yaml
+    from loongforge.evaluation.embodied.servers import loongforge_server
+
+    for warmup_val, expect_warmup in ((False, False), (None, True), (True, True)):
+        cfg_file = tmp_path / f"cfg_{warmup_val}.yaml"
+        server_block = {
+            "host": "127.0.0.1",
+            "port": 62200,
+            "health_port": 62201,
+            "ckpt_path": "/offline/action.pt",
+            "random_init": False,
+        }
+        if warmup_val is not None:
+            server_block["warmup"] = warmup_val
+        cfg_file.write_text(_yaml.safe_dump({"server": server_block, "model": {"model_type": "vpp2"}}), encoding="utf-8")
+
+        warmed = []
+        served = []
+
+        class _Spec:
+            model = object()
+            metadata = {"action_dim": 16}
+
+        class _Args:
+            loongforge_root = ""
+            ckpt_path = "/offline/action.pt"
+            random_init = False
+            dataset_statistics_path = ""
+            model_type = "vpp2"
+            health_port = 62201
+            port = 62200
+            exit_when_idle_sec = 0.0
+            idle_exit = {}
+
+        class _FakePolicy:
+            def __init__(self, **kw):
+                self.metadata = kw["metadata"]
+
+        class _FakeServer:
+            def __init__(self, **kw):
+                pass
+
+            def serve_forever(self):
+                served.append(True)
+
+        monkeypatch.setattr(_sys, "argv", ["loongforge_server.py", "--config", str(cfg_file)])
+        monkeypatch.setattr(loongforge_server, "parse_eval_server_config", lambda _p: (_Args(), {}))
+        monkeypatch.setattr(loongforge_server, "build_model_spec", lambda _a, _m: _Spec())
+        monkeypatch.setattr(loongforge_server, "_release_loader_cached_memory", lambda: None)
+        monkeypatch.setattr(loongforge_server, "_warmup_model", lambda _s: warmed.append(True))
+        monkeypatch.setattr(loongforge_server, "GenericPredictActionPolicy", _FakePolicy)
+        monkeypatch.setattr(loongforge_server, "start_health_server", lambda *_a: None)
+        monkeypatch.setattr(loongforge_server, "PolicyServer", _FakeServer)
+
+        loongforge_server.main()
+        assert bool(warmed) is expect_warmup
+        assert served == [True]
+
+
+@pytest.mark.parametrize("protocol", ["original2000", "robodojo_ee16"])
+def test_from_pretrained_prechecks_mutable_config_default_tokenizer_and_wan_files(
+    api, monkeypatch, tmp_path, protocol,
+):
+    """from_pretrained must re-validate mutated configs, default tokenizer overrides, and Wan files before reading stats."""
+    model_dir = tmp_path / "wan"
+    default_tok = model_dir / "google" / "umt5-xxl"
+    other_tok = tmp_path / "other_tok"
+    default_tok.mkdir(parents=True)
+    other_tok.mkdir(parents=True)
+    action_pt = tmp_path / "action.pt"
+    video_pt = tmp_path / "video.pt"
+    stats_json = tmp_path / "dataset_stats.json"
+    for f in (action_pt, video_pt, stats_json):
+        f.write_bytes(b"placeholder")
+    wan_files = (
+        "Wan2.1_VAE.pth",
+        "models_t5_umt5-xxl-enc-bf16.pth",
+        "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
+    )
+    for name in wan_files:
+        (model_dir / name).write_bytes(b"placeholder")
+
+    stats_calls = []
+    monkeypatch.setattr(api.norm, "load_dataset_stats_from_json", lambda p: stats_calls.append(p))
+
+    def _make_cfg():
+        if protocol == "robodojo_ee16":
+            cfg = _robodojo_cfg(api)
+            cfg.model_id = str(model_dir)
+            cfg.video_checkpoint_path = str(video_pt)
+            cfg.dataset_statistics_path = str(stats_json)
+            cfg.tokenizer_model_id = ""
+            return cfg
+        return api.infer.VPP2InferConfig(
+            model_id=str(model_dir),
+            video_checkpoint_path=str(video_pt),
+            dataset_statistics_path=str(stats_json),
+            tokenizer_model_id="",
+        )
+
+    # 1. Post-construction mutation of frozen fields must fail before touching stats/weights.
+    mutated = _make_cfg()
+    mutated.seed = 9
+    with pytest.raises(ValueError):
+        api.infer.VPP2InferModel.from_pretrained(
+            mutated, checkpoint_path=str(action_pt), stats_path=str(stats_json), device="cpu",
+        )
+    assert stats_calls == []
+
+    # 2. Unset tokenizer_model_id still resolves model_id/google/umt5-xxl and rejects differing overrides.
+    cfg_tok = _make_cfg()
+    with pytest.raises(ValueError, match="tokenizer override"):
+        api.infer.VPP2InferModel.from_pretrained(
+            cfg_tok, checkpoint_path=str(action_pt), stats_path=str(stats_json),
+            device="cpu", tokenizer_path=str(other_tok),
+        )
+    assert stats_calls == []
+
+    Args = sys.modules["loongforge.evaluation.embodied.servers.eval_server_config"].EvalServerArgs
+    exec_steps = 24 if protocol == "robodojo_ee16" else 10
+    bad_args = Args(
+        model_type="vpp2", ckpt_path=str(action_pt), dataset_statistics_path=str(stats_json),
+        device="cpu", chunk_execute_steps=exec_steps, tokenizer_path=str(other_tok),
+    )
+    with pytest.raises(ValueError, match="tokenizer override"):
+        api.factory.VPP2ModelFactory.build(cfg_tok, bad_args)
+    assert stats_calls == []
+
+    # 3. Missing required Wan2.1 encoder weights (VAE / T5 / CLIP) must fail before reading stats.
+    (model_dir / "Wan2.1_VAE.pth").unlink()
+    cfg_missing_vae = _make_cfg()
+    with pytest.raises(FileNotFoundError, match="Wan2.1_VAE.pth"):
+        api.infer.VPP2InferModel.from_pretrained(
+            cfg_missing_vae, checkpoint_path=str(action_pt), stats_path=str(stats_json), device="cpu",
+        )
+    assert stats_calls == []

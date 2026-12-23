@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import logging
+from typing import Protocol, runtime_checkable
 
 import torch
 import torch._dynamo
 import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from loongforge.engines.torch.fp8.config import fp8_weight_enabled
 from .activation_checkpointing import apply_activation_checkpointing
 from .context import DistributedContext
 
@@ -25,11 +27,20 @@ from .fsdp_utils import (
     fully_shard_unit,
     resolve_wrap_runs,
 )
-from .fp8_utils import apply_fp8_linear_conversion
+from loongforge.engines.torch.fp8 import apply_fp8_linear_conversion
 from .utils import filter_kwargs, is_mixed_param_dtype
 
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _FSDPStorageCast(Protocol):
+    """Models that encode inputs internally keep compute precision separate from storage."""
+
+    def cast_for_fsdp(self, *, storage_dtype: torch.dtype, compute_dtype: torch.dtype) -> None: ...
+
+    def set_fsdp_input_dtype(self, dtype: torch.dtype) -> None: ...
 
 
 def wrap_model(model: nn.Module, training_args, ctx: DistributedContext) -> nn.Module:
@@ -98,6 +109,15 @@ def _wrap_fsdp(
         _register_delta_fp8_allgather(model, training_args)
         return model
 
+    primary = fp8_weight_enabled(training_args)
+    if primary:
+        from loongforge.engines.torch.fp8.primary_te_storage import install_primary_linears, validate_primary_runtime
+
+        validate_primary_runtime(training_args)
+        model.to(device=ctx.device)
+        mesh = build_fsdp_device_mesh(training_args, ctx)
+        model._primary_fp8_shards = install_primary_linears(model, mesh, ctx.world_size)
+
     # Storage dtype is decoupled from ``--dtype``: ``--dtype`` also drives the
     # autocast dtype in the trainer, so keeping fp32 master weights under bf16
     # compute requires a separate knob. ``build_mp_policy`` mirrors this by
@@ -108,10 +128,21 @@ def _wrap_fsdp(
 
         storage_dtype = parse_dtype_from_str(training_args.fsdp_original_param_dtype)
 
-    if not is_mixed_param_dtype(model, trainable_only=False):
-        model.to(dtype=storage_dtype)
+    mixed = is_mixed_param_dtype(model, trainable_only=False)
+    encoder = model if isinstance(model, _FSDPStorageCast) else None
+    if not mixed:
+        if encoder is not None:
+            encoder.cast_for_fsdp(storage_dtype=storage_dtype, compute_dtype=dtype)
+        elif not primary:
+            model.to(dtype=storage_dtype)
 
+    # A storage cast can leave pinned towers at a different dtype. Resolve
+    # the policy once, against the parameters FSDP will actually shard.
     wrap_ctx = FSDPWrapContext.create(model, training_args, ctx)
+    if encoder is not None:
+        param_dtype = wrap_ctx.fsdp_kwargs["mp_policy"].param_dtype
+        if param_dtype is not None or not mixed:
+            encoder.set_fsdp_input_dtype(param_dtype or storage_dtype)
 
     runs = resolve_wrap_runs(model, training_args, wrap_ctx.ignored_params)
     # Deepest first so inner units claim their parameters before outer ones.
@@ -224,7 +255,24 @@ def _wrap_ddp(model: nn.Module, training_args, ctx: DistributedContext, dtype: t
         "batched_grad_copy": training_args.ddp_batched_grad_copy,
     }
 
+    if fp8_weight_enabled(training_args):
+        # TE blockwise weights cannot be viewed by DDP's constructor broadcast.
+        # Require the public opt-out instead of process-global monkeypatching.
+        supported_kwargs = filter_kwargs(DDP, ddp_kwargs)
+        if "init_sync" not in supported_kwargs:
+            raise RuntimeError(
+                "FP8 primary weights require a PyTorch DDP version supporting "
+                "init_sync=False. Upgrade PyTorch or use --no-fp8-param."
+            )
+        if training_args.ddp_init_sync:
+            logger.warning(
+                "FP8 primary weights automatically disable DDP init_sync. "
+                "All ranks must load identical weights and buffers with identical "
+                "parameter layouts; DDP will not verify or synchronize them."
+            )
+        ddp_kwargs["init_sync"] = False
     ddp_model = DDP(model, **filter_kwargs(DDP, ddp_kwargs))
+    ctx.data_parallel_group = ddp_model.process_group
     if training_args.ddp_comm_hook:
         if training_args.ddp_comm_hook == "fp8_a2a_allgather_hook":
             # Preflight here, not in the hook: an unsupported device, backend or

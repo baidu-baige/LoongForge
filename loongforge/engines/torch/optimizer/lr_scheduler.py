@@ -5,6 +5,7 @@
 
 import logging
 import math
+import numbers
 from collections.abc import Iterable
 from typing import Dict, List
 
@@ -298,9 +299,29 @@ def build_param_groups(model: nn.Module, training_args) -> List[Dict]:
     return groups
 
 
+def resolve_warmup_start_factor(args) -> float | None:
+    """Validate the optional override for both CLI and direct scheduler callers."""
+    factor = getattr(args, "lr_warmup_start_factor", None)
+    if factor is None:
+        return None
+    if args.lr_decay_style != "linear_warmup_cosine_annealing":
+        raise ValueError("--lr-warmup-start-factor requires linear_warmup_cosine_annealing")
+    if isinstance(factor, bool) or not isinstance(factor, numbers.Real) or not 0 < factor <= 1:
+        raise ValueError(f"--lr-warmup-start-factor must be a number in (0, 1], got {factor!r}")
+    # The scheduler reserves at least one step for cosine decay.
+    steps = int(args.lr_decay_iters or args.train_iters)
+    if int(args.lr_warmup_iters) <= 0 or steps <= 1:
+        raise ValueError(
+            "--lr-warmup-start-factor requires positive effective warmup steps "
+            f"(got lr_warmup_iters={args.lr_warmup_iters}, scheduler_steps={steps})"
+        )
+    return float(factor)
+
+
 def build_scheduler(optimizer, training_args):
     """Build LR scheduler from CLI training_args."""
     style = training_args.lr_decay_style
+    factor = resolve_warmup_start_factor(training_args)
 
     if style == "lambda_linear":
 
@@ -321,7 +342,7 @@ def build_scheduler(optimizer, training_args):
         return LambdaLR(optimizer, _scheduler.schedule)
 
     if style == "linear_warmup_cosine_annealing":
-        # Keep identical to FastWAM's Trainer._build_scheduler for LR parity.
+        # FastWAM starts at 1 / warmup_steps unless the recipe supplies a factor.
         total_steps = max(int(training_args.lr_decay_iters or training_args.train_iters), 1)
         warmup_steps = min(max(int(training_args.lr_warmup_iters), 0), total_steps - 1)
         main_scheduler = CosineAnnealingLR(
@@ -333,7 +354,7 @@ def build_scheduler(optimizer, training_args):
             return main_scheduler
         warmup_scheduler = LinearLR(
             optimizer,
-            start_factor=1.0 / warmup_steps,
+            start_factor=1.0 / warmup_steps if factor is None else factor,
             end_factor=1.0,
             total_iters=warmup_steps,
         )

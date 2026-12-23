@@ -11,6 +11,10 @@ benchmark:
   task_config: demo_clean
   start_seed: 100000
   episodes_per_task: 10
+  # Per-task limits from RoboTwin's task_config/_eval_step_limit.yml (400-1700);
+  # max_steps is ignored while this is true. Set it to false to cap every task at
+  # max_steps (300 reproduces the earlier LeRobot 0.5.2 protocol).
+  use_official_step_limits: true
   max_steps: 300
   disable_expert_check: false
   action_bridge: pi05_aloha_14d

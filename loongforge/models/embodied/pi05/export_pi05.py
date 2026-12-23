@@ -79,7 +79,7 @@ TIED_EMBEDDING_KEY = "paligemma_with_expert.paligemma.lm_head.weight"
 
 # ---------------------------------------------------------------------
 # G9: the field names PhyAI declares, inlined so that nothing here
-# imports PhyAI. ``test_arch_export.py`` parses
+# imports PhyAI. ``test_composable_export.py`` parses
 # ``models/pi05/configuration_pi05.py`` with ``ast`` and compares these
 # sets field by field.
 # ---------------------------------------------------------------------

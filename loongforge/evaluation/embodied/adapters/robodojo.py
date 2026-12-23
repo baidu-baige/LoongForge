@@ -32,7 +32,7 @@ ROBODOJO_JOINT_LAYOUT = (
     ("right_ee_joint_state", 1),
 )
 ROBODOJO_JOINT_DIM = sum(dim for _, dim in ROBODOJO_JOINT_LAYOUT)
-ROBODOJO_ACTION_SPACES = ("joint14", "ee20")
+ROBODOJO_ACTION_SPACES = ("joint14", "ee16", "ee20")
 # RoboDojo control rate: one action is interpolated over 10 physics steps of 4 ms.
 ROBODOJO_CONTROL_HZ = 25
 
@@ -119,6 +119,19 @@ def rotate6d_to_quat(vec6: np.ndarray) -> np.ndarray:
     return np.concatenate([quat[..., 3:4], quat[..., :3]], axis=-1).astype(np.float32)
 
 
+def ee16_to_action_dict(ee16: Sequence[float]) -> Dict[str, np.ndarray]:
+    """Split a 16-D absolute ee command (left pose7+grip1, right pose7+grip1) into RoboDojo's float32 ee action dict."""
+    vector = np.asarray(ee16, dtype=np.float32).reshape(-1)
+    if vector.size != 16:
+        raise ValueError(f"ee16 action must have 16 values, got {vector.size}")
+    return {
+        "left_ee_pose": vector[0:7].copy(),
+        "left_ee_joint_state": vector[7:8].copy(),
+        "right_ee_pose": vector[8:15].copy(),
+        "right_ee_joint_state": vector[15:16].copy(),
+    }
+
+
 def ee20_to_action_dict(ee20: Sequence[float]) -> Dict[str, List[float]]:
     """Split a 20-D ee6d command into RoboDojo's ee-control action dict (grippers passed through)."""
     vector = np.asarray(ee20, dtype=np.float32).reshape(-1)
@@ -168,7 +181,7 @@ class RoboDojoAdapter(BaseBenchmarkAdapter):
         self.env_cfg_type = env_cfg_type
         self.seed = int(seed)
         self.action_space = action_space
-        expected = ROBODOJO_JOINT_DIM if action_space == "joint14" else 20
+        expected = {"joint14": ROBODOJO_JOINT_DIM, "ee16": 16, "ee20": 20}[action_space]
         self.action_channel_ids = None if action_channel_ids is None else [int(i) for i in action_channel_ids]
         if self.action_channel_ids is not None and len(self.action_channel_ids) != expected:
             raise ValueError(
@@ -181,7 +194,7 @@ class RoboDojoAdapter(BaseBenchmarkAdapter):
         state = env_obs.get("state") or {}
         joint = pack_joint_state(state)
         state_raw: Dict[str, Any] = {"joint": joint}
-        if self.action_space == "ee20":
+        if self.action_space in ("ee16", "ee20"):
             state_raw.update(ee_state(state))
         return {
             "instruction": str(context["instruction"]),
@@ -223,6 +236,8 @@ class RoboDojoAdapter(BaseBenchmarkAdapter):
                     f"action_channel_ids {self.action_channel_ids} exceed the model action size {raw.size}"
                 )
             raw = raw[self.action_channel_ids]
+        if self.action_space == "ee16":
+            return ee16_to_action_dict(raw)
         if self.action_space == "ee20":
             return ee20_to_action_dict(raw)
         return joint14_to_action_dict(raw)

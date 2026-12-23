@@ -191,6 +191,7 @@ class FastWAMLinearNormalizeTransform(BaseTransform):
 
 
 @register_transform_builder("fastwam")
+@register_transform_builder("fastwam_composable")
 def build_fastwam_transforms(ctx: TransformBuilderContext):
     """Build FastWAM-specific per-sample transforms."""
     from loongforge.data.embodied.transforms.utils.action_transform import ActionTransform

@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
+
+import pytest
 
 from loongforge.evaluation.embodied.metrics.repro_compare import compare_results
 from loongforge.evaluation.embodied.metrics.report import write_eval_report
@@ -200,3 +203,69 @@ def test_compare_results_handles_calvin_sequences(tmp_path: Path) -> None:
     assert result["match"] is False
     assert result["changed_records"][0]["key"] == ("calvin", "task_D_D", "sequence", 0)
     assert result["left_suite_summary"][0]["n_episodes"] == 1
+
+
+@pytest.mark.parametrize("has_records", [False, True])
+def test_expected_counts_report_fully_missing_suites(has_records: bool) -> None:
+    expected = {
+        ("libero", "libero_goal"): {0: 1},
+        ("libero", "libero_object"): {2: 3, 5: 4},
+        ("calvin", "task_D_D"): {0: 0},
+    }
+    records = []
+    if has_records:
+        records = [
+            {"benchmark": "libero", "task_suite": "libero_goal", "task_id": 0, "episode_idx": 0, "success": 1},
+            {"benchmark": "robotwin", "task_suite": "stack", "task_id": 0, "episode_idx": 0, "success": 0},
+        ]
+
+    rows = summarize_suites(iter(records), min_episodes=9, expected_counts=expected)
+    suites = {(row["benchmark"], row["task_suite"]): row for row in rows}
+    assert set(suites) == set(expected) | ({("robotwin", "stack")} if has_records else set())
+    missing = suites[("libero", "libero_object")]
+    assert missing["n_tasks"] == 2
+    assert missing["n_records"] == missing["n_episodes"] == missing["successes"] == 0
+    assert missing["infra_failed"] == 0
+    assert missing["success_rate"] == 0.0
+    assert missing["success_ci95_low"] == missing["success_ci95_high"] == 0.0
+    assert missing["episode_floor_met"] is False
+    assert missing["episode_floor_violations"] == "task2:0;task5:0"
+    assert suites[("libero", "libero_goal")]["episode_floor_met"] is has_records
+    assert suites[("calvin", "task_D_D")]["episode_floor_met"] is True
+
+    violations = validate_episode_floor(iter(records), 9, expected_counts=expected)
+    missing_tasks = [item for item in violations if item["task_suite"] == "libero_object"]
+    assert missing_tasks == [
+        {"benchmark": "libero", "task_suite": "libero_object", "task_id": 2, "n_episodes": 0, "min_required_episodes": 3},
+        {"benchmark": "libero", "task_suite": "libero_object", "task_id": 5, "n_episodes": 0, "min_required_episodes": 4},
+    ]
+    assert not any(item["benchmark"] == "calvin" for item in violations)
+
+
+def test_empty_result_report_preserves_expected_coverage(tmp_path: Path) -> None:
+    results_path = tmp_path / "results.jsonl"
+    results_path.write_text("", encoding="utf-8")
+    expected = {("libero", "libero_goal"): {0: 2}}
+
+    outputs = write_eval_report(results_path, tmp_path / "report", expected_counts=expected)
+    violations = json.loads(Path(outputs["episode_floor_violations_path"]).read_text(encoding="utf-8"))
+    assert violations == [
+        {"benchmark": "libero", "task_suite": "libero_goal", "task_id": 0, "n_episodes": 0, "min_required_episodes": 2}
+    ]
+    assert "| libero | libero_goal |" in Path(outputs["report_path"]).read_text(encoding="utf-8")
+
+    summary_path = tmp_path / "suites.csv"
+    write_suite_summary_csv(summary_path, [], expected_counts=expected)
+    with summary_path.open(encoding="utf-8", newline="") as summary_file:
+        rows = list(csv.DictReader(summary_file))
+    assert len(rows) == 1
+    assert rows[0]["n_tasks"] == "1"
+    assert rows[0]["n_episodes"] == "0"
+    assert rows[0]["episode_floor_met"] == "False"
+    assert rows[0]["episode_floor_violations"] == "task0:0"
+
+
+@pytest.mark.parametrize("expected", [None, {}])
+def test_empty_results_without_expected_suites_remain_empty(expected: dict | None) -> None:
+    assert summarize_suites([], expected_counts=expected) == []
+    assert validate_episode_floor([], 1, expected_counts=expected) == []
