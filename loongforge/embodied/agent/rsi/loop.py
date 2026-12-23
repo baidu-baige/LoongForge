@@ -419,11 +419,10 @@ class Loop:
                 "skills_retrieved": [entry["id"] for entry in self.skill_cards],
                 "skills_bundled": proposal.skill_ids,
                 "knowledge_retrieved": [entry["id"] for entry in self.knowledge],
-                "knowledge_reported": proposal.knowledge_ids,
+                "knowledge_shown": proposal.knowledge_ids,
             }, indent=2), encoding="utf-8")
-        if self.knowledge:
-            self.knowledge_uses[str(version)] = proposal.knowledge_feedback
-            (self.out / "knowledge_report.json").write_text(json.dumps(self.knowledge_uses, indent=2))
+        if proposal.knowledge_ids:
+            self.knowledge_uses[str(version)] = {"shown": proposal.knowledge_ids}
         if proposal.driver is not None:
             (self.out / "evolve" / f"v{version:03d}_driver.py").write_text(proposal.driver)
             self.skill_uses[str(version)] = proposal.skill_ids
@@ -615,6 +614,16 @@ class Loop:
                 return gate.Decision(False, f"incomplete/invalid development evidence: {problem}")
         return gate.decide(best, candidate)
 
+    def _review_knowledge(self, version, report):
+        from loongforge.embodied.agent.rsi.knowledge import review
+
+        entry = self.knowledge_uses.get(str(version))
+        if entry:
+            entries = [k for k in self.knowledge if k["id"] in entry["shown"]]
+            entry.update(review(self, self.args.task, entries, self.program_path(version).read_text(),
+                                report, self.out / "knowledge_reviews" / f"v{version:03d}"))
+            (self.out / "knowledge_report.json").write_text(json.dumps(self.knowledge_uses, indent=2))
+
     def _discover_knowledge(self, version, report, cycle=None):
         from loongforge.embodied.agent.rsi.knowledge import discover
 
@@ -647,6 +656,7 @@ class Loop:
         else:
             plan = self.write_version(version, None, None, [])
         best_report = self.evaluate(version, self.split.dev)
+        self._review_knowledge(version, best_report)
         best_version = version
         if self.experience is not None or self.skill_library is not None or self.knowledge_library is not None:
             baseline = self._decide(None, best_report)
@@ -707,6 +717,7 @@ class Loop:
                     continue
                 break
             report = self.evaluate(version, self.split.dev)
+            self._review_knowledge(version, report)
             decision = self._decide(best_report, report)
             self._archive_experience(version, report, plan, decision)
             self.record(
@@ -781,13 +792,13 @@ class Loop:
             summary["knowledge"] = {
                 "retrieved": [{key: entry[key] for key in ("id", "topic", "name", "origin")} for entry in self.knowledge],
                 "reported_by_version": self.knowledge_uses,
+                "usage": self.knowledge_usage,
             }
             if self.knowledge_verify:
                 if discovery is None:
                     discovery = self._discover_knowledge(best_version, best_report)
                 summary["knowledge"]["discovery"] = discovery
                 summary["served_models"] = sorted(self.served)
-                summary["knowledge"]["usage"] = self.knowledge_usage
         summary["seconds"] = round(time.time() - started, 1)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
         logger.info("done: best is v%03d (%s), %.0fs", best_version, best_report.headline(), summary["seconds"])

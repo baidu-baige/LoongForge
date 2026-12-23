@@ -36,8 +36,22 @@ def test_feedback_is_scoped_to_visible_entries():
     assert knowledge.render_prompt([knowledge.candidate(PATTERN, SOURCE)], 10) == ("", [])
 
 
-@pytest.mark.parametrize("transfer", [False, True])
-def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
+@pytest.mark.parametrize("gap,height,help_calls", [(0.5, 0.9, 0), (0.3, 0.82, 0), (0.3, 0.9, 1)])
+def test_unreliable_lift_is_not_evidence(tmp_path, gap, height, help_calls):
+    from types import SimpleNamespace
+
+    episode = SimpleNamespace(directory=tmp_path, valid=True, help_calls=help_calls, steps=2, layout=1)
+    moves = [
+        dict(api="move", result={"executed_steps": 1}, targets={"left_gripper": 0},
+             before={"left_gripper": before}, measured={"left_gripper": opening, "left_z": z}, steps=step)
+        for step, before, opening, z in [(1, 1, 0.3, 0.8), (2, 0.3, gap, height)]
+    ]
+    (tmp_path / "trace.jsonl").write_text("\n".join(map(json.dumps, moves)))
+    assert knowledge.measured_lift(episode) is None
+
+
+@pytest.mark.parametrize("transfer,partial", [(False, False), (True, False), (False, True)])
+def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer, partial):
     seed = tmp_path / "seed.py"
     seed.write_text(SOURCE)
     library = tmp_path / "lib"
@@ -46,13 +60,16 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
 
     def answer(k):
         return {
-            "content": f"PLAN: apply pattern\nKNOWLEDGE: {k} useful lift\n```python\ndef run(api):\n    api.move(left_z=0.9)\n```"
+            "content": f"PLAN: apply pattern\nKNOWLEDGE: {k} wrong premature\n```python\ndef run(api):\n    api.move(left_z=0.9)\n```"
         }
 
-    replies = [{"content": json.dumps(raw)}, answer(first)]
-    if transfer:
-        replies.extend([{"content": f"```python\n{SOURCE}```"}, answer(first)])
-    llm = ScriptedLLM(replies + [answer(second), answer(second), answer(first)])
+    def reviewed(k):
+        return {"content": f"KNOWLEDGE: {k} useful lift observed in first layout"}
+
+    replies = [{"content": json.dumps(raw)}, answer(first), reviewed(first)]
+    if not partial:
+        replies += [answer(second), reviewed(second)] * 2
+    llm = ScriptedLLM(replies + [answer(first), reviewed(first)])
     monkeypatch.setattr(loop, "LLMClient", lambda config: llm)
     monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
 
@@ -61,6 +78,8 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
         hits = 3 if "candidate_2" in str(directory) else 4
         if "knowledge_verification" not in directory.parts:
             hits = 5 if transfer and directory.name == "v001" else 6
+            if partial:
+                hits = 0
         if "transfer" in directory.parts:
             assert kwargs["task"] == "stack_blocks_random"
             assert layouts == list(range(10))
@@ -71,6 +90,13 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
             out = directory / self.args.suite / kwargs.get("task", self.args.task) / f"init{layout}"
             out.mkdir(parents=True)
             (out / "program.py").write_text(text)
+            if partial and (i < 3 or "knowledge_verification" in directory.parts):
+                moves = [
+                    dict(api="move", result={"executed_steps": 1}, targets={"left_gripper": 0},
+                         before={"left_gripper": gap}, measured={"left_gripper": 0.3, "left_z": z}, steps=step)
+                    for step, gap, z in [(1, 1, 0.8), (2, 0.3, 0.9)]
+                ]
+                (out / "trace.jsonl").write_text("\n".join(map(json.dumps, moves)))
             (out / "result.json").write_text(
                 json.dumps(
                     {
@@ -121,7 +147,8 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
         args.append("--until-knowledge")
         program = {"content": f"```python\n{SOURCE}```"}
         llm = ScriptedLLM([program, {"content": "[]"}, program, {"content": json.dumps(raw)},
-                           answer(first), program, answer(first), answer(first)])
+                           answer(first), reviewed(first), program, answer(first), reviewed(first),
+                           answer(first), reviewed(first)])
     source = build("stack_blocks", *args)
     summary = source.run()
     root = source.out / "knowledge_verification"
@@ -132,15 +159,21 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer):
         assert summary["rounds_done"] == 2
         root = root / "cycle_0003"
     gate = json.loads((root / "extraction_gate.json").read_text())
-    assert gate["passed"] and gate["rate"] == 0.6
+    assert gate["passed"] and gate["rate"] == (0 if partial else 0.6)
     results = summary["knowledge"]["discovery"]
-    assert [x["status"] for x in results] == (["published"] if transfer else ["published", "refuted"])
+    assert results[0]["status"] == "published"
+    assert "results" in (root / "candidate_1/attempt1/review_prompt.json").read_text()
     if transfer:
         pair = results[0]["transfer"]
         assert pair["control"]["judged"] == pair["knowledge"]["judged"] == 10
         assert pair["gained"] == [6, 7] and pair["lost"] == [] and pair["delta_pp"] == 20
         assert not source.knowledge_library.retrieve("block", "stack_blocks_random", [9], 3)
+    elif partial:
+        assert len(gate["measured_lifts"]) == 3 and gate["mode"] == "grasp_lift"
+        assert len(results[0]["attempts"][0]["measured_lifts"]) == 4
+        assert results[1]["status"] == "void"
     else:
+        assert results[1]["status"] == "refuted"
         assert len(results[1]["attempts"]) == 2
     assert "private source" not in (root / "candidate_1/attempt1/prompt.txt").read_text()
     (path,) = library.rglob("*.md")

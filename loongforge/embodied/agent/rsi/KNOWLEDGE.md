@@ -11,23 +11,32 @@ python -m loongforge.embodied.agent.rsi.loop --task stack_bowls --dev 0-4 --hold
 For hier use --knowledge-library and matching --skill-context. For ablation set top-k to 0.
 Use fresh output directories. External seeds must not have seen reserved layouts.
 Extraction requires at least ten distinct, fully judged development layouts from the same best program.
-The minimum success fraction defaults to 0.6 across all those layouts. See `knowledge_verification/extraction_gate.json`.
+The whole-task success threshold defaults to 0.6. Below this threshold, three distinct failed
+layouts with unassisted measured lifts allow grasp-only proposals, even at zero task successes.
+The trace must show closure from an open gripper (>=0.8, command <=0.02), retained obstruction
+(opening 0.05 to 0.70, drift <=0.08) and a wrist rise of at least 5 cm. This is a proxy,
+not proof of object identity or placement. See `knowledge_verification/extraction_gate.json`.
 Up to three patterns per run. Each has a trigger, steps, a 1–20 line extract from the selected
 program, explanation, limits and recovery. Extraction reads development history only.
 Candidates stay in knowledge_verification/. Each gets a fresh program and at most one rewrite
 on five reserved layouts. Publication requires zero runtime help, at least 4/5 successes and a
-useful self-report for that ID. This measures same-task reproduction.
+useful post-execution review for that ID. Grasp-only proposals also require measured lifts
+on four successful verification layouts. This measures same-task reproduction.
 
 For paired transfer specify a related, different task and ten fresh layouts as above. Each candidate that
 passes reproduction gets two fresh target programs, one without memory and one shown only the candidate.
-Both run on the same ten layouts with zero runtime help. The target program must rate the pattern useful,
+Both run on the same ten layouts with zero runtime help. The post-run review must rate the pattern useful,
 win at least eight layouts and retain every control success for publication. A tie can pass but shows no gain.
 Check `knowledge_verification/candidate_N/transfer.json` for both reports, gained and lost layouts and the
 percentage-point difference. Target results are never supplied to the writer for repairs.
 Published Markdown files live under topic/document-sha256.md with provenance, layout exposure and scores.
 Topics: localize, grasp, transport, manipulation, recovery, general. Retrieval filters compatibility
-and exposure and deduplicates patterns. knowledge_report.json records shown IDs and writer
-self-reports (useful, misleading, wrong, not-applicable). Review with lineage; grades do not
+and exposure and deduplicates patterns. knowledge_report.json records shown IDs and post-run
+grades (useful, misleading, wrong, not-applicable). A separate model call reviews the executed
+program, layout results and stdout after each development version shown knowledge, each
+verification attempt and each paired treatment (including control results). No holdout is graded.
+Inspect review_prompt.json, review_reply.txt and review.json under knowledge_reviews/vNNN
+or the corresponding verification/transfer directory. Review with lineage; grades do not
 modify the library. Hier reports knowledge_id on delegated actions. Old Method cards are not imported.
 
 

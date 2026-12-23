@@ -81,7 +81,6 @@ class Proposal:
     driver: Optional[str] = None
     skill_ids: List[str] = field(default_factory=list)
     knowledge_ids: List[str] = field(default_factory=list)
-    knowledge_feedback: Dict[str, Any] = field(default_factory=dict)
 
 
 JUDGING = (
@@ -335,14 +334,12 @@ def propose(
         text += experience_text
     shown_knowledge = []
     if knowledge:
-        from loongforge.embodied.agent.rsi.knowledge import grades, render_prompt
+        from loongforge.embodied.agent.rsi.knowledge import render_prompt
 
         appendix, shown_knowledge = render_prompt(knowledge)
         if shown_knowledge:
             text += appendix
-            system += ("\nBefore the Python block report each consultation as a separate line: "
-                       "KNOWLEDGE: <full-id> <useful|misleading|wrong|not-applicable> <reason>. "
-                       "Mark useful only when you applied the pattern. Snippets are not installed functions.")
+            system += "\nSnippets are not installed functions. Log observable outcomes of applied patterns."
     if skill_cards:
         from loongforge.embodied.agent.rsi.skills import compose, prompt_context
 
@@ -375,7 +372,6 @@ def propose(
         except (ValueError, SyntaxError) as exc:
             problem = str(exc)
         if problem is None:
-            feedback = grades(reply_text, shown_knowledge) if shown_knowledge else {}
             return Proposal(
                 source=source,
                 plan=plan,
@@ -388,8 +384,7 @@ def propose(
                 },
                 driver=driver,
                 skill_ids=skill_ids,
-                knowledge_ids=[key for key, row in feedback.items() if row["grade"] == "useful"],
-                knowledge_feedback={"shown": shown_knowledge, "grades": feedback} if shown_knowledge else {},
+                knowledge_ids=shown_knowledge,
             )
         logger.warning("model reply rejected: %s", problem)
         messages.append({"role": "assistant", "content": reply_text})
