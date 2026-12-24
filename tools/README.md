@@ -11,6 +11,7 @@ is one tool; see its own README for usage.
 | [`mcore_checkpoint_convert/`](./mcore_checkpoint_convert) | Offline HuggingFace ↔ Mcore checkpoint conversion (LLM/VLM, MoE expert merge, FP8) |
 | [`mcore_bridge/`](./mcore_bridge) | Online HuggingFace ↔ Mcore checkpoint bridge (distributed save/load) used by the training runtime |
 | [`torch_dcp_convert/`](./torch_dcp_convert) | Consolidate a Torch DCP (distributed checkpoint) into a single-file `.safetensors`/`.pt` |
+| [`set_first_forward_rng/`](./set_first_forward_rng) | Set each PyTorch rank's RNG once before its first training forward |
 | [`te_parallel_benchmark/`](./te_parallel_benchmark) | Benchmark TransformerEngine parallel layers under TP/EP and emit an adaptive-FP8 policy |
 | [`panpipe_boundary_solver/`](./panpipe_boundary_solver) | Compute non-uniform sequence chunk boundaries for PanPipe offline using model and parallelism settings |
 | [`llm_data_preprocess/`](./llm_data_preprocess) | Tokenize & pack LLM pretrain / SFT corpora into training-ready datasets (Megatron-indexed for pretrain, tokenized HF dataset for SFT) |
