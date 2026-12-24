@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 
 import torch
 import torch.nn as nn
@@ -253,6 +254,7 @@ class DMuonOptimizerAdapter(torch.optim.Optimizer):
         self._model = model
         self._scheduler_peak_lr = scheduler_peak_lr
         self.last_dmuon_clip_stats = None
+        self.last_clip_metrics: dict[str, float] = {}
         self._refresh_public_optimizer_state()
         self._hook_for_profile = None
         self._root_optimizer_prefetch = root_optimizer_prefetch
@@ -278,7 +280,8 @@ class DMuonOptimizerAdapter(torch.optim.Optimizer):
         return getattr(optimizer, name)
 
     def zero_grad(self, set_to_none: bool = True):
-        """Zero grad."""
+        """Start a new accumulation window without the previous step's norms."""
+        self.last_clip_metrics = {}
         return self._optimizer.zero_grad(set_to_none=set_to_none)
 
     def step(self, closure=None):
@@ -458,7 +461,11 @@ class DMuonOptimizerAdapter(torch.optim.Optimizer):
         clip_stats = dmuon.clip_grad_norm_(self._optimizer, max_norm)
         self.last_dmuon_clip_stats = clip_stats.as_dict()
         dmuon_norm = float(clip_stats.total_norm)
-        return float((fsdp_norm**2 + dmuon_norm**2) ** 0.5)
+        self.last_clip_metrics = {"fsdp_norm": fsdp_norm, "dmuon_norm": dmuon_norm}
+        # hypot gives infinity precedence over NaN. Preserve either group's NaN for reporting.
+        if math.isnan(fsdp_norm) or math.isnan(dmuon_norm):
+            return math.nan
+        return math.hypot(fsdp_norm, dmuon_norm)
 
 
 def build_dmuon_optimizer(

@@ -11,7 +11,7 @@ import torch.nn as nn
 from torch.distributed.optim import ZeroRedundancyOptimizer
 from loongforge.engines.torch.distributed.utils import is_rank_zero, unwrap_model
 from loongforge.engines.torch.optimizer.lr_scheduler import build_param_groups
-from loongforge.engines.torch.optimizer.dmuon import build_dmuon_optimizer
+from loongforge.engines.torch.optimizer.dmuon import DMuonOptimizerAdapter, build_dmuon_optimizer
 from loongforge.engines.torch.optimizer.muon_builder import build_muon_optimizer_from_args, muon_route
 
 try:
@@ -298,6 +298,13 @@ def _build_plain_muon_optimizer(model: nn.Module, training_args) -> torch.optim.
             ", ".join(sorted(str(dtype) for dtype in dtypes)),
         )
     return build_muon_optimizer_from_args(muon_parameters, adamw_parameters, training_args)
+
+
+def add_clip_metrics(optimizer: torch.optim.Optimizer, metrics: dict) -> None:
+    """Append group norms from this clipping pass, preserving existing model metrics."""
+    if isinstance(optimizer, DMuonOptimizerAdapter):
+        for key, value in optimizer.last_clip_metrics.items():
+            metrics.setdefault(key, value)
 
 
 def build_optimizer(model: nn.Module, training_args) -> torch.optim.Optimizer:
