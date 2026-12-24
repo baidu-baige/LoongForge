@@ -44,7 +44,7 @@ def run(capsys, probe: str, model_type: str, *options: str) -> str:
     return capsys.readouterr().out
 
 
-@pytest.mark.parametrize("model_type", MODEL_TYPES)
+@pytest.mark.parametrize("model_type", (*MODEL_TYPES, "wall_wm_2_0_vap"))
 def test_the_keys_probe_prints_the_geometry_and_the_state_dict(capsys,
                                                                model_type):
     """Every stream, condition and head is named, and keys carry shapes."""
@@ -59,6 +59,28 @@ def test_the_keys_probe_prints_the_geometry_and_the_state_dict(capsys,
         assert f"stream {stream.name}:" in out
         assert f"blocks.{stream.name}." in out
     assert out.count("\n") > 100
+
+
+def test_keys_probe_respects_paired_stream_names_and_recipe_depth(capsys):
+    recipe = REPO / "configs/models/arch/wall_wm_2_0_vap.yaml"
+    out = run(capsys, "keys", "wall_wm_2_0_vap", "--config-file", str(recipe))
+    assert "action_dim=20 action_horizon=64" in out
+    assert "condition text: kind=CONCAT_TOKENS width=4096" in out
+    assert "blocks.video_text.blocks.29.pre_attn_module.main.q.weight" in out
+    assert "blocks.action.blocks.29.post_attn_module.main.weight" in out
+
+
+def test_paired_entry_and_joint_timesteps_follow_the_recipe(capsys):
+    recipe = REPO / "configs/models/arch/wall_wm_2_0_vap.yaml"
+    flags = ("--config-file", str(recipe))
+    entry = run(capsys, "entry", "wall_wm_2_0_vap", *flags)
+    assert "video_text: hidden=(2, 3184," in entry
+    assert "action: hidden=(2, 128," in entry
+    assert entry.count("rope=") == 2
+    out = run(capsys, "timestep", "wall_wm_2_0_vap", *flags)
+    assert out.count("matches_layout=True") == 2
+    assert "video_text: axes=('ptf_chunk',) shape=(2, 3120)" in out
+    assert "action: axes=('ptf_chunk',) shape=(2, 128)" in out
 
 
 def test_keys_probe_uses_the_recipe_action_vlm_slot_and_depth(capsys):

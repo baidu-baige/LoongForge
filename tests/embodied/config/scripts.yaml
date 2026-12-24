@@ -27,3 +27,5 @@ lingbot_va_robotwin_fsdp:          lingbot_va/finetuning/run_lingbot_va_robotwin
 xvla_ddp:                          xvla/finetuning/run_xvla_ddp_finetune.sh
 # --- lingbot_vla_v2 ---
 lingbot_vla_v2_tensor_wise:        lingbot_vla_v2/finetuning/run_lingbot_vla_v2_finetune.sh
+# --- WALL-WM 2.0 VAP ---
+wall_wm_2_0_vap_fsdp:              wall_wm_2_0_vap/finetuning/run_wall_wm_2_0_vap_fsdp_train.sh

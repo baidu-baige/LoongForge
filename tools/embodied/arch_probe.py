@@ -16,7 +16,7 @@ porting a legacy checkpoint onto the five-layer architecture:
 - ``timestep``: the per-token timestep tensor a stream expands a ``[B]`` draw
   into, next to the two legacy formulas it has to reproduce.
 
-The probes use provider specs with smaller stream widths and spatial grids.
+The probes shrink stream widths and preserve fixed geometry for joint noising.
 Pass ``--config-file`` to retain the training recipe's condition slots, heads
 and layer counts while building these smaller tensors.
 
@@ -24,8 +24,8 @@ Usage::
 
     PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \\
         --config-file configs/models/arch/internw0_delta.yaml
-    PYTHONPATH=. python -m tools.embodied.arch_probe entry fastwam
-    PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam
+    PYTHONPATH=. python -m tools.embodied.arch_probe entry wall_wm_2_0_vap
+    PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam_arch
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ import torch
 from loongforge.models.embodied.arch.factory.world_model import WorldModel
 from loongforge.models.embodied.arch.spec.core import get_provider, provider_names
 from loongforge.models.embodied.arch.spec.world import WorldModelSpec
-from loongforge.models.embodied.arch.streams.conditions import materialize_conditions, InjectionKind
+from loongforge.models.embodied.arch.streams.conditions import InjectionKind
 from loongforge.models.embodied.arch.streams.engine import JointAttentionEngine
 
 import loongforge.models.embodied.arch.factory  # noqa: F401
@@ -56,10 +56,25 @@ ACTION_DIM = 6
 # unequal: "residual width != attention width" is the normal case for the
 # action stream.
 TINY_NUM_LAYERS = 21
-TINY_STREAM_WIDTHS = {
-    "video": dict(residual_width=32, num_heads=2, head_dim=8, ffn_width=32),
-    "action": dict(residual_width=16, num_heads=2, head_dim=8, ffn_width=16),
-}
+
+
+def _probe_widths(spec: WorldModelSpec) -> dict[str, dict[str, int]]:
+    """Use the provider's stream names and retain fixed rotary axis widths."""
+    widths = {}
+    for stream in spec.streams:
+        width = 16 if stream.raw_ndim == 3 else 32
+        head_dim = stream.head_dim if "axes" in stream.impl.params else 8
+        widths[stream.name] = dict(residual_width=width, num_heads=2, head_dim=head_dim, ffn_width=width)
+    return widths
+
+
+def _probe_geometry(spec: WorldModelSpec) -> dict[str, int]:
+    """Shrink spatial dimensions unless packed memory requires the full patch grid."""
+    if spec.diffusion is not None and spec.diffusion.joint_noising is not None:
+        return {}
+    geo = spec.geometry
+    return dict(frame_height=2 * geo.vae_spatial_stride * geo.patch_size[1],
+                frame_width=2 * geo.vae_spatial_stride * geo.patch_size[2])
 
 
 def _recipe_probe_spec(model_type: str, config_file: Path) -> WorldModelSpec:
@@ -82,27 +97,17 @@ def _recipe_probe_spec(model_type: str, config_file: Path) -> WorldModelSpec:
     if config.model_type != model_type:
         raise ValueError(f"{config_file} selects model_type={config.model_type!r}, expected {model_type!r}")
     spec = config.build_spec()
-    geo = spec.geometry
-    geometry = dict(
-        config.geometry,
-        frame_height=2 * geo.vae_spatial_stride * geo.patch_size[1],
-        frame_width=2 * geo.vae_spatial_stride * geo.patch_size[2],
-    )
-    streams = {
-        stream.name: dict(config.streams.get(stream.name, {}), **TINY_STREAM_WIDTHS[stream.name])
-        for stream in spec.streams
-    }
+    geometry = {**config.geometry, **_probe_geometry(spec)}
+    streams = {name: {**config.streams.get(name, {}), **widths} for name, widths in _probe_widths(spec).items()}
     return replace(config, geometry=geometry, streams=streams).build_spec()
 
 
 def tiny_spec(model_type: str, config_file: Path | None = None) -> WorldModelSpec:
     """Return a provider's topology with its widths and geometry shrunk.
 
-    The pixel sizes are derived from the VAE stride rather than hardcoded,
-    because the three dual-stream models use different strides and a hardcoded
-    size fails the divisibility check for two of them. Four latent frames
-    rather than two, because InternW0-Delta declares ``condition_frames=3`` and
-    its ``TokenTimestep(clean_prefix=3)`` needs a fourth frame to carry noise.
+    The ordinary video path uses four latent frames so a clean prefix of
+    three still leaves a noisy frame. Joint noising retains the provider's
+    chunk lengths, spatial grid and action width.
 
     Args:
         model_type: A registered provider name.
@@ -113,29 +118,20 @@ def tiny_spec(model_type: str, config_file: Path | None = None) -> WorldModelSpe
     """
     if config_file is not None:
         return _recipe_probe_spec(model_type, config_file)
+    provider = get_provider(model_type)
+    spec = provider()
     scalars = {
         f"{stream}_{key}": value
-        for stream, widths in TINY_STREAM_WIDTHS.items()
+        for stream, widths in _probe_widths(spec).items()
         for key, value in dict(widths, num_layers=TINY_NUM_LAYERS).items()
     }
-    probe = get_provider(model_type)(action_width=ACTION_DIM, **scalars)
-    geo = probe.geometry
-    # The shrink goes through the provider's ``geometry=`` override rather
-    # than ``dataclasses.replace``: visibility and the flow heads are derived
-    # *inside* the provider from the resolved geometry, so replacing the
-    # geometry afterwards leaves token counts and labels baked at full size.
-    return get_provider(model_type)(
-        action_width=ACTION_DIM,
-        geometry=dict(
-            frame_height=4 * geo.vae_spatial_stride,
-            frame_width=4 * geo.vae_spatial_stride,
-            num_views=1,
-            num_frames=1 + (3 - geo.prefix_latent_frames) * geo.vae_temporal_stride,
-            action_horizon=4,
-            action_video_freq_ratio=2,
-            action_dim=ACTION_DIM,
-        ),
-        **scalars)
+    # Rebuild through the provider to keep geometry, labels and head widths consistent.
+    geometry = _probe_geometry(spec)
+    if geometry and spec.step_layout is None:
+        geo = spec.geometry
+        geometry.update(num_views=1, num_frames=1 + (3 - geo.prefix_latent_frames) * geo.vae_temporal_stride,
+                        action_horizon=4, action_video_freq_ratio=2, action_dim=ACTION_DIM)
+    return provider(geometry=geometry, **scalars)
 
 
 def drop_heads(spec: WorldModelSpec, names: Sequence[str]) -> WorldModelSpec:
@@ -202,13 +198,23 @@ def fake_batch(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
     """
     geo = spec.geometry
     frames, rows, cols = geo.latent_grid
-    batch = {
-        stream.batch_key: (
-            torch.randn(BATCH, geo.latent_channels, frames, rows, cols)
-            if stream.name == "video"
-            else torch.randn(BATCH, geo.action_horizon, geo.action_dim))
-        for stream in spec.streams
-    }
+    batch = {}
+    for stream in spec.streams:
+        if stream.raw_ndim == 6:
+            views = int(spec.build_layout().labels_of("view").max()) + 1
+            batch[stream.batch_key] = torch.randn(BATCH, views, geo.latent_channels, frames, rows, cols)
+            batch["video_camera_ids"] = torch.arange(views).expand(BATCH, views)
+            if "memory_latents" in dict(spec.batch_inputs):
+                slots = stream.source.memory_slots
+                batch["memory_latents"] = torch.randn(BATCH, 1, geo.latent_channels, slots, rows, cols)
+                batch["memory_valid"] = torch.ones(BATCH, slots, dtype=torch.bool)
+                batch["memory_age_steps"] = torch.arange(slots).expand(BATCH, slots)
+        elif stream.raw_ndim == 5:
+            batch[stream.batch_key] = torch.randn(BATCH, geo.latent_channels, frames, rows, cols)
+        else:
+            batch[stream.batch_key] = torch.randn(BATCH, geo.action_horizon, geo.action_dim)
+    if "action_dof_mask" in dict(spec.batch_inputs):
+        batch["action_dof_mask"] = torch.ones(BATCH, geo.action_horizon, geo.action_dim, dtype=torch.bool)
     for condition in spec.conditions:
         if condition.kind is InjectionKind.CHANNEL_CONCAT and condition.encoder is not None:
             # The i2v encoder takes the conditioning-frame latents only
@@ -217,6 +223,8 @@ def fake_batch(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
         elif condition.encoder is not None:
             batch[condition.source_key] = torch.randn(
                 BATCH, condition.source_width)
+        elif condition.kind is InjectionKind.CONCAT_TOKENS:
+            batch[condition.source_key] = torch.randn(BATCH, condition.token_capacity or TEXT_LEN, condition.width)
         elif condition.kind is InjectionKind.CROSS_ATTENTION:
             length = CLIP_LEN if condition.name == "clip_image" else TEXT_LEN
             batch[condition.source_key] = torch.randn(
@@ -237,9 +245,9 @@ def probe_keys(spec: WorldModelSpec) -> None:
         spec: The world-model spec.
     """
     geo = spec.geometry
+    channels = " ".join(f"concat_channels({s.name})={spec.concat_channels(s.name)}" for s in spec.streams)
     print(f"latent_grid={geo.latent_grid} patch_size={geo.patch_size} "
-          f"patch_grid={geo.patch_grid} latent_channels={geo.latent_channels} "
-          f"concat_channels(video)={spec.concat_channels('video')}")
+          f"patch_grid={geo.patch_grid} latent_channels={geo.latent_channels} {channels}")
     print(f"action_dim={geo.action_dim} action_horizon={geo.action_horizon} "
           f"padded_seq_len={geo.padded_seq_len}")
     for condition in spec.conditions:
@@ -265,10 +273,8 @@ def probe_keys(spec: WorldModelSpec) -> None:
 def probe_entry(spec: WorldModelSpec) -> None:
     """Print the shapes the entry stage produces, per stream.
 
-    The RoPE table is read off the stream module rather than the state dict
-    because it is deliberately not a registered buffer: it is complex128,
-    which would not survive a bf16 conversion, and the key is absent from
-    every existing checkpoint.
+    Read the stream's static RoPE table or the position-dependent sine and
+    cosine tensors returned by the paired entry stage.
 
     Args:
         spec: The world-model spec.
@@ -277,17 +283,28 @@ def probe_entry(spec: WorldModelSpec) -> None:
     model = world(spec)
     batch = fake_batch(spec)
     with torch.no_grad():
-        bus = materialize_conditions(spec.conditions, batch, training=False,
-                                     encoders=model.condition_encoders)
+        bus = model.build_conditions(batch)
+        inputs = {s.name: batch[s.batch_key] for s in spec.streams}
+        times = {}
+        if spec.diffusion is not None and spec.diffusion.joint_noising is not None:
+            runtime = model.add_noise(batch, model.draw(batch))
+            inputs = model.stream_inputs(runtime)
+            times = runtime.model_timesteps
+            if runtime.stream_conditions is not None:
+                bus = replace(runtime.stream_conditions, conditions=bus.conditions)
         for stream in spec.streams:
             block = model.blocks[stream.name]
-            state = block.prepare(batch[stream.batch_key],
-                                  timestep=torch.rand(BATCH), conditions=bus)
+            timestep = times[stream.name] if stream.name in times else torch.rand(BATCH)
+            state = block.prepare(inputs[stream.name], timestep=timestep, conditions=bus)
             print(f"{stream.name}: hidden={tuple(state.hidden.shape)} "
                   f"modulation={tuple(state.modulation.shape)} "
                   f"t_embed={tuple(state.extras['t_embed'].shape)}")
-            table = block._freqs
-            print(f"  rope={tuple(table.shape)} {table.dtype} (not a buffer)")
+            if "rope" in state.extras:
+                cos, sin = state.extras["rope"]
+                print(f"  rope={tuple(cos.shape)} {cos.dtype} sin={tuple(sin.shape)}")
+            else:
+                table = block._freqs
+                print(f"  rope={tuple(table.shape)} {table.dtype} (not a buffer)")
             for slot, value in state.extras.get("cross_kv", {}).items():
                 mask = state.extras.get("cross_kv_mask", {}).get(slot)
                 print(f"  slot {slot}: {tuple(value.shape)} mask="
@@ -312,11 +329,24 @@ def probe_timestep(spec: WorldModelSpec) -> None:
     Args:
         spec: The world-model spec.
     """
-    stream = spec.stream("video")
+    if spec.diffusion is not None and spec.diffusion.joint_noising is not None:
+        model = world(spec)
+        batch = fake_batch(spec)
+        draw = model.draw(batch)
+        runtime = model.add_noise(batch, draw)
+        for name, sampler in spec.diffusion.timesteps:
+            times = runtime.model_timesteps[name]
+            span = model.layout.range_of(name)
+            # A text prefix uses a separate zero-time embedding outside the packed window.
+            expanded = sampler.broadcast.expand(draw.model_timesteps[name], model.layout).squeeze(-1)
+            expected = expanded[:, span.stop - times.shape[1]:span.stop]
+            print(f"{name}: axes={sampler.broadcast.axes} shape={tuple(times.shape)} "
+                  f"matches_layout={torch.equal(times, expected)}")
+        return
+    stream = next((s for s in spec.streams if s.token_timestep is not None), spec.streams[0])
     scope = stream.token_timestep
     if scope is None:
-        print(f"{spec.model_type}: video declares no token_timestep; the "
-              "per-sample path applies and there is nothing to expand")
+        print(f"{spec.model_type}: {stream.name} declares no token_timestep; no stream-local expansion")
         return
     geo = spec.geometry
     clean = scope.clean_prefix
