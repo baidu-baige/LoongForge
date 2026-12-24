@@ -3,99 +3,19 @@
 
 """Run the public Torch entry point with only model and input construction replaced."""
 
-from dataclasses import dataclass, replace
-import gc
+from dataclasses import replace
 import json
 from pathlib import Path
-import random
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
-from torch import nn
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from loongforge.engines.torch import base_trainer
 from loongforge.engines.torch.distributed import checkpoint
-from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.torch_args import TrainingArgs
 from tests.embodied.unit.training.recipes import build_recipe
-
-
-@dataclass
-class _Config:
-    model_type: str = "tiny"
-    disable_train_autocast: bool = True
-
-
-class _Policy(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.encoder = nn.Sequential(nn.Linear(1, 2), nn.Dropout(0.5))
-        self.head = nn.Linear(2, 1)
-        self.events = []
-
-    @property
-    def policy(self) -> nn.Module:
-        return self.head
-
-    def lora_requires_pretrained_checkpoint(self) -> bool:
-        return False
-
-    def on_train_begin(self, **kwargs) -> None:
-        self.events.append("begin")
-
-    def on_after_data_iterators_initialized(self, *, completed_steps, **kwargs) -> None:
-        self.events.append(("ready", completed_steps))
-
-    def set_frozen_modules_to_eval_mode(self) -> None:
-        self.encoder.eval()
-
-    def on_after_train_batch_fetch(self, *, completed_steps, micro_step, batch, **kwargs) -> None:
-        self.events.append((completed_steps, micro_step, batch.flatten().tolist()))
-
-    def forward(self, batch: torch.Tensor) -> tuple[torch.Tensor, dict]:
-        assert self.training and not self.encoder[1].training
-        assert all(not p.requires_grad for p in self.encoder.parameters())
-        prediction = self.head(self.encoder(batch).to(self.head.weight.dtype)).float()
-        target = torch.rand_like(batch) + random.random() + np.random.random()
-        loss = (prediction - target).square().mean()
-        return loss, {"policy_loss": loss.detach()}
-
-
-def _loaders() -> dict:
-    return {"vla": StatefulDataLoader(torch.arange(12).float().view(-1, 1), batch_size=2)}
-
-
-class _Trainer(FinetuneTrainer):
-    def _build_model(self) -> nn.Module:
-        return _Policy()
-
-    def _build_dataloaders(self) -> dict:
-        return _loaders()
-
-
-def _run(root: Path, steps: int, *, resume: bool = False, **options) -> _Trainer:
-    args = TrainingArgs(
-        output_dir=str(root), train_iters=steps, resume=resume, per_device_batch_size=2,
-        gradient_accumulation_steps=2, log_interval=1, detail_log_interval=0, lr_decay_iters=6, lr_warmup_iters=1,
-        lr_base=0.01, freeze_modules="encoder", distributed_strategy="ddp", dtype="float32",
-        save_interval=7, save_training_state=True, manual_gc=True, **options,
-    )
-    trainer = _Trainer(args, _Config(), _Config())
-    trainer.train()
-    assert not trainer._data_iters
-    assert gc.isenabled()
-    assert checkpoint._pending_async_save is None
-    assert checkpoint.get_latest_checkpoint(trainer.checkpoint_dir)[1] == steps
-    return trainer
-
-
-@pytest.fixture(autouse=True)
-def keep_pytest_logging(monkeypatch: pytest.MonkeyPatch) -> None:
-    # setup_logging(force=True) closes pytest's own capture handlers.
-    monkeypatch.setattr(base_trainer, "setup_logging", lambda *args: None)
+from tests.embodied.unit.training.harness import _Config, _Trainer, _Policy, _loaders, _run
 
 
 @pytest.mark.parametrize("fmt,cut", [

@@ -17,23 +17,26 @@ _STYLES = next(f.metadata["choices"] for f in fields(TrainingArgs) if f.name == 
 
 
 @pytest.mark.parametrize("style", _STYLES)
-def test_scheduler_resume_through_warmup_and_decay(style: str) -> None:
+@pytest.mark.parametrize("cut", [1, 2, 5])
+def test_scheduler_resume_through_warmup_and_decay(style: str, cut: int) -> None:
     args = TrainingArgs(
         train_iters=9, lr_warmup_iters=2, lr_decay_iters=8, lr_base=0.01, min_lr=0.001, lr_decay_style=style,
+        lr_group="0=0.02",
     )
 
     def build():
-        optimizer = build_optimizer(nn.Linear(1, 1), args)
+        optimizer = build_optimizer(nn.Sequential(nn.Linear(1, 1), nn.Linear(1, 1)), args)
+        assert len(optimizer.param_groups) == 2
         return optimizer, build_scheduler(optimizer, args)
 
     optimizer, scheduler = build()
-    # Interrupt before warmup ends.
-    optimizer.step()
-    scheduler.step()
+    for _ in range(cut):
+        optimizer.step()
+        scheduler.step()
     restored, schedule = build()
     restored.load_state_dict(optimizer.state_dict())
     schedule.load_state_dict(scheduler.state_dict())
-    for _ in range(8):
+    for _ in range(args.train_iters - cut):
         for opt, sched in ((optimizer, scheduler), (restored, schedule)):
             opt.step()
             sched.step()
@@ -56,3 +59,51 @@ def test_parameter_groups_first_match_and_decay_exemptions() -> None:
         model.block[1].weight: (0.02, 0.0), model.block[1].bias: (0.02, 0.0),
         model.block[2].weight: (0.02, 0.0),
     }
+
+
+def test_custom_cosine_plateau_and_group_floors() -> None:
+    args = TrainingArgs(
+        train_iters=8, lr_warmup_iters=2, lr_decay_iters=8, lr_decay_start_iters=4,
+        lr_base=0.01, lr_group="0=0.02", min_lr=0.001, lr_decay_style="cosine_with_min_lr", custom_lr_lambda=True,
+    )
+
+    def build():
+        opt = build_optimizer(nn.Sequential(nn.Linear(1, 1), nn.Linear(1, 1)), args)
+        return opt, build_scheduler(opt, args)
+
+    opt, schedule = build()
+    restored, resumed = None, None
+    for step, scale in enumerate((1 / 3, 2 / 3, 1, 1, 1, None, 0.55, None, 0.1)):
+        if scale is not None:
+            assert sorted(schedule.get_last_lr()) == pytest.approx([0.01 * scale, 0.02 * scale])
+        if step == 3:
+            # Interrupt mid-plateau between warmup end (2) and decay start (4).
+            restored, resumed = build()
+            restored.load_state_dict(opt.state_dict())
+            resumed.load_state_dict(schedule.state_dict())
+        opt.step()
+        schedule.step()
+        if restored is not None:
+            restored.step()
+            resumed.step()
+            assert resumed.get_last_lr() == schedule.get_last_lr()
+            assert [group["lr"] for group in restored.param_groups] == schedule.get_last_lr()
+
+
+def test_coat_rejects_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loongforge.engines.torch.optimizer.optimizer import OPTIMIZER_REGISTRY
+
+    # Only exercise argument validation, even on hosts without Triton.
+    monkeypatch.setitem(OPTIMIZER_REGISTRY, "COATAdamW", object())
+
+    model = nn.Linear(2, 2)
+    with pytest.raises(ValueError, match="does not support --zero-optimizer"):
+        build_optimizer(model, TrainingArgs(optimizer="COATAdamW", zero_optimizer=True))
+
+
+def test_muon_routes_matrices() -> None:
+    model = nn.Linear(2, 2)
+    optimizer = build_optimizer(model, TrainingArgs(optimizer="muon", distributed_strategy="ddp"))
+    muon, adam = optimizer.optimizers
+    assert muon.param_groups[0]["params"] == [model.weight]
+    assert adam.param_groups[0]["params"] == [model.bias]

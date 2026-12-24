@@ -31,9 +31,15 @@ def test_registered_config(engine: str, family: str, name: str, path: str) -> No
     assert Path(get_config_path(spec)).resolve() == _MODELS / path
     if engine == TrainingEngine.MEGATRON:
         hydra = pytest.importorskip("hydra")
+        from hydra.core.global_hydra import GlobalHydra
+
         directory, stem = get_config_from_model_name(name)
-        with hydra.initialize_config_dir(config_dir=directory, version_base=None):
-            cfg = hydra.compose(config_name=stem)
+        GlobalHydra.instance().clear()
+        try:
+            with hydra.initialize_config_dir(config_dir=directory, version_base=None):
+                cfg = hydra.compose(config_name=stem)
+        finally:
+            GlobalHydra.instance().clear()
         assert "_target_" in cfg or "model" in cfg
     else:
         import yaml

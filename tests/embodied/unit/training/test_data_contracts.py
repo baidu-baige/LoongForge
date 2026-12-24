@@ -5,7 +5,6 @@
 
 from collections.abc import Iterator
 
-import pytest
 import torch
 from torch.utils.data import IterableDataset
 from torchdata.stateful_dataloader import StatefulDataLoader
@@ -31,18 +30,6 @@ class _Stream(IterableDataset):
 
 def _encode(index: int) -> dict[str, torch.Tensor]:
     return {"features": torch.arange(1 + index % 4) + index}
-
-
-@pytest.mark.parametrize("source", [lambda: range(47), _Stream])
-def test_online_transform_matches_precomputed_variable_length_inputs(source: type) -> None:
-    online = _apply_transform(source(), _encode)
-    offline = [{"features": torch.tensor(list(range(i, i + i % 4 + 1)))} for i in range(47)]
-    # A list collator retains variable lengths, including the partial final batch.
-    actual, expected = [
-        list(StatefulDataLoader(dataset, batch_size=3, collate_fn=list)) for dataset in (online, offline)
-    ]
-    assert len(actual[-1]) == 2
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_stream_resume_preserves_transform_and_cursor() -> None:

@@ -12,24 +12,27 @@ from torch.utils.data import IterableDataset
 
 from loongforge.data.embodied import dataloader
 from loongforge.engines.torch.distributed import DistributedContext
-from loongforge.models.catalog import EmbodiedModelFamilies as Family, MODEL_CONFIG_REGISTRY, TrainingEngine
+from loongforge.models.catalog import MODEL_CONFIG_REGISTRY, TrainingEngine
 from loongforge.training.embodied.sft import FinetuneTrainer
-from tests.embodied.unit.training.recipes import build_recipe
+from tests.embodied.unit.training.recipes import build_recipe, launcher_flags
 
 
 class _Indices:
+    """Minimal map-style index source supporting cost hints and epoch-tagged keys."""
+
     def __len__(self) -> int:
         return 48
 
-    def __getitem__(self, index: int) -> int:
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        return index
-
-
-class _CostedIndices(_Indices):
     def estimate_sample_cost(self, index: int) -> int:
         return 1 + index % 7
+
+    def __getitem__(self, key: int | tuple[int, int]):
+        if isinstance(key, tuple):
+            index, epoch = key
+            return self[index], epoch
+        if not 0 <= key < len(self):
+            raise IndexError(key)
+        return key
 
 
 class _Episodes(_Indices):
@@ -59,7 +62,7 @@ def _source(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch) -> ob
         patch.setattr(groot, "_resolve_dist_rank_world", lambda: (rank, 2))
         data = replace(data, preprocess_action_horizon=1, num_shards_per_epoch=8, shard_size=6)
         return groot.prepare_groot_n1d7_lerobot_dataset(_Episodes(), model, data, args)
-    if model.model_type == Family.DREAMZERO:
+    if hasattr(data, "sampler_type"):
         from loongforge.data.embodied.dreamzero import builder
 
         patch.setattr(builder, "DreamZeroLeRobotDataset", lambda **kwargs: _Trajectories())
@@ -68,18 +71,7 @@ def _source(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch) -> ob
         patch.setattr(builder, "DreamZeroLeRobotMixtureDataset", lambda data_mixture, **kwargs: data_mixture[0][0])
         data = replace(data, num_steps_per_shard=24, num_shards_to_sample=8, shard_sampling_rate=0.25)
         return builder.build_dreamzero_dataset(model, data, replace(args, dataset_path=".", tokenizer_path="."))
-    if model.model_type == Family.LINGBOT_VA:
-        return _CostedIndices()
-    if model.model_type == Family.VLDA:
-        # Keep the (index, epoch) pair intact so losing the epoch fails the test.
-        return _EpochKeys()
     return _Indices()
-
-
-class _EpochKeys(_Indices):
-    def __getitem__(self, key: tuple[int, int]) -> tuple[int, int]:
-        index, epoch = key
-        return super().__getitem__(index), epoch
 
 
 def _reader(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch,
@@ -102,15 +94,21 @@ def _reader(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch,
     return trainer
 
 
-@pytest.mark.parametrize("family,name", [
-    (family, name) for family, recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].items() for name in recipes
+@pytest.mark.parametrize("family,name,launcher", [
+    pytest.param(family, name, launcher, id=f"{name}-{launcher or 'config-only'}")
+    for family, recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].items()
+    for name in recipes for launcher in (launcher_flags().get(name) or [None])
 ])
-def test_recipe_loader_and_resume(family: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    recipe = build_recipe(name, tmp_path, monkeypatch)
+def test_recipe_loader_and_resume(family, name, launcher, tmp_path, monkeypatch) -> None:
+    recipe = build_recipe(name, tmp_path, monkeypatch, launcher=launcher)
+    if launcher:
+        flags = launcher_flags()[name][launcher]
+        assert recipe.training_args.distributed_strategy == flags[flags.index("--distributed-strategy") + 1]
     assert recipe.model_cfg.model_type == family
     stream = getattr(recipe.data_cfg, "groot_preprocess_mode", None) == "sharded"
     trajectory = getattr(recipe.data_cfg, "sampler_type", None) == "sharded"
     partitions = []
+    samplers = []
     for rank in range(2):
         live = _reader(recipe, rank, monkeypatch)
         loader = live.dataloaders["vla"]
@@ -119,6 +117,7 @@ def test_recipe_loader_and_resume(family: str, name: str, tmp_path: Path, monkey
             from loongforge.data.embodied.dreamzero.sampler import DreamZeroShardedSampler
 
             assert isinstance(loader.sampler, DreamZeroShardedSampler)
+            samplers.append(loader.sampler)
         size = 12 if stream else len(loader)
         assert size > 4
         indices = []
@@ -131,7 +130,7 @@ def test_recipe_loader_and_resume(family: str, name: str, tmp_path: Path, monkey
             if restarted is not None:
                 assert restarted._fetch_batch_cpu("vla") == expected, (rank, step)
                 assert restarted.current_epoch == live.current_epoch
-            if family == Family.VLDA:
+            if isinstance(expected[0], tuple):
                 assert all(epoch == live.current_epoch for _, epoch in expected)
                 expected = [index for index, _ in expected]
             if step < size:
@@ -140,7 +139,14 @@ def test_recipe_loader_and_resume(family: str, name: str, tmp_path: Path, monkey
         assert set(indices) <= set(range(48)) and len(set(indices)) > 1
         partitions.append(indices)
     assert len(partitions[0]) == len(partitions[1]) and partitions[0] != partitions[1]
-    if not (stream or trajectory):
+    if trajectory:
+        assert samplers[0]._schedule == samplers[1]._schedule
+        for rank, (sampler, indices) in enumerate(zip(samplers, partitions)):
+            per_shard = int(sampler.shard_sampling_rate * sampler.num_steps_per_shard)
+            assert len(indices) == (len(sampler._schedule) // 2) * per_shard
+            allowed_trajs = {t for shard in sampler._schedule[rank::2] for t in sampler._sharded_trajectories[shard]}
+            assert {_Trajectories.all_steps[idx][0] for idx in indices} <= allowed_trajs
+    elif not stream:
         assert sorted(partitions[0] + partitions[1]) == list(range(48))
 
 
@@ -181,3 +187,33 @@ def test_fixed_epoch_order_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     assert live._fetch_batch_cpu("vla") == first[0]
     resumed = _reader(recipe, 0, monkeypatch, live)
     assert [resumed._fetch_batch_cpu("vla") for _ in first[1:]] == first[1:]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_shard_schedule_and_lazy_restart(workers: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loongforge.data.embodied.dreamzero import sampler
+
+    def build(rank):
+        return sampler.DreamZeroShardedSampler(
+            _Trajectories(), num_replicas=2, rank=rank, num_steps_per_shard=12, num_shards_to_sample=12,
+            shard_sampling_rate=0.5, micro_batch_size=2, dataloader_num_workers=workers,
+            worker_batching_mode="none" if workers == 1 else "upstream_iterable",
+        )
+
+    eager = [build(rank) for rank in range(2)]
+    assert eager[0]._schedule == eager[1]._schedule
+    monkeypatch.setattr(sampler, "_PRECOMPUTE_INDEX_LIMIT", 0)
+    for rank, policy in enumerate(eager):
+        expected = list(policy)
+        assert len(expected) == len(policy._schedule) // 2 * 6
+        # Each worker consumes three two-sample microbatches per scheduled shard.
+        for offset, index in enumerate(expected):
+            worker = (offset // 2) % workers
+            position = (offset // (6 * workers)) * 2 * workers + rank * workers + worker
+            shard = policy._schedule[position]
+            assert _Trajectories.all_steps[index][0] in policy._sharded_trajectories[shard]
+        live = iter(build(rank))
+        assert [next(live) for _ in range(7)] == expected[:7]
+        restored = iter(build(rank))
+        restored.load_state_dict(live.state_dict())
+        assert list(restored) == list(live) == expected[7:]

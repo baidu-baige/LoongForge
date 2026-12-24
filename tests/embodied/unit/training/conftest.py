@@ -6,11 +6,14 @@
 from collections.abc import Iterator
 import gc
 import random
+import sys
 
 import numpy as np
 import pytest
 import torch
 
+from loongforge.data.embodied.fastwam import samplers
+from loongforge.engines.torch import base_trainer
 from loongforge.engines.torch.distributed import checkpoint
 from loongforge.engines.torch.utils import global_vars
 
@@ -22,6 +25,10 @@ def isolated_cpu_training(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda seed: None)
     monkeypatch.setattr(torch, "manual_seed", torch.random.default_generator.manual_seed)
     monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setenv("NO_ALBUMENTATIONS_UPDATE", "1")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setenv("HF_DATASETS_OFFLINE", "1")
     # Register a teardown even if TOKENIZER_PATH did not exist when the parser ran.
     monkeypatch.setenv("TOKENIZER_PATH", "")
     monkeypatch.delenv("TOKENIZER_PATH")
@@ -30,6 +37,14 @@ def isolated_cpu_training(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(checkpoint, "_pending_async_save", None)
     monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
     monkeypatch.setattr(torch.backends.cudnn, "deterministic", False)
+    # setup_logging(force=True) closes pytest's own capture handlers.
+    monkeypatch.setattr(base_trainer, "setup_logging", lambda *args: None)
+    optimize_ddp = torch._dynamo.config.optimize_ddp
+    for attr in ("_ANNOUNCED", "_FINGERPRINTS"):
+        monkeypatch.setattr(samplers, attr, set())
+    matmul = torch.backends.cuda.matmul
+    flags = {f"allow_{dtype}_reduced_precision_reduction" for dtype in ("bf16", "fp16")}
+    precision = {key: getattr(matmul, key) for key in flags}
     gc_enabled, thresholds = gc.isenabled(), gc.get_threshold()
     python_state = random.getstate()
     numpy_state = np.random.get_state()
@@ -40,8 +55,13 @@ def isolated_cpu_training(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             torch.random.default_generator.manual_seed(42)
             yield
         finally:
+            torch._dynamo.config.optimize_ddp = optimize_ddp
+            for key, value in precision.items():
+                setattr(matmul, key, value)
             gc.set_threshold(*thresholds)
             (gc.enable if gc_enabled else gc.disable)()
             random.setstate(python_state)
             np.random.set_state(numpy_state)
             checkpoint.flush_pending_save()
+            if "hydra.core.global_hydra" in sys.modules:
+                sys.modules["hydra.core.global_hydra"].GlobalHydra.instance().clear()
