@@ -55,6 +55,8 @@ code lives in `transfer.py` or `preprocess.py`, never in `modeling.py`.
 | --- | --- | --- |
 | `config_cls` | `ArchModelBase` | the `ArchModelConfig` subclass from `config.py` |
 | `transfer` | `ArchModelBase` | `staticmethod(<model>_to_arch)` |
+| `checkpoint_loader` | `ArchModelBase` | `staticmethod` for joint checkpoints containing both the core and frozen towers |
+| `sharding_plan` | `ArchModelBase` | callable boundaries for compilation and sharding, plus optimizer parameter groups |
 | `core_options` | `ArchModelBase` | extend the family's options, e.g. `{**VideoStreamFamilyBase.core_options, "engine_options": {...}}`; never replace `engine_cls` |
 | `engine_option_fields` | `ArchModelBase` | `engine option -> config field` |
 | `tower_sources` | `ArchModelBase` | extend the family's towers by name |
@@ -97,21 +99,23 @@ component. Look the need up in this table before writing code.
 
 | Need | Spec field | Existing components |
 | --- | --- | --- |
-| stream network | `StreamSpec.impl = Spec(...)` | `WanVideoStream`, `ActionStream`, `WanDiTStream` |
+| stream network | `StreamSpec.impl = Spec(...)` | `WanVideoStream`, `ActionStream`, `WanDiTStream`, `PairedVideoTextStream`, `ChunkedActionStream` |
 | attention topology | `AttentionGroup(streams, routes, shared_trunk)` | `JointAttentionEngine` (family) |
 | how a stream reads the batch | `StreamSpec.source` | `SampleTensor`, `ActionChunk`, `VideoLatents` |
 | how a condition reads the batch | `ConditionSpec.source` | `SampleCondition`, `LatentClips`, `ImageFeatures` |
 | which pixel frames a source encodes | `LatentClips.frames`, `ImageFeatures.frames` (`FrameSelector`) | `FirstFrame`, `vpp2.Vpp2ConditionFrames` |
-| frozen encoder | `StreamSpec.source_encoder`, `ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`, `build_wan_clip`, `CachedSourceRows` |
-| condition injection | `ConditionSpec(kind, encoder, value_mask, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`, `FeaturePadMask` |
+| frozen encoder | `StreamSpec.source_encoder`, `ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`, `build_wan_clip`, `QwenTextEncoder`, `SourceCache`, `CachedSourceRows` |
+| condition injection | `ConditionSpec(kind, encoder, value_mask, token_capacity, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`, `FeaturePadMask` |
 | structural visibility | `WorldModelSpec.visibility` | rules `same_stream`, `stream_edge`, `label_edge`, `frame_causal`, `chunk_causal`, `same_sample`, `noise_gate`, ... combined with `&`, `\|`, `~` |
 | per-sample padding masks | `WorldModelSpec.attention_masks`, `ConditionSpec.mask_key` | `AttentionMaskBuilder` implementations |
 | token labels, layout, per-step layout | `token_labels`, `layout_transform`, `step_layout` | `lingbot_va.ChunkWindowLayout` |
 | timesteps | `DiffusionSpec.timesteps -> TimestepSampler(distribution, broadcast, rng)` | `UniformShift`, `LogitNormal`, `BetaDist`, `Constant`, `ShiftedGrid` |
 | noise schedule, per-stream noising | `DiffusionSpec.schedule`, `stream_noising` | `RectifiedFlow`, `ConstantSigma`, `StreamNoising`, `ConditionCopy` |
+| coordinated noise draws | `DiffusionSpec.joint_noising` (`JointNoising`) | sample all timesteps before noise and pack the physical inputs |
+| staged supervision | `WorldModelSpec.staged_loss` (`StagedMean` + `LossStages`) | split predictions, targets and masks by stage before shared reduction |
 | inference stepping | `DiffusionSpec.solver`, `sampling_gate` | `EulerSampler`, `UniformSteps` |
-| output head | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`, `NormLinearHead`, `PatchFlowHead`, `IdentityHead` |
-| loss | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`, `TokenMeanSquaredError`, `CosineDistance`, `SampleMean`, `MaskedMean`, `FrameMean`, `PooledMaskedMean`, `Bsmntw`, `GridWeight`, `TimestepThresholdGate`, `BatchGate`, `FrameDeltaTarget`, `WeightRamp` |
+| output head | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`, `NormLinearHead`, `AdaLNLinearHead`, `PatchFlowHead`, `IdentityHead` |
+| loss | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`, `TokenMeanSquaredError`, `CosineDistance`, `SampleMean`, `MaskedMean`, `WeightedSampleMaskedMean`, `FrameMean`, `PooledMaskedMean`, `Bsmntw`, `GridWeight`, `TimestepThresholdGate`, `BatchGate`, `FrameDeltaTarget`, `WeightRamp` |
 | loss mask per stream | `WorldModelSpec.loss_masks` | `LossMaskSpec`, `VideoLossMask` |
 | extra batch keys a component reads | the component implements `DeclaresBatchInputs` | the shell forwards every declared key |
 | invariants across the spec or the batch | `spec_checks`, `batch_checks` (C1) | `vpp2.validate_vpp2_action_spec`, `vpp2.REQUIRE_CONTEXT_MASK` |

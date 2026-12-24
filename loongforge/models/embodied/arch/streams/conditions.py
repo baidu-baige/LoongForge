@@ -23,8 +23,10 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from loongforge.models.embodied.input_masks import require_all
+
 from ..spec.core import Spec
-from .source_cache import CachedSourceRows
+from .source_cache import SourceCache
 from .sources import BatchSource
 
 __all__ = ["InjectionKind", "Condition", "ConditionBus", "ConditionSpec", "ConditionValueMask", "FeaturePadMask",
@@ -285,7 +287,7 @@ class ConditionSpec:
             ``value = encoder(source_encoder(raw))``.
         source_encoder_stream: Reuse this stream's frozen encoder for the
             condition's pixels. Mutually exclusive with ``source_encoder``.
-        source_cache: Row cache feeding ``source_key`` and ``mask_key``. The
+        source_cache: Cache feeding ``source_key`` and ``mask_key``. The
             shell validates it and fills the cache misses with this
             condition's rank-local ``source_encoder``, which may be None
             while every row is a hit.
@@ -325,11 +327,16 @@ class ConditionSpec:
     dropout_prob: float = 0.0
     require_mask: bool = False
     source_encoder_stream: str | None = None
-    source_cache: CachedSourceRows | None = None
+    source_cache: SourceCache | None = None
+    token_capacity: int | None = None
     value_mask: ConditionValueMask | None = None
     source: BatchSource | None = None
 
     def __post_init__(self) -> None:
+        if self.token_capacity is not None and (
+                type(self.token_capacity) is not int or self.token_capacity <= 0
+                or not self.require_mask or self.width is None):
+            raise ValueError("A fixed token_capacity needs a positive length, width and require_mask=True")
         if self.source_cache is not None:
             if self.source_encoder_stream is not None:
                 raise ValueError(f"ConditionSpec({self.name!r}): a source cache cannot share a stream encoder")
@@ -514,5 +521,19 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
                     raise ValueError(f"{spec.mask_key} is required with {spec.source_key}")
             else:
                 mask = raw_mask.to(device=value.device, dtype=torch.bool)
+        if spec.token_capacity is not None:
+            if value.ndim != 3 or value.shape[-1] != spec.width:
+                raise ValueError(f"Expected {spec.source_key} [B, L, {spec.width}]")
+            if raw_mask.dtype != torch.bool or mask.shape != value.shape[:2]:
+                raise ValueError(f"{spec.mask_key} must be a matching boolean mask")
+            length = spec.token_capacity
+            require_all(mask.any(dim=1).all() & ~mask[:, length:].any(),
+                        f"{spec.name}_capacity must retain all valid positions including EOS")
+            pad = length - value.shape[1]
+            if pad < 0:
+                value, mask = value[:, :length], mask[:, :length]
+            elif pad:
+                value = torch.nn.functional.pad(value, (0, 0, 0, pad))
+                mask = torch.nn.functional.pad(mask, (0, pad))
         bus.add(spec.materialize(value, key_valid=mask))
     return bus

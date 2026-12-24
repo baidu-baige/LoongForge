@@ -58,7 +58,7 @@ import json
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
@@ -327,6 +327,15 @@ class ArchCore(Protocol):
         """One training step on an encoded batch: ``(loss, metrics)``."""
 
 
+class ShardingPlan(Protocol):
+    """The two operations a family uses to compile and shard its model."""
+
+    def layer_modules(self, core: ArchCore) -> Iterator[nn.Module]: ...
+
+    def shard(self, model: ArchModelBase, *, mesh, mp_policy, offload_policy,
+              reshard_after_forward: bool) -> ArchModelBase: ...
+
+
 ConfigFields = Union[str, Tuple[str, ...]]
 """One config field, or fallback fields read in order."""
 
@@ -443,6 +452,12 @@ class ArchModelBase(nn.Module, ABC):
     looks right. Pinned towers are also frozen and kept in ``eval``.
     """
     config_cls: type = ArchModelConfig
+    sharding_plan: ShardingPlan | None = None
+    """Optional plan for compiled tensor boundaries and dedicated optimizer parameters."""
+
+    checkpoint_loader: Callable[[nn.Module, str], None] | None = None
+    """Strict full-shell loader for joint checkpoints containing frozen towers."""
+
     transfer: Optional[TransferFn] = None
     """Checkpoint rename table ``fn(payload, *, target_spec=None, drop=()) -> state_dict``."""
     frozen_streams: Optional[Sequence[str]] = None
@@ -564,9 +579,12 @@ class ArchModelBase(nn.Module, ABC):
                     continue
 
                 def move(tensor, dtype=tower_dtype):
+                    target_dtype = dtype if tensor.is_floating_point() else tensor.dtype
+                    if tensor.is_meta:
+                        # Let to_empty allocate storage before restoring the tower precision.
+                        return fn(tensor).to(dtype=target_dtype)
                     target_device = fn(tensor.new_empty(0)).device
-                    return tensor.to(device=target_device, dtype=(
-                        dtype if tensor.is_floating_point() else tensor.dtype))
+                    return tensor.to(device=target_device, dtype=target_dtype)
 
                 tower._apply(move)
         finally:
@@ -864,6 +882,11 @@ class ArchModelBase(nn.Module, ABC):
         Raises:
             NotImplementedError: This subclass declares no rename table.
         """
+        if self.checkpoint_loader is not None:
+            self.checkpoint_loader(self, path)
+            if device is not None:
+                self.to(device)
+            return None
         if self.transfer is None:
             raise NotImplementedError(
                 f"no checkpoint rename table for model_type="

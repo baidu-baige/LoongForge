@@ -123,7 +123,8 @@ class BatchSource:
         """
         return False
 
-    def __call__(self, ctx: SourceContext) -> Tensor:
+    def __call__(self, ctx: SourceContext) -> Tensor | Mapping[str, Tensor]:
+        """Read the main tensor, optionally with extra declared batch inputs from the same source."""
         raise NotImplementedError(type(self).__name__)
 
 
