@@ -389,3 +389,112 @@ def test_413_retry_shrinks_from_effective_sent_images(monkeypatch, api_style: st
     client.chat(msgs)
     assert sent_image_counts == [12, 6]
     assert client.max_images == 6
+
+
+def test_pin_initial_images_head_and_all_preserve_kv_prefix() -> None:
+    """Turn-0 pinning retains initial overview across monotonic batch evictions without breaking KV prefixes."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    def make_turn(t: int):
+        return {
+            "role": "user",
+            "content": [
+                text_part(f"turn {t}"),
+                image_part(rgb, frame=f"{t:04d}_cam_head.png", camera="cam_head"),
+                image_part(rgb, frame=f"{t:04d}_cam_left_wrist.png", camera="cam_left_wrist"),
+                image_part(rgb, frame=f"{t:04d}_cam_right_wrist.png", camera="cam_right_wrist"),
+            ],
+        }
+
+    messages = [{"role": "system", "content": "sys"}]
+    prev_head = prev_all = None
+    for turn in range(14):
+        messages.append(make_turn(turn))
+        sent_head = to_openai(messages, max_image_messages=7, image_evict_batch=4, pin_initial_images="head")
+        sent_all = to_openai(messages, max_image_messages=7, image_evict_batch=4, pin_initial_images="all")
+
+        t0_head = [p["type"] for p in sent_head[1]["content"]]
+        t0_all = [p["type"] for p in sent_all[1]["content"]]
+        assert t0_head == (["text", "image_url", "image_url", "image_url"] if turn < 7 else ["text", "image_url", "text", "text"])
+        assert t0_all == ["text", "image_url", "image_url", "image_url"]
+
+        if turn in (8, 9, 10, 12, 13):
+            assert sent_head[: len(prev_head)] == prev_head
+            assert sent_all[: len(prev_all)] == prev_all
+        if turn == 11:
+            assert sent_head[:5] == prev_head[:5]
+            assert sent_all[:5] == prev_all[:5]
+
+        prev_head, prev_all = sent_head, sent_all
+        messages.append({"role": "assistant", "content": f"ok {turn}"})
+
+    # Fallback when cameras have no overview hint: pins first image of Turn 0.
+    unlabeled = [
+        {"role": "user", "content": [text_part(f"u{i}"), image_part(rgb), image_part(rgb)]} for i in range(4)
+    ]
+    sent_u = to_openai(unlabeled, max_image_messages=1, pin_initial_images="head")
+    assert [p["type"] for p in sent_u[0]["content"]] == ["text", "image_url", "text"]
+    assert [p["type"] for p in sent_u[3]["content"]] == ["text", "image_url", "image_url"]
+
+
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+def test_pin_initial_images_413_priority_and_overview_cap(monkeypatch, api_style: str) -> None:
+    """Under hard cap / 413 halving: latest turn (overview first) > pinned Turn-0 > rolling turns."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                text_part(f"turn {i}"),
+                image_part(rgb, frame=f"{i:04d}_cam_head.png", camera="cam_head"),
+                image_part(rgb, frame=f"{i:04d}_cam_left_wrist.png", camera="cam_left_wrist"),
+                image_part(rgb, frame=f"{i:04d}_cam_right_wrist.png", camera="cam_right_wrist"),
+            ],
+        }
+        for i in range(12)
+    ]
+    client = LLMClient(
+        LLMConfig(model="test-model", api_style=api_style, max_image_messages=4, pin_initial_images="head", api_key="test")
+    )
+    sent_counts: list[int] = []
+    t0_has_img: list[bool] = []
+
+    def _inspect(items, img_type: str) -> None:
+        sent_counts.append(
+            sum(1 for m in items if isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict) and p.get("type") == img_type)
+        )
+        t0_has_img.append(any(isinstance(p, dict) and p.get("type") == img_type for p in items[0].get("content", [])))
+
+    if api_style == "chat":
+        def _fake(**kw):
+            _inspect(kw["messages"], "image_url")
+            if len(sent_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake)
+    else:
+        def _fake(**kw):
+            _inspect(kw["input"], "input_image")
+            if len(sent_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(model="test-model", output=[], usage=SimpleNamespace(input_tokens=10, output_tokens=5))
+        monkeypatch.setattr(client._client.responses, "create", _fake)
+
+    client.chat(msgs)
+    assert sent_counts == [13, 6]
+    assert t0_has_img == [True, True]
+    assert client.max_images == 6
+
+    # Tight cap yields Turn-0 cleanly in favor of latest observation (overview camera first).
+    sent_1 = to_openai(msgs, max_image_messages=4, max_images=1, pin_initial_images="head")
+    assert not any(p["type"] == "image_url" for p in sent_1[0]["content"])
+    assert [p["type"] for p in sent_1[-1]["content"]] == ["text", "image_url", "text", "text"]
+
+
+def test_pin_initial_images_rejects_invalid_mode() -> None:
+    with pytest.raises(ValueError, match="pin_initial_images"):
+        LLMClient(LLMConfig(model="m", pin_initial_images="bogus", api_key="k"))
