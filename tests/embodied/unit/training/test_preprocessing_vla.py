@@ -328,6 +328,68 @@ def test_lingbot_vla_v2_upstream_collator_resolution() -> None:
     assert callable(collator_cls)
 
 
+def _assert_groot_batch_alignment(loader, pad_token_id: int):
+    """Compare a two-sample GR00T batch against per-sample collation references without row-order assumptions."""
+    preprocessor = loader.collate_fn
+    captured: list[dict] = []
+
+    def capture_collate(examples):
+        captured.extend(examples)
+        return preprocessor(examples)
+
+    loader.collate_fn = capture_collate
+    try:
+        batch = next(iter(loader)).to(torch.device("cpu"))
+    finally:
+        loader.collate_fn = preprocessor
+
+    assert len(captured) == 2
+    singles = [preprocessor([ex]).to(torch.device("cpu")) for ex in captured]
+
+    def action_key(prepared, row: int = 0) -> float:
+        return round(float(prepared.actions[row, 0, 0].item()), 6)
+
+    refs = {action_key(single): single for single in singles}
+    assert len(refs) == 2
+    assert not torch.equal(singles[0].state, singles[1].state)
+
+    def check_batch(actual) -> None:
+        assert actual.actions.shape[0] == 2 and actual.state.shape[0] == 2
+        views_per_sample = actual.pixel_values.shape[0] // 2
+        assert actual.pixel_values.shape[0] == 2 * views_per_sample and views_per_sample >= 1
+        pad_lengths = []
+        seen_keys = set()
+        for row in range(2):
+            key = action_key(actual, row)
+            assert key in refs and key not in seen_keys
+            seen_keys.add(key)
+            ref = refs[key]
+            assert torch.equal(actual.actions[row], ref.actions[0])
+            assert torch.equal(actual.action_mask[row], ref.action_mask[0])
+            assert torch.equal(actual.state[row], ref.state[0])
+            assert torch.equal(actual.embodiment_id[row], ref.embodiment_id[0])
+            start = row * views_per_sample
+            assert torch.equal(actual.pixel_values[start : start + views_per_sample], ref.pixel_values)
+            ref_tokens = ref.input_ids[0][ref.attention_mask[0].bool()]
+            valid_len = int(ref_tokens.numel())
+            pad_len = int(actual.input_ids.shape[1]) - valid_len
+            assert pad_len >= 0
+            pad_lengths.append(pad_len)
+            expected_mask = torch.cat([
+                torch.zeros(pad_len, dtype=actual.attention_mask.dtype),
+                torch.ones(valid_len, dtype=actual.attention_mask.dtype),
+            ])
+            assert torch.equal(actual.attention_mask[row], expected_mask)
+            if pad_len:
+                assert (actual.input_ids[row, :pad_len] == pad_token_id).all()
+            assert torch.equal(actual.input_ids[row, pad_len:], ref_tokens)
+        assert min(pad_lengths) == 0 and max(pad_lengths) > 0
+
+    check_batch(batch)
+    check_batch(preprocessor(list(reversed(captured))).to(torch.device("cpu")))
+    return batch, captured
+
+
 def test_groot_n1d6_real_collator_and_truncation_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from loongforge.data.embodied.gr00t_n1_6.transforms import processor_gr00t_n1_6 as p6
 
@@ -358,30 +420,16 @@ def test_groot_n1d6_real_collator_and_truncation_warning(tmp_path: Path, monkeyp
     monkeypatch.setattr(dataloader, "_build_dataset", lambda *args: ds)
     loader = trainer._build_dataloaders()["vla"]
     assert isinstance(loader.collate_fn.collator, p6.Gr00tN1d6DataCollator)
-    batch = next(iter(loader)).to(torch.device("cpu"))
+    batch, captured = _assert_groot_batch_alignment(loader, fast.pad_token_id)
     assert batch.actions.shape == batch.action_mask.shape == (2, 16, 29)
     assert batch.state.shape == (2, 1, 29)
     assert batch.action_mask[:, :4, :7].eq(1).all() and batch.action_mask[:, 4:].eq(0).all()
     assert batch.pixel_values.shape[0] == 2
-    # Variable-length prompts must left-pad the shorter sample.
-    assert batch.attention_mask.shape[0] == 2 and batch.attention_mask.shape[1] >= 2
-    assert batch.attention_mask[0, 0].item() == 0 and batch.attention_mask[1].all().item()
-    paired = sorted(
-        (
-            round(float(batch.pixel_values[r, 0, 0, 0].item()), 4),
-            round(float(batch.actions[r, 0, 0].item()), 4),
-            int(batch.attention_mask[r].sum().item()),
-        )
-        for r in range(2)
-    )
-    assert paired[0][0] < paired[1][0]
-    assert paired[0][1] > paired[1][1]
-    assert paired[0][2] < paired[1][2]
 
     tight = p6.Gr00tN1d6DataCollator(model_name="local", max_length=2)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        tight([loader.dataset[0], loader.dataset[1]])
+        tight(captured)
     assert any("truncated" in str(item.message) for item in caught)
 
 
@@ -402,7 +450,7 @@ def test_groot_n1d7_real_collator_and_sharded_mid_stream_resume(
     trainer.ctx = DistributedContext()
     trainer.data_cfg = replace(
         trainer.data_cfg, embodiment_tag="libero_sim", groot_preprocess_mode="sample",
-        state_dropout_prob=0.5, image_target_size=[16, 16], image_crop_size=[16, 16],
+        state_dropout_prob=0.0, image_target_size=[16, 16], image_crop_size=[16, 16],
     )
     meta_dir = tmp_path / "meta"
     meta_dir.mkdir(exist_ok=True)
@@ -432,16 +480,14 @@ def test_groot_n1d7_real_collator_and_sharded_mid_stream_resume(
     monkeypatch.setattr(dataloader, "_build_dataset", lambda *args: _G7Dataset(raw_samples[:2]))
     sample_loader = trainer._build_dataloaders()["vla"]
     assert isinstance(sample_loader.collate_fn.collator, Gr00tN1d7DataCollator)
-    sample_batch = next(iter(sample_loader)).to(torch.device("cpu"))
-    assert sample_batch.actions.shape[0] == 2 and sample_batch.state.shape[0] == 2
+    sample_batch, _ = _assert_groot_batch_alignment(sample_loader, fast.pad_token_id)
     assert sample_batch.pixel_values.shape[0] == 4
-    assert sample_batch.attention_mask[0, 0].item() == 0 and sample_batch.attention_mask[1].all().item()
 
     # Mid-stream StatefulDataLoader resume over multi-thread sharded prefetch with stochastic augmentation.
     monkeypatch.setattr(groot, "_resolve_dist_rank_world", lambda: (0, 1))
     sharded_cfg = replace(
-        trainer.data_cfg, groot_preprocess_mode="sharded", preprocess_action_horizon=1,
-        num_shards_per_epoch=4, shard_size=2,
+        trainer.data_cfg, groot_preprocess_mode="sharded", state_dropout_prob=0.5,
+        preprocess_action_horizon=1, num_shards_per_epoch=4, shard_size=2,
     )
 
     def build_sharded_loader():
