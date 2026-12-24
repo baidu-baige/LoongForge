@@ -1322,10 +1322,86 @@ def _build_wan_vae(spec, path="", require_weights=False):
     return towers.build_wan_vae(spec=spec, path=path, require_weights=require_weights, strict=require_weights)
 
 
+@pytest.mark.parametrize("channels,stride,count", [(16, 8, 194), (48, 16, 196)])
+def test_vae_meta_state_uses_the_training_geometry_without_a_wrapper(wan_vae_factory, channels, stride, count):
+    spec = _wan_vae_spec(latent_channels=channels, spatial_stride=stride)
+    state = towers.wan_vae_meta_state(spec.geometry)
+    assert len(state) == count and all(t.is_meta for t in state.values())
+    assert all(not key.startswith("model.") for key in state)
+    spec.geometry.vae_spatial_stride = 4
+    for build in (lambda: towers.wan_vae_meta_state(spec.geometry), lambda: _build_wan_vae(spec)):
+        with pytest.raises(ValueError, match="vae_spatial_stride"):
+            build()
+    assert not wan_vae_factory
+
+
 def test_missing_required_vae_fails_before_initializing_a_tower(tmp_path, wan_vae_factory):
     with pytest.raises(FileNotFoundError, match="Required Wan VAE"):
         _build_wan_vae(_wan_vae_spec(), path=str(tmp_path), require_weights=True)
     assert not wan_vae_factory
+
+
+@pytest.mark.parametrize("batch_encode", [False, True])
+@pytest.mark.parametrize("fp32_channel_norm", [False, True])
+def test_vae_batch_and_channel_norm_options_are_independent(monkeypatch, tmp_path, batch_encode, fp32_channel_norm):
+    from loongforge.models.embodied.arch.streams.blocks.wan_vae import FP32ChannelRMSNorm
+    from loongforge.models.embodied.dreamzero.modules import wan_video_vae as wan
+
+    calls = []
+
+    class Trunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = wan.RMSNorm(2, images=False)
+            self.image = wan.RMSNorm(2)
+
+        def encode(self, x, scale):
+            calls.append(x.size(0))
+            return self.norm(x)
+
+    trunk = Trunk()
+    original = dict(trunk.named_parameters())
+    wrapper = SimpleNamespace(model=trunk, mean=torch.zeros(2), std=torch.ones(2))
+    monkeypatch.setattr(wan, "WanVideoVAE38", lambda **kwargs: wrapper)
+    weights = {name: torch.full_like(p, 1.25) for name, p in original.items()}
+    path = tmp_path / "vae.pth"
+    torch.save(weights, path)
+    vae = towers.build_wan_vae(spec=_wan_vae_spec(), path=str(path), strict=True,
+                               batch_encode=batch_encode, fp32_channel_norm=fp32_channel_norm)
+    vae.train()
+    assert not any(m.training for m in vae.modules())
+    assert not any(p.requires_grad for p in vae.parameters())
+    assert all(p is original[key] and torch.equal(p, weights[key]) for key, p in trunk.named_parameters())
+    expected = FP32ChannelRMSNorm if fp32_channel_norm else wan.RMSNorm
+    assert isinstance(trunk.norm, expected) and isinstance(trunk.image, expected)
+    x = torch.arange(8, dtype=torch.float32).view(2, 2, 1, 1, 2) / 100
+    actual = vae(x)
+    assert calls == ([2] if batch_encode else [1, 1])
+    if fp32_channel_norm:
+        torch.testing.assert_close(actual, x * torch.rsqrt(x.square().mean(1, keepdim=True) + 1e-5) * 1.25)
+
+
+@pytest.mark.parametrize("invalid", ["bias", "axis", "shape"])
+def test_vae_preflights_every_norm_before_replacing_any(monkeypatch, invalid):
+    from loongforge.models.embodied.dreamzero.modules import wan_video_vae as wan
+
+    last = wan.RMSNorm(2, channel_first=invalid != "axis", bias=invalid == "bias")
+    if invalid == "shape":
+        last.gamma = nn.Parameter(torch.ones(2, 2, 1))
+    trunk = nn.Sequential(wan.RMSNorm(2), last)
+    before = list(trunk)
+    monkeypatch.setattr(wan, "WanVideoVAE38", lambda **kwargs: SimpleNamespace(model=trunk))
+    with pytest.raises(ValueError, match="channel-first"):
+        towers.build_wan_vae(spec=_wan_vae_spec(), fp32_channel_norm=True)
+    assert list(trunk) == before
+
+
+def test_vae_channel_norm_requires_a_supported_trunk(wan_vae_factory):
+    with pytest.raises(ValueError, match="48-channel"):
+        towers.build_wan_vae(spec=_wan_vae_spec(latent_channels=16, spatial_stride=8), fp32_channel_norm=True)
+    assert not wan_vae_factory
+    with pytest.raises(ValueError, match="No channel RMSNorm"):
+        towers.build_wan_vae(spec=_wan_vae_spec(), fp32_channel_norm=True)
 
 
 @pytest.mark.parametrize(("channels", "spatial_stride"), [(16, 8), (48, 16)])
@@ -1476,7 +1552,8 @@ def test_wan_clip_encoder_class_contract_and_eval_mode(monkeypatch):
     torch.testing.assert_close(restored_norm(norm_in), encoder.model.visual.norm(norm_in), rtol=0, atol=0)
 
 
-def test_wan_vae_tiled_encode_and_direct_callable_towers(monkeypatch):
+@pytest.mark.parametrize("batch_encode", [False, True])
+def test_wan_vae_tiled_encode_and_direct_callable_towers(monkeypatch, batch_encode):
     from loongforge.models.embodied.dreamzero.modules import wan_video_vae
 
     tiles = []
@@ -1505,7 +1582,7 @@ def test_wan_vae_tiled_encode_and_direct_callable_towers(monkeypatch):
             self.scale = [self.mean, 1.0 / self.std]
 
     monkeypatch.setattr(wan_video_vae, "WanVideoVAE38", TinyVae)
-    vae = towers.build_wan_vae(spec=_wan_vae_spec())
+    vae = towers.build_wan_vae(spec=_wan_vae_spec(), batch_encode=batch_encode)
     vae.z_dim = 1
     # A replicated, unsharded VAE can retain FP32 under BF16 core computation.
     out = vae(torch.ones(2, 3, 1, 16, 16, dtype=torch.bfloat16), tiled=True)

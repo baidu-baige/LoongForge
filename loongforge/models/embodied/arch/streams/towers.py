@@ -33,11 +33,12 @@ import torch
 from torch import nn
 
 if TYPE_CHECKING:
+    from ..geometry import GeometrySpec
     from ..spec.world import WorldModelSpec
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["build_wan_clip", "build_wan_vae"]
+__all__ = ["build_wan_clip", "build_wan_vae", "wan_vae_meta_state"]
 
 # The VAE generation is selected by latent width rather than by a YAML string.
 # The two generations differ in channel count *and* spatial stride, and
@@ -106,8 +107,62 @@ def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
                 what, weights, strict, len(state), len(missing), len(unexpected))
 
 
+def _wan_vae_preset(geometry: GeometrySpec) -> tuple[str, int, type[nn.Module], type[nn.Module]]:
+    """Resolve the checkpoint, stride, training wrapper and bare trunk together."""
+    from loongforge.models.embodied.dreamzero.modules.wan_video_vae import (
+        VideoVAE, VideoVAE38, WanVideoVAE, WanVideoVAE38)
+
+    channels = geometry.latent_channels
+    if channels not in _VAE_PRESETS:
+        raise ValueError(
+            f"geometry.latent_channels={channels} matches no Wan VAE; "
+            f"known generations produce {sorted(_VAE_PRESETS)} channels")
+    filename, stride = _VAE_PRESETS[channels]
+    if geometry.vae_temporal_stride != 4:
+        raise ValueError(
+            f"geometry.vae_temporal_stride={geometry.vae_temporal_stride}, "
+            f"but {Path(filename).stem} requires temporal stride 4.")
+    if geometry.vae_spatial_stride != stride:
+        raise ValueError(
+            f"geometry says vae_spatial_stride="
+            f"{geometry.vae_spatial_stride}, but a {channels}-channel "
+            f"Wan VAE compresses by {stride}. The latent grid would be off by "
+            f"{stride / geometry.vae_spatial_stride:g}x in each spatial "
+            "axis, which shows up as a token-count mismatch, not as a "
+            "shape error")
+    if channels == 16:
+        return filename, stride, WanVideoVAE, VideoVAE
+    return filename, stride, WanVideoVAE38, VideoVAE38
+
+
+def wan_vae_meta_state(geometry: GeometrySpec) -> dict[str, torch.Tensor]:
+    """Return unprefixed trunk shapes without loading weights or creating CUDA statistics."""
+    _, _, _, trunk = _wan_vae_preset(geometry)
+    with torch.device("meta"):
+        return trunk(z_dim=geometry.latent_channels).state_dict()
+
+
+def _replace_channel_norms(trunk: nn.Module) -> None:
+    """Validate the entire Wan2.2 trunk before changing any registered module."""
+    from loongforge.models.embodied.dreamzero.modules.wan_video_vae import RMSNorm
+
+    from .blocks.wan_vae import FP32ChannelRMSNorm
+
+    norms = [(name, layer) for name, layer in trunk.named_modules() if isinstance(layer, RMSNorm)]
+    if not norms:
+        raise ValueError("No channel RMSNorm layers found in the Wan VAE")
+    for name, layer in norms:
+        # DreamZero uses a float zero for disabled bias. A zero-valued Parameter is still a bias.
+        if (not layer.channel_first or type(layer.bias) is not float or layer.bias != 0.0
+                or layer.gamma.shape[1:] not in ((1, 1), (1, 1, 1))):
+            raise ValueError(f"Wan VAE {name} requires channel-first RMSNorm without bias and [C,1,1(,1)] gamma")
+    for name, layer in norms:
+        trunk.set_submodule(name, FP32ChannelRMSNorm(layer.gamma))
+
+
 def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
-                  strict: bool = False, scale_dtype: torch.dtype | None = None) -> nn.Module:
+                  strict: bool = False, scale_dtype: torch.dtype | None = None,
+                  batch_encode: bool = False, fp32_channel_norm: bool = False) -> nn.Module:
     """Build the frozen video VAE matching the spec's latent geometry.
 
     Args:
@@ -118,6 +173,8 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool
         require_weights: Reject missing weights before constructing the tower.
         strict: Require all trunk keys to match.
         scale_dtype: Cast mean and std before taking the reciprocal of std.
+        batch_encode: Encode untiled clips together instead of one clip per call.
+        fp32_channel_norm: Apply channel-first RMS normalization in FP32 on Wan2.2.
 
     Returns:
         A frozen, eval-mode VAE module.
@@ -126,38 +183,24 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool
         ValueError: The geometry asks for a latent width no Wan VAE produces,
             or the declared spatial stride disagrees with that generation's.
     """
-    from loongforge.models.embodied.dreamzero.modules.wan_video_vae import (
-        WanVideoVAE, WanVideoVAE38)
-
     from .blocks.wan_vae import WanVaeEncoder
 
     channels = spec.geometry.latent_channels
-    if channels not in _VAE_PRESETS:
-        raise ValueError(
-            f"geometry.latent_channels={channels} matches no Wan VAE; "
-            f"known generations produce {sorted(_VAE_PRESETS)} channels")
-    filename, stride = _VAE_PRESETS[channels]
-    if spec.geometry.vae_temporal_stride != 4:
-        raise ValueError(
-            f"geometry.vae_temporal_stride={spec.geometry.vae_temporal_stride}, "
-            f"but {Path(filename).stem} requires temporal stride 4.")
-    if spec.geometry.vae_spatial_stride != stride:
-        raise ValueError(
-            f"geometry says vae_spatial_stride="
-            f"{spec.geometry.vae_spatial_stride}, but a {channels}-channel "
-            f"Wan VAE compresses by {stride}. The latent grid would be off by "
-            f"{stride / spec.geometry.vae_spatial_stride:g}x in each spatial "
-            "axis, which shows up as a token-count mismatch, not as a "
-            "shape error")
+    if type(batch_encode) is not bool or type(fp32_channel_norm) is not bool:
+        raise TypeError("batch_encode and fp32_channel_norm must be booleans")
+    if fp32_channel_norm and channels != 48:
+        raise ValueError("fp32_channel_norm requires a 48-channel Wan VAE")
+    filename, stride, factory, _ = _wan_vae_preset(spec.geometry)
     weights = _optional_file(path, filename)
     if weights is None and require_weights:
         raise FileNotFoundError(f"Required Wan VAE weights {filename} were not found under {path!r}")
-    factory = WanVideoVAE if channels == 16 else WanVideoVAE38
     vae = factory(z_dim=channels, vae_pretrained_path=weights)
     trunk = vae.model
     _load_into(trunk, weights, "VAE", strict=strict)
+    if fp32_channel_norm:
+        _replace_channel_norms(trunk)
     return WanVaeEncoder(trunk, mean=vae.mean, std=vae.std, stride=stride,
-                         channels=channels, scale_dtype=scale_dtype)
+                         channels=channels, scale_dtype=scale_dtype, batch_encode=batch_encode)
 
 
 def build_wan_clip(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
