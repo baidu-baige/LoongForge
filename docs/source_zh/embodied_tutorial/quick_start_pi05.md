@@ -315,7 +315,7 @@ YAML 的 `model:` 段必须与训练配方一致（`action_dim`、`state_dim`、
 | Easy（`demo_clean`） | 50 | 4,313 / 5,000 | 86.26% | 81.46% |
 | Hard（`demo_randomized`） | 50 | 4,274 / 5,000 | 85.48% | 84.02% |
 
-> **注意**：RoboTwin 的基线取自 [FluxVLA](https://arxiv.org/pdf/2609.17210) 报告的 π0.5 结果，据我们所知是已开源的 π0.5 在 RoboTwin 2.0 上的最好结果。此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的 RoboTwin 对比结果列在 RoboTwin README 末尾。逐任务的明细见 [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) 和 [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md)。
+> **注意**：此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的 RoboTwin 对比结果列在 RoboTwin README 末尾。逐任务的明细见 [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) 和 [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md)。
 
 ### 4.4 Rollout 示例
 

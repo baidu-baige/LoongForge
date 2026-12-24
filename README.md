@@ -228,7 +228,7 @@ Before: the official LIBERO script with the same rendering backend, or the origi
 
 <sup>1</sup> The LingBot-VA baselines come from [training with the community code](./docs/source/embodied_tutorial/quick_start_lingbot_va.md) using the same configuration, public shared-backbone weights and publicly available data.
 
-<sup>2</sup> Pi0.5 on RoboTwin uses RoboTwin's official per-task step limits (400–1,700 steps). The baselines are the π0.5 results reported by [FluxVLA](https://arxiv.org/pdf/2609.17210), to the best of our knowledge the best open-source π0.5 results on RoboTwin 2.0. The earlier comparison under the LeRobot 0.5.2 protocol (300 steps for every task) is listed at the end of the [Pi0.5 RoboTwin results](./examples/pi05/RoboTwin/README.md#earlier-results-lerobot-protocol).
+<sup>2</sup> Pi0.5 on RoboTwin uses RoboTwin's official per-task step limits (400–1,700 steps). The earlier comparison under the LeRobot 0.5.2 protocol (300 steps for every task) is listed at the end of the [Pi0.5 RoboTwin results](./examples/pi05/RoboTwin/README.md#earlier-results-lerobot-protocol).
 
 <a id="llm-vlm"></a>
 ## 🚀 LLM · VLM · Diffusion

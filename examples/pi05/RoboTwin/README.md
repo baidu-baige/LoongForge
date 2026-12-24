@@ -144,12 +144,10 @@ Results (`results.jsonl` and `summary.csv`) are written to `run.output_dir`.
 
 Official step limits, 50 tasks × 100 episodes = 5,000 episodes per setting, `start_seed=100000`:
 
-| Setting | Tasks | Successful Episodes | Mean Success Rate | Baseline<sup>1</sup> |
+| Setting | Tasks | Successful Episodes | Mean Success Rate | Baseline |
 | --- | :---: | :---: | :---: | :---: |
 | Easy (`demo_clean`) | 50 | 4,313 / 5,000 | **86.26%** | 81.46% |
 | Hard (`demo_randomized`) | 50 | 4,274 / 5,000 | **85.48%** | 84.02% |
-
-<sup>1</sup> π0.5 results reported by [FluxVLA](https://arxiv.org/pdf/2609.17210), to the best of our knowledge the best open-source π0.5 results on RoboTwin 2.0. FluxVLA trains one policy on all 50 tasks with 50 clean and 500 randomized demonstrations per task, and evaluates with the official RoboTwin scripts (100 episodes per task, `unseen` instructions).
 
 #### Per-Task Breakdown
 
@@ -211,7 +209,7 @@ Each cell is the number of successful episodes out of 100, which is also the suc
 
 #### Earlier Results (LeRobot Protocol)
 
-Earlier versions of this guide reported results under the evaluation protocol of LeRobot 0.5.2 (unreleased development version, the `main` branch between v0.5.1 and v0.6.0, which added RoboTwin in [huggingface/lerobot#3315](https://github.com/huggingface/lerobot/pull/3315)). That protocol caps every task at 300 steps, so tasks with an official limit of 1,200 steps or more rarely succeed. To reproduce it, set `use_official_step_limits: false` and keep `max_steps: 300` in `robotwin_pi05.yaml`.
+Earlier versions of this guide reported results under the evaluation protocol of LeRobot 0.5.2 (unreleased development version, the `main` branch between v0.5.1 and v0.6.0, which added RoboTwin). That protocol caps every task at 300 steps, so tasks with an official limit of 1,200 steps or more rarely succeed. To reproduce it, set `use_official_step_limits: false` and keep `max_steps: 300` in `robotwin_pi05.yaml`.
 
 | Setting | Successful Episodes | LoongForge | Baseline |
 | --- | :---: | :---: | :---: |

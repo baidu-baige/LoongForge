@@ -315,7 +315,7 @@ The YAML's `model:` section must match the training recipe (`action_dim`, `state
 | Easy (`demo_clean`) | 50 | 4,313 / 5,000 | 86.26% | 81.46% |
 | Hard (`demo_randomized`) | 50 | 4,274 / 5,000 | 85.48% | 84.02% |
 
-> **Note**: the RoboTwin baselines are the π0.5 results reported by [FluxVLA](https://arxiv.org/pdf/2609.17210), to the best of our knowledge the best open-source π0.5 results on RoboTwin 2.0. The earlier RoboTwin comparison under the LeRobot 0.5.2 protocol (300 steps for every task) is at the end of the RoboTwin README. Per-task breakdowns are in [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) and [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md).
+> **Note**: the earlier RoboTwin comparison under the LeRobot 0.5.2 protocol (300 steps for every task) is at the end of the RoboTwin README. Per-task breakdowns are in [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) and [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md).
 
 ### 4.4 Rollout Examples
 

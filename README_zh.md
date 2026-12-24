@@ -228,7 +228,7 @@
 
 <sup>1</sup> LingBot-VA 的基线是使用开源的 shared-backbone 权重和公开数据集，按相同配置用[社区代码复现训练](./docs/source_zh/embodied_tutorial/quick_start_lingbot_va.md)得到的结果。
 
-<sup>2</sup> Pi0.5 在 RoboTwin 上使用官方的逐任务步数上限（400–1,700 步）评测。基线取自 [FluxVLA](https://arxiv.org/pdf/2609.17210) 报告的 π0.5 结果，据我们所知是已开源的 π0.5 在 RoboTwin 2.0 上的最好结果。此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的对比结果列在 [Pi0.5 RoboTwin 结果](./examples/pi05/RoboTwin/README.md#earlier-results-lerobot-protocol)末尾。
+<sup>2</sup> Pi0.5 在 RoboTwin 上使用官方的逐任务步数上限（400–1,700 步）评测。此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的对比结果列在 [Pi0.5 RoboTwin 结果](./examples/pi05/RoboTwin/README.md#earlier-results-lerobot-protocol)末尾。
 
 <a id="llm-vlm"></a>
 ## 🚀 LLM · VLM · Diffusion
