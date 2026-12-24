@@ -139,7 +139,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, force=True)
     model_spec = build_model_spec(server_args, raw_model_dict)
     _release_loader_cached_memory()
-    _warmup_model(model_spec)
+    warmup_enabled = bool((raw_config.get("server") or {}).get("warmup", True))
+    if warmup_enabled:
+        _warmup_model(model_spec)
+    else:
+        logging.info("Skipping model warmup (server.warmup=false).")
     policy = GenericPredictActionPolicy(
         model=model_spec.model,
         metadata=model_spec.metadata,

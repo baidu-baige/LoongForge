@@ -69,7 +69,7 @@ MODEL_ARGS=(
   --rotary-scaling-factor 40
   --enable-fa-within-mla
   # --attention-backend fused
-  --use-fp32-dtype-for-param-pattern '^expert_bias$' '.+\.expert_bias$'
+  --use-fp32-dtype-for-param-pattern expert_bias
 )
 
 DATA_ARGS=(

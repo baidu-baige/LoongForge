@@ -39,8 +39,9 @@ class MiniCPMV46TaskEncoder(VLMTaskEncoder):
             return torch.cat(imgs, dim=-1)
         return torch.cat(imgs, dim=0)
 
-    def _process(self, image, text):
+    def _process(self, image, text, add_special_tokens=True):
         """Build the pretraining tensor contract with MiniCPM visual metadata."""
+        del add_special_tokens
         images = [] if image is None else [image]
         text = text.replace(IMAGE_TOKEN_WITH_TAGS, Placeholder.IMAGE)
         text = text.replace(IMAGE_TOKEN, Placeholder.IMAGE)

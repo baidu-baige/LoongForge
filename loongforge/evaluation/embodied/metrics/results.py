@@ -176,12 +176,9 @@ def summarize_suites(
     ``expected_counts`` makes completeness independent of the recorded data:
     either a flat ``{task_id: episodes}`` mapping (single-suite runs) or a
     ``{(benchmark, task_suite): {task_id: episodes}}`` mapping. Missing tasks
-    are reported as violations instead of silently disappearing.
+    and fully absent expected suites are reported instead of silently disappearing.
     """
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    for record in records:
-        key = (str(record.get("benchmark")), str(record.get("task_suite")))
-        grouped.setdefault(key, []).append(record)
+    grouped = _group_records_by_suite(records, expected_counts)
 
     rows: List[Dict[str, Any]] = []
     for (benchmark, task_suite), suite_records in sorted(grouped.items()):
@@ -226,12 +223,10 @@ def validate_episode_floor(
     Infrastructure failures are not counted as episodes, so they surface as
     missing coverage. When ``expected_counts`` is provided it is authoritative:
     tasks absent from the records are reported with ``n_episodes=0``.
+    Per-suite expectations also include suites with no records.
     """
     violations = []
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    for record in records:
-        key = (str(record.get("benchmark")), str(record.get("task_suite")))
-        grouped.setdefault(key, []).append(record)
+    grouped = _group_records_by_suite(records, expected_counts)
     for (benchmark, task_suite), suite_records in sorted(grouped.items()):
         evaluated = [record for record in suite_records if not is_infra_failure(record)]
         expected = _expected_for_suite(expected_counts, benchmark, task_suite)
@@ -325,6 +320,20 @@ def _failure_reasons(records: Iterable[Dict[str, Any]]) -> str:
         reason = str(record.get("failure_reason") or "not_successful")
         counts[reason] = counts.get(reason, 0) + 1
     return ";".join(f"{reason}:{count}" for reason, count in sorted(counts.items()))
+
+
+def _group_records_by_suite(
+    records: Iterable[Dict[str, Any]], expected_counts: Optional[Dict[Any, int]]
+) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+    """Group observed and expected suites without fabricating episode records."""
+    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for record in records:
+        key = (str(record.get("benchmark")), str(record.get("task_suite")))
+        grouped.setdefault(key, []).append(record)
+    if expected_counts and all(isinstance(key, tuple) for key in expected_counts):
+        for key in expected_counts:
+            grouped.setdefault(key, [])
+    return grouped
 
 
 def _expected_for_suite(

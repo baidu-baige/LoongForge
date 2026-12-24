@@ -53,13 +53,14 @@ from loongforge.evaluation.embodied.transport.client import PolicyClient
 from loongforge.evaluation.embodied.orchestrator.validation import (
     format_report,
     read_records_by_unit,
+    read_unit_records,
     short_shards,
     validate,
 )
 
 PORT_STRIDE = 20
 DEFAULT_PORT_BASE = 6000  # outside the kernel ephemeral range (10000-61000), see docs §4
-GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo", "robolab", "vlabench"}
+GPU_SIM_FAMILIES = {"robotwin", "simplerenv", "maniskill", "robodojo", "robolab", "robocasa365", "vlabench"}
 PLACEMENT_MODES = {"co_locate", "separate"}
 UNITS_PER_SLOT = 4  # shards per worker slot: slack so fast slots can steal work
 DEFAULT_MAX_RETRIES = 2  # episode-level infra retries (episode_error / timeouts) per unit
@@ -414,10 +415,53 @@ def _launch_unit(
     )
 
 
+def _can_split_episode_offset(
+    shard: Dict[str, Any],
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when an ``episode_offset`` shard may safely be split during repair.
+
+    Under ``env_seed_mode == "per_task"`` without ``scene_snapshot_dir``, splitting a
+    task into ``episode_offset > 0`` sub-shards either fails validation (RoboCasa365)
+    or silently replays scenes with an unadvanced RNG stream (LIBERO).
+    """
+    patch = ((shard.get("overrides") or {}).get("benchmark") or {})
+    bench = ((config or {}).get("benchmark") or {})
+    suite = patch.get("suite")
+    suite_override = (
+        (bench.get("suite_overrides") or {}).get(suite) or {}
+        if suite is not None
+        else {}
+    )
+    snapshot_dir = (
+        patch.get("scene_snapshot_dir")
+        or suite_override.get("scene_snapshot_dir")
+        or bench.get("scene_snapshot_dir")
+    )
+    if str(snapshot_dir or "").strip():
+        return True
+
+    raw_mode = patch.get("env_seed_mode")
+    if raw_mode is None:
+        raw_mode = suite_override.get("env_seed_mode")
+    if raw_mode is None:
+        raw_mode = bench.get("env_seed_mode")
+    if raw_mode is None:
+        if (
+            str(bench.get("name") or "").strip().lower() == "robocasa365"
+            or ("task_name" in patch and "suite" not in patch)
+        ):
+            raw_mode = "per_task"
+        else:
+            raw_mode = "per_episode"
+    return str(raw_mode).strip().lower() != "per_task"
+
+
 def _repair_shards(
     shard: Dict[str, Any],
     chunk: int,
     slots: Optional[List[int]] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Split a short shard into ``chunk``-episode units for the repair rounds.
 
@@ -438,7 +482,9 @@ def _repair_shards(
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
     if "offline_expert_check_offset" in patch:      # RoboTwin consume: cache index
         offset_key, count_key = "offline_expert_check_offset", "test_num"
-    elif "episode_offset" in patch:                 # LIBERO episode shard
+    elif "episode_offset" in patch:                 # LIBERO / RoboCasa365 episode shard
+        if not _can_split_episode_offset(shard, config):
+            return [copy.deepcopy(shard)]
         offset_key, count_key = "episode_offset", "episodes_per_task"
     elif "start_seed" in patch:                     # RoboTwin without a cache
         offset_key, count_key = "start_seed", "test_num"
@@ -816,6 +862,29 @@ def _unit_completed(output_dir: Path, index: int, expected: int) -> bool:
     return len(seen) >= max(1, int(expected or 1))
 
 
+def _unit_crash_signal(
+    returncode: int,
+    output_dir: Path,
+    index: int,
+    *,
+    since_record: int = 0,
+) -> Optional[int]:
+    """Return the POSIX signal number when the current unit launch died by signal."""
+    if returncode < 0:
+        return -returncode
+    if 128 < returncode <= 192:
+        return returncode - 128
+    if returncode == 0:
+        return None
+    records = read_unit_records(output_dir, index)
+    new_records = records if len(records) < since_record else records[since_record:]
+    for record in new_records:
+        rec_rc = record.get("returncode")
+        if isinstance(rec_rc, int) and not isinstance(rec_rc, bool) and rec_rc < 0:
+            return -rec_rc
+    return None
+
+
 def _run_batch(
     config: Dict[str, Any],
     shards: List[Shard],
@@ -831,6 +900,7 @@ def _run_batch(
     retry_first: bool = False,
     build_config: Optional[Callable[..., Dict[str, Any]]] = None,
     completion: Optional[Callable[[Path, int, Shard], bool]] = None,
+    crashed_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Dict[int, int], List[int]]:
     """Run ``indices`` (into ``shards``) through a bounded pool fed by a global queue.
 
@@ -849,6 +919,7 @@ def _run_batch(
     free_slots = list(range(len(slots)))
     attempts: Dict[int, int] = {}
     started_at: Dict[int, float] = {}
+    prior_records: Dict[int, int] = {}
     pool: Dict[subprocess.Popen, tuple] = {}
     last_launch: Dict[Any, float] = {}
     while pending or pool:
@@ -866,6 +937,7 @@ def _run_batch(
             url, gpu = slots[slot]
             last_launch[gpu] = time.time()
             started_at[index] = time.time()
+            prior_records[index] = len(read_unit_records(output_dir, index))
             if launch_attempts is not None:
                 key = _attempt_key(shards[index])
                 patch = shards[index].setdefault("overrides", {}).setdefault("benchmark", {})
@@ -917,6 +989,24 @@ def _run_batch(
                     pending.append(index)
             else:
                 failures.append(index)
+        elif completed and crashed_out is not None:
+            # Preserve scores without retrying, but surface fatal signal crashes
+            # (e.g. simulator SIGSEGV during teardown) instead of reporting a clean run.
+            crash_sig = _unit_crash_signal(
+                int(finished.returncode or 0),
+                output_dir,
+                index,
+                since_record=prior_records.get(index, 0),
+            )
+            if crash_sig is not None:
+                crashed_out.append(
+                    {
+                        "unit": index,
+                        "shard_id": str((shards[index] or {}).get("id") or ""),
+                        "returncode": int(finished.returncode or 0),
+                        "signal": crash_sig,
+                    }
+                )
         # A unit that wrote every expected episode is done even when the
         # benchmark's own exit code is non-zero (model failure, not infra).
     return returncodes, failures
@@ -1014,6 +1104,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
     repair_chunk = int((config.get("run") or {}).get("repair_episodes_per_chunk") or 1)
     all_shards: List[Shard] = list(plan)
     failed_units: List[int] = []
+    crashed_units: List[Dict[str, Any]] = []
     repair_rounds = 0
     # watchdog knobs (mainly so a test can shrink the intervals)
     coordinator_cfg = config.get("coordinator") or {}
@@ -1063,7 +1154,8 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                     return _run_batch(
                         config, shards, indices, slots, output_dir, tmp, unit_timeout,
                         pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
-                        stagger_sec=stagger_sec, retry_first=retry_first, **worker_hooks,
+                        stagger_sec=stagger_sec, retry_first=retry_first,
+                        crashed_out=crashed_units, **worker_hooks,
                     )
 
                 failed_units, repair_rounds = family_scheduler.run_shards(
@@ -1075,7 +1167,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                 _, failed_units = _run_batch(
                     config, all_shards, list(range(len(all_shards))), slots, output_dir, tmp, unit_timeout,
                     pin_gpu=is_gpu_sim, on_launch=unit_procs.append, launch_attempts=launch_attempts,
-                    stagger_sec=stagger_sec, retry_first=retry_first,
+                    stagger_sec=stagger_sec, retry_first=retry_first, crashed_out=crashed_units,
                 )
             # Coverage gate: re-run the shards that came up short rather than aborting.
             # A re-run lands in a fresh worker dir, so the overlap is deduped by
@@ -1093,11 +1185,14 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
                     slots_missing = _missing_slots(
                         shard_id, int(shard.get("expected") or 0), all_shards, records
                     )
-                    all_shards.extend(_repair_shards(shard, repair_chunk, slots=slots_missing))
+                    all_shards.extend(
+                        _repair_shards(shard, repair_chunk, slots=slots_missing, config=config)
+                    )
                 _, extra_failed = _run_batch(
                     config, all_shards, list(range(first, len(all_shards))), slots, output_dir, tmp,
                     unit_timeout, pin_gpu=is_gpu_sim, on_launch=unit_procs.append,
                     launch_attempts=launch_attempts, stagger_sec=stagger_sec, retry_first=retry_first,
+                    crashed_out=crashed_units,
                 )
                 failed_units.extend(extra_failed)
                 repair_rounds += 1
@@ -1155,6 +1250,13 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
             file=sys.stderr,
             flush=True,
         )
+    if crashed_units:
+        print(
+            f"[coordinator] WARNING: {len(crashed_units)} unit(s) crashed with a fatal signal "
+            "after recording results (scores preserved; see crashed_units)",
+            file=sys.stderr,
+            flush=True,
+        )
     # Persist the plan + launch order so ``python -m ...validation`` can re-check offline.
     saved_plan = {"shards": plan, "launched": launched_ids}
     if family_scheduler is not None:
@@ -1177,6 +1279,7 @@ def run(config: Dict[str, Any], config_path: str = "") -> Dict[str, Any]:
         "repair_rounds": repair_rounds,
         "unit_timeout_sec": unit_timeout,
         "failed_units": failed_units,
+        "crashed_units": crashed_units,
         "server_restarts": watchdog.restarts,
         "servers_given_up": sorted(watchdog.given_up),
         "elapsed_sec": round(time.time() - started, 1),

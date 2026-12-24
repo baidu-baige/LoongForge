@@ -7,7 +7,7 @@ CONVERT_CHECKPOINT_PATH="$LOONGFORGE_PATH/tools/mcore_checkpoint_convert"
 LOAD=/mnt/cluster/huggingface.co/meta-llama/Meta-Llama-3.1-405B
 SAVE=/mnt/cluster/loongforge-ckpt/llama3.1/mcore_llama3.1_405b_tp8_pp16_omni
 
-MODEL_CONFIG_FILE=${LOONGFORGE_PATH}/configs/models/llama3/llama3_1_70b.yaml
+MODEL_CONFIG_FILE=${LOONGFORGE_PATH}/configs/models/llama3/llama3_1_405b.yaml
 CONVERT_FILE=${LOONGFORGE_PATH}/configs/models/llama3/ckpt_convert/llama3_1_convert.yaml
 
 PYTHONPATH=$MEGATRON_PATH:$PYTHONPATH \

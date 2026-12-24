@@ -1,0 +1,196 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# VPP2 Joint2B step-100k on RoboDojo -- full 54-configuration / 2,100-episode parallel sweep
+# (layout seed 1, absolute EE16), aligned 1:1 to the official VPP2 RoboDojo k4e1 baseline.
+#
+# Official-baseline parity settings:
+#   - eval_batch=false, num_envs=1, kit_group_units=1, n_sims_per_server=4, sim_patches=[]
+#   - episodes_per_chunk=10 (222 shards across 54 tasks, matching official packed.py shard count)
+#   - skip_intra_chunk_obs=false (25-Hz stride-25 visual history; whole 24-step chunk per server RPC)
+#   - sim_env sets OMP_NUM_THREADS=6 to match the official baseline container environment
+# Fill /absolute/path/to/... below. Do not commit machine-specific paths.
+
+benchmark:
+  name: robodojo
+  seed: 1
+  env_cfg_type: arx_x5
+  action_bridge: vpp2_ee16
+  first_chunk_len: 24
+  chunk_len: 24
+  eval_batch: false
+  num_envs: 1
+  skip_intra_chunk_obs: false
+  sim_patches: []
+  kit_group_units: 1
+  layout_fallback: true
+  plan_order: lpt_long
+  long_task_est_sec: 80
+  episodes_per_chunk: 10
+  task_est_sec:
+    store_laptop_and_headphones: 79
+    store_laptop_and_headphones_random: 79
+    make_toast: 110
+    make_toast_random: 110
+    imitate_sorting_sequence: 100
+    store_tools_in_toolbox: 100
+    organize_table: 95
+    fill_egg_holder: 95
+    play_tic_tac_toe: 90
+  task_episodes:
+    arrange_largest_number: 25
+    arrange_largest_number_random: 25
+    fold_clothes: 25
+    fold_clothes_random: 25
+    hang_mugs: 25
+    hang_mugs_random: 25
+    make_toast: 25
+    make_toast_random: 25
+    pack_objects_into_box: 25
+    pack_objects_into_box_random: 25
+    pour_liquid_into_cup: 25
+    pour_liquid_into_cup_random: 25
+    push_T: 25
+    push_T_random: 25
+    sort_nesting_dolls_by_size: 25
+    sort_nesting_dolls_by_size_random: 25
+    stack_blocks: 25
+    stack_blocks_random: 25
+    stack_bowls: 25
+    stack_bowls_random: 25
+    store_laptop_and_headphones: 25
+    store_laptop_and_headphones_random: 25
+    sweep_blocks: 25
+    sweep_blocks_random: 25
+    align_blocks: 50
+    build_tower: 50
+    classify_objects: 50
+    classify_objects_by_language: 50
+    cover_blocks: 50
+    deposit_coin: 50
+    fasten_screws: 50
+    fill_egg_holder: 50
+    fill_pen_holder: 50
+    general_pickup: 50
+    imitate_sorting_sequence: 50
+    insert_key: 50
+    insert_tubes: 50
+    make_kong: 50
+    match_and_pick_from_conveyor: 50
+    organize_table: 50
+    pick_from_conveyor_by_image: 50
+    play_Xylophone: 50
+    play_stacking_toy: 50
+    play_tic_tac_toe: 50
+    plug_in_charger: 50
+    pour_balls_into_vase: 50
+    pour_by_language: 50
+    put_bottles_into_dustbin: 50
+    press_by_number: 50
+    solve_equation: 50
+    stack_blocks_by_language: 50
+    store_tools_in_toolbox: 50
+    swap_T: 50
+    swap_blocks: 50
+
+model:
+  backend: loongforge
+  model_type: vpp2
+  name: vpp2-robodojo-joint2b-100k
+  protocol: robodojo_ee16
+  dtype: bfloat16
+  model_id: /absolute/path/to/vpp2/Wan2.1-I2V-14B-480P
+  video_checkpoint_path: /absolute/path/to/vpp2/joint2b_s100000/video.pt
+  dataset_statistics_path: /absolute/path/to/vpp2/joint2b_s100000/dataset_stats.json
+  tokenizer_model_id: /absolute/path/to/vpp2/Wan2.1-I2V-14B-480P/google/umt5-xxl
+  tokenizer_max_len: 128
+  load_text_encoder: true
+  load_clip_encoder: true
+  skip_dit_load_from_pretrain: false
+  action_dit_pretrained_path: null
+  redirect_common_files: false
+  action_dim: 16
+  proprio_dim: 16
+  action_horizon: 32
+  chunk_execute_steps: 24
+  num_inference_steps: 10
+  sigma_shift: 1.0
+  num_video_frames: 17
+  text_cfg_scale: 1.0
+  negative_prompt: ""
+  seed: 1
+  video_seed: 1000004
+  rand_device: cpu
+  tiled: false
+  sampler: euler
+  video_dit_config:
+    model_type: i2v
+    patch_size: [1, 2, 2]
+    text_len: 128
+    in_dim: 36
+    dim: 5120
+    hidden_dim: 5120
+    ffn_dim: 13824
+    freq_dim: 256
+    text_dim: 4096
+    out_dim: 16
+    num_heads: 40
+    attn_head_dim: 128
+    num_layers: 40
+    eps: 1.0e-6
+    qk_norm: true
+    cross_attn_norm: true
+    use_gradient_checkpointing: false
+    video_attention_mask_mode: bidirectional
+  action_dit_config:
+    action_dim: 16
+    hidden_dim: 1024
+    ffn_dim: 4096
+    num_layers: 40
+    num_heads: 40
+    attn_head_dim: 128
+    text_dim: 4096
+    freq_dim: 256
+    eps: 1.0e-6
+    use_gradient_checkpointing: false
+
+server:
+  host: 127.0.0.1
+  port: 62200
+  health_port: 62201
+  python: /absolute/path/to/loongforge/bin/python
+  start_timeout_sec: 1800
+  random_init: false
+  ckpt_path: /absolute/path/to/vpp2/joint2b_s100000/action.pt
+  dataset_statistics_path: /absolute/path/to/vpp2/joint2b_s100000/dataset_stats.json
+  loongforge_root: /absolute/path/to/LoongForge
+  use_bf16: true
+  chunk_execute_steps: 24
+  warmup: false  # skip warmup to preserve deterministic RNG/CUDA state
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+pools:
+  gpu_sim:
+    n_sims_per_server: 4
+    placement: co_locate
+
+coordinator:
+  launch_stagger_sec: 30
+
+env:
+  eval_root: /absolute/path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /absolute/path/to/LoongForge
+  robodojo_root: /absolute/path/to/RoboDojo
+  robodojo_python: /absolute/path/to/robodojo/bin/python
+  sim_env:
+    OMP_NUM_THREADS: "6"
+
+run:
+  output_dir: /absolute/path/to/reports/vpp2/robodojo/all_tasks_seed1_parallel
+  timestamped_output: false
+
+timeouts:
+  per_task_sec: 0
+  policy_call_sec: 900

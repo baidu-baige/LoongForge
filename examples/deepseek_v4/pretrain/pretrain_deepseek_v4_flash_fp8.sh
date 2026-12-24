@@ -92,6 +92,7 @@ TRAINING_ARGS=(
   --recompute-method block
   --recompute-num-layers 43
   --custom-pipeline-layers 11,11,11,10
+  --bf16
   --fp8-format e4m3
   --fp8-recipe blockwise
   --fp8-param-gather

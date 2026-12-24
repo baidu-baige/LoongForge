@@ -160,6 +160,37 @@ def _pack_images_droid(images_by_cam: Dict[str, Optional[np.ndarray]], size: int
     return [resize_with_pad(np.asarray(exterior), size, size), resize_with_pad(np.asarray(wrist), size, size)]
 
 
+def _pack_images_robocasa365(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndarray]:
+    """openpi RoboCasa365 layout ``[left, wrist, right]`` (no 180-deg rotation)."""
+    left = images_by_cam.get("left")
+    wrist = images_by_cam.get("wrist")
+    right = images_by_cam.get("right")
+    if left is None or wrist is None or right is None:
+        raise ValueError("view_layout 'robocasa365' needs 'left', 'wrist', and 'right' views")
+    return [np.asarray(left), np.asarray(wrist), np.asarray(right)]
+
+
+def encode_robocasa365_state_16d(state_raw: Dict[str, Any]) -> np.ndarray:
+    """openpi RoboCasa365 16D state: [eef_pos(3), eef_rot(4), base_pos(3), base_rot(4), gripper_qpos(2)]."""
+    required = (
+        ("end_effector_position_relative", 3),
+        ("end_effector_rotation_relative", 4),
+        ("base_position", 3),
+        ("base_rotation", 4),
+        ("gripper_qpos", 2),
+    )
+    parts = []
+    for key, dim in required:
+        val = state_raw.get(key)
+        if val is None:
+            raise ValueError(f"pi05 robocasa365_16d state requires state_raw[{key!r}]")
+        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+        if arr.size != dim:
+            raise ValueError(f"pi05 robocasa365_16d expects {key!r} of dim {dim}, got {arr.size}")
+        parts.append(arr)
+    return np.concatenate(parts, axis=0).astype(np.float32)
+
+
 def openpi_resize_with_pad(image: np.ndarray, size: int) -> np.ndarray:
     """openpi ``image_tools.resize_with_pad`` for HWC uint8 images (antialiased bilinear, rounded).
 
@@ -168,8 +199,11 @@ def openpi_resize_with_pad(image: np.ndarray, size: int) -> np.ndarray:
     antialiased bilinear reproduces it to within 1 LSB; the default non-antialiased resize does not
     (up to 80 LSB on 640x480 -> 224).
     """
-    import torch
-    import torch.nn.functional as F
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError:
+        return resize_with_pad(np.asarray(image), size, size)
 
     img = np.asarray(image)
     h, w = img.shape[:2]
@@ -240,12 +274,16 @@ class Pi05PayloadBuilder(PayloadBuilder):
             return adapt_to_pi_decode_state(np.asarray(joint, dtype=np.float32)) if joint is not None else None
         if self.state_encoding == "libero_ee8":
             return encode_libero_state_ee8(state_raw)
+        if self.state_encoding == "robocasa365_16d":
+            return encode_robocasa365_state_16d(state_raw)
         raise ValueError(f"Unsupported pi05 state_encoding: {self.state_encoding!r}")
 
     def build(self, canonical: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         """Return the kwargs consumed by ``Pi05.predict_action``."""
         if self.view_layout == "droid":
             images = _pack_images_droid(canonical["images"], _DROID_IMAGE_SIZE)
+        elif self.view_layout == "robocasa365":
+            images = _pack_images_robocasa365(canonical["images"])
         elif self.view_layout == "vlabench":
             images = _pack_images_vlabench(canonical["images"])
         elif not self.view_layout:

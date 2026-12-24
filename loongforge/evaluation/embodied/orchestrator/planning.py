@@ -34,7 +34,17 @@ def benchmark_family(config: Dict[str, Any]) -> str:
     name = str(benchmark.get("name") or "").lower()
     if name == "libero" or name.startswith("libero_"):
         return "libero"
-    if name in {"calvin", "simplerenv", "robotwin", "maniskill", "robolab", "robodojo", "molmospaces", "vlabench"}:
+    if name in {
+        "calvin",
+        "simplerenv",
+        "robotwin",
+        "maniskill",
+        "robolab",
+        "robodojo",
+        "molmospaces",
+        "robocasa365",
+        "vlabench",
+    }:
         return name
     raise ValueError(f"Unsupported benchmark.name: {benchmark.get('name')!r}")
 
@@ -455,6 +465,15 @@ def plan_robodojo(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     return robodojo_planning.plan_robodojo(config, total_workers)
 
 
+def plan_robocasa365(config: Dict[str, Any], total_workers: int) -> List[Shard]:
+    """Delegate RoboCasa365 shard planning lazily to its runner-owned planner."""
+    from loongforge.evaluation.embodied.orchestrator.runners.robocasa365 import (
+        planning as robocasa365_planning,
+    )
+
+    return robocasa365_planning.plan_robocasa365(config, total_workers)
+
+
 def plan_vlabench(config: Dict[str, Any], total_workers: int) -> List[Shard]:
     """Delegate VLABench shard planning lazily to its runner-owned planner."""
     from loongforge.evaluation.embodied.orchestrator.runners.vlabench import (
@@ -473,6 +492,7 @@ PLANNERS: Dict[str, Planner] = {
     "robolab": plan_robolab,
     "robodojo": plan_robodojo,
     "molmospaces": plan_episode_indexed,
+    "robocasa365": plan_robocasa365,
     "vlabench": plan_vlabench,
 }
 

@@ -16,7 +16,7 @@ from loongforge.engines.torch.distributed.fsdp_utils.builders import (
     build_ignored_params,
     build_mp_policy,
 )
-from loongforge.engines.torch.distributed.fp8_utils import apply_fp8_linear_conversion
+from loongforge.engines.torch.fp8 import apply_fp8_linear_conversion
 from loongforge.models.embodied.lingbot_va.features import feature_enabled
 from loongforge.models.embodied.lingbot_va.modules.wan_model import WanTransformerBlock
 
@@ -37,7 +37,7 @@ def _configure_lingbot_checkpoint(model, training_args):
             "set_block_checkpoint_fn()."
         )
 
-    from loongforge.engines.torch.distributed.fp8_utils import te_checkpoint_fn
+    from loongforge.engines.torch.fp8 import te_checkpoint_fn
 
     set_checkpoint(te_checkpoint_fn())
 
@@ -128,7 +128,19 @@ def wrap_lingbot_torch_nested_fsdp2(model, training_args, ctx):
             "LingBot native nested FSDP2 requires embodied FSDP strategy"
         )
 
-    apply_fp8_linear_conversion(model, training_args, ctx.device)
+    from loongforge.engines.torch.fp8.config import fp8_weight_enabled
+
+    primary = fp8_weight_enabled(training_args)
+    if primary:
+        from loongforge.engines.torch.fp8.primary_te_storage import (
+            install_primary_linears,
+            validate_primary_runtime,
+        )
+
+        validate_primary_runtime(training_args)
+        if not ctx.is_distributed:
+            raise ValueError("LingBot primary FP8 requires distributed FSDP2.")
+    converted = apply_fp8_linear_conversion(model, training_args, ctx.device)
     _configure_lingbot_checkpoint(model, training_args)
 
     if not getattr(ctx, "is_distributed", False):
@@ -147,6 +159,13 @@ def wrap_lingbot_torch_nested_fsdp2(model, training_args, ctx):
         "reshard_after_forward": reshard,
         "mp_policy": mp_policy,
     }
+
+    if primary:
+        model._primary_fp8_shards = install_primary_linears(
+            model, fsdp_kwargs["mesh"], ctx.world_size
+        )
+        if len(model._primary_fp8_shards) != converted:
+            raise RuntimeError("LingBot primary shard count differs from converted Linear count.")
 
     attrs = _save_custom_attrs(model)
     wrapped_params = set(scalar_ignored)

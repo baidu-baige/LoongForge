@@ -203,6 +203,11 @@ def parse_arguments(
             if name == "peft_config" or not isinstance(component, DictConfig) or "_target_" not in component:
                 continue
             component_args = deepcopy(args)
+            if "foundation" not in name and component.get("experimental_attention_variant") != "dsa":
+                # CLI DSA flags target the language backbone, not vision encoders/projectors.
+                component_args.use_dsa_fused = False
+                component_args.use_dsa_sp_first = False
+                component_args.dsa_indexer_topk_freq = 1
             apply_model_config_args(component_args, hydra_cfg, inherited_by=component)
             validate(component_args, component, name)
             args_dict[name] = component_args

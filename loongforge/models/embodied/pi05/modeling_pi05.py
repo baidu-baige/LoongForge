@@ -803,7 +803,7 @@ class PI05Pytorch(nn.Module):
             timestep, self.action_in_proj.out_features,
             min_period=self.config.min_period, max_period=self.config.max_period,
             device=torch.device("cpu") if self.config.random_fallback_cpu else timestep.device,
-        ).to(timestep.device).type(dtype=timestep.dtype)
+        ).to(device=timestep.device, dtype=self.time_mlp_in.weight.dtype)
 
         if hasattr(self, "_action_in_bundle_fn"):
             # multi_group scope: compiled fused (action_in_proj + time_mlp).
@@ -919,7 +919,7 @@ class PI05Pytorch(nn.Module):
             inputs_embeds=[None, suffix_embs], use_cache=False,
             adarms_cond=[None, adarms_cond],
         )
-        suffix_out = outputs_embeds[1][:, -self.config.chunk_size:].to(dtype=torch.float32)
+        suffix_out = outputs_embeds[1][:, -self.config.chunk_size:].to(dtype=self.action_out_proj.weight.dtype)
         return self.action_out_proj(suffix_out)
 
     def load_pretrained(self, pretrained_path: str, strict: bool = True, device=None):

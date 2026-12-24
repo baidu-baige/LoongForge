@@ -1316,3 +1316,235 @@ def test_launch_unit_respects_monkeypatched_shard_config(monkeypatch: Any, tmp_p
     )
     assert called == ["monkeypatched", "explicit"]
     assert json.loads((tmp_path / "unit_1.json").read_text(encoding="utf-8"))["explicit"] is True
+
+
+def test_unit_crash_signal_and_exit_code_normalization(tmp_path: Any) -> None:
+    """Signal crashes are detected from worker returncodes or recorded negative simulator codes."""
+    import json
+    import signal
+
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+    from loongforge.evaluation.embodied.orchestrator import run as run_mod
+
+    assert run_mod._exit_code_from_returncode(-int(signal.SIGSEGV)) == 128 + int(signal.SIGSEGV)
+    assert run_mod._exit_code_from_returncode(1) == 1
+    assert run_mod._exit_code_from_returncode(0) == 0
+
+    worker0 = tmp_path / "worker_0"
+    worker0.mkdir()
+    (worker0 / "results.jsonl").write_text(
+        json.dumps({"episode_id": "robotwin/adjust_bottle/demo_clean/seed=100001", "success": 0, "returncode": -11})
+        + "\n",
+        encoding="utf-8",
+    )
+    # Current process signal takes precedence over historical records.
+    assert coord._unit_crash_signal(143, tmp_path, 0) == 15
+    assert coord._unit_crash_signal(139, tmp_path, 0) == 11
+    # Clean exit (0) never reports a crash from historical records.
+    assert coord._unit_crash_signal(0, tmp_path, 0) is None
+    # Legacy wrapped exit (245) still identifies SIGSEGV (11) from records added in the current launch,
+    # while ignoring stale records prior to since_record.
+    assert coord._unit_crash_signal(245, tmp_path, 0, since_record=0) == 11
+    assert coord._unit_crash_signal(245, tmp_path, 0, since_record=1) is None
+
+    # Appending a clean or model-failure record after a historical crash does not re-trigger the old signal.
+    with (worker0 / "results.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"episode_id": "robotwin/adjust_bottle/demo_clean/seed=100002", "success": 0, "returncode": 1})
+            + "\n"
+        )
+    assert coord._unit_crash_signal(0, tmp_path, 0, since_record=1) is None
+    assert coord._unit_crash_signal(1, tmp_path, 0, since_record=1) is None
+
+    worker1 = tmp_path / "worker_1"
+    worker1.mkdir()
+    (worker1 / "results.jsonl").write_text(
+        json.dumps({"episode_id": "libero/0", "success": 0}) + "\n",
+        encoding="utf-8",
+    )
+    # Ordinary model failure (rc=1) is not a signal crash; direct signal exit (139 / -11) is.
+    assert coord._unit_crash_signal(1, tmp_path, 1) is None
+    assert coord._unit_crash_signal(139, tmp_path, 1) == 11
+    assert coord._unit_crash_signal(-11, tmp_path, 1) == 11
+
+
+def test_run_batch_retry_and_resume_ignore_stale_crash_records(tmp_path: Any) -> None:
+    """A recovered retry or resumed run must not inherit a signal crash from an earlier attempt."""
+    import json
+    import sys
+
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    # 1. Retry scenario: attempt 0 writes 1/2 episodes and dies by SIGTERM; attempt 1 finishes 2/2 cleanly.
+    retry_out = tmp_path / "retry_out"
+    retry_out.mkdir()
+    robotwin = tmp_path / "RoboTwin"
+    (robotwin / "script").mkdir(parents=True)
+    (robotwin / "task_config").mkdir(parents=True)
+    (robotwin / "task_config" / "_eval_step_limit.yml").write_text("adjust_bottle: 300\n", encoding="utf-8")
+    marker = tmp_path / "attempt_count.txt"
+    (robotwin / "script" / "eval_policy.py").write_text(
+        "import os, pathlib, signal\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "attempt = int(marker.read_text()) if marker.exists() else 0\n"
+        "marker.write_text(str(attempt + 1))\n"
+        "res_dir = pathlib.Path('eval_result/adjust_bottle/"
+        "loongforge.evaluation.embodied.bridges.robotwin_policy/demo_clean/retry_w0/2026-01-01')\n"
+        "res_dir.mkdir(parents=True, exist_ok=True)\n"
+        "if attempt == 0:\n"
+        "    (res_dir / '_result.txt').write_text('1.0\\n', encoding='utf-8')\n"
+        "    print('Success rate: 1/1 => 100.0%, current seed: 100001', flush=True)\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "else:\n"
+        "    (res_dir / '_result.txt').write_text('1.0\\n', encoding='utf-8')\n"
+        "    print('Success rate: 1/2 => 100.0%, current seed: 100001', flush=True)\n"
+        "    print('Success rate: 2/2 => 100.0%, current seed: 100002', flush=True)\n",
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"ok")
+    cfg = {
+        "benchmark": {
+            "name": "robotwin",
+            "task_name": "adjust_bottle",
+            "task_config": "demo_clean",
+            "max_steps": 100,
+            "start_seed": 100001,
+            "test_num": 2,
+        },
+        "server": {"ckpt_path": str(ckpt), "disabled": True},
+        "env": {"robotwin_root": str(robotwin), "robotwin_python": sys.executable},
+        "run": {"ckpt_setting": "retry", "output_dir": str(retry_out), "timestamped_output": False},
+    }
+    shards = [
+        {
+            "id": "adjust_bottle/demo_clean/seed=100001",
+            "overrides": {"benchmark": {"start_seed": 100001, "test_num": 2}},
+            "expected": 2,
+        }
+    ]
+    crashed: list[dict[str, Any]] = []
+    returncodes, failures = coord._run_batch(
+        cfg,
+        shards,
+        [0],
+        [("ws://127.0.0.1:6000", 0)],
+        retry_out,
+        tmp_path,
+        timeout_sec=60.0,
+        crashed_out=crashed,
+    )
+    assert failures == []
+    assert returncodes == {0: 0}
+    assert crashed == []
+    assert int(marker.read_text()) == 2
+
+    # 2. Resume scenario: pre-existing results.jsonl has a historical -11 record; resumed launch completes cleanly.
+    resume_out = tmp_path / "resume_out"
+    resume_worker = resume_out / "worker_0"
+    resume_worker.mkdir(parents=True)
+    (resume_worker / "results.jsonl").write_text(
+        json.dumps({"episode_id": "robotwin/adjust_bottle/demo_clean/seed=100001", "success": 1, "returncode": -11})
+        + "\n",
+        encoding="utf-8",
+    )
+    resume_cfg = {
+        **cfg,
+        "run": {"ckpt_setting": "retry", "output_dir": str(resume_out), "timestamped_output": False, "resume": True},
+    }
+    resume_shards = [
+        {
+            "id": "adjust_bottle/demo_clean/seed=100001",
+            "overrides": {"benchmark": {"start_seed": 100001, "test_num": 2}},
+            "expected": 2,
+        }
+    ]
+    resume_crashed: list[dict[str, Any]] = []
+    resume_rcs, resume_failures = coord._run_batch(
+        resume_cfg,
+        resume_shards,
+        [0],
+        [("ws://127.0.0.1:6000", 0)],
+        resume_out,
+        tmp_path,
+        timeout_sec=60.0,
+        crashed_out=resume_crashed,
+    )
+    assert resume_failures == []
+    assert resume_rcs == {0: 0}
+    assert resume_crashed == []
+
+
+def test_run_batch_preserves_scores_and_records_signal_crash_without_retry(tmp_path: Any) -> None:
+    """Real worker subprocess killed by signal after writing results is not retried and is recorded in crashed_out."""
+    import json
+    import signal
+    import sys
+
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+    worker_dir = out_dir / "worker_0"
+    worker_dir.mkdir()
+
+    # Run a real robotwin_runner subprocess via coordinator._run_batch using a real RoboTwin fixture.
+    robotwin = tmp_path / "RoboTwin"
+    (robotwin / "script").mkdir(parents=True)
+    (robotwin / "task_config").mkdir(parents=True)
+    (robotwin / "task_config" / "_eval_step_limit.yml").write_text("adjust_bottle: 300\n", encoding="utf-8")
+    (robotwin / "script" / "eval_policy.py").write_text(
+        "import os, pathlib, signal\n"
+        "res_dir = pathlib.Path('eval_result/adjust_bottle/"
+        "loongforge.evaluation.embodied.bridges.robotwin_policy/demo_clean/crash_w0/2026-01-01')\n"
+        "res_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(res_dir / '_result.txt').write_text('1.0\\n', encoding='utf-8')\n"
+        "print('Success rate: 1/1 => 100.0%, current seed: 100001', flush=True)\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n",
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"ok")
+
+    cfg = {
+        "benchmark": {
+            "name": "robotwin",
+            "task_name": "adjust_bottle",
+            "task_config": "demo_clean",
+            "max_steps": 100,
+            "start_seed": 100001,
+            "test_num": 1,
+        },
+        "server": {"ckpt_path": str(ckpt), "disabled": True},
+        "env": {"robotwin_root": str(robotwin), "robotwin_python": sys.executable},
+        "run": {"ckpt_setting": "crash", "output_dir": str(out_dir), "timestamped_output": False},
+    }
+    shards = [
+        {
+            "id": "adjust_bottle/demo_clean/seed=100001",
+            "overrides": {"benchmark": {"start_seed": 100001, "test_num": 1}},
+            "expected": 1,
+        }
+    ]
+    crashed: list[dict[str, Any]] = []
+    returncodes, failures = coord._run_batch(
+        cfg,
+        shards,
+        [0],
+        [("ws://127.0.0.1:6000", 0)],
+        out_dir,
+        tmp_path,
+        timeout_sec=60.0,
+        crashed_out=crashed,
+    )
+    assert failures == []
+    assert returncodes == {0: 128 + int(signal.SIGTERM)}
+    assert len(crashed) == 1
+    assert crashed[0]["unit"] == 0
+    assert crashed[0]["signal"] == int(signal.SIGTERM)
+    rows = [
+        json.loads(line)
+        for line in (worker_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1 and rows[0]["success"] == 1 and rows[0]["returncode"] == -int(signal.SIGTERM)

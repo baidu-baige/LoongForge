@@ -291,7 +291,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
 
         return expanded_input_ids, expanded_target, expanded_attn_mask
 
-    def _process(self, image, text):
+    def _process(self, image, text, add_special_tokens=True):
         """Process data into model inputs for a Kimi multimodal model.
 
         Expands `<|media_content|>` tokens to match the actual image feature
@@ -301,6 +301,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
         Args:
             image: PIL Image or None
             text: Formatted text string with media placeholders
+            add_special_tokens: Kept for base-class signature compatibility.
 
         Returns:
             input_ids: Token IDs with expanded image tokens
@@ -309,6 +310,7 @@ class KimiTaskEncoder(VLMTaskEncoder):
             image_grid_thw: Grid dimensions tensor
             attn_mask: Attention mask (True = masked)
         """
+        del add_special_tokens
         medias = [{"type": "image", "image": image}] if image is not None else []
         inputs = self.processor(
             text=text,

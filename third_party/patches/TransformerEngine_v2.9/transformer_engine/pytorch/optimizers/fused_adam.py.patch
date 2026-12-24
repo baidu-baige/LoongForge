@@ -48,7 +48,7 @@ index 18f7e203..a74bf06b 100644
          """Performs a single optimization step.
  
          Arguments:
-@@ -752,3 +782,299 @@ class FusedAdam(torch.optim.Optimizer):
+@@ -752,3 +782,301 @@ class FusedAdam(torch.optim.Optimizer):
              del unscaled_lists
  
          return loss
@@ -145,8 +145,10 @@ index 18f7e203..a74bf06b 100644
 +                        else:
 +                            if name == "exp_avg":
 +                                unscaled = self._bf16_to_fp32_with_buffer(self.state[p][name], m_buffer)
-+                            else:
++                            elif name == "exp_avg_sq":
 +                                unscaled = self._bf16_to_fp32_with_buffer(self.state[p][name], v_buffer)
++                            else:
++                                unscaled = self.get_unscaled_state(p, name)
 +                            unscaled_state[name] = unscaled
 +                        if self.name_to_dtype_map[name] != torch.float32:
 +                            unscaled_lists[name].append(unscaled)
