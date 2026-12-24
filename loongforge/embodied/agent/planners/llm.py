@@ -10,6 +10,7 @@ import copy
 import io
 import logging
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -372,7 +373,7 @@ class LLMConfig:
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     timeout_s: float = 600.0
-    max_retries: int = 3
+    max_retries: int = 8
     max_image_messages: int = 0
     image_evict_batch: int = 1
     reasoning_history: str = "all"
@@ -476,12 +477,17 @@ class LLMClient:
                 logger.warning("%s; asking again in %.0f s", exc, self.config.substitution_poll_s)
                 time.sleep(self.config.substitution_poll_s)
                 waited += self.config.substitution_poll_s
-            except Exception as exc:  # network, 5xx, rate limits: retry with backoff
+            except Exception as exc:  # network, 5xx, rate limits: retry with jittered backoff
                 if image_limit_in(str(exc)) or is_payload_too_large(str(exc)):  # the same request would be refused again; chat() trims it
+                    raise LLMError(str(exc)) from exc
+                status = getattr(exc, "status_code", None)
+                if isinstance(status, int) and status in (400, 401, 403, 404, 422):
                     raise LLMError(str(exc)) from exc
                 last = exc
                 logger.warning("LLM call failed (attempt %d): %s", attempt + 1, exc)
-                time.sleep(min(30.0, 2.0 * 2**attempt))
+                if attempt < self.config.max_retries:
+                    delay = min(30.0, 2.0 * 2**attempt) * random.uniform(0.8, 1.2)
+                    time.sleep(delay)
                 attempt += 1
         raise LLMError(str(last)) from last
 
