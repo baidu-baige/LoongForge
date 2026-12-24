@@ -391,9 +391,16 @@ class Loop:
             self._exposure = merge_exposure(self._exposure, *(entry_exposure(entry) for entry in entries))
         if self.knowledge:
             from loongforge.embodied.agent.rsi.experience import merge_exposure
+            from loongforge.embodied.agent.rsi.knowledge import review_feedback_context
 
             self._exposure = merge_exposure(self._exposure, *(entry["exposure"] for entry in self.knowledge))
             optional["knowledge"] = self.knowledge
+            if best_version is not None:
+                review_note = review_feedback_context(
+                    self.knowledge_uses.get(str(best_version)), self.knowledge, best_version
+                )
+                if review_note:
+                    optional["experience_text"] = optional.get("experience_text", "") + review_note
         if self.skill_cards:
             from loongforge.embodied.agent.rsi.experience import merge_exposure
 

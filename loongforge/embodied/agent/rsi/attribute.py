@@ -18,6 +18,20 @@ from typing import Any, Dict, List, Optional, Tuple
 INFRA_END_REASONS = ("error", "llm_error", "missing")
 
 
+def is_startup_timeout(episode: "EpisodeReport") -> bool:
+    """True when an episode hit a wall-clock timeout before the program executed any step."""
+    if episode.end_reason != "timeout" or episode.steps > 0 or episode.stdout.strip():
+        return False
+    extra = episode.record.get("extra") if isinstance(episode.record.get("extra"), dict) else episode.record
+    api_calls = extra.get("api_calls") if isinstance(extra, dict) else None
+    if not isinstance(api_calls, dict):
+        api_calls = episode.record.get("api_calls")
+    if isinstance(api_calls, dict):
+        if any(v for k, v in api_calls.items() if k != "state"):
+            return False
+    return True
+
+
 @dataclass
 class EpisodeReport:
     """One layout's outcome."""
@@ -52,6 +66,8 @@ class EpisodeReport:
             text += f" model_calls={self.help_calls}"
             if moves:
                 text += f" (model moves {moves.get('assist', 0)}, refused {moves.get('assist_refused', 0)})"
+        if is_startup_timeout(self):
+            text += " [simulator startup timeout before program ran; not caused by program perception/locate calls]"
         return text
 
 
@@ -171,7 +187,7 @@ def detailed_episodes(report: VersionReport, max_detailed: int = 3) -> List[Epis
     the model did during the hand-overs, which is what the next version has
     to do by itself. One slot is kept for such an episode when there is one.
     """
-    failed = [e for e in report.valid if not e.success]
+    failed = sorted((e for e in report.valid if not e.success), key=is_startup_timeout)
     helped = sorted((e for e in report.valid if e.success and e.help_calls), key=lambda e: -e.help_calls)
     keep_failed = max_detailed - 1 if helped and len(failed) >= max_detailed else max_detailed
     return (failed[:keep_failed] + helped)[:max_detailed]
