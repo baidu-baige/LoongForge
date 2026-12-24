@@ -240,7 +240,7 @@ class ArchModelConfig(ABC):
         # the one function that needs a populated registry keeps the import
         # cycle out (a model package imports ``families`` -> ``base``) while
         # guaranteeing the lookup never sees an empty table.
-        from . import fastwam, internw0_delta, lingbot_va, vpp2  # noqa: F401
+        from . import fastwam, internw0_delta, lingbot_va, vpp2, wall_wm_2_0_vap  # noqa: F401
 
         return build_world_model_spec(self)
 
