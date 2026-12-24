@@ -7,6 +7,7 @@
   'use strict';
 
   const ZH = {
+    'hero.venue': '🎉 正式接收于 AAAI 2027（Oral）！',
     'hero.title': '<b>Vision-Language-Delta-Action：</b>学习紧凑的 Delta，作为机器人操作的可执行状态转移接口。',
     'hero.aff1': '哈尔滨工业大学（深圳）',
     'hero.aff3': '深圳河套学院',
