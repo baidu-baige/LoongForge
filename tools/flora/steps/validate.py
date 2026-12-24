@@ -23,6 +23,84 @@ def _finite(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _score(value: object, high: int) -> bool:
+    return type(value) is int and 1 <= value <= high
+
+
+def _in_range(value: object, low: float, high: float) -> bool:
+    return _finite(value) and low <= value <= high
+
+
+def rewarder_record_problem(
+    mode: str,
+    record: object,
+    *,
+    with_rationale: bool = False,
+    frame_scores: bool = False,
+) -> str | None:
+    """Describe why ``record`` is not a complete upstream Rewarder result, or return None.
+
+    Follows the records written by upstream ``terminal_reward.py`` (``outcome``)
+    and ``dense_reward.py`` (``dense``).  Upstream writes no per-episode failure
+    records: an answer that cannot be parsed stops the run.  Dense clips whose
+    answer did not parse are scored normal and counted in ``invalid_clips``; such
+    a record is complete but degraded and must be reported, not hidden.
+
+    Args:
+        mode: ``outcome`` or ``dense``.
+        record: One parsed output line.
+        with_rationale: The run passed ``--with-rationale`` (outcome).
+        frame_scores: The run passed ``--frame-scores`` (dense).
+    """
+    if not isinstance(record, dict):
+        return "record must be a JSON object"
+    if mode == "outcome":
+        probabilities = record.get("probabilities")
+        if not _score(record.get("score"), 5):
+            return "score must be an integer from 1 to 5"
+        if (
+            not isinstance(probabilities, dict)
+            or set(probabilities) != {"1", "2", "3", "4", "5"}
+            or not all(_in_range(value, 0.0, 1.0) for value in probabilities.values())
+            # Upstream rounds each probability to 4 decimals.
+            or abs(sum(probabilities.values()) - 1.0) > 1e-3
+        ):
+            return "probabilities must give P(1..5) summing to 1"
+        if not _in_range(record.get("expected_score"), 1.0, 5.0):
+            return "expected_score must be within [1, 5]"
+        if not _in_range(record.get("progress"), 0.0, 1.0):
+            return "progress must be within [0, 1]"
+        rationale = record.get("rationale")
+        if with_rationale and not (isinstance(rationale, str) and rationale.strip()):
+            return "rationale is missing although --with-rationale was passed"
+        return None
+    if mode == "dense":
+        num_frames, clips = record.get("num_frames"), record.get("clips")
+        per_second, segments = record.get("per_second"), record.get("segments")
+        if type(num_frames) is not int or num_frames <= 0:
+            return "num_frames must be a positive integer"
+        if not _score(record.get("worst_score"), 3) or not _in_range(record.get("mean_score"), 1.0, 3.0):
+            return "worst_score and mean_score must be within the 1-3 scale"
+        if not isinstance(per_second, list) or not per_second or not all(_score(value, 3) for value in per_second):
+            return "per_second must be a nonempty list of 1-3 scores"
+        if not isinstance(segments, list) or not all(
+            isinstance(segment, dict) and _score(segment.get("score"), 3) for segment in segments
+        ):
+            return "segments must be objects with a 1-3 score"
+        if not isinstance(clips, list) or not clips or not all(
+            isinstance(clip, dict) and isinstance(clip.get("valid"), bool) for clip in clips
+        ):
+            return "clips must be a nonempty list of clip answers"
+        if record.get("invalid_clips") != sum(not clip["valid"] for clip in clips):
+            return "invalid_clips must count the clips whose answer did not parse"
+        if frame_scores:
+            values = record.get("frame_scores")
+            if not isinstance(values, list) or len(values) != num_frames or not all(_score(v, 3) for v in values):
+                return "frame_scores must give one 1-3 score per frame (--frame-scores)"
+        return None
+    raise ValueError(f"unknown Rewarder mode {mode!r}")
+
+
 def validate_intervals(
     segments: object,
     duration_s: object,

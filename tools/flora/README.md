@@ -22,13 +22,33 @@ flora/
 ## Requirements
 
 The local orchestration layer uses only the Python standard library; no local
-third-party packages are listed in `requirements.txt`. Install the upstream
-dependencies in two separate environments because annotation and Rewarder
-pin different PyTorch/vLLM builds:
+third-party packages are listed in `requirements.txt`. The adapter calls
+internal upstream functions, so it is pinned to the verified NVlabs/Flora
+commit `8a75bf46f9181848ba8c022bcef40eb69e3d5a05`. `doctor`, `run-annotation`
+and `run-score --execute` stop when the checkout is at another commit or has
+modified tracked files. Install the upstream checkout and its two environments
+(they pin different PyTorch/vLLM builds) as upstream `AGENTS.md` describes:
 
-- Annotation: `repo/.venv-annotation`, following the upstream Captioner and
-  TempSeg installation instructions.
-- Rewarder: `repo/.venv-rewarder`, following the upstream Rewarder instructions.
+```bash
+git clone https://github.com/NVlabs/Flora.git /path/to/flora-workspace/repo
+cd /path/to/flora-workspace/repo
+git checkout 8a75bf46f9181848ba8c022bcef40eb69e3d5a05
+python3.12 -m venv .venv-annotation
+.venv-annotation/bin/pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+.venv-annotation/bin/pip install -r captioner/batch_utils/requirements.txt
+python3.12 -m venv .venv-rewarder
+.venv-rewarder/bin/pip install -r rewarder/batch_utils/requirements.txt
+```
+
+The first Rewarder run compiles Triton kernels, which needs a C compiler and
+the Python 3.12 headers. Without a full CUDA toolkit, vLLM also fails to build
+the FlashInfer sampler during its startup warm-up. Upstream decodes greedily
+(temperature 0), which does not use that sampler, so turn it off:
+
+```bash
+apt-get install gcc python3.12-dev
+export VLLM_USE_FLASHINFER_SAMPLER=0
+```
 
 The upstream checkout and model revisions remain owned by NVIDIA FLORA. Models
 are downloaded through the upstream Hugging Face integration. Use the standard
@@ -49,7 +69,7 @@ or environment variables:
 
 ## Check and test
 
-`doctor` checks the external checkout, the upstream functions the adapter
+`doctor` checks the pinned upstream commit, the upstream functions the adapter
 calls, and interpreter separation. It does not download or load model weights,
 run inference, or reserve a GPU.
 
@@ -89,14 +109,37 @@ Upstream places TempSeg on the first visible GPU and spreads the Captioner over
 all visible GPUs, assuming each one is idle; `run-annotation` therefore refuses
 to load a model when a visible GPU is shared, so set `CUDA_VISIBLE_DEVICES` to
 idle GPUs. With more than one shard, `--gpu-ids` must give one distinct GPU per
-shard. A finished Rewarder shard is reused only when its ids, model and flags
-match the current plan.
+shard.
 `plan --kind outcome|dense` writes the same Rewarder job files and `plan.json`
 without running anything. `plan --kind annotation` writes per-shard inputs for
 the upstream CLI (`captioner/infer.py --input-jsonl`); `run-annotation` reads
-the manifest directly and does not use them. Existing valid results are reused
-by default; `--overwrite` recomputes them. Records carry the adapter name (for example `libero_long`)
+the manifest directly and does not use them. Records carry the adapter name (for example `libero_long`)
 as `dataset`; a row's own `dataset` field is kept as source metadata.
+
+## Reuse and output checks
+
+Existing results are reused by default; `--overwrite` recomputes them. A result
+is reused only when it was produced from the current inputs, otherwise the run
+stops and asks for `--overwrite`:
+
+- TempSeg and annotation records: same episode id and dataset, the same camera
+  videos by SHA-256 content (upstream `input_sha256`), profile, `yam32` and
+  instruction. Captions must also keep the current TempSeg boundaries.
+- Rewarder shards: each output has a `<output>.inputs.json` record of the
+  upstream command (model and flags), the job file's SHA-256 and every input
+  video's SHA-256. Changing any of them, or an output without that record,
+  prevents reuse.
+
+Rewarder outputs, new or reused, are checked against the upstream output
+protocol: one record per planned job with its id and task; Outcome `score`
+1–5, `probabilities` P(1..5), `expected_score`, `progress` and, with
+`--with-rationale`, a rationale; Dense scores on the 1–3 scale, `per_second`,
+`segments`, `clips`, an `invalid_clips` count that matches the clips and, with
+`--frame-scores`, one score per frame. Upstream writes no per-episode failure
+records (an unparsable Outcome answer stops the run), so a record that breaks
+the protocol fails the shard. Dense clips whose answer upstream could not parse
+are scored normal; the episodes concerned are returned as `degraded` and logged
+instead of being hidden.
 
 ## Camera layouts
 
@@ -121,6 +164,38 @@ exterior cameras plus a wrist or four views, are scored through an explicit
 For LIBERO, use `agentview_rgb` as `video` and `eye_in_hand_rgb` as `wrist`;
 the `libero_long` adapter annotates with the `yam` (parallel-gripper) profile.
 
+## Use with the Ego2Robot pipelines
+
+The Ego2Robot tools (`tools/ego2gripper`, `tools/ego2dex`) turn egocentric
+human video into LeRobot v3.0 robot data; `ego2gripper` currently writes one
+task text per episode (from the source annotation) and per-episode geometric
+quality labels under `meta/gripper_quality/`. FLORA works on RGB video only and
+fits at two points:
+
+- Source video, before `load`: annotate EgoVerse/Human-1M episodes with the
+  `human` profile to get timestamped instructions (TempSeg segments, one
+  Captioner instruction each) that can replace the single episode task, and
+  score source episodes with Outcome/Dense to select them before the
+  expensive mask/inpaint/retarget steps.
+- Generated robot video, after `lerobot`: score the composited
+  `observation.images.ego` (plus wrist) videos with Outcome/Dense as a
+  behavioral check next to the geometric `gripper_quality` labels. The
+  Rewarder was trained on real robot video; its use on composited video has
+  not been validated yet.
+
+Input protocol: one manifest row per episode video, as described above.
+Output protocol: TempSeg/annotation records (`tempseg/<id>.json`,
+`annotations/<id>.json`) give `segments` with `start_s`/`end_s` in seconds from
+the first frame of the input video (`source_clock`), plus `source_start_s`, the
+clip's offset in the source episode; Rewarder JSONL gives the upstream
+per-episode fields. A LeRobot frame of an episode recorded at `fps` frames per
+second maps to source time `frame_index / fps`, so a segment covers frames
+`round((source_start_s + start_s) * fps)` to `round((source_start_s + end_s) * fps)`.
+
+Not implemented yet: writing these labels into a LeRobot dataset (sub-task
+annotations, episode filtering by reward) and a training run of a LoongForge
+embodied model on that dataset. They are planned as a follow-up.
+
 ## Scope and limitations
 
 - The adapter consumes prepared video paths and JSONL manifests; it does not
@@ -132,4 +207,4 @@ the `libero_long` adapter annotates with the `yam` (parallel-gripper) profile.
 - Annotation and Rewarder scoring are independent workflows. Outcome/Dense do
   not consume TempSeg or Captioner results.
 - Export to LoongForge/LeRobot and joining scoring sidecars remain outside the
-  current implementation.
+  current implementation (see above).

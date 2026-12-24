@@ -3,9 +3,9 @@
 
 """Compatibility boundary around the external FLORA checkout.
 
-Upstream file locations, module names, the annotation functions this adapter
-calls, and the GPU preconditions of both runtimes are declared here; `doctor`
-checks them.  Annotation modules are imported in-process and returned as a
+The verified upstream commit, file locations, module names, the annotation
+functions this adapter calls, and the GPU preconditions of both runtimes are
+declared here; `doctor` checks them.  Annotation modules are imported in-process and returned as a
 namespace; the Rewarder is run as the subprocess modules in REWARDER_MODULES.
 An upstream update should be diagnosed here first.
 """
@@ -25,6 +25,10 @@ from typing import Any, Mapping
 
 from steps.config import WorkspaceConfig
 
+
+# The NVlabs/Flora commit this adapter was verified against (README "Requirements").
+# The adapter calls internal upstream functions, so another commit is rejected.
+VERIFIED_UPSTREAM_COMMIT = "8a75bf46f9181848ba8c022bcef40eb69e3d5a05"
 
 REQUIRED_ANNOTATION_SIGNATURES = {
     "segment": ("videos", "pool", "session", "instruction", "progress"),
@@ -173,18 +177,36 @@ def configure_runtime_environment(config: WorkspaceConfig) -> None:
     os.environ.update(runtime_env(config, {}))
 
 
-def _git_commit(repo: Path) -> str | None:
-    """Return the checked-out upstream commit, or None outside a git checkout."""
-    if not (repo / ".git").exists():
-        return None
+def _git(repo: Path, *args: str) -> str:
+    """Run a read-only git command in ``repo``; raise UpstreamCompatibilityError on failure."""
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=False, timeout=10,
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False, timeout=30,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpstreamCompatibilityError(f"cannot run git in {repo}: {exc}") from exc
+    if result.returncode != 0:
+        raise UpstreamCompatibilityError(f"git {' '.join(args)} failed in {repo}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def check_upstream_commit(config: WorkspaceConfig) -> str:
+    """Return the upstream commit; raise UpstreamCompatibilityError unless it is the verified, unmodified one."""
+    repo = config.upstream_repo
+    if not (repo / ".git").exists():
+        raise UpstreamCompatibilityError(
+            f"{repo} is not a git checkout; clone NVlabs/Flora at {VERIFIED_UPSTREAM_COMMIT} (README)"
+        )
+    commit = _git(repo, "rev-parse", "HEAD")
+    if commit != VERIFIED_UPSTREAM_COMMIT:
+        raise UpstreamCompatibilityError(
+            f"upstream checkout is at {commit}, but this adapter is verified with {VERIFIED_UPSTREAM_COMMIT}; "
+            f"run `git -C {repo} checkout {VERIFIED_UPSTREAM_COMMIT}`"
+        )
+    # Untracked files (the two venvs) are allowed; edits to tracked upstream files are not.
+    if _git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise UpstreamCompatibilityError(f"upstream checkout {repo} has local modifications to tracked files")
+    return commit
 
 
 def _check_annotation_files(config: WorkspaceConfig) -> dict[str, bool]:
@@ -292,6 +314,11 @@ def doctor(config: WorkspaceConfig) -> UpstreamStatus:
     missing = [name for name, present in files.items() if not present]
     if missing:
         errors.append("missing upstream assets: " + ", ".join(missing))
+    commit = None
+    try:
+        commit = check_upstream_commit(config)
+    except UpstreamCompatibilityError as exc:
+        errors.append(str(exc))
     env = runtime_env(config, os.environ)
     env["PYTHONPATH"] = str(config.upstream_repo)
 
@@ -333,7 +360,7 @@ def doctor(config: WorkspaceConfig) -> UpstreamStatus:
     return UpstreamStatus(
         ok=not errors,
         repo=str(config.upstream_repo),
-        commit=_git_commit(config.upstream_repo),
+        commit=commit,
         files=files,
         annotation=annotation,
         rewarder=rewarder,
@@ -349,6 +376,7 @@ def load_annotation_modules(config: WorkspaceConfig) -> SimpleNamespace:
         raise UpstreamCompatibilityError(
             f"FLORA annotation checkout {root / 'batch_utils'} is incomplete; missing: " + ", ".join(missing)
         )
+    check_upstream_commit(config)
     configure_runtime_environment(config)
     # Keep the upstream checkout unmodified: no __pycache__ under it.  This
     # stays set for the process because Session.load imports upstream vendor

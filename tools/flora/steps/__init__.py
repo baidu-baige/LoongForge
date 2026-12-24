@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,15 @@ def write_json_atomic(path: Path, payload: object) -> None:
         path,
         json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False, default=_json_default) + "\n",
     )
+
+
+def file_sha256(path: Path) -> str:
+    """Return the SHA-256 of a file's bytes, the digest upstream records as ``input_sha256``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def write_jsonl_atomic(path: Path, rows: Iterable[object]) -> None:
