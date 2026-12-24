@@ -122,7 +122,8 @@ class BasePreprocessor:
 
 def get_preprocessor(name: str) -> Type[BasePreprocessor]:
     """Look up a registered preprocessor class by name."""
-    discover_preprocessors()
+    if name not in _PREPROCESSOR_REGISTRY:
+        discover_preprocessors()
     if name not in _PREPROCESSOR_REGISTRY:
         raise ValueError(
             f"Unknown preprocessor '{name}'. "

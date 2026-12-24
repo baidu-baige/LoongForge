@@ -15,7 +15,7 @@ Core processing:
 Output: torch.Tensor [action_horizon, max_action_dim]
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import numpy as np
 import torch
@@ -23,6 +23,16 @@ import torch.nn.functional as F
 
 from loongforge.data.embodied.transforms.base import BaseTransform
 from loongforge.data.embodied.transforms.utils.normalizer import Normalizer
+
+
+def rotation_6d_to_matrix(rotation: torch.Tensor, *, vectors: Literal["rows", "columns"]) -> torch.Tensor:
+    """Orthogonalize two consecutive 3-vectors and place the basis on the requested axis."""
+    if rotation.ndim < 1 or rotation.shape[-1] != 6 or vectors not in ("rows", "columns"):
+        raise ValueError("Expected six rotation values and a 'rows' or 'columns' convention")
+    first, second = rotation.chunk(2, dim=-1)
+    x = F.normalize(first, dim=-1)
+    y = F.normalize(second - (x * second).sum(dim=-1, keepdim=True) * x, dim=-1)
+    return torch.stack((x, y, torch.linalg.cross(x, y)), dim=-2 if vectors == "rows" else -1)
 
 
 class ActionTransform(BaseTransform):

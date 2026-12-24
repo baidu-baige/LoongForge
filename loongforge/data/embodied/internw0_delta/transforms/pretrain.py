@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from ...transforms.utils.action_transform import rotation_6d_to_matrix
 from .internw0_delta_transform import InternW0KeyMappingTransform
 
 __all__ = [
@@ -187,21 +188,15 @@ def _format_pose(pose, representation):
     return torch.cat((pose[..., :3], rotation[..., :, :2].transpose(-1, -2).reshape(*pose.shape[:-1], 6)), dim=-1)
 
 
-def _rot6d_to_matrix(rotation):
-    first = F.normalize(rotation[..., :3], dim=-1)
-    second = rotation[..., 3:6]
-    second = F.normalize(second - (first * second).sum(dim=-1, keepdim=True) * first, dim=-1)
-    return torch.stack((first, second, torch.cross(first, second, dim=-1)), dim=-1)
-
-
 def _rot6d_to_pose(pose):
-    return torch.cat((pose[..., :3], _matrix_to_rotvec(_rot6d_to_matrix(pose[..., 3:9]))), dim=-1)
+    rotation = rotation_6d_to_matrix(pose[..., 3:9], vectors="columns")
+    return torch.cat((pose[..., :3], _matrix_to_rotvec(rotation)), dim=-1)
 
 
 def _interpolate_pose(current, future, alpha):
     xyz = torch.lerp(current[..., :3], future[..., :3], alpha)
-    start = _rot6d_to_matrix(current[..., 3:9])
-    end = _rot6d_to_matrix(future[..., 3:9])
+    start = rotation_6d_to_matrix(current[..., 3:9], vectors="columns")
+    end = rotation_6d_to_matrix(future[..., 3:9], vectors="columns")
     relative = _matrix_to_rotvec(start.transpose(-1, -2) @ end)
     rotation = start @ _rotvec_to_matrix(alpha * relative)
     return torch.cat((xyz, rotation[..., :, :2].transpose(-1, -2).reshape(*xyz.shape[:-1], 6)), dim=-1)
