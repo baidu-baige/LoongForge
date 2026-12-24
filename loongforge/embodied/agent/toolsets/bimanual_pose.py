@@ -305,7 +305,8 @@ class BimanualPoseToolset:
                 "error": "locate_empty_limit_reached",
                 "message": (
                     f"Already received {self._empty_locate_streak_on_obs} consecutive empty locate results "
-                    "on the current observation; execute move_eef (with relative deltas or ground_query) or vla_act now."
+                    "on the current observation; execute move_eef (with relative deltas or explicit targets)"
+                    + (" or vla_act now." if hasattr(self, "vla_act") else " now.")
                 ),
             })
 
