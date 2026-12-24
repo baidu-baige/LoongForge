@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from torch import Tensor
@@ -26,7 +26,23 @@ from .schedule import NoiseSchedule, RectifiedFlow
 from .stepping import Sampler, SteppingGate
 from .timesteps import TimestepSampler
 
-__all__ = ["ConditionCopy", "DiffusionSpec", "NoiseMasker", "StreamNoising"]
+if TYPE_CHECKING:
+    from ..spec.world import WorldModelSpec
+    from .runtime import DiffusionDraw, DiffusionRuntime
+
+__all__ = ["ConditionCopy", "DiffusionSpec", "JointNoising", "NoiseMasker", "StreamNoising"]
+
+
+class JointNoising(Protocol):
+    """A joint draw runs after sampling all streams' timesteps, before deterministic packing."""
+
+    def validate(self, spec: WorldModelSpec, batch: Mapping[str, Any], *, training: bool) -> None: ...
+
+    def draw(self, spec: WorldModelSpec, raw: Mapping[str, Tensor], sigma: dict[str, Tensor],
+             times: dict[str, Tensor], *, training: bool, step: int) -> DiffusionDraw: ...
+
+    def pack(self, spec: WorldModelSpec, batch: Mapping[str, Any], draw: DiffusionDraw,
+             index: Tensor) -> tuple[DiffusionRuntime, Mapping[str, Any], Mapping[str, Tensor]]: ...
 
 
 class NoiseMasker(Protocol):
@@ -279,6 +295,7 @@ class DiffusionSpec:
     solver: Sampler | None = None
     noise_levels: tuple[float, ...] = ()
     stream_noising: tuple[tuple[str, StreamNoising], ...] = ()
+    joint_noising: JointNoising | None = None
 
     def __post_init__(self) -> None:
         if (self.sampling_gate is None) != (self.solver is None):
@@ -298,6 +315,12 @@ class DiffusionSpec:
             )
         check_pairs("DiffusionSpec.timesteps", self.timesteps, TimestepSampler)
         check_pairs("DiffusionSpec.stream_noising", self.stream_noising, StreamNoising)
+        if self.joint_noising is not None:
+            if self.stream_noising:
+                raise ValueError("Joint noising cannot also declare stream_noising")
+            axes = {sampler.broadcast.axes for _, sampler in self.timesteps}
+            if len(axes) != 1 or () in axes or any(sampler.rng.order != "t_first" for _, sampler in self.timesteps):
+                raise ValueError("Joint noising needs paired chunk axes and timestep-first draws")
         if not all(isinstance(name, str) for name, _ in self.stream_noising):
             raise TypeError("DiffusionSpec.stream_noising requires string stream names")
 

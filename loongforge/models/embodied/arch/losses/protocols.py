@@ -31,13 +31,14 @@ if TYPE_CHECKING:
     import torch.distributed as dist
 
     from .loss import LossSpec
+    from ..diffusion.runtime import DiffusionRuntime
     from ..diffusion.timesteps import TimestepSampler
     from ..geometry.layout import TokenLayout
     from ..spec.world import WorldModelSpec
 
 __all__ = [
     "GateInputs", "LossGate", "LossMaskBuilder", "LossObjective",
-    "ReduceInputs", "Reducer", "ReducerContext", "SpecCheckable", "StreamWindowMask",
+    "ReduceInputs", "Reducer", "ReducerContext", "LossStages", "SpecCheckable", "StreamWindowMask",
     "TargetBuilder", "TimestepWeight", "TypedLossMask", "WeightInputs",
 ]
 
@@ -313,3 +314,10 @@ class TargetBuilder(Protocol):
                  spec: WorldModelSpec) -> Tensor:
         """Return the supervision target tensor for one ``LossSpec``."""
         ...
+
+
+class LossStages(Protocol):
+    """Split supervision in execution order. Each item names a stage metric and its aggregate."""
+
+    def __call__(self, spec: WorldModelSpec, runtime: DiffusionRuntime, outputs: Mapping[str, Tensor],
+                 context: ReducerContext) -> tuple[float, list[tuple[LossSpec, str, str, ReduceInputs]]]: ...
