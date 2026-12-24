@@ -247,7 +247,21 @@ def test_dreamzero_real_transform_builder_and_collator(tmp_path: Path, monkeypat
     batch = next(iter(trainer._build_dataloaders()["vla"])).to(torch.device("cpu"))
     assert batch["images"].shape == (2, 2, 8, 16, 3)
     assert batch["video_latents"].shape == (2, 2, 4, 2, 2)
-    assert sorted(batch["video_latents"][:, 0, 0, 0, 0].tolist()) == [3.0, 4.0]
+    paired = sorted(
+        (
+            int(batch["images"][r, 0, 0, 0, 0].item()),
+            float(batch["video_latents"][r, 0, 0, 0, 0].item()),
+            round(float(batch["state"][r, 0, 0].item()), 4),
+            round(float(batch["action"][r, 0, 0].item()), 4),
+            11 in batch["text"][r].tolist(),
+            14 in batch["text"][r].tolist(),
+        )
+        for r in range(2)
+    )
+    assert paired == [
+        (100, 3.0, 0.25, 0.2, True, False),
+        (120, 4.0, 0.5, 0.3, False, True),
+    ]
     assert batch["state_mask"][:, :, :8].all() and not batch["state_mask"][:, :, 8:].any()
     assert batch["action_mask"][:, :, :7].all() and not batch["action_mask"][:, :, 7:].any()
     assert batch["text"].shape == (2, 24)
@@ -278,9 +292,19 @@ def test_lingbot_latent_padding(name: str, tmp_path: Path, monkeypatch: pytest.M
     assert batch.latents.shape == (2, 2, 4, 4, 4)
     assert batch.actions_mask.dtype == torch.bool
     assert torch.equal(batch.actions_mask, batch.actions.bool())
-    assert sorted(batch.actions_mask.sum((1, 2, 3, 4)).tolist()) == [6, 9]
-    assert sorted(batch.frame_ids.tolist()) == [[0, 1, -1], [0, 1, 2]]
-    assert sorted(batch.text_emb.sum((1, 2)).tolist()) == [4, 6]
+    paired = sorted(
+        (
+            float(batch.latents[r].sum().item()),
+            int(batch.actions_mask[r].sum().item()),
+            batch.frame_ids[r].tolist(),
+            float(batch.text_emb[r].sum().item()),
+        )
+        for r in range(2)
+    )
+    assert paired == [
+        (16.0, 6, [0, 1, -1], 4.0),
+        (24.0, 9, [0, 1, 2], 6.0),
+    ]
 
 
 def test_vpp2_normalization_and_text_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,7 +321,7 @@ def test_vpp2_normalization_and_text_cache(tmp_path: Path, monkeypatch: pytest.M
 
     def dataset(*args) -> list:
         return [{
-            "observation.images.image": torch.ones(3, 3, 8, 8),
+            "observation.images.image": torch.full((3, 3, 8, 8), 1.0 if i == 0 else 0.0),
             "observation.images.wrist_image": torch.zeros(3, 3, 8, 8),
             "action": torch.full((2, 2), 1.0 if i == 0 else -1.0),
             "observation.state": torch.ones(2),
@@ -313,7 +337,18 @@ def test_vpp2_normalization_and_text_cache(tmp_path: Path, monkeypatch: pytest.M
     batch = next(iter(trainer._build_dataloaders()["vla"])).to(torch.device("cpu"))
     assert batch.context.dtype == torch.bfloat16
     assert batch.context[:, -1].count_nonzero() == 0
-    assert sorted(batch.context[:, 0, 0].float().tolist()) == [1.0, 2.0]
+    paired = sorted(
+        (
+            batch.action[r].tolist(),
+            float(batch.context[r, 0, 0].float().item()),
+            float(batch.video[r, 0, 0, 0, 0].item()),
+        )
+        for r in range(2)
+    )
+    assert paired == [
+        ([[-0.5, -0.5], [0.0, -0.5]], 2.0, -1.0),
+        ([[0.5, 0.5], [0.0, 0.5]], 1.0, 1.0),
+    ]
     assert batch.video.shape == (2, 3, 3, 8, 16)
 
 

@@ -47,6 +47,19 @@ def test_pi05_multiview_discretization_and_collation(tmp_path: Path, monkeypatch
     assert (batch.images_list[1] == -1.0).all()
     assert batch.input_ids.shape == (2, 12) and batch.attention_mask.dtype == torch.bool
     assert batch.actions.shape == (2, trainer.model_cfg.action_horizon, trainer.model_cfg.max_action_dim)
+    paired = sorted(
+        (
+            round(float(batch.images_list[0][r, 0, 0, 0].item()), 4),
+            round(float(batch.actions[r, 0, 0].item()), 4),
+            11 in batch.input_ids[r].tolist(),
+            14 in batch.input_ids[r].tolist(),
+        )
+        for r in range(2)
+    )
+    assert paired[0][0] < paired[1][0]
+    assert paired[0][1] < paired[1][1]
+    assert (paired[0][2], paired[0][3]) == (True, False)
+    assert (paired[1][2], paired[1][3]) == (False, True)
 
 
 def test_xvla_online_and_precomputed_image_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -306,8 +319,8 @@ def test_lingbot_vla_v2_preprocessor_wrapper(tmp_path: Path, monkeypatch: pytest
     assert batch.data["actions"].shape == (2, 4, 7)
 
 
-def test_lingbot_vla_v2_upstream_packing_collator() -> None:
-    """Integration check for optional upstream lingbotvla packing collator; explicitly skipped when absent."""
+def test_lingbot_vla_v2_upstream_collator_resolution() -> None:
+    """Optional upstream symbol-resolution check for lingbotvla; explicitly skipped when absent."""
     pytest.importorskip("lingbotvla")
     from loongforge.models.embodied.lingbot_vla_v2.upstream_adapter import resolve_vla_data_collator
 
@@ -353,6 +366,17 @@ def test_groot_n1d6_real_collator_and_truncation_warning(tmp_path: Path, monkeyp
     # Variable-length prompts must left-pad the shorter sample.
     assert batch.attention_mask.shape[0] == 2 and batch.attention_mask.shape[1] >= 2
     assert batch.attention_mask[0, 0].item() == 0 and batch.attention_mask[1].all().item()
+    paired = sorted(
+        (
+            round(float(batch.pixel_values[r, 0, 0, 0].item()), 4),
+            round(float(batch.actions[r, 0, 0].item()), 4),
+            int(batch.attention_mask[r].sum().item()),
+        )
+        for r in range(2)
+    )
+    assert paired[0][0] < paired[1][0]
+    assert paired[0][1] > paired[1][1]
+    assert paired[0][2] < paired[1][2]
 
     tight = p6.Gr00tN1d6DataCollator(model_name="local", max_length=2)
     with warnings.catch_warnings(record=True) as caught:
