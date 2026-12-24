@@ -105,6 +105,12 @@ def _giga_brain07_strategy_builder() -> Callable:
     return build_giga_brain07_dataset
 
 
+def _wall_wm_2_0_vap_strategy_builder() -> Callable:
+    from loongforge.data.embodied.wall_wm_2_0_vap.dataset import build_vap_dataset
+
+    return build_vap_dataset
+
+
 def _internw0_delta_strategy_builder() -> Callable:
     from loongforge.data.embodied.internw0_delta import (
         build_internw0_delta_dataset,
@@ -128,6 +134,7 @@ _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
     "lingbot_vla_v2": _lingbot_vla_v2_strategy_builder,
     "giga_brain07": _giga_brain07_strategy_builder,
     "internw0_delta": _internw0_delta_strategy_builder,
+    "wall_wm_2_0_vap": _wall_wm_2_0_vap_strategy_builder,
 }
 
 
