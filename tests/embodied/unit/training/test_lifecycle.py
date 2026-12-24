@@ -37,6 +37,10 @@ def test_public_train_resume(tmp_path: Path, fmt: str, cut: int) -> None:
         assert (saved / "adapter_meta.json").is_file() and (saved / "adapter_model.safetensors").is_file()
         assert all("lora_" in n for n, p in first.model.named_parameters() if p.requires_grad)
     last = _run(tmp_path, 6, resume=True, **options)
+    if lora:
+        assert any(not torch.equal(first.final_params[k], first.initial_params[k]) for k in first.final_params if "lora_" in k)
+        assert any(not torch.equal(last.final_params[k], first.final_params[k]) for k in last.final_params if "lora_" in k)
+        assert all(torch.equal(last.final_params[k], first.initial_params[k]) for k in last.final_params if "lora_" not in k)
     assert first.model.events[:2] == ["begin", ("ready", 0)]
     assert last.model.events[:2] == ["begin", ("ready", cut)]
     assert len(ref.model.events) == 14
@@ -113,31 +117,43 @@ def test_vlda_resume_metadata_and_ema(tmp_path: Path, monkeypatch: pytest.Monkey
 
 def test_teacher_queue_saves_unconsumed_position(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     recipe = build_recipe("lingbot_vla_v2", tmp_path, monkeypatch)
-    calls = []
-    teacher = SimpleNamespace(
-        has_executor=True, setup=lambda *args: None, submit=lambda batch: batch.clone(), close=lambda: None,
-        prepare_batch=lambda policy, batch, handle: calls.append((batch.clone(), handle)),
-    )
-    args = TrainingArgs(
-        train_iters=2, output_dir=str(tmp_path), distributed_strategy="ddp", dtype="float32", freeze_modules="encoder",
-        per_device_batch_size=2, gradient_accumulation_steps=2, save_training_state=True,
-        save_interval=1, save_format="dcp", async_save=False, use_tensor_wise_optimizer=True,
-    )
-    trainer = type(recipe)(args, recipe.model_cfg, recipe.data_cfg)
-    monkeypatch.setattr(trainer, "_batch_enricher", teacher)
-    monkeypatch.setattr(trainer, "_build_model", _Policy)
-    monkeypatch.setattr(trainer, "_build_dataloaders", _loaders)
-    trainer.train()
-    assert len(calls) == 4 and calls[0][1] is None
-    for batch, handle in calls[2:]:
+
+    def run_lingbot(out_dir: Path, steps: int, *, resume: bool = False):
+        calls = []
+        teacher = SimpleNamespace(
+            has_executor=True, setup=lambda *args: None, submit=lambda batch: batch.clone(), close=lambda: None,
+            prepare_batch=lambda policy, batch, handle: calls.append((batch.clone(), handle)),
+        )
+        args = TrainingArgs(
+            train_iters=steps, resume=resume, output_dir=str(out_dir), distributed_strategy="ddp", dtype="float32",
+            freeze_modules="encoder", per_device_batch_size=2, gradient_accumulation_steps=2,
+            save_training_state=True, save_interval=1, save_format="dcp", async_save=False,
+            use_tensor_wise_optimizer=True,
+        )
+        trainer = type(recipe)(args, recipe.model_cfg, recipe.data_cfg)
+        monkeypatch.setattr(trainer, "_batch_enricher", teacher)
+        monkeypatch.setattr(trainer, "_build_model", _Policy)
+        monkeypatch.setattr(trainer, "_build_dataloaders", _loaders)
+        trainer.train()
+        return trainer, calls
+
+    ref_trainer, ref_calls = run_lingbot(tmp_path / "reference", 2)
+    assert len(ref_calls) == 4 and ref_calls[0][1] is None
+    for batch, handle in ref_calls[2:]:
         assert torch.equal(batch, handle)
-    assert not trainer._lookahead
-    saved = tmp_path / "checkpoints/steps_1/dataloader/dl_rank0.pt"
-    state = torch.load(saved, map_location="cpu", weights_only=False)
-    loader = _loaders()["vla"]
-    loader.load_state_dict(state["vla"])
-    iterator = iter(loader)
-    assert all(torch.equal(next(iterator), batch) for batch, _ in calls[2:])
+    assert not ref_trainer._lookahead
+
+    cut_trainer, cut_calls = run_lingbot(tmp_path / "resumed", 1)
+    assert len(cut_calls) == 2 and not cut_trainer._lookahead
+    resumed_trainer, resumed_calls = run_lingbot(tmp_path / "resumed", 2, resume=True)
+    assert len(resumed_calls) == 2 and not resumed_trainer._lookahead
+    assert [b.flatten().tolist() for b, _ in cut_calls + resumed_calls] == [
+        b.flatten().tolist() for b, _ in ref_calls
+    ] == [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]
+    torch.testing.assert_close(resumed_trainer.model.state_dict(), ref_trainer.model.state_dict(), atol=0, rtol=0)
+    torch.testing.assert_close(
+        resumed_trainer.lr_scheduler.state_dict(), ref_trainer.lr_scheduler.state_dict(), atol=0, rtol=0,
+    )
 
 
 def test_lingbot_loss_guard_and_metric_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -65,12 +65,29 @@ def _loaders() -> dict:
     return {"vla": StatefulDataLoader(torch.arange(12).float().view(-1, 1), batch_size=2)}
 
 
+def full_model_params(trainer: FinetuneTrainer) -> dict[str, torch.Tensor]:
+    """Snapshot full CPU parameters while distributed collectives are still active."""
+    module = getattr(trainer.model, "module", trainer.model)
+    return {
+        name: (param.full_tensor() if hasattr(param, "full_tensor") else param).detach().cpu().clone()
+        for name, param in module.named_parameters()
+    }
+
+
 class _Trainer(FinetuneTrainer):
     def _build_model(self) -> nn.Module:
         return _Policy()
 
     def _build_dataloaders(self) -> dict:
         return _loaders()
+
+    def _wrap_model_for_training(self) -> None:
+        super()._wrap_model_for_training()
+        self.initial_params = full_model_params(self)
+
+    def _finalize(self) -> None:
+        self.final_params = full_model_params(self)
+        super()._finalize()
 
 
 def _run(root: Path, steps: int, *, resume: bool = False, trainer_cls=_Trainer, **options) -> _Trainer:

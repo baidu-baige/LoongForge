@@ -6,7 +6,6 @@
 from collections.abc import Iterator
 import gc
 import random
-import sys
 
 import numpy as np
 import pytest
@@ -48,6 +47,18 @@ def isolated_cpu_training(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     gc_enabled, thresholds = gc.isenabled(), gc.get_threshold()
     python_state = random.getstate()
     numpy_state = np.random.get_state()
+    prev_hydra = None
+    global_hydra_cls = None
+    try:
+        from hydra.core.global_hydra import GlobalHydra
+        from omegaconf.basecontainer import BaseContainer
+    except ImportError:
+        pass
+    else:
+        global_hydra_cls = GlobalHydra
+        prev_hydra = GlobalHydra.instance().hydra
+        GlobalHydra.instance().clear()
+        monkeypatch.setattr(BaseContainer, "_resolvers", BaseContainer._resolvers.copy())
     with torch.random.fork_rng(devices=[]):
         try:
             random.seed(42)
@@ -63,5 +74,5 @@ def isolated_cpu_training(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             random.setstate(python_state)
             np.random.set_state(numpy_state)
             checkpoint.flush_pending_save()
-            if "hydra.core.global_hydra" in sys.modules:
-                sys.modules["hydra.core.global_hydra"].GlobalHydra.instance().clear()
+            if global_hydra_cls is not None:
+                global_hydra_cls.instance().hydra = prev_hydra

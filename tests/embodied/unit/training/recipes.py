@@ -6,6 +6,7 @@
 from functools import lru_cache
 from pathlib import Path
 import re
+import shlex
 import sys
 
 import pytest
@@ -21,11 +22,13 @@ _ROOT = Path(__file__).resolve().parents[4]
 
 _VALUES = {
     "distributed-strategy", "distributed-sampler-mode", "dataset-strategy", "sampler-epoch-mode",
-    "optimizer", "deepspeed-config", "config-file", "save-format",
+    "optimizer", "deepspeed-config", "config-file", "save-format", "dtype",
 }
 _SWITCHES = {
-    "use-lora", "zero-optimizer", "use-tensor-wise-optimizer", "batch-drop-last",
-    "no-check-for-nan-in-loss-and-grad", "no-async-save",
+    "use-lora", "zero-optimizer", "use-tensor-wise-optimizer", "batch-drop-last", "no-batch-drop-last",
+    "no-check-for-nan-in-loss-and-grad", "no-async-save", "ddp-static-graph",
+    "ddp-find-unused-parameters", "no-ddp-find-unused-parameters", "ddp-gradient-as-bucket-view",
+    "dataloader-seed-workers", "set-seed-by-rank", "no-sampler-shuffle", "no-dynamo-optimize-ddp",
 }
 
 
@@ -41,25 +44,45 @@ def launcher_flags() -> dict[str, dict[str, tuple[str, ...]]]:
         text = path.read_text()
         if "--distributed-strategy" not in text:
             continue
-        defaults = dict(re.findall(r'^([A-Z_]+)=\$\{\1:-"?([^"}]+)', text, re.MULTILINE))
+        defaults = dict(re.findall(r'^([A-Z0-9_]+)="?([^"$\s{#]+)"?\s*$', text, re.MULTILINE))
+        defaults.update(re.findall(r'^([A-Z0-9_]+)=\$\{\1:-"?([^"}]+)', text, re.MULTILINE))
         defaults.update(LOONGFORGE_PATH=str(_ROOT), SCRIPT_DIR=str(path.parent))
         args = []
         name = defaults.get("MODEL_NAME")
-        for line in text.splitlines():
-            option = re.match(r'^\s*--([\w-]+)(?:[ =]+"?([^"\s]+))?', line)
-            if not option:
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].rstrip("\\").strip()
+            if not line.startswith("--"):
                 continue
-            key, value = option.groups()
-            if key in _SWITCHES:
-                args.append("--" + key)
-            elif value and key in _VALUES | {"model-name"}:
-                value = re.sub(r"\$\{\w+:-([^}]+)\}", r"\1", value)
-                for _ in range(2):
-                    value = re.sub(r"\$([A-Z_]+)", lambda m: defaults.get(m[1], m[0]), value)
-                if key == "model-name":
-                    name = value
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                tokens = line.split()
+            idx = 0
+            while idx < len(tokens):
+                token = tokens[idx]
+                idx += 1
+                if not token.startswith("--"):
+                    continue
+                if "=" in token:
+                    key, value = token[2:].split("=", 1)
                 else:
-                    args.extend(("--" + key, value))
+                    key = token[2:]
+                    value = None
+                    if key not in _SWITCHES and idx < len(tokens) and not tokens[idx].startswith("--"):
+                        value = tokens[idx]
+                        idx += 1
+                if key in _SWITCHES:
+                    args.append("--" + key)
+                elif value and key in _VALUES | {"model-name"}:
+                    value = re.sub(r"\$\{\w+:-([^}]+)\}", r"\1", value)
+                    for _ in range(2):
+                        value = re.sub(r"\$\{?([A-Z0-9_]+)\}?", lambda m: defaults.get(m[1], m[0]), value)
+                    if value.startswith("$"):
+                        continue
+                    if key == "model-name":
+                        name = value
+                    else:
+                        args.extend(("--" + key, value))
         if name and "--distributed-strategy" in args:
             flags.setdefault(name, {})[path.stem] = tuple(args)
     return flags

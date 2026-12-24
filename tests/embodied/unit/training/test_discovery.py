@@ -64,33 +64,46 @@ def test_cold_discovery(program, signature):
     result.check_returncode()
 
 
-# Pin the missing field, not just AttributeError, so a different failure stays red.
-_MISSING = {
-    "lingbot_va_robotwin": "state_dim", "lingbot_vla_v2": "state_dim", "gr00t_n1_6": "image_size",
-    "xvla": "action_dim", "fastwam": "state_dim", "gr00t_n1_7": "action_dim", "cosmos3_nano": "image_size",
-    "dreamzero_lora_wan22_5b": "action_dim", "wall_oss_0_5": "state_dim", "vpp2": "state_dim",
-    "giga_brain07": "action_dim",
-}
+# Explicit per-family representative and pinned missing attribute so registry order never alters expectations.
+_DUMMY_CASES = (
+    ("lingbot_va", "lingbot_va_robotwin", "state_dim"),
+    ("lingbot_vla_v2", "lingbot_vla_v2", "state_dim"),
+    ("pi05", "pi05", None),
+    ("vlda", "vlda", None),
+    ("Gr00tN1d6", "gr00t_n1_6", "image_size"),
+    ("xvla", "xvla", "action_dim"),
+    ("fastwam", "fastwam", "state_dim"),
+    ("Gr00tN1d7", "gr00t_n1_7", "action_dim"),
+    ("cosmos3", "cosmos3_nano", "image_size"),
+    ("dreamzero", "dreamzero_lora_wan22_5b", "action_dim"),
+    ("wall_oss_0_5", "wall_oss_0_5", "state_dim"),
+    ("vpp2", "vpp2", "state_dim"),
+    ("giga_brain07", "giga_brain07", "action_dim"),
+)
+
+
+def test_dummy_cases_cover_all_torch_families() -> None:
+    assert {family for family, _, _ in _DUMMY_CASES} == set(MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH])
 
 
 class _MissingDimension(AssertionError):
     pass
 
 
-@pytest.mark.parametrize("name", [
-    pytest.param(name, marks=pytest.mark.xfail(
-        name in _MISSING, strict=True, raises=_MissingDimension, reason="Dummy VLA schema lacks a required dimension",
+@pytest.mark.parametrize("name,missing", [
+    pytest.param(name, missing, id=name, marks=pytest.mark.xfail(
+        missing is not None, strict=True, raises=_MissingDimension, reason="Dummy VLA schema lacks a required dimension",
     ))
-    for recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].values() for name in [next(iter(recipes))]
+    for _, name, missing in _DUMMY_CASES
 ])
-def test_dummy_input(name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dummy_input(name: str, missing: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from loongforge.data.embodied.datasets.dummy_dataset import build_dummy_dataset
 
     trainer = build_recipe(name, tmp_path, monkeypatch)
     try:
         dataset = build_dummy_dataset(trainer.model_cfg, trainer.data_cfg, trainer.training_args)
     except AttributeError as exc:
-        if exc.name and exc.name == _MISSING.get(name):
+        if exc.name and exc.name == missing:
             raise _MissingDimension(exc.name) from exc
         raise
     sample = dataset[0]

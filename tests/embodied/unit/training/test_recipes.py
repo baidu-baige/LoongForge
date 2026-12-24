@@ -11,38 +11,63 @@ import pytest
 from torch.utils.data import IterableDataset
 
 from loongforge.data.embodied import dataloader
+from loongforge.data.embodied.dreamzero.transforms.data_configuration_dreamzero import DreamZeroDataConfig
 from loongforge.engines.torch.distributed import DistributedContext
 from loongforge.models.catalog import MODEL_CONFIG_REGISTRY, TrainingEngine
 from loongforge.training.embodied.sft import FinetuneTrainer
 from tests.embodied.unit.training.recipes import build_recipe, launcher_flags
 
 
-class _Indices:
-    """Minimal map-style index source supporting cost hints and epoch-tagged keys."""
+class _PlainDataset:
+    """Strict integer-indexed dataset without cost hints or epoch tuples."""
 
     def __len__(self) -> int:
         return 48
 
+    def __getitem__(self, index: int) -> int:
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(f"Expected integer index, got {type(index).__name__}: {index!r}")
+        idx = int(index)
+        if not 0 <= idx < len(self):
+            raise IndexError(idx)
+        return idx
+
+
+class _CostDataset(_PlainDataset):
+    """Map-style source providing sample cost hints for cost-balanced samplers."""
+
     def estimate_sample_cost(self, index: int) -> int:
-        return 1 + index % 7
-
-    def __getitem__(self, key: int | tuple[int, int]):
-        if isinstance(key, tuple):
-            index, epoch = key
-            return self[index], epoch
-        if not 0 <= key < len(self):
-            raise IndexError(key)
-        return key
+        return 1 + int(index) % 7
 
 
-class _Episodes(_Indices):
+class _EpochTupleDataset:
+    """Strict (index, epoch) dataset enforcing VLDA's epoch-tagged sampling contract."""
+
+    def __len__(self) -> int:
+        return 48
+
+    def __getitem__(self, key: tuple[int, int]) -> tuple[int, int]:
+        if not (isinstance(key, tuple) and len(key) == 2):
+            raise TypeError(f"Expected (index, epoch) 2-tuple, got {key!r}")
+        index, epoch = key
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(f"Expected integer index in tuple, got {key!r}")
+        if isinstance(epoch, bool) or not isinstance(epoch, (int, np.integer)):
+            raise TypeError(f"Expected integer epoch in tuple, got {key!r}")
+        idx = int(index)
+        if not 0 <= idx < len(self):
+            raise IndexError(idx)
+        return idx, int(epoch)
+
+
+class _Episodes(_PlainDataset):
     root = None
     _transform = None
     _step_index = []
     _episodes = [{"episode_index": i, "length": 6} for i in range(8)]
 
 
-class _Trajectories(_Indices):
+class _Trajectories(_PlainDataset):
     trajectory_ids = range(8)
     trajectory_lengths = [6] * 8
     step_filter = {i: np.arange(6) for i in range(8)}
@@ -53,8 +78,20 @@ class _Trajectories(_Indices):
     language_chunk_sampling = False
 
 
+def _build_dreamzero_source(model, data, args, patch: pytest.MonkeyPatch) -> object:
+    """Isolate DreamZero builder patches inside a single protocol adapter."""
+    from loongforge.data.embodied.dreamzero import builder
+
+    patch.setattr(builder, "DreamZeroLeRobotDataset", lambda **kwargs: _Trajectories())
+    patch.setattr(builder, "_build_dreamzero_transforms", lambda **kwargs: None)
+    # A single synthetic component needs no physical mixture dataset.
+    patch.setattr(builder, "DreamZeroLeRobotMixtureDataset", lambda data_mixture, **kwargs: data_mixture[0][0])
+    data = replace(data, num_steps_per_shard=24, num_shards_to_sample=8, shard_sampling_rate=0.25)
+    return builder.build_dreamzero_dataset(model, data, replace(args, dataset_path=".", tokenizer_path="."))
+
+
 def _source(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch) -> object:
-    """Supply only the metadata required by each input protocol."""
+    """Dispatch each recipe to the minimal dataset satisfying its explicit input protocol."""
     model, data, args = recipe.model_cfg, recipe.data_cfg, recipe.training_args
     if getattr(data, "groot_preprocess_mode", None) == "sharded":
         from loongforge.data.embodied.gr00t_n1_7 import gr00t_n1_7_dataset as groot
@@ -62,20 +99,18 @@ def _source(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch) -> ob
         patch.setattr(groot, "_resolve_dist_rank_world", lambda: (rank, 2))
         data = replace(data, preprocess_action_horizon=1, num_shards_per_epoch=8, shard_size=6)
         return groot.prepare_groot_n1d7_lerobot_dataset(_Episodes(), model, data, args)
-    if hasattr(data, "sampler_type"):
-        from loongforge.data.embodied.dreamzero import builder
-
-        patch.setattr(builder, "DreamZeroLeRobotDataset", lambda **kwargs: _Trajectories())
-        patch.setattr(builder, "_build_dreamzero_transforms", lambda **kwargs: None)
-        # A single synthetic component needs no physical mixture dataset.
-        patch.setattr(builder, "DreamZeroLeRobotMixtureDataset", lambda data_mixture, **kwargs: data_mixture[0][0])
-        data = replace(data, num_steps_per_shard=24, num_shards_to_sample=8, shard_sampling_rate=0.25)
-        return builder.build_dreamzero_dataset(model, data, replace(args, dataset_path=".", tokenizer_path="."))
-    return _Indices()
+    if isinstance(data, DreamZeroDataConfig):
+        return _build_dreamzero_source(model, data, args, patch)
+    if args.dataset_strategy == "vlda":
+        return _EpochTupleDataset()
+    if model.model_type == "lingbot_va":
+        return _CostDataset()
+    return _PlainDataset()
 
 
 def _reader(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch,
             previous: FinetuneTrainer | None = None) -> FinetuneTrainer:
+    """Build a sampler/stream reader with transforms and collation isolated for order checks."""
     trainer = type(recipe)(recipe.training_args, recipe.model_cfg, recipe.data_cfg)
     trainer.ctx = DistributedContext()
     trainer.ctx.rank, trainer.ctx.world_size, trainer.ctx._initialized = rank, 2, True
@@ -94,6 +129,32 @@ def _reader(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch,
     return trainer
 
 
+def test_launcher_flag_extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify shell launcher flag coverage separately from synthetic data order checks."""
+    parsed = launcher_flags()
+    all_recipes = {name for recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].values() for name in recipes}
+    assert len(parsed) == 17
+    assert sum(len(variants) for variants in parsed.values()) == 28
+    assert all_recipes - set(parsed) == {
+        "dreamzero_agibot_wan21_14b",
+        "dreamzero_libero_wan22_5b",
+        "dreamzero_yam_wan21_14b",
+    }
+    for name, launcher in (
+        ("fastwam", "run_fastwam_sft_ddp_finetune"),
+        ("gr00t_n1_6", "run_gr00t_n1_6_ddp_finetune"),
+        ("gr00t_n1_7", "run_gr00t_n1_7_ddp_finetune"),
+        ("pi05", "run_pi05_ddp_finetune"),
+    ):
+        assert "--ddp-static-graph" in parsed[name][launcher]
+        trainer = build_recipe(name, tmp_path, monkeypatch, launcher=launcher)
+        assert trainer.training_args.ddp_static_graph is True
+    vlda = build_recipe("vlda", tmp_path, monkeypatch, launcher="run_vlda_ddp_finetune")
+    assert vlda.training_args.ddp_static_graph is False
+    assert vlda.training_args.dtype == "bfloat16"
+    assert vlda.training_args.ddp_gradient_as_bucket_view is True
+
+
 @pytest.mark.parametrize("family,name,launcher", [
     pytest.param(family, name, launcher, id=f"{name}-{launcher or 'config-only'}")
     for family, recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].items()
@@ -104,9 +165,12 @@ def test_recipe_loader_and_resume(family, name, launcher, tmp_path, monkeypatch)
     if launcher:
         flags = launcher_flags()[name][launcher]
         assert recipe.training_args.distributed_strategy == flags[flags.index("--distributed-strategy") + 1]
+        if "--ddp-static-graph" in flags:
+            assert recipe.training_args.ddp_static_graph is True
     assert recipe.model_cfg.model_type == family
     stream = getattr(recipe.data_cfg, "groot_preprocess_mode", None) == "sharded"
-    trajectory = getattr(recipe.data_cfg, "sampler_type", None) == "sharded"
+    trajectory = isinstance(recipe.data_cfg, DreamZeroDataConfig) and recipe.data_cfg.sampler_type == "sharded"
+    epoch_keyed = recipe.training_args.dataset_strategy == "vlda"
     partitions = []
     samplers = []
     for rank in range(2):
@@ -121,6 +185,7 @@ def test_recipe_loader_and_resume(family, name, launcher, tmp_path, monkeypatch)
         size = 12 if stream else len(loader)
         assert size > 4
         indices = []
+        seen_epochs = set()
         restarted = None
         for step in range(2 * size + 2):
             if step == size + 2 or (not stream and step == size + 4):
@@ -130,12 +195,18 @@ def test_recipe_loader_and_resume(family, name, launcher, tmp_path, monkeypatch)
             if restarted is not None:
                 assert restarted._fetch_batch_cpu("vla") == expected, (rank, step)
                 assert restarted.current_epoch == live.current_epoch
-            if isinstance(expected[0], tuple):
+            if epoch_keyed:
+                assert all(isinstance(item, tuple) and len(item) == 2 for item in expected)
                 assert all(epoch == live.current_epoch for _, epoch in expected)
+                seen_epochs.update(epoch for _, epoch in expected)
                 expected = [index for index, _ in expected]
+            else:
+                assert all(isinstance(item, int) for item in expected)
             if step < size:
                 indices.extend(expected)
         assert live.current_epoch == (0 if stream else 2)
+        if epoch_keyed:
+            assert seen_epochs == {0, 1, 2}
         assert set(indices) <= set(range(48)) and len(set(indices)) > 1
         partitions.append(indices)
     assert len(partitions[0]) == len(partitions[1]) and partitions[0] != partitions[1]
