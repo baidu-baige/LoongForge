@@ -22,6 +22,7 @@ from loongforge.engines.torch.distributed.activation_checkpointing import (
 )
 from loongforge.engines.torch.distributed.checkpoint import (
     detect_checkpoint_format,
+    is_framework_checkpoint,
     is_lora_adapter_checkpoint,
     load_pretrained,
     read_adapter_meta,
@@ -385,9 +386,22 @@ class FinetuneTrainer(BaseTrainer):
             )
         clean_nan_gradients(self.model)
 
+    def _materialize_for_load(self, training_args) -> None:
+        """Materialize meta-built models before the verified loader compares tensors."""
+        materialize = getattr(self.model, "materialize", None)
+        if callable(materialize):
+            materialize(self.ctx.device, training_args.dtype)
+
     def _load_pretrained(self, path: str):
-        """Load pretrained weights, preferring model.load_pretrained if available."""
-        if hasattr(self.model, "load_pretrained"):
+        """Load pretrained weights, preferring model.load_pretrained if available.
+
+        Framework-written checkpoints, including packed FP8 weights, already use
+        this model's state-dict keys and go through the verified generic loader;
+        model loaders handle only their external release formats.
+        """
+        if is_framework_checkpoint(path):
+            load_pretrained(self.model, path, self.ctx)
+        elif hasattr(self.model, "load_pretrained"):
             self.model.load_pretrained(path, device=self.ctx.device)
         elif hasattr(self.model, "model") and hasattr(self.model.model, "load_pretrained"):
             self.model.model.load_pretrained(path, device=self.ctx.device)
@@ -445,7 +459,7 @@ class FinetuneTrainer(BaseTrainer):
                         path,
                     )
             else:
-                load_pretrained(self.model, path, self.ctx)
+                load_pretrained(self.model, path, self.ctx, strict=True)
         self.completed_steps = step
         self.current_epoch = epoch
         self.logger.log_resume(step)
