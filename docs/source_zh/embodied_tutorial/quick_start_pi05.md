@@ -279,7 +279,8 @@ bash examples/pi05/eval/run_robotwin_eval.sh
 | 字段 | 说明 |
 |---|---|
 | `benchmark.suite` | 仅 LIBERO：`libero_spatial` / `libero_object` / `libero_goal` / `libero_10` |
-| `benchmark.task_name` / `benchmark.task_config` | 仅 RoboTwin：50 个任务之一（如 `adjust_bottle`），以及 `demo_clean` |
+| `benchmark.task_name` / `benchmark.task_config` | 仅 RoboTwin：50 个任务之一（如 `adjust_bottle`），以及 `demo_clean`（Easy）或 `demo_randomized`（Hard） |
+| `benchmark.use_official_step_limits` | 仅 RoboTwin：`true`（模板默认）使用每个任务的官方步数上限，与上报结果一致；`false` 时所有任务按 `benchmark.max_steps` 截断 |
 | `benchmark.episodes_per_task` | 每个任务的 episode 数；快速检查用 10，RoboTwin 完整协议用 100 |
 | `benchmark.max_steps` | LIBERO 的单 episode 步数上限；`0` 表示使用 suite 默认值（280 / 300 / 520） |
 | `server.python` | LoongForge 环境的 Python 解释器 |
@@ -307,13 +308,14 @@ YAML 的 `model:` 段必须与训练配方一致（`action_dim`、`state_dim`、
 | libero_10 (Long) | 97 / 100 | 97.0% | 97.0% | 96.0% |
 | **平均** | **395 / 400** | **98.75%** | **98.75%** | **97.50%** |
 
-**RoboTwin-2.0** —— `demo_clean`，50 个任务 × 100 个 episode，`start_seed=100000`：
+**RoboTwin-2.0** —— 50 个任务 × 100 个 episode，`start_seed=100000`，使用 RoboTwin 官方的逐任务步数上限（`benchmark.use_official_step_limits: true`，400–1,700 步）：
 
 | 设置 | 任务数 | 成功 episode 数 | LoongForge | Baseline |
 |---|:---:|:---:|:---:|:---:|
-| `demo_clean` | 50 | 3,878 / 5,000 | 77.56% | 67.91% |
+| Easy（`demo_clean`） | 50 | 4,313 / 5,000 | 86.26% | 81.46% |
+| Hard（`demo_randomized`） | 50 | 4,274 / 5,000 | 85.48% | 84.02% |
 
-> **注意**：逐任务的明细见 [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) 和 [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md)。
+> **注意**：RoboTwin 的基线取自 [FluxVLA](https://arxiv.org/pdf/2609.17210) 报告的 π0.5 结果，据我们所知是已开源的 π0.5 在 RoboTwin 2.0 上的最好结果。此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的 RoboTwin 对比结果列在 RoboTwin README 末尾。逐任务的明细见 [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) 和 [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md)。
 
 ### 4.4 Rollout 示例
 

@@ -68,7 +68,7 @@ Key config fields (see `examples/<model>/eval/configs/robotwin/adjust_bottle_smo
 
 | Model | Status | Notes |
 |---|---|---|
-| pi05 | ✅ task success | `adjust_bottle demo_clean`, `action_bridge=pi05_aloha_14d` |
+| pi05 | ✅ task success | 50 tasks × 100 eps with the [LoongForge-RoboTwin checkpoint](https://huggingface.co/LoongForge/Loongforge-pi05-RoboTwin), `action_bridge=pi05_aloha_14d`: official step limits `demo_clean` 4313/5000 (86.26%), `demo_randomized` 4274/5000 (85.48%). See [`examples/pi05/RoboTwin/README.md`](../../../../../examples/pi05/RoboTwin/README.md) |
 | xvla | ✅ task success | `adjust_bottle demo_clean`, `action_bridge=ee6d_dual`, `domain_id=6` |
 | LingBot-VA | ✅ task success | 50 tasks × 50 eps with LoongForge-trained 50000-step weights: Easy 2189/2500 (87.6%), Hard 2143/2500 (85.7%) |
 | LingBot-VLA v2 | ✅ reproduces the published numbers | 50 tasks × 100 eps with the official 50000-step SFT weights: `demo_clean` 4675/5000 (93.50%) vs 93.52% published, `demo_randomized` 4640/5000 (92.80%) vs 92.80% published. See [LingBot-VLA v2: correctness and parallel settings](#lingbot-vla-v2-correctness-and-parallel-settings) |
@@ -294,5 +294,3 @@ are not directly comparable. Full-scale π0.5 (50 tasks × 100 episodes): 41.03 
 > usable equivalence test; compare aggregate success rates instead (n≥50 has ±7pt
 > binomial noise at 1σ, ±14pt at 95%). This is also why the chunk switches above stay
 > off by default: their per-episode effect cannot be separated from that noise floor.
-
-

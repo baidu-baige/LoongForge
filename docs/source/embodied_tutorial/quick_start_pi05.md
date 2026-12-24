@@ -279,7 +279,8 @@ Results are written to `run.output_dir`: `results.jsonl` plus `eval_info.json` f
 | Field | Description |
 |---|---|
 | `benchmark.suite` | LIBERO only: `libero_spatial` / `libero_object` / `libero_goal` / `libero_10` |
-| `benchmark.task_name` / `benchmark.task_config` | RoboTwin only: one of the 50 tasks (e.g. `adjust_bottle`), and `demo_clean` |
+| `benchmark.task_name` / `benchmark.task_config` | RoboTwin only: one of the 50 tasks (e.g. `adjust_bottle`), and `demo_clean` (Easy) or `demo_randomized` (Hard) |
+| `benchmark.use_official_step_limits` | RoboTwin only: `true` (template default) uses each task's official step limit, as in the reported results; `false` caps every task at `benchmark.max_steps` |
 | `benchmark.episodes_per_task` | Episodes per task; 10 for a quick check, 100 for the full RoboTwin protocol |
 | `benchmark.max_steps` | LIBERO step budget; `0` uses the suite default (280 / 300 / 520) |
 | `server.python` | Python interpreter of the LoongForge environment |
@@ -307,13 +308,14 @@ The YAML's `model:` section must match the training recipe (`action_dim`, `state
 | libero_10 (Long) | 97 / 100 | 97.0% | 97.0% | 96.0% |
 | **Average** | **395 / 400** | **98.75%** | **98.75%** | **97.50%** |
 
-**RoboTwin-2.0** — `demo_clean`, 50 tasks × 100 episodes, `start_seed=100000`:
+**RoboTwin-2.0** — 50 tasks × 100 episodes, `start_seed=100000`, with RoboTwin's official per-task step limits (`benchmark.use_official_step_limits: true`, 400–1,700 steps):
 
 | Setting | Tasks | Successful episodes | LoongForge | Baseline |
 |---|:---:|:---:|:---:|:---:|
-| `demo_clean` | 50 | 3,878 / 5,000 | 77.56% | 67.91% |
+| Easy (`demo_clean`) | 50 | 4,313 / 5,000 | 86.26% | 81.46% |
+| Hard (`demo_randomized`) | 50 | 4,274 / 5,000 | 85.48% | 84.02% |
 
-> **Note**: per-task breakdowns are in [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) and [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md).
+> **Note**: the RoboTwin baselines are the π0.5 results reported by [FluxVLA](https://arxiv.org/pdf/2609.17210), to the best of our knowledge the best open-source π0.5 results on RoboTwin 2.0. The earlier RoboTwin comparison under the LeRobot 0.5.2 protocol (300 steps for every task) is at the end of the RoboTwin README. Per-task breakdowns are in [`examples/pi05/LIBERO/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/LIBERO/README.md) and [`examples/pi05/RoboTwin/README.md`](https://github.com/baidu-baige/LoongForge/blob/master/examples/pi05/RoboTwin/README.md).
 
 ### 4.4 Rollout Examples
 
