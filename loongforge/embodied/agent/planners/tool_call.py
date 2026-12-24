@@ -133,6 +133,7 @@ class ToolCallPlanner:
                 "instruction": initial_obs.instruction,
                 "mode": self.mode,
                 "model": self.llm.config.model,
+                "pin_initial_images": self.llm.config.pin_initial_images,
                 "record_sys1": recorder.record_sys1,
                 "tools": toolkit.openai_tools(),
             }
@@ -357,5 +358,5 @@ class ToolCallPlanner:
         for camera, frame in obs.cameras.items():
             height, width = frame.rgb.shape[:2]
             parts.append(text_part(f"[{camera}] {width}x{height}"))
-            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb)))
+            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb), camera=camera))
         return {"role": "user", "content": parts}

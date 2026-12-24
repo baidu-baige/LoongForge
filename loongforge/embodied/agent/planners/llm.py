@@ -13,6 +13,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -20,6 +21,8 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 OMITTED_IMAGE = "[earlier image omitted]"
+PIN_INITIAL_IMAGE_MODES = ("none", "head", "all")
+_OVERVIEW_CAMERA_HINTS = ("head", "agentview", "overview", "global", "third_person")
 
 # Recommended defaults for models compared on the RoboDojo Agent leaderboard.
 # All fields remain overridable from the CLI or environment. Pass
@@ -41,9 +44,14 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def image_part(rgb: np.ndarray, frame: Optional[str] = None) -> Dict[str, Any]:
+def image_part(
+    rgb: np.ndarray, frame: Optional[str] = None, *, camera: Optional[str] = None
+) -> Dict[str, Any]:
     """An internal image content part; converted to a data URL only when sent."""
-    return {"type": "image", "image": rgb, "frame": frame}
+    part: Dict[str, Any] = {"type": "image", "image": rgb, "frame": frame}
+    if camera is not None:
+        part["camera"] = camera
+    return part
 
 
 def text_part(text: str) -> Dict[str, Any]:
@@ -113,33 +121,82 @@ def is_payload_too_large(error: str) -> bool:
     ))
 
 
+def _normalize_pin_mode(mode: str) -> str:
+    norm = str(mode or "none").lower()
+    if norm not in PIN_INITIAL_IMAGE_MODES:
+        raise ValueError(f"unsupported pin_initial_images {mode!r}; expected one of {PIN_INITIAL_IMAGE_MODES}")
+    return norm
+
+
+def _is_overview_camera(part: Dict[str, Any]) -> bool:
+    camera = str(part.get("camera") or "").lower()
+    if camera:
+        return any(hint in camera for hint in _OVERVIEW_CAMERA_HINTS)
+    frame = part.get("frame")
+    return bool(frame) and any(hint in Path(str(frame)).name.lower() for hint in _OVERVIEW_CAMERA_HINTS)
+
+
 def _selected_image_positions(
     messages: List[Dict[str, Any]],
     max_image_messages: int = 0,
     max_images: int = 0,
     *,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
 ) -> Tuple[set[int], set[Tuple[int, int]]]:
-    """Return ``(kept_message_indices, kept_image_positions)`` after window eviction and cap."""
-    bearing = [
+    """Return ``(kept_message_indices, kept_image_positions)`` after window eviction, pinning, and cap."""
+    pin_mode = _normalize_pin_mode(pin_initial_images)
+    all_bearing = [
         i
         for i, m in enumerate(messages)
-        if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
+        if isinstance(m.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
     ]
-    if max_image_messages > 0 and len(bearing) > max_image_messages:
+    if not all_bearing:
+        return set(), set()
+
+    pinned: List[Tuple[int, int]] = []
+    if pin_mode != "none":
+        first_idx = all_bearing[0]
+        first_imgs = [
+            j for j, p in enumerate(messages[first_idx]["content"]) if isinstance(p, dict) and p.get("type") == "image"
+        ]
+        if pin_mode == "all":
+            pinned = [(first_idx, j) for j in first_imgs]
+        elif first_imgs:
+            overview = [j for j in first_imgs if _is_overview_camera(messages[first_idx]["content"][j])]
+            pinned = [(first_idx, j) for j in (overview or [first_imgs[0]])]
+    pinned_set = set(pinned)
+
+    rolling = list(all_bearing)
+    if max_image_messages > 0 and len(rolling) > max_image_messages:
         batch = min(max(1, int(image_evict_batch)), max_image_messages)
-        evict = ((len(bearing) - max_image_messages + batch - 1) // batch) * batch
-        bearing = bearing[evict:]
-    keep = set(bearing)
-    image_positions = [
+        evict = ((len(rolling) - max_image_messages + batch - 1) // batch) * batch
+        rolling = rolling[evict:]
+    rolling_set = set(rolling)
+
+    window_positions = [
         (i, j)
-        for i in bearing
+        for i in all_bearing
         for j, part in enumerate(messages[i]["content"])
-        if isinstance(part, dict) and part.get("type") == "image"
+        if isinstance(part, dict) and part.get("type") == "image" and (i in rolling_set or (i, j) in pinned_set)
     ]
-    if max_images > 0:
-        image_positions = image_positions[-max_images:]
-    return keep, set(image_positions)
+    if max_images > 0 and len(window_positions) > max_images:
+        latest_idx = all_bearing[-1]
+        latest = [pos for pos in window_positions if pos[0] == latest_idx]
+        if len(latest) >= max_images:
+            overview_latest = [p for p in latest if _is_overview_camera(messages[p[0]]["content"][p[1]])]
+            other_latest = [p for p in latest if p not in set(overview_latest)]
+            selected = set((overview_latest + other_latest)[:max_images])
+        else:
+            rem = max_images - len(latest)
+            kept_pinned = [p for p in pinned if p[0] != latest_idx][:rem]
+            rem -= len(kept_pinned)
+            other_rolling = [p for p in window_positions if p[0] != latest_idx and p not in pinned_set]
+            selected = set(latest) | set(kept_pinned) | set(other_rolling[-rem:] if rem > 0 else [])
+    else:
+        selected = set(window_positions)
+    return {i for i, _ in selected}, selected
 
 
 def _count_effective_images(
@@ -148,13 +205,15 @@ def _count_effective_images(
     max_images: int = 0,
     *,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
 ) -> int:
-    """Count images actually sent in a request after window eviction and ``max_images`` cap."""
+    """Count images actually sent in a request after window eviction, pinning, and ``max_images`` cap."""
     _, keep_images = _selected_image_positions(
         messages,
         max_image_messages,
         max_images,
         image_evict_batch=image_evict_batch,
+        pin_initial_images=pin_initial_images,
     )
     return len(keep_images)
 
@@ -165,6 +224,7 @@ def to_openai(
     max_images: int = 0,
     *,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
     reasoning_history: str = "all",
     image_jpeg_quality: int = 95,
 ) -> List[Dict[str, Any]]:
@@ -190,6 +250,7 @@ def to_openai(
         max_image_messages,
         max_images,
         image_evict_batch=image_evict_batch,
+        pin_initial_images=pin_initial_images,
     )
     last_user_idx = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out = []
@@ -224,6 +285,7 @@ def to_responses_input(
     max_images: int = 0,
     *,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
     reasoning_history: str = "all",
     image_jpeg_quality: int = 95,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
@@ -233,6 +295,7 @@ def to_responses_input(
         max_image_messages,
         max_images,
         image_evict_batch=image_evict_batch,
+        pin_initial_images=pin_initial_images,
         reasoning_history=reasoning_history,
         image_jpeg_quality=image_jpeg_quality,
     )
@@ -375,6 +438,7 @@ class LLMConfig:
     max_retries: int = 3
     max_image_messages: int = 0
     image_evict_batch: int = 1
+    pin_initial_images: str = "none"
     reasoning_history: str = "all"
     image_jpeg_quality: int = 95
     extra_body: Dict[str, Any] = field(default_factory=dict)
@@ -408,6 +472,7 @@ class LLMClient:
 
         if config.api_style not in ("chat", "responses"):
             raise ValueError(f"unsupported api_style {config.api_style!r}; expected 'chat' or 'responses'")
+        _normalize_pin_mode(config.pin_initial_images)
         self.config = config
         self.usage = Usage()
         self.served_model: Optional[str] = None  # the ``model`` field of the latest reply: who really answered
@@ -432,6 +497,7 @@ class LLMClient:
                 self.config.max_image_messages,
                 self.max_images,
                 image_evict_batch=self.config.image_evict_batch,
+                pin_initial_images=self.config.pin_initial_images,
             )
             limit = image_limit_in(err_text)
             if limit:
@@ -495,6 +561,7 @@ class LLMClient:
                 self.config.max_image_messages,
                 self.max_images,
                 image_evict_batch=self.config.image_evict_batch,
+                pin_initial_images=self.config.pin_initial_images,
                 reasoning_history=self.config.reasoning_history,
                 image_jpeg_quality=self.config.image_jpeg_quality,
             ),
@@ -578,6 +645,7 @@ class LLMClient:
             self.config.max_image_messages,
             self.max_images,
             image_evict_batch=self.config.image_evict_batch,
+            pin_initial_images=self.config.pin_initial_images,
             reasoning_history=self.config.reasoning_history,
             image_jpeg_quality=self.config.image_jpeg_quality,
         )
