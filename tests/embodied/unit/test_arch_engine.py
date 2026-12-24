@@ -683,6 +683,120 @@ def test_flex_engine_drops_only_all_valid_key_masks(report, static_padding, fold
     assert JointAttentionEngine()._fold_all_valid_keys(plan, layout) is plan
 
 
+@pytest.mark.parametrize("report", [True, False, None])
+def test_flex_self_loops_keep_key_masks_without_sync(report, monkeypatch):
+    layout = _padding_layout(False)
+    keys = torch.ones((2, 4), dtype=torch.bool)
+    if report is False:
+        keys[0, 1] = False
+    plan = AttentionPlan(key_valid=keys, layout=layout, keys_all_valid=report)
+    engine = JointAttentionEngine(backend="flex", block_size=128, invalid_query_self_loop=True)
+    monkeypatch.setattr(keys, "all", lambda: pytest.fail("unexpected key mask reduction"))
+    assert engine._fold_all_valid_keys(plan, layout, self_loops=True) is plan
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_flex_self_loops_respect_dense_fallback(valid):
+    layout = _padding_layout(False)
+    keys = torch.tensor([[True, valid, True, True]])
+    plan = AttentionPlan(key_valid=keys, layout=layout)
+    engine = JointAttentionEngine(backend="flex", block_size=128, invalid_query_self_loop=True,
+                                  flex_dense_fallback=True)
+    folded = engine._fold_all_valid_keys(plan, layout, self_loops=True)
+    assert engine._effective_backend(folded) == ("flex" if valid else "dense")
+
+
+@pytest.mark.parametrize("report", [True, None])
+def test_flex_without_query_mask_folds_valid_keys_even_with_self_loops(monkeypatch, report):
+    group, layout, modules, inputs, _ = two_streams(num_layers=1)
+    keys = torch.ones(BATCH, layout.total, dtype=torch.bool)
+    plan = AttentionPlan(layout=layout, key_valid=keys, keys_all_valid=report)
+    if report:
+        monkeypatch.setattr(keys, "all", lambda: pytest.fail("unexpected device reduction"))
+    engine = JointAttentionEngine(backend="flex", block_size=64, invalid_query_self_loop=True)
+
+    def record(packed, mask, backend, score_mod):
+        assert backend == "flex" and mask is None and score_mod is None
+        return packed.q
+
+    monkeypatch.setattr(engine, "_execute_attention", record)
+    run(engine, group, layout, modules, inputs, plan=plan)
+
+
+def test_flex_self_loops_follow_the_active_streams(monkeypatch):
+    video = spec("video", num_layers=3)
+    action = spec("action", num_layers=2, residual_width=12, layer_mapping=LayerMapping.STRIDED, stride=2)
+    group = AttentionGroup(streams=(video, action), num_layers=3)
+    modules = {s.name: _ToyStream(s, trace=[]) for s in group.streams}
+    _, layout, _, inputs, _ = two_streams()
+    keys = torch.ones(BATCH, layout.total, dtype=torch.bool)
+    keys[0, -1] = False
+    plan = AttentionPlan(layout=layout, key_valid=keys, keys_all_valid=False)
+    engine = JointAttentionEngine(backend="flex", block_size=64, invalid_query_self_loop=True)
+    calls = []
+
+    def record(packed, mask, backend, score_mod):
+        calls.append((mask is not None, score_mod is not None))
+        return packed.q
+
+    monkeypatch.setattr(engine, "_execute_attention", record)
+    run(engine, group, layout, modules, inputs, plan=plan, query_valid={"action": keys[:, VIDEO_TOKENS:]})
+    assert calls == [(True, True), (False, False), (True, True)]
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_flex_without_query_mask_keeps_partial_keys(monkeypatch, fallback):
+    group, layout, modules, inputs, _ = two_streams(num_layers=1)
+    keys = torch.ones(BATCH, layout.total, dtype=torch.bool)
+    keys[0, -1] = False
+    plan = AttentionPlan(structural=torch.ones(layout.total, layout.total, dtype=torch.bool),
+                         layout=layout, key_valid=keys)
+    engine = JointAttentionEngine(backend="flex", block_size=64, invalid_query_self_loop=True,
+                                  flex_dense_fallback=fallback)
+
+    def record(packed, mask, backend, score_mod):
+        assert backend == ("dense" if fallback else "flex")
+        assert mask is not None and score_mod is None
+        if fallback:
+            assert not mask[0, 0, 0, -1] and mask[1, 0, 0, -1]
+        return packed.q
+
+    monkeypatch.setattr(engine, "_execute_attention", record)
+    run(engine, group, layout, modules, inputs, plan=plan)
+
+
+@pytest.mark.parametrize("score,tiles", [(False, False), (True, False), (False, True), (True, True)])
+def test_flex_sends_only_active_keyword_arguments(score, tiles):
+    from loongforge.models.embodied.arch.streams.engine import _joint_attention
+
+    seen = {}
+
+    def kernel(q, k, v, *, block_mask, **kwargs):
+        assert block_mask is mask
+        seen.update(kwargs)
+        return q
+
+    q = torch.zeros(1, 4, 1, 8)
+    mask = object()
+    options = {}
+    if score:
+        options["score_mod"] = torch.neg
+    if tiles:
+        options["kernel_options"] = {"BLOCK_M": 64}
+    _joint_attention(QKV(q, q, q), mask, backend="flex", flex_kernel=kernel, **options)
+    assert seen == options
+
+
+@pytest.mark.parametrize("options", [{"score_mod": torch.neg}, {"kernel_options": {"BLOCK_M": 64}}])
+def test_block64_kernel_rejects_unsupported_flex_options(options):
+    from loongforge.models.embodied.arch.streams.blocks.wan_fused_kernels import block64_flex
+    from loongforge.models.embodied.arch.streams.engine import _joint_attention
+
+    q = torch.zeros(1, 128, 1, 8)
+    with pytest.raises(ValueError, match="block64_flex"):
+        _joint_attention(QKV(q, q, q), None, backend="flex", flex_kernel=block64_flex, **options)
+
+
 def test_flex_dense_fallback_warns_once(monkeypatch):
     from loongforge.models.embodied.arch.streams import engine as engine_module
 
@@ -728,3 +842,176 @@ def test_query_valid_masks_non_identity_finalize_outputs():
               query_valid={"video": query_valid})
     assert not out.require("video").hidden[:, 0].any()
     assert out.require("video").hidden[:, 1:].abs().sum() > 0
+
+
+def test_static_flex_candidates_and_validity_snapshots_cover_tail():
+    from loongforge.models.embodied.arch.visibility.mask import self_loop_mask
+
+    # A full block followed by the same 48-token tail as all three physical layouts.
+    n = 112
+    structure = torch.ones(n, n, dtype=torch.bool).tril()
+    structure[2, 2] = False
+    keys = torch.ones(2, n, dtype=torch.bool)
+    keys[0, -1] = False
+    queries = keys.clone()
+    queries[1, 2] = False
+    plan = AttentionPlan(structural=structure, key_valid=keys)
+    dense, _ = self_loop_mask(plan, queries, backend="dense", block_size=None)
+    sdpa, _ = self_loop_mask(plan, queries, backend="sdpa", block_size=None)
+    blocks, score_mod = self_loop_mask(plan, queries, backend="flex", block_size=64)
+    assert blocks.shape[:2] == (1, 1)
+    assert sdpa.dtype == torch.bool and torch.equal(dense, sdpa)
+    assert dense[0, 0, -1].sum() == 1 and dense[0, 0, -1, -1]
+    assert not dense[0, 0, 2, 2] and dense[1, 0, 2, 2]
+    keys.logical_not_()
+    queries.logical_not_()
+    # Recompute the original batch after its source buffers have been reused.
+    b = torch.arange(2)[:, None, None]
+    q, k = torch.arange(128)[:, None], torch.arange(128)[None, :]
+    scores = score_mod(torch.zeros(2, 128, 128), b, 0, q, k)
+    finite = torch.isfinite(scores) & blocks.mask_mod(b, 0, q, k)
+    assert torch.equal(finite[:, :n, :n], dense[:, 0])
+    assert not finite[:, n:].any() and not finite[:, :, n:].any()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_opt_in_query_mask_supports_unconstrained_and_fallback_plans(fallback):
+    group, layout, modules, inputs, _ = two_streams(num_layers=1)
+    valid = torch.ones(BATCH, VIDEO_TOKENS, dtype=torch.bool)
+    valid[0, 0] = False
+    keys = torch.ones(BATCH, layout.total, dtype=torch.bool) if fallback else None
+    if fallback:
+        keys[0, 0] = False  # An all-valid key mask now stays on FlexAttention.
+    engine = JointAttentionEngine(backend="flex" if fallback else "dense", block_size=64,
+                                  invalid_query_self_loop=True, flex_dense_fallback=fallback)
+    inputs["video"].requires_grad_()
+    result = run(engine, group, layout, modules, inputs, plan=AttentionPlan(key_valid=keys),
+                 query_valid={"video": valid})
+    hidden = result.require("video").hidden
+    assert not hidden[0, 0].any()
+    hidden.sum().backward()
+    assert torch.isfinite(inputs["video"].grad).all()
+
+
+@pytest.mark.parametrize("scope,expected", [("segments", 8), ("joint_layer", 3)])
+def test_checkpoint_scope_replays_strided_layers_without_losing_captures(monkeypatch, scope, expected):
+    from loongforge.models.embodied.arch.streams import engine as runtime
+
+    video = spec("video", num_layers=3)
+    action = spec("action", num_layers=2, residual_width=12, layer_mapping=LayerMapping.STRIDED, stride=2)
+    group = AttentionGroup(streams=(video, action), num_layers=3)
+    modules = {item.name: _ToyStream(item, trace=[], seed=i) for i, item in enumerate(group.streams)}
+    _, layout, _, inputs, _ = two_streams()
+    plan = AttentionPlan.from_visibility(same_stream(), layout)
+    for x in inputs.values():
+        x.requires_grad_()
+    calls = []
+    checkpoint = runtime.checkpoint
+
+    def record(fn, *args, **kwargs):
+        calls.append(fn)
+        assert kwargs["use_reentrant"] is False
+        return checkpoint(fn, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "checkpoint", record)
+
+    def evaluate(engine):
+        result = run(engine, group, layout, modules, inputs, plan=plan, captures={"action": (0, 2)})
+        assert set(result.captured) == {("action", 0), ("action", 2)}
+        loss = result.require_capture("action", 0).sum() + sum(s.hidden.square().mean() for s in result.states.values())
+        return loss, torch.autograd.grad(loss, tuple(inputs.values()))
+
+    baseline = evaluate(JointAttentionEngine())
+    engine = JointAttentionEngine(checkpoint_mixed_attn=True, checkpoint_scope=scope)
+    torch.testing.assert_close(evaluate(engine), baseline)
+    assert len(calls) == expected
+    with torch.no_grad():
+        run(engine, group, layout, modules, inputs, plan=plan)
+    assert len(calls) == expected
+
+
+def test_joint_checkpoint_skips_stateful_override_and_validates_scope():
+    with pytest.raises(ValueError, match="checkpoint_scope"):
+        JointAttentionEngine(checkpoint_scope="block")
+    group, layout, modules, inputs, _ = two_streams()
+    inputs["video"].requires_grad_()
+    override = _ZeroOverride(1)
+    engine = JointAttentionEngine(checkpoint_mixed_attn=True, checkpoint_scope="joint_layer")
+    out = run(engine, group, layout, modules, inputs, override=override)
+    out.require("video").hidden.sum().backward()
+    assert override.calls == [1]
+
+
+def test_flex_self_loop_cache_only_reuses_static_candidates():
+    from loongforge.models.embodied.arch.visibility.mask import self_loop_mask
+
+    cache = {}
+    structure = torch.ones(112, 112, dtype=torch.bool).tril()
+    valid = torch.ones(2, 112, dtype=torch.bool)
+
+    def build(s, block_size=64):
+        plan = AttentionPlan(structural=s, key_valid=valid)
+        return self_loop_mask(plan, valid, backend="flex", block_size=block_size, cache=cache)
+
+    blocks, first = build(structure)
+    valid[0, 1] = False
+    same, second = build(structure)
+    assert same is blocks
+    q, k = torch.tensor(2), torch.tensor(1)
+    assert torch.isfinite(first(torch.tensor(0.), 0, 0, q, k))
+    assert torch.isneginf(second(torch.tensor(0.), 0, 0, q, k))
+    structure[2, 1] = False
+    changed, _ = build(structure)
+    assert changed is not blocks and blocks.mask_mod(0, 0, q, k)
+    assert not changed.mask_mod(0, 0, q, k)
+    other, _ = build(structure.clone())
+    assert changed is not other
+    resized, _ = build(structure, 128)
+    assert resized is not other and len(cache) == 1
+    with pytest.raises(ValueError, match="Unsupported"):
+        self_loop_mask(AttentionPlan(), valid, backend="varlen", block_size=None)
+
+
+def test_engine_reuses_flex_structure_across_batch_sizes_and_checkpoint_replay(monkeypatch):
+    group, layout, modules, inputs, _ = two_streams(num_layers=2)
+    plan = AttentionPlan.from_visibility(same_stream(), layout)
+    engine = JointAttentionEngine(backend="flex", block_size=64, invalid_query_self_loop=True,
+                                  checkpoint_mixed_attn=True, checkpoint_scope="joint_layer")
+    seen = []
+
+    def record(packed, mask, backend, score_mod):
+        seen.append((mask, score_mod))
+        return packed.q.sin()
+
+    monkeypatch.setattr(engine, "_execute_attention", record)
+    inputs["video"].requires_grad_()
+    for batch in (1, 2):
+        selected = {name: x[:batch] for name, x in inputs.items()}
+        valid = torch.ones(batch, VIDEO_TOKENS, dtype=torch.bool)
+        valid[:, 0] = False
+        out = run(engine, group, layout, modules, selected, plan=plan, query_valid={"video": valid})
+        out.require("video").hidden.sum().backward()
+    assert len({id(mask) for mask, _ in seen}) == 1
+    assert len({id(score) for _, score in seen}) == 2
+
+
+@pytest.mark.parametrize("backend", ["dense", "sdpa"])
+def test_joint_checkpoint_keeps_query_validity_when_input_storage_is_reused(backend):
+    group, layout, modules, inputs, _ = two_streams()
+    for x in inputs.values():
+        x.requires_grad_()
+    valid = torch.ones(BATCH, VIDEO_TOKENS, dtype=torch.bool)
+    valid[0, 0] = valid[1, -1] = False
+
+    def gradients(result):
+        loss = sum(state.hidden.square().mean() for state in result.states.values())
+        return torch.autograd.grad(loss, tuple(inputs.values()))
+
+    queries = {"video": valid}
+    expected = gradients(run(JointAttentionEngine(backend=backend), group, layout, modules, inputs,
+                             query_valid=queries))
+    engine = JointAttentionEngine(backend=backend, checkpoint_mixed_attn=True, checkpoint_scope="joint_layer")
+    first = run(engine, group, layout, modules, inputs, query_valid=queries)
+    valid.logical_not_()
+    run(engine, group, layout, modules, inputs, query_valid=queries)
+    torch.testing.assert_close(gradients(first), expected)

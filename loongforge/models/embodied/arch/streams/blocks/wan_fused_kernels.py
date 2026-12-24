@@ -11,13 +11,16 @@ imported on first use, since building a spec needs none of them.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+
 import torch
 from torch import Tensor, nn
 
 __all__ = ["block64_flex", "te_rms_norm", "triton_rope_pair"]
 
 
-def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object) -> Tensor:
+def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object,
+                 score_mod: Callable | None = None, kernel_options: Mapping[str, int] | None = None) -> Tensor:
     """Compiled self FlexAttention with a 64-token tile config.
 
     Args:
@@ -25,10 +28,15 @@ def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object) -> Tens
         k: Keys, shaped like ``q``.
         v: Values, shaped like ``q``.
         block_mask: The step's ``BlockMask``.
+        score_mod: Unsupported by the fixed compiled kernel.
+        kernel_options: Unsupported because this kernel owns its tile configuration.
 
     Returns:
         Attention output ``[B, H, L, D]``.
     """
+    if score_mod is not None or kernel_options is not None:
+        raise ValueError("block64_flex only supports block_mask, without score_mod or kernel_options")
+
     from loongforge.models.embodied.lingbot_va.modules import wan_model
 
     if q.shape[-2] % 128 or k.shape[-2] % 128:
