@@ -31,7 +31,7 @@ import torch
 
 from loongforge.models.embodied.arch.factory.internw0_delta.modeling import InternW0DeltaArchModel
 from loongforge.models.embodied.arch.heads.flow import (
-    IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
+    AdaLNLinearHead, IdentityHead, LinearHead, NormLinearHead, PatchFlowHead, build_flow_head)
 from loongforge.models.embodied.arch.heads.hidden_ref import HiddenStateRef, captures_from_refs
 from loongforge.models.embodied.arch.losses.loss import FrameDeltaTarget
 from loongforge.models.embodied.arch.spec.core import Spec, build
@@ -93,6 +93,59 @@ def run_heads(spec: WorldModelSpec):
 
 
 # ---- 1. heads construct, and their output shape is the stream's raw shape ----
+
+
+def test_direct_adaln_head_keeps_the_stream_token_axis():
+    spec = tiny_spec("fastwam_arch")
+    video = replace(spec.head("video_flow"), impl=Spec(AdaLNLinearHead))
+    spec = replace(spec, heads=(video, spec.head("action_flow")))
+    _, heads, outputs = run_heads(spec)
+    assert outputs[video.name].shape == (BATCH, spec.geometry.padded_seq_len, video.output_width)
+    outputs[video.name].sum().backward()
+    head = heads[video.name]
+    assert set(head.state_dict()) == {"modulation", "head.weight", "head.bias"}
+    assert all(p.grad is not None for p in head.parameters())
+
+
+def test_adaln_head_rejects_invalid_slots_conditions_and_broadcasts():
+    from loongforge.models.embodied.arch.streams import ModulationSlots
+
+    spec = tiny_spec("fastwam_arch")
+    video = replace(spec.head("video_flow"), impl=Spec(AdaLNLinearHead))
+    for names in (("scale_out", "shift_out"), ("shift_out",), ("a", "b")):
+        with pytest.raises(ValueError, match="slots"):
+            build(video.impl, spec=replace(video, modulation_slots=ModulationSlots(names)),
+                  geometry=spec.geometry, world=spec)
+    for changes in (dict(needs_timestep_embedding=False), dict(conditions=("text",))):
+        with pytest.raises(ValueError, match="per-token"):
+            build(video.impl, spec=replace(video, **changes), geometry=spec.geometry, world=spec)
+    head = build(video.impl, spec=video, geometry=spec.geometry, world=spec)
+    x = torch.randn(2, 3, spec.stream("video").residual_width)
+    for time in (None, x[:1], x[:, :1], x[:, 0], x[..., :-1]):
+        with pytest.raises(ValueError, match="time embeddings"):
+            head(x, timestep_embedding=time, conditions={})
+    with pytest.raises(ValueError, match="conditions"):
+        head(x, timestep_embedding=x, conditions={"extra": object()})
+    with pytest.raises(ValueError, match="width"):
+        head(x[..., :-1], timestep_embedding=x[..., :-1], conditions={})
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_adaln_head_rounds_before_modulation_and_reloads(dtype):
+    spec = tiny_spec("fastwam_arch")
+    video = replace(spec.head("video_flow"), impl=Spec(AdaLNLinearHead))
+    head = build(video.impl, spec=video, geometry=spec.geometry, world=spec)
+    other = build(video.impl, spec=video, geometry=spec.geometry, world=spec)
+    other.load_state_dict(head.state_dict(), strict=True)
+    x = torch.randn(2, 3, spec.stream("video").residual_width, dtype=dtype, requires_grad=True)
+    t = torch.randn_like(x, requires_grad=True)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
+        shift, scale = (other.modulation.to(x)[:, None] + t.unsqueeze(2)).unbind(2)
+        expected = other.head(other.norm(x) * (1 + scale) + shift)
+        actual = head(x, timestep_embedding=t, conditions={})
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), (x, t, *head.parameters())),
+                               torch.autograd.grad(expected.sum(), (x, t, *other.parameters())), rtol=0, atol=0)
 
 
 def test_every_head_is_the_declared_form(spec):

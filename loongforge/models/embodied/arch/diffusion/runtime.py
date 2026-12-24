@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from torch import Tensor
 
 if TYPE_CHECKING:
+    from ..streams.conditions import ConditionBus
     from ..geometry.layout import TokenLayout
     from ..visibility.mask import AttentionPlan
 
@@ -72,6 +73,7 @@ class DiffusionRuntime:
     keys_all_valid: bool | None = None
     derived_targets: dict[str, Tensor] = field(default_factory=dict)
     condition_latents: dict[str, Tensor] = field(default_factory=dict)
+    stream_conditions: ConditionBus | None = None
     condition_timesteps: dict[str, Tensor] = field(default_factory=dict)
     layout: TokenLayout | None = None
     plans: tuple[AttentionPlan, ...] = ()

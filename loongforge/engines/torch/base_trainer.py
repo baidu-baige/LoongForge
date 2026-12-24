@@ -23,7 +23,7 @@ from loongforge.engines.torch.distributed.checkpoint import (
     restore_rank_rng_state,
     resume_training_state,
 )
-from loongforge.engines.torch.distributed.parallel import wrap_model
+from loongforge.engines.torch.distributed.parallel import fsdp_no_sync, wrap_model
 from loongforge.engines.torch.lora import (
     apply_lora,
     is_lora_enabled,
@@ -38,7 +38,7 @@ from loongforge.engines.torch.utils.runtime import (
     setup_logging,
     Profiler,
 )
-from loongforge.engines.torch.optimizer import get_grad_norm
+from loongforge.engines.torch.optimizer import add_clip_metrics, get_grad_norm
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +225,8 @@ class BaseTrainer(ABC):
 
         # 6. Freeze modules
         self._freeze_modules(training_args.freeze_modules)
+        # Count logical parameters before parallel wrapping can shard or replace them.
+        self.logger.log_param_stats(self.model)
 
         if training_args.distributed_strategy != "deepspeed":
             with log_stage(
@@ -318,9 +320,6 @@ class BaseTrainer(ABC):
         with log_stage("data", start_msg="building dataloaders"):
             self.dataloaders = self._build_dataloaders()
             self._restore_dataloader_states()
-
-        # 11. Print stats
-        self.logger.log_param_stats(self.model)
 
         # Hook
         self._on_train_begin()
@@ -509,6 +508,7 @@ class BaseTrainer(ABC):
             with st("grad-clip"):
                 if grad_clip > 0:
                     grad_norm = self._clip_gradients(grad_clip)
+                    add_clip_metrics(self.optimizer, log_dict)
                 else:
                     grad_norm = self._compute_grad_norm()
 
@@ -568,10 +568,8 @@ class BaseTrainer(ABC):
                 with self.model.no_sync():
                     yield
         else:
-            # FSDP2 (fully_shard)
-            self.model.set_requires_gradient_sync(False)
-            yield
-            self.model.set_requires_gradient_sync(True)
+            with fsdp_no_sync(self.model):
+                yield
 
     # ═══════════════════════════════════════════════
     # Abstract methods — subclass must implement

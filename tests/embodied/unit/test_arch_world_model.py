@@ -1209,3 +1209,25 @@ def test_noising_policy_rejects_invalid_clean_prefix(shape, start, prefix):
     with pytest.raises(ValueError, match="clean_prefix"):
         policy.add_noise(raw, torch.zeros_like(raw), torch.tensor([0.5]), stream="sensor",
                          schedule=tiny_spec("fastwam_arch").diffusion.schedule, clean_prefix=prefix)
+
+
+@pytest.mark.parametrize("override", [
+    {"enabled": False}, {"weight": 0.0},
+    {"ramp": WeightRamp(start_step=0, end_step=10, start_value=0.0, end_value=1.0)},
+])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e30])
+def test_zero_weight_quarantines_nonfinite_head_without_losing_metrics(spec, override, value):
+    spec = with_losses(spec, LossSpec(name="video_flow", head="video_flow", **override),
+                       LossSpec(name="action_flow", head="action_flow"))
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    video = torch.full_like(runtime.targets["video"], value, requires_grad=True)
+    action = torch.ones_like(runtime.targets["action"], requires_grad=True)
+    loss, metrics = model.compute_losses(runtime, {"video_flow": video, "action_flow": action}, step=0, batch=batch)
+    assert metrics["video_flow/weight"] == 0
+    assert not torch.isfinite(metrics["loss_video_flow"]) and not metrics["loss_video_flow"].requires_grad
+    assert torch.isfinite(loss) and torch.equal(loss, metrics["loss_action_flow"])
+    loss.backward()
+    assert video.grad is not None and not video.grad.count_nonzero()
+    assert torch.isfinite(action.grad).all() and action.grad.count_nonzero()

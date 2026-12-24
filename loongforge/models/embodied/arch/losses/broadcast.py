@@ -107,7 +107,6 @@ class BroadcastSpec:
             ValueError: If ``value`` has the wrong rank, or a label exceeds the
                 corresponding axis length of ``value``.
         """
-        self.validate(layout)
         if not self.axes:
             if value.ndim != 1:
                 raise ValueError(
@@ -121,11 +120,23 @@ class BroadcastSpec:
                 f"[B, {', '.join(self.axes)}], {1 + len(self.axes)} dims in "
                 f"total, got {tuple(value.shape)}"
             )
-        flat = None
-        undefined = None
-        for position, axis in enumerate(self.axes):
-            label = layout.labels_of(axis).to(value.device)
-            size = value.shape[1 + position]
+        flat, undefined = self.token_indices(layout, value.shape[1:])
+        picked = value.reshape(value.shape[0], -1).index_select(1, flat.to(value.device))
+        return picked.masked_fill(undefined.to(value.device).unsqueeze(0), 0.0).unsqueeze(-1)
+
+    def token_indices(self, layout: TokenLayout, axis_sizes: tuple[int, ...]) -> tuple[Tensor, Tensor]:
+        """Resolve the flat gather index and undefined tokens on the layout device.
+
+        For static shapes, validate on a CPU layout once at construction and
+        keep the result with the consuming module. Per-sample values need no gather.
+        """
+        self.validate(layout)
+        if not self.axes or len(axis_sizes) != len(self.axes):
+            raise ValueError(f"Expected a size for each nonempty broadcast axis {self.axes}, got {axis_sizes}")
+        def axis_indices(position: int) -> tuple[Tensor, Tensor]:
+            axis = self.axes[position]
+            label = layout.labels_of(axis)
+            size = axis_sizes[position]
             index = label.clamp(min=0)
             highest = int(index.max())
             if highest >= size:
@@ -134,12 +145,14 @@ class BroadcastSpec:
                     f"{highest}, which exceeds length {size} of value dim "
                     f"{1 + position}"
                 )
-            flat = index if flat is None else flat * size + index
-            missing = label < 0
-            undefined = missing if undefined is None else undefined | missing
-        picked = value.reshape(value.shape[0], -1).index_select(1, flat)
-        assert undefined is not None            # axes non-empty => one pass ran
-        return picked.masked_fill(undefined.unsqueeze(0), 0.0).unsqueeze(-1)
+            return index, label < 0
+
+        flat, undefined = axis_indices(0)
+        for position in range(1, len(self.axes)):
+            index, missing = axis_indices(position)
+            flat = flat * axis_sizes[position] + index
+            undefined = undefined | missing
+        return flat, undefined
 
 
 DEFAULT_PER_SAMPLE = BroadcastSpec(axes=())

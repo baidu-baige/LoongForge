@@ -1,0 +1,23 @@
+# Paired VAP training, using the optimized_infra text capacity.
+# Set model.text_feature_cache_path to the versioned raw Qwen3.5 cache for prompt batches.
+# --pretrained-checkpoint accepts a full VAP checkpoint or a Wan2.2 TI2V-5B directory.
+model:
+  dtype: float32
+  disable_train_autocast: true
+  tokenizer_max_len: 512
+  text_capacity: 64
+  text_feature_cache_id: 5c745ef1bf674f6bf7c8f5b2f7fce5633856ff2fa7d928c04663c6fde18554f6
+  geometry: {frame_height: 256, frame_width: 320}
+  video_frames_per_chunk: 16
+  action_steps_per_chunk: 32
+  attention_backend: flex
+  attention_block_size: 64
+  diffusion:
+    video_text: {shift: 5.0}
+    action: {shift: 1.0}
+  heads: {video_flow: {weight: 1.0}, action_flow: {weight: 1.0}}
+  ptf: {ar_loss_scale: 2.0}
+
+data:
+  backend: x2robot_v2
+  future_length: 32

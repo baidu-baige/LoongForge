@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import torch
 from torch import Tensor
@@ -31,7 +31,7 @@ from torch.nn import functional as F  # noqa: N812
 from torch.utils.checkpoint import checkpoint
 
 from ..geometry.layout import SegmentRange, TokenLayout
-from ..visibility.mask import AttentionPlan, LayerAttentionOverride
+from ..visibility.mask import AttentionPlan, LayerAttentionOverride, self_loop_mask
 from .conditions import ConditionBus
 from .routing import KVRoute
 from .spec import StreamSpec
@@ -453,7 +453,10 @@ def restrict_to_streams(layout: TokenLayout, plan: AttentionPlan,
     key_valid = plan.key_valid
     if key_valid is not None:
         key_valid = key_valid.index_select(1, index.to(key_valid.device))
-    return sub_layout, AttentionPlan(structural=structural, key_valid=key_valid, layout=sub_layout)
+    # A subset inherits an all-valid report. Invalid keys may belong to an omitted stream.
+    all_valid = True if plan.keys_all_valid else None
+    return sub_layout, AttentionPlan(structural=structural, key_valid=key_valid, layout=sub_layout,
+                                     keys_all_valid=all_valid)
 
 
 _COMPILED_FLEX_ATTENTION: Callable[..., Tensor] | None = None
@@ -470,7 +473,9 @@ def _get_compiled_flex_attention() -> Callable[..., Tensor]:
 
 
 def _joint_attention(packed: QKV, mask: Any, *, backend: str,
-                     flex_kernel: Callable[..., Tensor] | None = None) -> Tensor:
+                     flex_kernel: Callable[..., Tensor] | None = None,
+                     score_mod: Callable | None = None,
+                     kernel_options: dict[str, int] | None = None) -> Tensor:
     """Run one joint attention call.
 
     Args:
@@ -479,6 +484,8 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str,
             tensor for dense, or a floating-point bias for sdpa.
         backend: One of ``"flex"``, ``"dense"``, ``"sdpa"``.
         flex_kernel: Optional override for the FlexAttention call.
+        score_mod: Forward-local validity function for FlexAttention.
+        kernel_options: Optional FlexAttention tile overrides.
 
     Returns:
         ``[B, L, num_heads, head_dim]``. ``QKV`` stores heads and head_dim
@@ -500,7 +507,12 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str,
             from torch.nn.attention.flex_attention import flex_attention
 
             flex_kernel = flex_attention
-        out = flex_kernel(q, k, v, block_mask=mask)
+        options: dict[str, Any] = {}
+        if score_mod is not None:
+            options["score_mod"] = score_mod
+        if kernel_options is not None:
+            options["kernel_options"] = kernel_options
+        out = flex_kernel(q, k, v, block_mask=mask, **options)
     elif backend in ("dense", "sdpa"):
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     else:
@@ -653,7 +665,8 @@ class FrozenStreamExecution:
         return SplitStreamAttention(self.streams)
 
 
-_MaskCache = dict[tuple[tuple[str, ...], torch.device, torch.dtype | None], tuple[TokenLayout, str, Any]]
+_MaskKey = tuple[tuple[str, ...], torch.device, torch.dtype | None]
+_MaskCache = dict[_MaskKey, tuple[TokenLayout, str, Any, Callable | None]]
 
 
 class JointAttentionEngine:
@@ -684,8 +697,11 @@ class JointAttentionEngine:
                  block_size: int | None = None,
                  compiled_flex: bool = False,
                  flex_dense_fallback: bool = False,
+                 invalid_query_self_loop: bool = False,
+                 flex_kernel: Callable[..., Tensor] | None = None,
+                 flex_kernel_options: Mapping[str, int] | None = None,
                  checkpoint_mixed_attn: bool = False,
-                 flex_kernel: Callable[..., Tensor] | None = None) -> None:
+                 checkpoint_scope: Literal["segments", "joint_layer"] = "segments") -> None:
         """Configure the attention backend and optional execution policies.
 
         Args:
@@ -697,8 +713,13 @@ class JointAttentionEngine:
             flex_dense_fallback: Lower plans carrying per-sample key masks
                 to dense SDPA, warning once. All-valid key masks are dropped
                 first, so those batches keep the flex BlockMask.
-            checkpoint_mixed_attn: Apply non-reentrant activation checkpointing
-                to joint attention and per-stream ``post_attn``.
+            flex_kernel: Optional CUDA kernel for the flex backend. Takes precedence over compiled_flex.
+            flex_kernel_options: Optional overrides for FlexAttention tiles.
+            invalid_query_self_loop: Restrict invalid queries to self attention before residual zeroing.
+            checkpoint_mixed_attn: Enable non-reentrant activation checkpointing.
+            checkpoint_scope: Checkpoint joint attention and post-attention separately
+                by default. With ``joint_layer``, replay all participating streams together.
+                Layers claimed by a stateful override are never replayed as a whole.
 
         Raises:
             ValueError: If the backend is unsupported, or if flex is chosen
@@ -718,9 +739,16 @@ class JointAttentionEngine:
             )
         self.backend = backend
         self.block_size = block_size
+        if not isinstance(invalid_query_self_loop, bool):
+            raise ValueError("invalid_query_self_loop must be boolean")
+        self.invalid_query_self_loop = invalid_query_self_loop
+        self._self_loop_blocks = {}
+        self.flex_kernel_options = dict(flex_kernel_options) if flex_kernel_options else None
         self.flex_dense_fallback = flex_dense_fallback
         self._warned_dense_fallback = False
-        self._checkpoint_mixed_attn = bool(checkpoint_mixed_attn)
+        if checkpoint_scope not in ("segments", "joint_layer"):
+            raise ValueError("checkpoint_scope must be 'segments' or 'joint_layer'")
+        self._checkpoint_scope = checkpoint_scope if checkpoint_mixed_attn else None
         if flex_kernel is not None and backend != "flex":
             raise ValueError(f"JointAttentionEngine: flex_kernel needs backend='flex', got {backend!r}")
         if flex_kernel is not None:
@@ -730,8 +758,8 @@ class JointAttentionEngine:
 
     @property
     def checkpoint_mixed_attn(self) -> bool:
-        """Whether joint attention and per-stream ``post_attn`` use activation checkpointing."""
-        return self._checkpoint_mixed_attn
+        """Whether activation checkpointing is enabled for this engine."""
+        return self._checkpoint_scope is not None
 
     def run(self, group: AttentionGroup,
             inputs: Mapping[str, Tensor],
@@ -825,14 +853,42 @@ class JointAttentionEngine:
             batch_size = live[names[0]].hidden.shape[0]
             if plan.key_valid.dtype != torch.bool or plan.key_valid.shape != (batch_size, layout.total):
                 raise ValueError(f"key_valid must be bool with shape [{batch_size},{layout.total}]")
-            plan = self._fold_all_valid_keys(plan, layout)
-        query_masks = _resolve_query_valid(query_valid, live)
+        checkpoint_layer = self._checkpoint_scope == "joint_layer" and torch.is_grad_enabled()
+        query_masks = _resolve_query_valid(query_valid, live, snapshot=checkpoint_layer)
         for name, mask in query_masks.items():
             live[name] = _mask_query_state(live[name], mask)
 
         # Step 2: per joint layer, pre_attn on all participating streams,
         # one joint attention, then post_attn on each stream.
         masks: _MaskCache = {}
+
+        def run_layer(states: Mapping[str, StreamState], layer_id: int, active: tuple[str, ...],
+                      layer_override: LayerAttentionOverride | None = None) -> dict[str, StreamState]:
+            # Backward can revisit this invocation after later layers or another forward.
+            # Keep input states immutable and pass the layer index and participants explicitly.
+            qkvs = {
+                name: modules[name].pre_attn(
+                    states[name], local_layer_id=index_maps[name][layer_id])
+                for name in active
+            }
+            if layer_override is not None:
+                outs = layer_override.run_attention(layer_id, qkvs, plan, layout)
+                if set(outs) != set(active):
+                    raise ValueError(
+                        f"LayerAttentionOverride returned stream set "
+                        f"{sorted(outs)} at layer {layer_id} != "
+                        f"participating streams {list(active)}"
+                    )
+            else:
+                outs = self._attend(active, qkvs, plan, layout, masks, query_masks)
+            result = dict(states)
+            for name in active:
+                updated = self._post_attn(
+                    modules[name], states[name], outs[name],
+                    local_layer_id=index_maps[name][layer_id])
+                result[name] = _mask_query_state(updated, query_masks.get(name))
+            return result
+
         captured: dict[tuple[str, int], Tensor] = {}
         for layer_id in range(group.num_layers):
             active = tuple(name for name in names
@@ -844,27 +900,12 @@ class JointAttentionEngine:
                     f"stream: "
                     f"{ {n: sorted(m) for n, m in index_maps.items()} }"
                 )
-            qkvs = {
-                name: modules[name].pre_attn(
-                    live[name], local_layer_id=index_maps[name][layer_id])
-                for name in active
-            }
-            if override is not None and override.handles_layer(layer_id):
-                outs = override.run_attention(layer_id, qkvs, plan, layout)
-                if set(outs) != set(active):
-                    raise ValueError(
-                        f"LayerAttentionOverride returned stream set "
-                        f"{sorted(outs)} at layer {layer_id} != "
-                        f"participating streams {list(active)}"
-                    )
+            before = live
+            layer_override = override if override is not None and override.handles_layer(layer_id) else None
+            if checkpoint_layer and layer_override is None:
+                live = checkpoint(run_layer, before, layer_id, active, use_reentrant=False)
             else:
-                outs = self._attend(active, qkvs, plan, layout, masks)
-            before = dict(live)
-            for name in active:
-                updated = self._post_attn(
-                    modules[name], live[name], outs[name],
-                    local_layer_id=index_maps[name][layer_id])
-                live[name] = _mask_query_state(updated, query_masks.get(name))
+                live = run_layer(before, layer_id, active, layer_override)
             assert_shape_signature(before, live)
             for name in active:
                 if layer_id in wanted.get(name, ()):
@@ -926,9 +967,11 @@ class JointAttentionEngine:
                     captured[(name, layer)] = part
         return EngineOutput(states={name: states[name] for name in group.stream_names}, captured=captured)
 
-    def _fold_all_valid_keys(self, plan: AttentionPlan, layout: TokenLayout) -> AttentionPlan:
-        """Drop an all-True flex key mask once per run, before any per-layer restriction."""
-        if self.backend != "flex":
+    def _fold_all_valid_keys(self, plan: AttentionPlan, layout: TokenLayout, *,
+                             self_loops: bool = False) -> AttentionPlan:
+        """Drop an all-valid Flex mask once per active stream set."""
+        # Only active self loops already mask keys on device.
+        if self.backend != "flex" or (self_loops and not self.flex_dense_fallback):
             return plan
         # Alignment slots stay masked whatever the data pipeline reports.
         if layout.has_label("is_padding") and bool(layout.labels_of("is_padding").any()):
@@ -938,34 +981,38 @@ class JointAttentionEngine:
             all_valid = bool(plan.key_valid.all())
         return replace(plan, key_valid=None) if all_valid else plan
 
-    def _materialize_attention_mask(
-        self, plan: AttentionPlan, *, query_dtype: torch.dtype,
-    ) -> tuple[str, Any]:
-        """Lower a scoped attention plan and return ``(effective_backend, mask)``."""
+    def _effective_backend(self, plan: AttentionPlan) -> str:
         if self.backend == "flex" and self.flex_dense_fallback and plan.key_valid is not None:
             if not self._warned_dense_fallback:
                 logger.warning("JointAttentionEngine: flex_dense_fallback lowers batches with padded "
                                "attention keys to dense attention")
                 self._warned_dense_fallback = True
-            return "dense", plan.dense_bool()
-        mask = plan.materialize(self.backend, block_size=self.block_size)
-        if self.backend == "sdpa" and mask is not None:
+            return "dense"
+        return self.backend
+
+    def _materialize_attention_mask(
+        self, plan: AttentionPlan, *, query_dtype: torch.dtype,
+    ) -> tuple[str, Any]:
+        """Lower a scoped attention plan and return ``(effective_backend, mask)``."""
+        backend = self._effective_backend(plan)
+        mask = plan.materialize(backend, block_size=self.block_size)
+        if backend == "sdpa" and mask is not None:
             # Fused SDPA may require matching dtypes outside autocast.
             mask = mask.to(dtype=query_dtype)
-        return self.backend, mask
+        return backend, mask
 
-    def _execute_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
-        if backend == "flex" and self._compiled_flex is not None and packed.q.device.type == "cuda":
-            return _joint_attention(packed, mask, backend=backend, flex_kernel=self._compiled_flex)
-        return _joint_attention(packed, mask, backend=backend)
+    def _execute_attention(self, packed: QKV, mask: Any, backend: str, score_mod: Callable | None) -> Tensor:
+        kernel = self._compiled_flex if packed.q.device.type == "cuda" else None
+        return _joint_attention(packed, mask, backend=backend, flex_kernel=kernel, score_mod=score_mod,
+                                kernel_options=self.flex_kernel_options)
 
-    def _joint_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
-        if self._checkpoint_mixed_attn and torch.is_grad_enabled():
-            return checkpoint(self._execute_attention, packed, mask, backend, use_reentrant=False)
-        return self._execute_attention(packed, mask, backend)
+    def _joint_attention(self, packed: QKV, mask: Any, backend: str, score_mod: Callable | None = None) -> Tensor:
+        if self._checkpoint_scope == "segments" and torch.is_grad_enabled():
+            return checkpoint(self._execute_attention, packed, mask, backend, score_mod, use_reentrant=False)
+        return self._execute_attention(packed, mask, backend, score_mod)
 
     def _post_attn(self, module, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
-        if (self._checkpoint_mixed_attn and torch.is_grad_enabled()
+        if (self._checkpoint_scope == "segments" and torch.is_grad_enabled()
                 and not isinstance(module, FrozenStreamAdapter)):
             return checkpoint(module.post_attn, state, attention, local_layer_id=local_layer_id, use_reentrant=False)
         return module.post_attn(state, attention, local_layer_id=local_layer_id)
@@ -974,7 +1021,7 @@ class JointAttentionEngine:
                 qkvs: Mapping[str, QKV],
                 plan: AttentionPlan,
                 layout: TokenLayout,
-                masks: _MaskCache
+                masks: _MaskCache, query_masks: Mapping[str, Tensor]
                 ) -> dict[str, Tensor]:
         """Concat QKV, run one masked attention, split back per stream.
 
@@ -984,6 +1031,7 @@ class JointAttentionEngine:
             qkvs: Per-stream ``QKV`` from ``pre_attn``.
             plan: Full visibility plan.
             layout: Full joint token layout.
+            query_masks: Residual validity in each stream, with a trailing singleton dimension.
             masks: Per-run cache of restricted layouts, effective backends and masks.
 
         Returns:
@@ -1011,16 +1059,33 @@ class JointAttentionEngine:
         key = (active, q.device, q.dtype if self.backend == "sdpa" else None)
         if key not in masks:
             sub_layout, sub_plan = restrict_to_streams(layout, plan, active)
+            self_loops = self.invalid_query_self_loop and any(name in query_masks for name in active)
+            if sub_plan.key_valid is not None:
+                sub_plan = self._fold_all_valid_keys(sub_plan, sub_layout, self_loops=self_loops)
+            if self_loops:
+                effective_backend = self._effective_backend(sub_plan)
+            # Flex self loops cache the device copy by the original structural tensor.
             updates: dict[str, Any] = {}
-            if sub_plan.structural is not None and sub_plan.structural.device != q.device:
+            if (not (self_loops and effective_backend == "flex")
+                    and sub_plan.structural is not None and sub_plan.structural.device != q.device):
                 updates["structural"] = sub_plan.structural.to(q.device)
             if sub_plan.key_valid is not None and sub_plan.key_valid.device != q.device:
                 updates["key_valid"] = sub_plan.key_valid.to(q.device)
             if updates:
                 sub_plan = replace(sub_plan, **updates)
-            effective_backend, mask = self._materialize_attention_mask(sub_plan, query_dtype=q.dtype)
-            masks[key] = (sub_layout, effective_backend, mask)
-        sub_layout, effective_backend, mask = masks[key]
+            score_mod = None
+            if self_loops:
+                valid = torch.cat([
+                    query_masks[name].squeeze(-1) if name in query_masks else
+                    torch.ones(qkvs[name].q.shape[:2], device=q.device, dtype=torch.bool)
+                    for name in active
+                ], dim=1)
+                mask, score_mod = self_loop_mask(sub_plan, valid, backend=effective_backend,
+                                                 block_size=self.block_size, cache=self._self_loop_blocks)
+            else:
+                effective_backend, mask = self._materialize_attention_mask(sub_plan, query_dtype=q.dtype)
+            masks[key] = (sub_layout, effective_backend, mask, score_mod)
+        sub_layout, effective_backend, mask, score_mod = masks[key]
         if q.shape[1] != sub_layout.total:
             raise ValueError(
                 f"token count after concat {q.shape[1]} != layout total "
@@ -1028,7 +1093,7 @@ class JointAttentionEngine:
                 f"streams {list(active)} are "
                 f"{[(s.stream, s.length) for s in sub_layout.segments]}"
             )
-        out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend)
+        out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend, score_mod)
         return sub_layout.split(out, dim=1)
 
 
@@ -1066,6 +1131,8 @@ def _mask_query_state(state: StreamState, mask: Tensor | None) -> StreamState:
 def _resolve_query_valid(
     query_valid: Mapping[str, Tensor] | None,
     live: Mapping[str, StreamState],
+    *,
+    snapshot: bool = False,
 ) -> dict[str, Tensor]:
     """Validate optional per-stream ``[B, L]`` residual-zeroing masks once at stream entry."""
     if not query_valid:
@@ -1083,7 +1150,8 @@ def _resolve_query_valid(
                 f"stream {name!r} query_valid must have shape "
                 f"[B,{token_count}], got {tuple(value.shape)}"
             )
-        resolved[name] = value.to(device=hidden.device, dtype=torch.bool).unsqueeze(-1)
+        # Residual masking is replayed after callers may have reused their batch buffers.
+        resolved[name] = value.to(device=hidden.device, copy=snapshot).unsqueeze(-1)
     return resolved
 
 

@@ -57,17 +57,21 @@ provider declares.
 
 ```bash
 # every state_dict key with its shape, plus the geometry and the tables
-PYTHONPATH=. python -m tools.embodied.arch_probe keys vpp2
+PYTHONPATH=. python -m tools.embodied.arch_probe keys vpp2_arch
 
 # show the action VLM and proprio keys selected by the training recipe
 PYTHONPATH=. python -m tools.embodied.arch_probe keys internw0_delta \
     --config-file configs/models/arch/internw0_delta.yaml
 
+# check the paired video/text and action streams at the configured depth
+PYTHONPATH=. python -m tools.embodied.arch_probe keys wall_wm_2_0_vap \
+    --config-file configs/models/arch/wall_wm_2_0_vap.yaml
+
 # the shapes the entry stage produces, per stream and per context slot
-PYTHONPATH=. python -m tools.embodied.arch_probe entry fastwam
+PYTHONPATH=. python -m tools.embodied.arch_probe entry fastwam_arch
 
 # the per-token timestep, next to the two legacy formulas it reproduces
-PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam
+PYTHONPATH=. python -m tools.embodied.arch_probe timestep fastwam_arch
 ```
 
 Pick a subcommand by the question you have:
@@ -75,13 +79,15 @@ Pick a subcommand by the question you have:
 - **`keys`** — reach for this first when `load_state_dict(strict=True)` reports
   a missing or unexpected key. Pass `--config-file` to inspect the keys from an
   architecture training recipe. The probe keeps the recipe's conditions,
-  heads and layer counts and uses smaller stream widths and spatial dimensions.
+  heads and layer counts and uses smaller stream widths. Joint noising keeps
+  the declared geometry and rotary axes to preserve chunk and memory layouts.
 - **`entry`** — hidden, modulation, timestep embedding, RoPE table, and the
   projected cross-attention keys. Use it when a parity harness disagrees at the
   entry rather than inside the stack.
 - **`timestep`** — the per-token tensor a stream expands a `[B]` draw into.
   It shows the first and last real video frames and the delta query rows when
-  present. Both reference formulas run directly from the spec.
+  present. Both reference formulas run directly from the spec. For joint noising,
+  `matches_layout` compares each stream's packed timesteps to the layout labels.
 
 The base `internw0_delta` provider contains only its four buildable objectives.
 `--drop-head` remains repeatable for inspecting an opt-in recipe with selected

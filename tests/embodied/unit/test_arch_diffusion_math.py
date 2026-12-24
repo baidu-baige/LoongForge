@@ -250,6 +250,11 @@ def test_two_axis_expand_is_c_order():
     ``axes``, and a token with -1 on any axis still reads 0."""
     layout = small_layout()
     spec = BroadcastSpec(axes=("frame", "chunk"))
+    flat, invalid = spec.token_indices(layout, (2, 2))
+    assert flat[8:].tolist() == [0, 0, 3, 3]
+    assert invalid.tolist() == [True] * 8 + [False] * 4
+    with pytest.raises(ValueError, match="size for each"):
+        spec.token_indices(layout, (2,))
     # value[b, frame, chunk]; chunk is -1 for video, so the video segment is 0
     value = torch.arange(4, dtype=torch.float32).reshape(1, 2, 2)
     out = spec.expand(value, layout)
@@ -525,3 +530,20 @@ def test_batch_padding_declarations_are_validated(kwargs, match):
 def test_padding_masks_must_match_the_raw_tensor(unit, raw, mask, match):
     with pytest.raises(ValueError, match=match):
         LossMaskSpec("pad", unit=unit).padded({"pad": mask}, raw, stream="s", temporal_stride=4)
+
+
+@pytest.mark.parametrize("shift", [1.0, 5.0])
+@pytest.mark.parametrize("batch", [1, 8, 17])
+@pytest.mark.parametrize("shared", [False, True])
+def test_uniform_chunk_sampling_matches_one_flat_draw(shift, batch, shared):
+    sampler = TimestepSampler(UniformShift(shift), broadcast=BroadcastSpec(axes=("chunk",), batch_shared=shared))
+    for device in ([CPU, torch.device("cuda")] if torch.cuda.is_available() else [CPU]):
+        reference = torch.Generator(device=device).manual_seed(42)
+        rng = torch.cuda if device.type == "cuda" else torch
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            rng.set_rng_state(reference.get_state())
+            actual = sampler.sample(batch, device=device, axis_sizes=(2,))
+            u = torch.rand(2 if shared else batch * 2, device=device, generator=reference)
+            expected = (shift * u / (1 + (shift - 1) * u)).view(-1, 2)
+            assert torch.equal(actual, expected.expand(batch, 2))
+            assert torch.equal(rng.get_rng_state(), reference.get_state())

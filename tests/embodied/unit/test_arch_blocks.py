@@ -35,6 +35,7 @@ from loongforge.models.embodied.arch.spec.world import WorldModelSpec
 from loongforge.models.embodied.arch.streams.blocks import (
     ActionStream, WanVideoStream, build_context_projector)
 from loongforge.models.embodied.arch.streams.blocks.wan_dit import FP32LayerNorm
+from loongforge.models.embodied.arch.streams.blocks.wan_streams import build_time_layers
 from loongforge.models.embodied.arch.streams.conditions import (
     ConditionBus, InjectionKind)
 from loongforge.models.embodied.arch.streams.engine import JointAttentionEngine
@@ -203,6 +204,84 @@ def test_streams_build_and_run_through_the_engine(spec):
         assert torch.isfinite(state.hidden).all(), stream.name
 
 
+def _paired_layout(layout):
+    """Two cameras, three chunks, one pooled frame and two text tokens."""
+    from loongforge.models.embodied.arch.geometry.layout import SegmentRange, TokenLayout
+    from loongforge.models.embodied.arch.streams.blocks.paired_streams import PairedModality
+
+    # Two clean chunks followed by all three noisy chunks. One patch per view and frame.
+    frames = [0, 0] + [1, 2, 1, 2, 3, 4, 3, 4] * 2 + [5, 6, 5, 6]
+    video, action = layout.segments
+    prefix = 3
+    end = prefix + len(frames)
+    source = torch.tensor(frames + list(range(action.start, action.stop)))
+    labels = {name: torch.cat((values.new_zeros(prefix), values[source])) for name, values in layout.labels}
+    labels["frame"][:prefix] = -1
+    labels["view"] = torch.tensor([-1, -1, 0, 0, 1] + [0, 0, 1, 1] * 5 + [-1] * action.length)
+    labels["modality"] = torch.tensor(
+        [PairedModality.TEXT] * 2 + [PairedModality.MEMORY] + [PairedModality.VIDEO] * len(frames)
+        + [PairedModality.ACTION] * action.length)
+    spans = (SegmentRange(video.stream, 0, end), SegmentRange(action.stream, end, end + action.length))
+    return TokenLayout(spans, tuple(labels.items()))
+
+
+def test_paired_streams_follow_declared_slots_and_layout():
+    """Check the two stream implementations without a model provider or model-specific labels."""
+    from loongforge.models.embodied.arch.diffusion import (
+        DiffusionSpec, RectifiedFlow, TimestepSampler, UniformShift,
+    )
+    from loongforge.models.embodied.arch.losses import LossSpec
+    from loongforge.models.embodied.arch.geometry import GeometrySpec
+    from loongforge.models.embodied.arch.spec.core import Spec
+    from loongforge.models.embodied.arch.streams import AttentionGroup, ConditionSpec, StreamSpec
+    from loongforge.models.embodied.arch.streams.blocks.paired_streams import (
+        ChunkedActionStream, PairedConditions, PairedVideoTextStream,
+    )
+    from loongforge.models.embodied.arch.streams.blocks.wan_dit import FP32RMSNorm, RMSNorm
+
+    geometry = GeometrySpec(frame_height=2, frame_width=2, num_frames=7, vae_spatial_stride=1,
+                            vae_temporal_stride=1, latent_channels=3, action_horizon=12,
+                            action_video_freq_ratio=4, action_dim=5)
+    text = ConditionSpec("words", InjectionKind.CONCAT_TOKENS, targets=("images",), width=10,
+                         source_key="caption", mask_key="valid", require_mask=True)
+    axes = (2, 2, 2, 2)
+    video = Spec(PairedVideoTextStream, dict(axes=axes, qk_norm_cls=FP32RMSNorm, text_slot="words",
+                                             camera_vocab_size=8, memory_grid=(1, 1)))
+    action = Spec(ChunkedActionStream, dict(axes=axes, qk_norm_cls=RMSNorm))
+    sizes = dict(num_heads=2, head_dim=8, num_layers=1, timestep_embed_width=8)
+    group = AttentionGroup((StreamSpec("images", video, residual_width=16, **sizes),
+                            StreamSpec("controls", action, residual_width=12, **sizes)), num_layers=1)
+    samplers = tuple((name, TimestepSampler(UniformShift(1.0))) for name in group.stream_names)
+    world = WorldModelSpec(model_type="paired", geometry=geometry, attention_groups=(group,), conditions=(text,),
+                           diffusion=DiffusionSpec(timesteps=samplers, schedule=RectifiedFlow()),
+                           losses=(LossSpec("forecast", stream="controls"),), layout_transform=_paired_layout)
+    streams = build_streams(world)
+    layout = world.build_layout()
+    bus = PairedConditions(camera_ids=torch.tensor([[2, 5]]), memory_age=torch.tensor([[6]]),
+                           prefix_range=(4, 8), prefix_scale=torch.zeros(1, 1, 12))
+    bus.add(text.materialize(torch.randn(1, 2, 10), torch.ones(1, 2, dtype=torch.bool)))
+    pixels = torch.randn(1, 2, 3, 14, 2, 2)
+    commands = torch.randn(1, 12, 5, requires_grad=True)
+    # Project the original sequence directly and check the physical output order independently.
+    stream = streams["images"]
+    patches = stream.video_patch_embedding(pixels[0]).squeeze(-1).squeeze(-1).transpose(1, 2)
+    expected = torch.cat([patches[:1, 0], patches[:, 1]]
+                         + [patches[:, i:i + 2].flatten(0, 1) for i in (2, 4, 8, 10, 12)])
+    torch.testing.assert_close(stream._patchify(pixels)[0], expected)
+    times = {"images": torch.rand(1, 23), "controls": torch.rand(1, 12)}
+    with pytest.raises(ValueError, match="non-text token"):
+        stream.prepare(pixels, timestep=times["images"][:, :1], conditions=bus)
+    with pytest.raises(ValueError, match="prefix range"):
+        streams["controls"].prepare(commands, timestep=times["controls"],
+                                    conditions=replace(bus, prefix_range=(10, 14)))
+    plan = AttentionPlan.from_visibility(None, layout)
+    out = JointAttentionEngine(backend="dense").run(
+        group, {"images": pixels, "controls": commands}, streams, plan, layout, conditions=bus, timesteps=times)
+    sum(out.require(name).hidden.square().mean() for name in group.stream_names).backward()
+    assert not commands.grad[:, 4:8].any() and commands.grad[:, :4].any() and commands.grad[:, 8:].any()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for m in streams.values() for p in m.parameters())
+
+
 def test_captured_layers_come_back_from_the_engine(spec):
     """Intermediate layers declared by the head table are really captured.
 
@@ -367,6 +446,9 @@ def test_submodule_names_match_the_existing_checkpoint(spec):
     """Submodule names match the existing model, so a weight migration is only a
     prefix move rather than a key-by-key rename."""
     modules = build_streams(spec)
+    for stream in modules.values():
+        attention = stream.blocks[0].self_attn
+        assert tuple(name for name, _ in attention.named_children()) == ("q", "k", "v", "o", "norm_q", "norm_k")
     video = set(modules["video"].state_dict())
     for key in ("patch_embedding.weight", "patch_embedding.bias",
                 "time_embedding.0.weight", "time_projection.1.weight",
@@ -556,6 +638,8 @@ def test_timestep_declaration_is_checked_both_ways(spec):
     # that receives a timestep must also fail
     pure = replace(spec.stream("action"), needs_timestep=False,
                    timestep_embed_width=None)
+    with pytest.raises(ValueError, match="timestep_embed_width"):
+        build_time_layers(pure)
     module = build(pure.impl, spec=pure, geometry=spec.geometry, world=spec)
     with pytest.raises(ValueError, match="needs_timestep=False"):
         module.prepare(inputs["action"], timestep=torch.rand(BATCH),

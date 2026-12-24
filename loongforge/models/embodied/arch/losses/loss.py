@@ -27,7 +27,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
 
-from loongforge.models.embodied.input_masks import MaskInputs
+from loongforge.models.embodied.input_masks import MaskInputs, require_all
 
 from ..spec.batch_inputs import BatchInputs, DeclaresBatchInputs
 from .broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
@@ -36,7 +36,9 @@ from .protocols import (
     LossGate,
     LossMaskBuilder,
     LossObjective,
+    LossStages,
     ReduceInputs,
+    ReducerContext,
     Reducer,
     TargetBuilder,
     TimestepWeight,
@@ -45,6 +47,7 @@ from .protocols import (
 )
 
 if TYPE_CHECKING:
+    from ..diffusion.runtime import DiffusionRuntime
     from ..geometry.spec import GeometrySpec
     from ..heads.hidden_ref import HiddenStateRef
     from ..spec.world import WorldModelSpec
@@ -60,9 +63,11 @@ __all__ = [
     "MeanSquaredError",
     "PooledMaskedMean",
     "SampleMean",
+    "StagedMean",
     "TokenMeanSquaredError",
     "VideoLossMask",
     "WeightRamp",
+    "WeightedSampleMaskedMean",
 ]
 
 
@@ -353,6 +358,93 @@ class MaskedMean(Reducer):
         return value.to(device=error.device).reshape(value.shape + (1,) * (error.ndim - value.ndim))
 
 
+def _batch_tensor(batch: Mapping[str, Any], key: str) -> Tensor | None:
+    value = batch.get(key)
+    if value is not None and not isinstance(value, Tensor):
+        raise TypeError(f"{key} must be a tensor")
+    return value
+
+
+@dataclass(frozen=True)
+class WeightedSampleMaskedMean(Reducer, DeclaresBatchInputs):
+    """Average per-sample element means with optional last-axis weights.
+
+    The boolean mask matches the prediction [B, ..., D]. A missing mask counts
+    every element. The optional batch field holds positive float32 weights
+    [D] shared across samples. Divide each weighted sum by the valid weight
+    sum floored at one. Below one this retains the weighted sum, including
+    zero for an empty sample. Every sample counts in the local batch mean.
+
+    Masked operands are replaced by zero before evaluating the objective.
+    Custom objectives must be finite and differentiable at (0, 0), including
+    with respect to learned parameters. Masking the result alone cannot
+    guarantee finite gradients through an undefined operation.
+    """
+
+    dim_weight_key: str | None = None
+
+    def __post_init__(self) -> None:
+        key = self.dim_weight_key
+        if key is not None and (not isinstance(key, str) or not key):
+            raise ValueError("dim_weight_key must be a non-empty string or None")
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return () if self.dim_weight_key is None else ((self.dim_weight_key, torch.float32),)
+
+    def check(self, loss: LossSpec) -> None:
+        if not loss.objective.elementwise:
+            raise ValueError(f"LossSpec({loss.name!r}): WeightedSampleMaskedMean requires an elementwise objective")
+        if loss.gate is not None or loss.weight_of is not None:
+            raise ValueError(f"LossSpec({loss.name!r}): WeightedSampleMaskedMean does not support gates "
+                             "or timestep weights")
+
+    def check_mask(self, loss: LossSpec, mask: LossMaskBuilder | None, *, stream: str) -> None:
+        if isinstance(mask, TypedLossMask) and mask.mask_kind != "element":
+            raise ValueError(f"LossSpec({loss.name!r}): WeightedSampleMaskedMean needs an element mask on {stream!r}")
+
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        if not objective.elementwise:
+            raise ValueError("WeightedSampleMaskedMean requires an elementwise objective")
+        if inputs.active is not None or inputs.weight is not None:
+            raise ValueError("WeightedSampleMaskedMean does not support gates or timestep weights")
+        prediction, target, valid = inputs.prediction, inputs.target, inputs.valid_mask
+        _check_same_shape(prediction, target, objective="WeightedSampleMaskedMean")
+        if prediction.device != target.device:
+            raise ValueError("Prediction and target must be on the same device")
+        if valid is None:
+            invalid = None
+            weights = torch.ones_like(prediction, dtype=torch.float32)
+        else:
+            if valid.dtype != torch.bool or valid.shape != prediction.shape:
+                raise ValueError("Expected a boolean element mask matching the prediction shape")
+            # Mask both operands before the objective to keep nonfinite padding out of backward.
+            valid = valid.to(device=prediction.device)
+            invalid = ~valid
+            prediction = prediction.masked_fill(invalid, 0)
+            target = target.masked_fill(invalid, 0)
+            weights = valid.float()
+        error = objective.unreduced(prediction, target)
+        if error.shape != prediction.shape or error.device != prediction.device:
+            raise ValueError("WeightedSampleMaskedMean requires one error per element on the prediction device")
+        if invalid is not None:
+            error = error.masked_fill(invalid, 0)
+        if error.dtype in (torch.float16, torch.bfloat16):
+            error = error.float()
+        batch = inputs.context.batch
+        key = self.dim_weight_key
+        dims = _batch_tensor(batch, key) if key is not None and batch is not None else None
+        if dims is not None:
+            if dims.shape != error.shape[-1:] or dims.dtype != torch.float32:
+                raise ValueError(f"{key} must be float32 [D]")
+            dims = dims.to(device=error.device)
+            require_all(torch.isfinite(dims) & (dims > 0), f"{key} must be finite and positive")
+            weights = weights * dims
+        axes = tuple(range(1, error.ndim))
+        total = (error * weights).sum(dim=axes)
+        return (total / weights.sum(dim=axes).clamp_min(1)).mean()
+
+
 @dataclass(frozen=True)
 class FrameMean(Reducer):
     """Mean over (sample, frame) rows of ``[B, C, F, ...]`` errors, each row normalized on its own.
@@ -398,14 +490,6 @@ class FrameMean(Reducer):
             rows = (error * valid).permute(order).flatten(0, 1).flatten(1)
             count = valid.permute(order).flatten(0, 1).flatten(1).sum(dim=1)
         return (rows.sum(dim=1) / (count + self.eps)).mean()
-
-
-def _require_all(condition: Tensor, message: str) -> None:
-    """Check custom tensor batches without blocking the host on device results."""
-    if condition.is_cuda:
-        torch._assert_async(condition.all(), message)
-    elif not bool(condition.all()):
-        raise ValueError(message)
 
 
 @dataclass(frozen=True)
@@ -458,31 +542,24 @@ class PooledMaskedMean(Reducer, DeclaresBatchInputs):
             (self.pool_count_key, None),
         )
 
-    @staticmethod
-    def _tensor(batch: Mapping[str, Any], key: str) -> Tensor | None:
-        value = batch.get(key)
-        if value is not None and not isinstance(value, Tensor):
-            raise TypeError(f"{key} must be a tensor")
-        return value
-
     def _pool_membership(self, batch: Mapping[str, Any], error: Tensor) -> tuple[Tensor, Tensor]:
         """Return [B] pooled flags and [B, K] membership with the same K on every rank."""
         count = batch.get(self.pool_count_key)
         if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 0):
             raise ValueError(f"{self.pool_count_key} must be a non-negative integer, got {count!r}")
         size = error.shape[0]
-        policy = self._tensor(batch, self.weighted_cells_key)
+        policy = _batch_tensor(batch, self.weighted_cells_key)
         if policy is not None:
             if policy.shape != (size,):
                 raise ValueError(f"{self.weighted_cells_key} must have shape [B]")
             policy = policy.to(device=error.device, dtype=torch.bool)
-        pools = self._tensor(batch, self.pool_key)
+        pools = _batch_tensor(batch, self.pool_key)
         if pools is None:
             # A rank with no pooled rows must still contribute all configured columns.
             if policy is None:
                 policy = error.new_zeros(size, dtype=torch.bool)
             elif count not in (None, 1):
-                _require_all(~policy, "Weighted samples require membership in a configured pool")
+                require_all(~policy, "Weighted samples require membership in a configured pool")
             if count is None or count == 1:
                 return policy, policy[:, None]
             return policy, policy.new_zeros((size, count))
@@ -497,10 +574,10 @@ class PooledMaskedMean(Reducer, DeclaresBatchInputs):
         if count is not None and pools.shape[1] != count:
             raise ValueError(f"Pool membership requires {count} configured columns")
         memberships = pools.sum(dim=1)
-        _require_all(memberships <= 1, "each sample may belong to at most one pool")
+        require_all(memberships <= 1, "each sample may belong to at most one pool")
         pooled = memberships == 1
         if policy is not None:
-            _require_all(pooled == policy, "weighted-cell policy disagrees with pool membership")
+            require_all(pooled == policy, "weighted-cell policy disagrees with pool membership")
         return pooled, pools
 
     def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
@@ -527,17 +604,17 @@ class PooledMaskedMean(Reducer, DeclaresBatchInputs):
             error = error.clone().masked_fill_(~valid_mask, 0.0)
             valid_mask = valid_mask.to(dtype=error.dtype)
 
-        dim_weight = self._tensor(batch, self.dim_weight_key)
+        dim_weight = _batch_tensor(batch, self.dim_weight_key)
         if dim_weight is not None:
             if dim_weight.shape != (error.shape[0], error.shape[2]):
                 raise ValueError(f"{self.dim_weight_key} must have shape [B,D]")
             dim_weight = dim_weight.to(device=error.device, dtype=error.dtype).unsqueeze(1)
-        sample_weight = self._tensor(batch, self.sample_weight_key)
+        sample_weight = _batch_tensor(batch, self.sample_weight_key)
         if sample_weight is None:
             sample_weight = error.new_ones(error.shape[0])
         else:
             sample_weight = _sample_weight(sample_weight, error, name=self.sample_weight_key)
-            _require_all(torch.isfinite(sample_weight) & (sample_weight > 0),
+            require_all(torch.isfinite(sample_weight) & (sample_weight > 0),
                          f"{self.sample_weight_key} must be finite and positive")
         timestep_weight = (
             error.new_ones(error.shape[0]) if inputs.weight is None
@@ -1164,3 +1241,48 @@ class LossSpec:
         if self.ramp is None:
             return self.weight
         return self.ramp.scale(step)
+
+    def reduce(self, inputs: ReduceInputs, *, weight: float) -> tuple[Tensor, Tensor]:
+        """Return the weighted training term and its detached, unweighted metric."""
+        # Always run the reducer so ranks perform the same collectives and keep every metric.
+        with torch.set_grad_enabled(torch.is_grad_enabled() and weight != 0):
+            value = self.reducer(self.objective, inputs)
+        if not isinstance(value, Tensor):
+            raise TypeError(f"LossSpec({self.name!r}).reducer must return a scalar Tensor, got {type(value).__name__}")
+        if value.ndim != 0:
+            raise ValueError(f"LossSpec({self.name!r}).reducer must return a scalar, got {tuple(value.shape)}")
+        if weight == 0:
+            # Do not multiply a potentially nonfinite error by zero, even during warmup.
+            return inputs.prediction[:0].sum().float(), value.detach()
+        if inputs.active is not None:
+            # Preserve the head's gradient edge even if a custom reducer detaches an all-off batch.
+            value = value + inputs.prediction[:0].sum().float()
+        return weight * value, value.detach()
+
+
+@dataclass(frozen=True)
+class StagedMean:
+    """Reduce each stage independently, then average weighted terms in declared order."""
+
+    split: LossStages
+
+    def __call__(self, spec: WorldModelSpec, runtime: DiffusionRuntime, outputs: Mapping[str, Tensor],
+                 context: ReducerContext, step: int) -> tuple[Tensor, dict[str, Tensor]]:
+        scale, stages = self.split(spec, runtime, outputs, context)
+        if not stages:
+            raise ValueError("StagedMean requires at least one supervised stage")
+        terms: list[Tensor] = []
+        metrics: dict[str, Tensor] = {}
+        aggregates: dict[str, list[Tensor]] = {}
+        for loss, key, aggregate, inputs in stages:
+            weight = loss.weight_at(step) if scale else 0.0
+            value, metrics[key] = loss.reduce(inputs, weight=weight)
+            terms.append(value)
+            aggregates.setdefault(aggregate, []).append(metrics[key])
+        for name, values in aggregates.items():
+            metrics[name] = torch.stack(values).mean()
+        total = torch.stack(terms).mean()
+        if scale:
+            total = scale * total
+        metrics["total_loss"] = metrics["loss"] = total.detach()
+        return total, metrics

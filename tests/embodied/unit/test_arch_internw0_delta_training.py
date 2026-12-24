@@ -1597,3 +1597,35 @@ def test_input_projections_are_shared_only_within_one_forward(attention):
             batch["action_mask"].logical_not_()
     for name in ("video", "action"):
         assert not torch.equal(events[0].value_masks[name], events[1].value_masks[name])
+
+
+def test_internw0_padding_does_not_opt_into_query_self_loops(monkeypatch):
+    """Legacy video query masks select residual zeroing and keep the dense fallback."""
+    spec = replace(_tiny_spec(), attention_backend="flex", attention_block_size=64)
+    flex = WorldModel.from_spec(spec, engine_cls=JointAttentionEngine,
+                                engine_options={"flex_dense_fallback": True})
+    dense = _build_core(replace(spec, attention_backend="dense", attention_block_size=None))
+    dense.load_state_dict(flex.state_dict())
+    batch = _batch(flex, torch.float32, masked=True)
+    batch.update(context=torch.ones(6, 5, spec.condition("text").width),
+                 proprio=torch.zeros(6, spec.condition("proprio").source_width))
+    runtime = flex.add_noise(batch, flex.draw(batch))
+    assert not runtime.query_valid["video"].all()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("InternW0 must not use the opt-in self-loop path")
+
+    monkeypatch.setattr(engine_module, "self_loop_mask", forbidden)
+    backend, _ = flex.engine._materialize_attention_mask(
+        replace(flex.plans[0], key_valid=runtime.key_valid), query_dtype=torch.float32)
+    assert backend == "dense"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(11)
+        actual, _ = flex(batch)
+        actual.backward()
+        torch.manual_seed(11)
+        expected, _ = dense(batch)
+        expected.backward()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for p, q in zip(flex.parameters(), dense.parameters(), strict=True):
+        torch.testing.assert_close(p.grad, q.grad, atol=0, rtol=0)

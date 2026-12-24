@@ -34,7 +34,7 @@ from loongforge.models.embodied.arch.factory.world_model import WorldModel
 from loongforge.models.embodied.arch.heads import HeadSpec
 from loongforge.models.embodied.arch.losses import (
     BatchGate, FrameDeltaTarget, LossMaskSpec, LossSpec, MaskedMean, MeanSquaredError,
-    PooledMaskedMean, SampleMean, TokenMeanSquaredError, VideoLossMask,
+    PooledMaskedMean, SampleMean, TokenMeanSquaredError, VideoLossMask, WeightedSampleMaskedMean,
 )
 from loongforge.models.embodied.arch.losses.broadcast import BroadcastSpec
 from loongforge.models.embodied.arch.losses.loss import _distributed_straight_through
@@ -1411,3 +1411,155 @@ def test_pool_metadata_rejects_non_tensors(pooled_mean, field):
 def test_video_mask_rejects_invalid_slice_bounds(frame_range):
     with pytest.raises(ValueError, match="frame_range"):
         VideoLossMask(tiny_spec("fastwam_arch").geometry, "padding", frame_range=frame_range)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_weighted_sample_mean_masks_both_operands_before_the_objective(bad):
+    prediction = torch.tensor([[[2., bad, 1.]], [[bad, bad, bad]]], requires_grad=True)
+    target = torch.tensor([[[0., 0., bad]], [[bad, bad, bad]]], requires_grad=True)
+    mask = torch.zeros_like(prediction, dtype=torch.bool)
+    mask[0, 0, 0] = True
+    loss = WeightedSampleMaskedMean()(MeanSquaredError(), ReduceInputs(prediction, target, valid_mask=mask))
+    loss.backward()
+    assert loss.item() == 2
+    assert torch.equal(prediction.grad, mask.float() * 2)
+    assert torch.equal(target.grad, mask.float() * -2)
+    mask.fill_(True)
+    unmasked = WeightedSampleMaskedMean()(MeanSquaredError(), ReduceInputs(prediction, target, valid_mask=mask))
+    assert not torch.isfinite(unmasked)
+
+
+def test_weighted_sample_mean_excludes_nonfinite_padding_after_the_objective():
+    class LogError(MeanSquaredError):
+        def unreduced(self, prediction, target):
+            return (prediction.log() - target.log()).square()
+
+    prediction = torch.tensor([[2., 4.]], requires_grad=True)
+    target = torch.tensor([[1., 8.]], requires_grad=True)
+    inputs = ReduceInputs(prediction, target, valid_mask=torch.tensor([[True, False]]))
+    loss = WeightedSampleMaskedMean()(LogError(), inputs)
+    expected = torch.tensor(2.).log()
+    torch.testing.assert_close(loss, expected.square())
+    loss.backward()
+    torch.testing.assert_close(prediction.grad, torch.tensor([[expected, 0.]]))
+    torch.testing.assert_close(target.grad, torch.tensor([[-2 * expected, 0.]]))
+
+
+def test_weighted_sample_mean_uses_each_samples_valid_weight_sum():
+    reducer = WeightedSampleMaskedMean(dim_weight_key="features")
+    assert reducer.batch_inputs == (("features", torch.float32),)
+    prediction = torch.tensor([[[1., 2.]], [[3., 10.]]], requires_grad=True)
+    mask = torch.tensor([[[True, True]], [[True, False]]])
+    batch = {"features": torch.tensor([2., 1.])}
+    inputs = ReduceInputs(prediction, torch.zeros_like(prediction), valid_mask=mask,
+                          context=ReducerContext(batch=batch))
+    result = reducer(MeanSquaredError(), inputs)
+    assert result.item() == 5.5
+    result.backward()
+    torch.testing.assert_close(prediction.grad, torch.tensor([[[2 / 3, 2 / 3]], [[3., 0.]]]))
+    assert reducer(MeanSquaredError(), replace(inputs, context=ReducerContext())).item() == 5.75
+    assert WeightedSampleMaskedMean().batch_inputs == ()
+
+
+@pytest.mark.parametrize("shape", [(2, 1), (2, 2, 1), (2, 2, 3, 1)])
+def test_weighted_sample_mean_keeps_denominator_floor_and_empty_samples(shape):
+    reducer = WeightedSampleMaskedMean(dim_weight_key="w")
+    x = torch.full(shape, 2., dtype=torch.bfloat16, requires_grad=True)
+    mask = torch.zeros_like(x, dtype=torch.bool)
+    mask[0].flatten()[0] = True
+    inputs = ReduceInputs(x, torch.zeros_like(x), valid_mask=mask,
+                          context=ReducerContext(batch={"w": torch.tensor([0.25])}))
+    loss = reducer(MeanSquaredError(), inputs)
+    assert loss.dtype == torch.float32 and loss.item() == 0.5
+    loss.backward()
+    assert torch.equal(x.grad, mask.float() * 0.5)
+    assert WeightedSampleMaskedMean()(MeanSquaredError(), replace(inputs, valid_mask=None)).item() == 4
+
+
+@pytest.mark.parametrize("dims", [torch.tensor([1., -3.]), torch.tensor([0., 1.]),
+                                  torch.tensor([float("nan"), 1.]), torch.tensor([float("inf"), 1.]),
+                                  torch.ones(2, dtype=torch.bfloat16), torch.ones(1, 2), [1, 1]])
+def test_weighted_sample_mean_validates_dimension_weights(dims):
+    x = torch.ones(1, 1, 2)
+    inputs = ReduceInputs(x, -x, context=ReducerContext(batch={"dims": dims}))
+    with pytest.raises(TypeError if isinstance(dims, list) else ValueError, match="dims"):
+        WeightedSampleMaskedMean("dims")(MeanSquaredError(), inputs)
+
+
+def test_weighted_sample_mean_rejects_unsupported_policies_and_unit_masks():
+    reducer = WeightedSampleMaskedMean()
+    with pytest.raises(ValueError, match="dim_weight_key"):
+        WeightedSampleMaskedMean("")
+    with pytest.raises(ValueError, match="elementwise"):
+        LossSpec("test", head="action_flow", reducer=reducer, objective=TokenMeanSquaredError())
+    for overrides in (dict(gate=BatchGate("enabled")), dict(weight_of=Bsmntw())):
+        with pytest.raises(ValueError, match="gates or timestep weights"):
+            LossSpec("test", head="action_flow", reducer=reducer, **overrides)
+    term = LossSpec("test", head="action_flow", reducer=reducer)
+    with pytest.raises(ValueError, match="element mask"):
+        _non_diffusion_spec(losses=(term,))
+    x = torch.ones(2, 2, 3)
+    for value in (torch.zeros(()), torch.zeros(2)):
+        with pytest.raises(ValueError, match="at least 2 dims"):
+            reducer(MeanSquaredError(), ReduceInputs(value, value))
+    for options in (dict(weight=torch.ones(2)), dict(active=torch.ones(2, dtype=torch.bool))):
+        with pytest.raises(ValueError, match="gates or timestep weights"):
+            reducer(MeanSquaredError(), ReduceInputs(x, x, **options))
+    with pytest.raises(ValueError, match="elementwise"):
+        reducer(TokenMeanSquaredError(), ReduceInputs(x, x))
+    class CollapsedError(MeanSquaredError):
+        def unreduced(self, prediction, target):
+            return (prediction - target).square().mean(-1)
+
+    with pytest.raises(ValueError, match="one error per element"):
+        reducer(CollapsedError(), ReduceInputs(x, x))
+    for mask in (torch.ones(2, 2, dtype=torch.bool), torch.ones(2, 3, dtype=torch.bool), torch.ones_like(x)):
+        with pytest.raises(ValueError, match="element mask"):
+            reducer(MeanSquaredError(), ReduceInputs(x, x, valid_mask=mask))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs CUDA"))])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_weighted_sample_mean_promotes_custom_errors_and_moves_weights(device, dtype):
+    class HalfError(MeanSquaredError):
+        def unreduced(self, prediction, target):
+            return (prediction - target).square()
+
+    x = torch.tensor([[2., 1.]], dtype=dtype, device=device, requires_grad=True)
+    inputs = ReduceInputs(x, torch.zeros_like(x), valid_mask=torch.ones(1, 2, dtype=torch.bool))
+    reducer = WeightedSampleMaskedMean("dims")
+    for batch in (None, {}, {"dims": None}, {"dims": torch.ones(2)}):
+        result = reducer(HalfError(), replace(inputs, context=ReducerContext(batch=batch)))
+        assert result.dtype == torch.float32 and result.item() == 2.5
+    ctx = ReducerContext(batch={"dims": torch.tensor([0.25, 0.75])})
+    loss = reducer(HalfError(), replace(inputs, context=ctx))
+    assert loss.item() == 1.75
+    loss.backward()
+    torch.testing.assert_close(x.grad, x.new_tensor([[1., 1.5]]))
+
+
+def test_weighted_sample_mean_with_declared_cell_mask_outside_vap():
+    mask = LossMaskSpec("steps", valid_key="cells")
+    loss = LossSpec("weighted", head="action_flow", target_key="labels", reducer=WeightedSampleMaskedMean("features"))
+    spec = _non_diffusion_spec(losses=(loss,), loss_masks=(("action", mask),))
+    model = world(spec)
+    batch = fake_batch(tiny_spec("fastwam_arch"))
+    x = batch["action"]
+    batch["cells"] = torch.zeros_like(x, dtype=torch.bool)
+    batch["cells"][0, :2, :2] = True
+    batch["steps"] = torch.zeros(x.shape[:2], dtype=torch.bool)
+    batch["steps"][:, 1] = True
+    batch["labels"] = torch.zeros_like(x)
+    batch["features"] = torch.ones(x.shape[-1])
+    batch["features"][0] = 2
+    runtime = model.add_noise(batch, model.draw(batch))
+    prediction = torch.full_like(x, 99.)
+    prediction[0, 0, :2] = torch.tensor([1., 2.])
+    prediction.requires_grad_()
+    value, _ = model.compute_losses(runtime, {"action_flow": prediction}, step=0, batch=batch)
+    torch.testing.assert_close(value, torch.tensor(2.0 / BATCH))
+    value.backward()
+    expected = torch.zeros_like(prediction)
+    expected[0, 0, :2] = 4 / (3 * BATCH)
+    torch.testing.assert_close(prediction.grad, expected)

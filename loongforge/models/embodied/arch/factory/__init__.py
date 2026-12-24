@@ -30,6 +30,7 @@ from .lingbot_va import (LINGBOT_VA_RENAME_RULES, LingBotVAArchModel,
                          LingBotVAConfig, lingbot_va_to_arch)
 from .vpp2 import (VPP2_RENAME_RULES, VPP2_VIDEO_TOKEN_PREFIXES,
                    Vpp2ArchModel, Vpp2Config, vpp2_to_arch)
+from .wall_wm_2_0_vap import WallWm20VapArchModel, WallWm20VapConfig
 
 __all__ = ["ArchModelBase", "ArchModelConfig", "VideoStreamFamilyBase",
            "VideoStreamFamilyConfig", "FUTURE_DELTA_QUERY_PREFIX",
@@ -39,5 +40,6 @@ __all__ = ["ArchModelBase", "ArchModelConfig", "VideoStreamFamilyBase",
            "LINGBOT_VA_RENAME_RULES", "LingBotVAArchModel", "LingBotVAConfig",
            "PROPRIO_PAYLOAD_KEY", "RenameRules", "VPP2_RENAME_RULES",
            "VPP2_VIDEO_TOKEN_PREFIXES", "Vpp2ArchModel", "Vpp2Config",
+           "WallWm20VapArchModel", "WallWm20VapConfig",
            "attach_proprio", "fastwam_to_arch", "internw0_delta_to_arch",
            "lingbot_va_to_arch", "remap_state_dict", "resolve_dtype", "vpp2_to_arch"]

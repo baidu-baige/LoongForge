@@ -22,7 +22,7 @@ from torch import Tensor, nn
 if TYPE_CHECKING:
     from .conditions import ConditionSpec
 
-__all__ = ["CachedSourceRows"]
+__all__ = ["CachedSourceRows", "SourceCache"]
 
 
 def _require(sample: Mapping[str, Any], key: str) -> Any:
@@ -34,8 +34,20 @@ def _require(sample: Mapping[str, Any], key: str) -> Any:
     return value
 
 
+class SourceCache:
+    """Resolve a condition and its validity mask together before the source reads them."""
+
+    def bind(self, config: Any) -> SourceCache:
+        """Bind optional local resources once per shell. Stateless caches reuse the declaration."""
+        return self
+
+    def fill(self, sample: Mapping[str, Any], *, condition: ConditionSpec, encoder: nn.Module | None,
+             batch_size: int, device: torch.device, dtype: torch.dtype) -> Mapping[str, Any]:
+        raise NotImplementedError(type(self).__name__)
+
+
 @dataclass(frozen=True)
-class CachedSourceRows:
+class CachedSourceRows(SourceCache):
     """Row cache of one condition's ``[B, L, width]`` source with encoded misses.
 
     The cache itself lives at the condition's ``source_key`` and ``mask_key``.

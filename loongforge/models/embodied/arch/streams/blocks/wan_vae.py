@@ -13,7 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from ..encoders import FrozenEncoder
 
-__all__ = ["WanVaeEncoder"]
+__all__ = ["FP32ChannelRMSNorm", "WanVaeEncoder"]
 
 
 def _build_1d_blend_mask(
@@ -105,17 +105,30 @@ def _tiled_encode_clip(
     return values / weight
 
 
+class FP32ChannelRMSNorm(nn.Module):
+    """Normalize channel-first Wan activations in FP32 and round after scaling by gamma."""
+
+    def __init__(self, gamma: nn.Parameter) -> None:
+        super().__init__()
+        self.gamma = gamma
+
+    def forward(self, x: Tensor) -> Tensor:
+        values = x.movedim(1, -1).contiguous().float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-5)
+        return (normalized * self.gamma.flatten()).to(x.dtype).movedim(-1, 1)
+
+
 class WanVaeEncoder(FrozenEncoder):
     """Frozen Wan video VAE matching the spec's latent geometry."""
 
     def __init__(self, model: nn.Module, *, mean: Tensor, std: Tensor, stride: int,
-                 channels: int, scale_dtype: torch.dtype | None = None) -> None:
+                 channels: int, scale_dtype: torch.dtype | None = None, batch_encode: bool = False) -> None:
         super().__init__()
         # Register the trunk directly to preserve the vae.model.* checkpoint keys.
         self.model = model
         self.upsampling_factor = stride
         self.z_dim = channels
-        self.batch_encode = False
+        self.batch_encode = batch_encode
         self._scale_dtype = scale_dtype
         # Keep the source statistics outside FSDP casts and to_empty().
         self._base_mean = mean.detach().to(device="cpu", dtype=torch.float32).clone()

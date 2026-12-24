@@ -52,6 +52,8 @@ factory/<model>/
 | --- | --- | --- |
 | `config_cls` | `ArchModelBase` | `config.py` 里的 `ArchModelConfig` 子类 |
 | `transfer` | `ArchModelBase` | `staticmethod(<model>_to_arch)` |
+| `checkpoint_loader` | `ArchModelBase` | 整体加载同时包含 core 与冻结塔的检查点，使用 `staticmethod` 绑定 |
+| `sharding_plan` | `ArchModelBase` | 声明可独立编译和分片的模块以及优化器参数分组 |
 | `core_options` | `ArchModelBase` | 在族的选项上扩展，如 `{**VideoStreamFamilyBase.core_options, "engine_options": {...}}`；不得替换 `engine_cls` |
 | `engine_option_fields` | `ArchModelBase` | `引擎选项 -> config 字段` |
 | `tower_sources` | `ArchModelBase` | 按名字扩展族的冻结塔 |
@@ -88,21 +90,23 @@ WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑�
 
 | 需求 | spec 字段 | 现有组件 |
 | --- | --- | --- |
-| 流的网络 | `StreamSpec.impl = Spec(...)` | `WanVideoStream`、`ActionStream`、`WanDiTStream` |
+| 流的网络 | `StreamSpec.impl = Spec(...)` | `WanVideoStream`、`ActionStream`、`WanDiTStream`、`PairedVideoTextStream`、`ChunkedActionStream` |
 | 注意力拓扑 | `AttentionGroup(streams, routes, shared_trunk)` | `JointAttentionEngine`（由族绑定） |
 | 流从 batch 读什么 | `StreamSpec.source` | `SampleTensor`、`ActionChunk`、`VideoLatents` |
 | 条件从 batch 读什么 | `ConditionSpec.source` | `SampleCondition`、`LatentClips`、`ImageFeatures` |
 | 来源编码哪几帧像素 | `LatentClips.frames`、`ImageFeatures.frames`（`FrameSelector`） | `FirstFrame`、`vpp2.Vpp2ConditionFrames` |
-| 冻结编码器 | `StreamSpec.source_encoder`，`ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`、`build_wan_clip`、`CachedSourceRows` |
-| 条件注入 | `ConditionSpec(kind, encoder, value_mask, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`、`FeaturePadMask` |
+| 冻结编码器 | `StreamSpec.source_encoder`，`ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`、`build_wan_clip`、`QwenTextEncoder`、`SourceCache`、`CachedSourceRows` |
+| 条件注入 | `ConditionSpec(kind, encoder, value_mask, token_capacity, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`、`FeaturePadMask` |
 | 结构可见性 | `WorldModelSpec.visibility` | 规则 `same_stream`、`stream_edge`、`label_edge`、`frame_causal`、`chunk_causal`、`same_sample`、`noise_gate` 等，用 `&`、`\|`、`~` 组合 |
 | 逐样本 padding mask | `WorldModelSpec.attention_masks`、`ConditionSpec.mask_key` | `AttentionMaskBuilder` 的实现 |
 | token 标签、布局、逐步布局 | `token_labels`、`layout_transform`、`step_layout` | `lingbot_va.ChunkWindowLayout` |
 | timestep | `DiffusionSpec.timesteps -> TimestepSampler(distribution, broadcast, rng)` | `UniformShift`、`LogitNormal`、`BetaDist`、`Constant`、`ShiftedGrid` |
 | 噪声 schedule、逐流加噪 | `DiffusionSpec.schedule`、`stream_noising` | `RectifiedFlow`、`ConstantSigma`、`StreamNoising`、`ConditionCopy` |
+| 多流联合加噪 | `DiffusionSpec.joint_noising` (`JointNoising`) | 先采样所有流的时间步，再采样噪声，最后按物理布局打包 |
+| 分阶段监督 | `WorldModelSpec.staged_loss` (`StagedMean` + `LossStages`) | 在统一归约前按阶段切分预测值、目标和掩码 |
 | 推理步进 | `DiffusionSpec.solver`、`sampling_gate` | `EulerSampler`、`UniformSteps` |
-| 输出头 | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`、`NormLinearHead`、`PatchFlowHead`、`IdentityHead` |
-| 损失 | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`、`TokenMeanSquaredError`、`CosineDistance`、`SampleMean`、`MaskedMean`、`FrameMean`、`PooledMaskedMean`、`Bsmntw`、`GridWeight`、`TimestepThresholdGate`、`BatchGate`、`FrameDeltaTarget`、`WeightRamp` |
+| 输出头 | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`、`NormLinearHead`、`AdaLNLinearHead`、`PatchFlowHead`、`IdentityHead` |
+| 损失 | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`、`TokenMeanSquaredError`、`CosineDistance`、`SampleMean`、`MaskedMean`、`WeightedSampleMaskedMean`、`FrameMean`、`PooledMaskedMean`、`Bsmntw`、`GridWeight`、`TimestepThresholdGate`、`BatchGate`、`FrameDeltaTarget`、`WeightRamp` |
 | 逐流损失 mask | `WorldModelSpec.loss_masks` | `LossMaskSpec`、`VideoLossMask` |
 | 组件要读的额外 batch 键 | 组件实现 `DeclaresBatchInputs` | 壳会转发所有声明过的键 |
 | 跨 spec 或跨 batch 的不变式 | `spec_checks`、`batch_checks`（C1） | `vpp2.validate_vpp2_action_spec`、`vpp2.REQUIRE_CONTEXT_MASK` |

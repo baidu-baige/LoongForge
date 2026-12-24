@@ -93,6 +93,7 @@ class EmbodiedModelFamilies(_BaseFamilies):
     VPP2_ARCH = "vpp2_arch"
     FASTWAM_ARCH = "fastwam_arch"
     INTERNW0_DELTA = "internw0_delta"
+    WALL_WM_2_0_VAP = "wall_wm_2_0_vap"
     LINGBOT_VA_ARCH = "lingbot_va_arch"
 
 
@@ -355,6 +356,20 @@ MODEL_CONFIG_REGISTRY = {
                 model_config_cls="loongforge.models.embodied.arch.factory.fastwam.config:FastwamConfig",
                 data_config_cls=(
                     "loongforge.data.embodied.fastwam.transforms.data_configuration_fastwam:FastWAMDataConfig"
+                ),
+            ),
+        },
+        EmbodiedModelFamilies.WALL_WM_2_0_VAP: {
+            "wall_wm_2_0_vap": TorchConfigBinding(
+                yaml_file="arch/wall_wm_2_0_vap.yaml",
+                model_config_cls="loongforge.models.embodied.arch.factory.wall_wm_2_0_vap.config:WallWm20VapConfig",
+                data_config_cls=(
+                    "loongforge.data.embodied.wall_wm_2_0_vap.transforms."
+                    "data_configuration_wall_wm_2_0_vap:WallWm20VapDataConfig"
+                ),
+                resolve_model_config=(
+                    "loongforge.data.embodied.wall_wm_2_0_vap.transforms."
+                    "data_configuration_wall_wm_2_0_vap:resolve_vap_model_config"
                 ),
             ),
         },
