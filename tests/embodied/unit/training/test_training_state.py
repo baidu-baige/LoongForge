@@ -7,7 +7,6 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 import json
 from pathlib import Path
-import random
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,30 +16,28 @@ from torch import distributed as dist, nn
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from loongforge.data.embodied.dataloader import _apply_transform
-from loongforge.engines.torch.distributed import DistributedContext
+from loongforge.engines.torch.distributed import DistributedContext, checkpoint
 from loongforge.engines.torch.distributed.checkpoint import get_latest_checkpoint, resume_training_state
+from loongforge.engines.torch.optimizer.optimizer import build_optimizer
 from loongforge.engines.torch.utils.logging import TrainingLogger
 from loongforge.training.embodied.sft import FinetuneTrainer
 from loongforge.training.torch_args import TrainingArgs
 from tests.embodied.execution.metrics import parse_jsonl, parse_line
+from tests.embodied.reporting.baseline import compare
 
 
 class _Policy(nn.Module):
     """One trainable scalar, one checkpointed buffer and a model-specific metric."""
 
-    def __init__(self, stochastic: bool = False):
+    def __init__(self) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.tensor([1.0]))
         self.register_buffer("offset", torch.tensor([0.25]))
-        self.stochastic = stochastic
         self.seen = []
 
     def forward(self, batch: torch.Tensor, *, iteration: int) -> tuple[torch.Tensor, dict]:
         self.seen.append((iteration, batch.tolist()))
-        target = self.offset
-        if self.stochastic:
-            target = target + torch.rand(1) + random.random() + np.random.random()
-        loss = (self.weight * batch - target).square().mean()
+        loss = (self.weight * batch - self.offset).square().mean()
         return loss, {"policy_loss": loss.detach(), "aux_loss": 2 * loss.detach()}
 
 
@@ -82,43 +79,6 @@ def _restore(trainer: FinetuneTrainer) -> None:
     trainer._restore_dataloader_states()
 
 
-@pytest.mark.parametrize("fmt", ["dcp", "safetensors", "pt"])
-@pytest.mark.parametrize("cut", [2, 3, 4], ids=["mid-epoch", "boundary", "next-epoch"])
-def test_resume_matches_uninterrupted_steps(tmp_path: Path, fmt: str, cut: int) -> None:
-    trainer = _trainer(tmp_path, cut, _Policy(stochastic=True))
-    trainer.training_args = replace(trainer.training_args, save_format=fmt, save_interval=cut)
-    trainer._training_loop()
-    resumed = _trainer(tmp_path, 6, _Policy(stochastic=True))
-    resumed.training_args = replace(resumed.training_args, save_format=fmt, resume=True)
-    with torch.no_grad():
-        resumed.model.weight.zero_()
-        resumed.model.offset.zero_()
-    # A restart cannot rely on random streams left behind by the interrupted run.
-    random.seed(7)
-    np.random.seed(8)
-    torch.random.default_generator.manual_seed(9)
-    _restore(resumed)
-    assert resumed.completed_steps == cut
-    resumed._training_loop()
-
-    random.seed(42)
-    np.random.seed(42)
-    torch.random.default_generator.manual_seed(42)
-    reference = _trainer(tmp_path / "reference", 6, _Policy(stochastic=True))
-    reference._training_loop()
-    assert trainer.model.seen + resumed.model.seen == reference.model.seen
-    expected = _metrics(tmp_path / "reference")
-    actual = _metrics(tmp_path)
-    assert len(actual) == len(expected) == 6
-    for row, baseline in zip(actual, expected):
-        for key in ("step", "consumed_samples", "lr", "grad_norm", "policy_loss", "aux_loss"):
-            assert row[key] == baseline[key], (row["step"], key)
-    for attr in ("model", "optimizer", "lr_scheduler"):
-        torch.testing.assert_close(
-            getattr(resumed, attr).state_dict(), getattr(reference, attr).state_dict(), rtol=0, atol=0
-        )
-
-
 def test_accumulation_clipping_and_metrics(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("INFO", logger=TrainingLogger.__module__)
     trainer = _trainer(tmp_path, 2)
@@ -148,7 +108,8 @@ def test_sgd_matches_full_batch_updates(tmp_path: Path, accumulation: int) -> No
     trainer = _trainer(tmp_path, 3)
     batch_size = 4 // accumulation
     trainer.training_args = replace(
-        trainer.training_args, per_device_batch_size=batch_size, gradient_accumulation_steps=accumulation, clip_grad=0.0,
+        trainer.training_args, per_device_batch_size=batch_size,
+        gradient_accumulation_steps=accumulation, clip_grad=0.0,
     )
     samples = torch.arange(12).float() / 10
     trainer.dataloaders["vla"] = StatefulDataLoader(samples, batch_size=batch_size)
@@ -185,6 +146,12 @@ def test_loss_guard_reports_bad_step_and_recovers(tmp_path: Path, value: float) 
     first, second = _metrics(tmp_path)
     assert first["skipped_iterations"] == second["skipped_iterations"] == 1
     assert first["nan_iterations"] == second["nan_iterations"] == int(not np.isfinite(value))
+    if np.isfinite(value):
+        assert first["policy_loss"] > trainer.training_args.loss_spike_threshold
+    else:
+        # Preserve evidence of numerical failure for the regression checker.
+        failures, _ = compare(parse_jsonl(tmp_path / "metrics.jsonl"), [{"iteration": 1, "policy_loss": 0.0}], 0, 0)
+        assert any("policy_loss@iter1: actual is non-finite" in failure for failure in failures)
     assert not trainer._step_loss_spiked and not trainer._step_loss_is_nan
     assert np.isfinite(second["policy_loss"]) and torch.isfinite(trainer.model.weight).all()
 
@@ -209,51 +176,122 @@ def test_weights_only_export_cannot_resume(tmp_path: Path) -> None:
     assert get_latest_checkpoint(trainer.checkpoint_dir, require_training_state=False)[1:] == (1, 0)
 
 
-def _ddp_trainer(root: Path, rank: int) -> FinetuneTrainer:
-    trainer = _trainer(root, 1)
-    trainer.training_args = replace(trainer.training_args, clip_grad=0.0, save_interval=1, save_format="dcp")
-    trainer.ctx.rank, trainer.ctx.world_size, trainer.ctx._initialized = rank, 2, True
-    trainer.logger = TrainingLogger(str(root), is_main=rank == 0)
-    trainer.model = nn.parallel.DistributedDataParallel(trainer.model)
-    samples = torch.arange(8).float() + rank * 4
-    trainer.dataloaders["vla"] = StatefulDataLoader(samples, batch_size=2)
-    return trainer
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_nonfinite_backward_with_finite_loss(tmp_path: Path, bad: float) -> None:
+    trainer = _trainer(tmp_path, 1)
+    weight = trainer.model.weight
+    weight.register_hook(lambda grad: torch.full_like(grad, bad))
+    trainer._training_loop()
+    row, = _metrics(tmp_path)
+    assert row["policy_loss"] == pytest.approx(2.8125)
+    assert row["grad_norm"] == row["skipped_iterations"] == row["nan_iterations"] == 0
+    assert weight.grad.item() == 0 and torch.isfinite(weight).all()
+    assert trainer.optimizer.state[weight]["exp_avg"].item() == 0
 
 
-def _distributed_step(rank: int, root: Path) -> None:
-    """Exercise DDP no_sync, rank averaging and per-rank DCP state on CPU."""
+def _distributed_step(rank: int, root: Path, mode: str) -> None:
+    """Compare a two-step run with a checkpoint restart after step one."""
     dist.init_process_group(
         "gloo", init_method=(root / "init").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=60)
     )
-    try:
-        torch.random.default_generator.manual_seed(100 + rank)
-        trainer = _ddp_trainer(root, rank)
-        sync = []
-        trainer.model.register_forward_pre_hook(lambda model, args: sync.append(model.require_backward_grad_sync))
-        trainer._training_loop()
-        assert sync == [False, True]
-        assert trainer.model.module.weight.grad.item() == pytest.approx(33.25)
 
+    fsdp = mode.startswith("fsdp")
+    zero = mode in ("zero", "mixed_zero")
+
+    def run(folder: Path, steps: int, resume: bool = False) -> FinetuneTrainer:
+        trainer = _trainer(folder, steps)
+        trainer.training_args = replace(
+            trainer.training_args, clip_grad=0.0, save_interval=int(steps == 1),
+            save_format=mode.split("-")[1] if fsdp else "dcp", distributed_strategy="fsdp" if fsdp else "ddp",
+            resume=resume, zero_optimizer=zero, lr_base=0.02, dtype="float32",
+            zero_master_param_dtype="fp32" if mode == "mixed_zero" else "none",
+        )
+        trainer.ctx.rank, trainer.ctx.world_size, trainer.ctx._initialized = rank, 2, True
+        trainer.logger = TrainingLogger(str(folder), is_main=rank == 0)
+        sync = []
+        if mode == "mixed_zero":
+            trainer.model.offset = nn.Parameter(trainer.model.offset.bfloat16())
+        if fsdp:
+            from torch.distributed.device_mesh import init_device_mesh
+            from torch.distributed.fsdp import fully_shard
+
+            trainer.model = fully_shard(trainer.model, mesh=init_device_mesh("cpu", (2,)))
+        else:
+            trainer.model = nn.parallel.DistributedDataParallel(trainer.model, static_graph=mode == "static")
+            trainer.model.register_forward_pre_hook(lambda model, args: sync.append(model.require_backward_grad_sync))
+        trainer.optimizer = build_optimizer(trainer.model, trainer.training_args)
+        trainer.lr_scheduler = torch.optim.lr_scheduler.StepLR(trainer.optimizer, step_size=1, gamma=0.8)
+        samples = torch.arange(8).float() + rank * 4
+        trainer.dataloaders["vla"] = StatefulDataLoader(samples, batch_size=2)
+        torch.random.default_generator.manual_seed((10 if resume else 100) + rank)
+        if resume:
+            _restore(trainer)
+        trainer._training_loop()
+        if not fsdp:
+            assert sync == [mode == "static", True] + ([False, True] if steps == 2 and not resume else [])
+            if steps == 1:
+                assert trainer.model.module.weight.grad.item() == pytest.approx(33.25)
+        return trainer
+
+    try:
+        reference = run(root / "reference", 2)
         expected = torch.rand(4)
+        first = run(root, 1)
         dist.barrier()
-        restarted = _ddp_trainer(root, rank)
-        _restore(restarted)
-        restarted._init_data_iterator("vla")
+        last = run(root, 2, resume=True)
         assert torch.equal(torch.rand(4), expected)
-        assert torch.equal(restarted._fetch_batch_cpu("vla"), trainer._fetch_batch_cpu("vla"))
-        assert torch.equal(restarted.model.module.weight, trainer.model.module.weight)
+        models = [t.model if fsdp else t.model.module for t in (first, last, reference)]
+        assert models[0].seen + models[1].seen == models[2].seen
+        assert last.lr_scheduler.state_dict() == reference.lr_scheduler.state_dict()
+        torch.testing.assert_close(last.model.state_dict(), reference.model.state_dict(), rtol=0, atol=0)
+        if zero:
+            with pytest.raises(RuntimeError, match="original world size"):
+                checkpoint._load_zero_optimizer_state(
+                    root / "checkpoints/steps_1", last.optimizer, DistributedContext(),
+                )
+            for trainer in (last, reference):
+                trainer.optimizer.consolidate_state_dict(to=0)
+            if rank != 0:
+                return
+
+        def states(trainer: FinetuneTrainer) -> list:
+            state = trainer.optimizer.state_dict()
+            if mode == "mixed_zero":
+                assert len(state) == 2
+                return state
+            return [state]
+
+        for left, right in zip(states(last), states(reference)):
+            # Consolidated FSDP checkpoints represent beta tuples as lists.
+            for group in left["param_groups"] + right["param_groups"]:
+                group["betas"] = tuple(group["betas"])
+            assert left["param_groups"] == right["param_groups"]
+            # Static DDP repeats its bootstrap reduction after restart, changing FP32 addition order.
+            tolerance = 2 * torch.finfo(torch.float32).eps if mode == "static" else 0
+            torch.testing.assert_close(left["state"], right["state"], rtol=tolerance, atol=0)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="CPU DDP requires Gloo")
-def test_ddp_global_mean_and_rank_local_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["ddp", "static", "zero", "mixed_zero", "fsdp-dcp", "fsdp-safetensors", "fsdp-pt"])
+def test_global_mean_and_rank_local_resume(tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    torch.multiprocessing.spawn(_distributed_step, args=(tmp_path,), nprocs=2)
-    row, = _metrics(tmp_path)
+    torch.multiprocessing.spawn(_distributed_step, args=(tmp_path, mode), nprocs=2)
+    rows = _metrics(tmp_path)
+    reference = _metrics(tmp_path / "reference")
+    assert len(rows) == len(reference) == 2
+    for actual, expected in zip(rows, reference):
+        for key in ("step", "consumed_samples", "lr", "grad_norm", "policy_loss"):
+            if mode == "static" and key == "grad_norm":
+                assert actual[key] == pytest.approx(expected[key], rel=2 * torch.finfo(torch.float32).eps)
+            else:
+                assert actual[key] == expected[key]
+    row = rows[0]
     # Reference covers both ranks, x=0..7. Avoid clipping both local gradients to the same value.
     assert row["policy_loss"] == pytest.approx(15.8125)
-    assert row["grad_norm"] == pytest.approx(33.25)
+    norm = (33.25**2 + 6.5**2)**0.5 if mode == "mixed_zero" else 33.25
+    assert row["grad_norm"] == pytest.approx(norm)
     assert row["consumed_samples"] == 8
     assert row["samples_per_sec"] * row["step_time"] == pytest.approx(4)
 
@@ -275,7 +313,7 @@ def _collate(sequences: list[torch.Tensor]) -> _SequenceBatch:
 class _SequencePolicy(nn.Module):
     """No iteration keyword. The auxiliary loss has its own reporting scale."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.scale = nn.Parameter(torch.tensor(0.5))
         self.encoder = nn.Linear(1, 1, bias=False)
@@ -293,9 +331,10 @@ def test_online_and_cached_sequences_train_identically(tmp_path: Path) -> None:
         return torch.arange(1 + index % 4).float() + index
 
     runs = []
+    cached = [torch.tensor([i + j for j in range(i % 4 + 1)], dtype=torch.float32) for i in range(12)]
     for mode in ("online", "cached"):
         dataset = range(12)
-        data = _apply_transform(dataset, encode) if mode == "online" else [encode(i) for i in dataset]
+        data = _apply_transform(dataset, encode) if mode == "online" else cached
         trainer = _trainer(tmp_path / mode, 3, _SequencePolicy())
         trainer.dataloaders["vla"] = StatefulDataLoader(data, batch_size=2, collate_fn=_collate)
         trainer._freeze_modules("encoder")

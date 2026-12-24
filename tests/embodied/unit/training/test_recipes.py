@@ -1,150 +1,183 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run actual Torch recipe dispatch and data iteration without loading model weights."""
+"""Compare real registered sampling policies over small deterministic input sources."""
 
 from dataclasses import replace
 from pathlib import Path
-import sys
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
+from torch.utils.data import IterableDataset
 
-from loongforge.data.embodied.dataloader import _build_stateful_dataloader
+from loongforge.data.embodied import dataloader
 from loongforge.engines.torch.distributed import DistributedContext
-from loongforge.engines.torch.utils import global_vars
-from loongforge.models.catalog import (
-    MODEL_CONFIG_REGISTRY,
-    EmbodiedModelFamilies as Family,
-    TrainingEngine,
-    get_config_path,
-    get_model_spec,
-)
+from loongforge.models.catalog import EmbodiedModelFamilies as Family, MODEL_CONFIG_REGISTRY, TrainingEngine
 from loongforge.training.embodied.sft import FinetuneTrainer
-from loongforge.training.trainer_builder import build_model_trainer
+from tests.embodied.unit.training.recipes import build_recipe
 
 
-@pytest.fixture(
-    params=[
-        pytest.param((family, name), id=name)
-        for family, variants in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].items()
-        for name in variants
-    ],
-)
-def torch_recipe(request: pytest.FixtureRequest) -> tuple[str, str]:
-    return request.param
-
-
-def test_catalog_resolves_matching_training_recipe(torch_recipe: tuple[str, str]) -> None:
-    family, name = torch_recipe
-    spec = get_model_spec(name)
-    assert (spec.engine, spec.model_family) == (TrainingEngine.TORCH, family)
-    recipe = yaml.safe_load(Path(get_config_path(spec)).read_text())
-    assert recipe["model"]["model_type"] == family
-    assert isinstance(recipe["data"], dict)
-
-
-class _Samples:
-    """Map samples identified by integer position or (position, epoch)."""
-
+class _Indices:
     def __len__(self) -> int:
         return 48
 
-    def __getitem__(self, key: int | tuple[int, int]) -> tuple[int, int | None]:
-        index, epoch = key if isinstance(key, tuple) else (key, None)
+    def __getitem__(self, index: int) -> int:
         if not 0 <= index < len(self):
             raise IndexError(index)
-        return index, epoch
+        return index
 
+
+class _CostedIndices(_Indices):
     def estimate_sample_cost(self, index: int) -> int:
-        return index % 7 + 1
+        return 1 + index % 7
 
 
-def _samples(trainer: FinetuneTrainer) -> _Samples:
-    dataset = _Samples()
-    if trainer.model_cfg.model_type == Family.DREAMZERO:
-        # Keep the recipe's sampling mode. Bound only its synthetic trajectory schedule.
-        ids = range(8)
-        dataset._dreamzero_sampler_cfg = replace(
-            trainer.data_cfg, num_steps_per_shard=24, num_shards_to_sample=8, shard_sampling_rate=0.25,
-        )
-        dataset._dreamzero_base_dataset = SimpleNamespace(
-            trajectory_ids=ids, trajectory_lengths=[6] * len(ids), get_trajectory_index=int,
-            step_filter={i: np.arange(6) for i in ids}, all_steps=[(i, j) for i in ids for j in range(6)],
-            discard_bad_trajectories=False, max_delta_index=0, language_chunk_sampling=False,
-        )
-    return dataset
+class _Episodes(_Indices):
+    root = None
+    _transform = None
+    _step_index = []
+    _episodes = [{"episode_index": i, "length": 6} for i in range(8)]
 
 
-def _reader(recipe: FinetuneTrainer, rank: int, epoch: int = 0, state: dict | None = None) -> FinetuneTrainer:
+class _Trajectories(_Indices):
+    trajectory_ids = range(8)
+    trajectory_lengths = [6] * 8
+    step_filter = {i: np.arange(6) for i in range(8)}
+    all_steps = [(i, j) for i in range(8) for j in range(6)]
+    get_trajectory_index = staticmethod(int)
+    discard_bad_trajectories = False
+    max_delta_index = 0
+    language_chunk_sampling = False
+
+
+def _source(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch) -> object:
+    """Supply only the metadata required by each input protocol."""
+    model, data, args = recipe.model_cfg, recipe.data_cfg, recipe.training_args
+    if getattr(data, "groot_preprocess_mode", None) == "sharded":
+        from loongforge.data.embodied.gr00t_n1_7 import gr00t_n1_7_dataset as groot
+
+        patch.setattr(groot, "_resolve_dist_rank_world", lambda: (rank, 2))
+        data = replace(data, preprocess_action_horizon=1, num_shards_per_epoch=8, shard_size=6)
+        return groot.prepare_groot_n1d7_lerobot_dataset(_Episodes(), model, data, args)
+    if model.model_type == Family.DREAMZERO:
+        from loongforge.data.embodied.dreamzero import builder
+
+        patch.setattr(builder, "DreamZeroLeRobotDataset", lambda **kwargs: _Trajectories())
+        patch.setattr(builder, "_build_dreamzero_transforms", lambda **kwargs: None)
+        # A single synthetic component needs no physical mixture dataset.
+        patch.setattr(builder, "DreamZeroLeRobotMixtureDataset", lambda data_mixture, **kwargs: data_mixture[0][0])
+        data = replace(data, num_steps_per_shard=24, num_shards_to_sample=8, shard_sampling_rate=0.25)
+        return builder.build_dreamzero_dataset(model, data, replace(args, dataset_path=".", tokenizer_path="."))
+    if model.model_type == Family.LINGBOT_VA:
+        return _CostedIndices()
+    if model.model_type == Family.VLDA:
+        # Keep the (index, epoch) pair intact so losing the epoch fails the test.
+        return _EpochKeys()
+    return _Indices()
+
+
+class _EpochKeys(_Indices):
+    def __getitem__(self, key: tuple[int, int]) -> tuple[int, int]:
+        index, epoch = key
+        return super().__getitem__(index), epoch
+
+
+def _reader(recipe: FinetuneTrainer, rank: int, patch: pytest.MonkeyPatch,
+            previous: FinetuneTrainer | None = None) -> FinetuneTrainer:
     trainer = type(recipe)(recipe.training_args, recipe.model_cfg, recipe.data_cfg)
     trainer.ctx = DistributedContext()
     trainer.ctx.rank, trainer.ctx.world_size, trainer.ctx._initialized = rank, 2, True
-    loader = _build_stateful_dataloader(
-        dataset=_samples(trainer), preprocessor=list, model_type=trainer.model_cfg.model_type,
-        batch_size=trainer.training_args.per_device_batch_size, num_workers=trainer.training_args.num_workers,
-        mp_context=None, training_args=trainer.training_args, ctx=trainer.ctx,
-    )
-    trainer.dataloaders = {"vla": loader}
-    trainer.current_epoch = epoch
-    trainer._resume_dataloader_state = state or {}
-    trainer._restore_dataloader_states()
+    source = _source(recipe, rank, patch)
+    patch.setattr(dataloader, "_build_dataset", lambda *args: source)
+    patch.setattr(dataloader, "build_transforms_from_args", lambda *args: None)
+    patch.setattr(dataloader, "_build_preprocessor", lambda *args: list)
+    trainer.dataloaders = {"vla": dataloader.build_dataloader(
+        trainer.model_cfg, trainer.data_cfg, trainer.training_args, trainer.ctx,
+    )}
+    if previous is not None:
+        trainer.current_epoch = previous.current_epoch
+        trainer._resume_dataloader_state = previous._get_dataloader_state()
+        trainer._restore_dataloader_states()
     trainer._init_data_iterator("vla")
     return trainer
 
 
-@pytest.fixture
-def recipe(torch_recipe: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FinetuneTrainer:
-    family, name = torch_recipe
-    pytest.importorskip("lerobot", reason="Full recipe dispatch requires the embodied training environment")
-    pytest.importorskip("hydra", reason="Sampler discovery imports the VPP2 data package")
-    for attr in ("_EMBODIED_TRAINING_ARGS", "_EMBODIED_MODEL_CONFIG", "_EMBODIED_DATA_CONFIG"):
-        monkeypatch.setattr(global_vars, attr, None)
-    for key in ("WAN21_CKPT_DIR", "WAN22_CKPT_DIR", "DREAMZERO_AGIBOT_CKPT_DIR"):
-        monkeypatch.setenv(key, str(tmp_path))
-    monkeypatch.setenv("LINGBOT_BALANCED_SAMPLER", "1")
-    mode = "block" if family in (Family.GR00T_N1_6, Family.GR00T_N1_7) else "cyclic"
-    strategy = "fsdp" if family == Family.LINGBOT_VA else "ddp"
-    monkeypatch.setattr(sys, "argv", [
-        "train.py", "--model-name", name, "--training-phase", "sft", "--distributed-strategy", strategy,
-        "--distributed-sampler-mode", mode, "--per-device-batch-size", "2", "--gradient-accumulation-steps", "2",
-        "--num-workers", "0", "--no-save-training-state",
-    ])
-    recipe = build_model_trainer(TrainingEngine.TORCH)
+@pytest.mark.parametrize("family,name", [
+    (family, name) for family, recipes in MODEL_CONFIG_REGISTRY[TrainingEngine.TORCH].items() for name in recipes
+])
+def test_recipe_loader_and_resume(family: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe = build_recipe(name, tmp_path, monkeypatch)
     assert recipe.model_cfg.model_type == family
-    return recipe
-
-
-def test_recipe_loader_and_resume(recipe: FinetuneTrainer) -> None:
-    # Trajectory sampling can revisit frames. Check its dispatch and order, not set equality.
-    sharded = getattr(recipe.data_cfg, "sampler_type", None) == "sharded"
-    shards = []
+    stream = getattr(recipe.data_cfg, "groot_preprocess_mode", None) == "sharded"
+    trajectory = getattr(recipe.data_cfg, "sampler_type", None) == "sharded"
+    partitions = []
     for rank in range(2):
-        reader = _reader(recipe, rank)
-        size = len(reader.dataloaders["vla"])
-        assert size > 2
-        if sharded:
+        live = _reader(recipe, rank, monkeypatch)
+        loader = live.dataloaders["vla"]
+        assert isinstance(loader.dataset, IterableDataset) == stream
+        if trajectory:
             from loongforge.data.embodied.dreamzero.sampler import DreamZeroShardedSampler
 
-            assert isinstance(reader.dataloaders["vla"].sampler, DreamZeroShardedSampler)
+            assert isinstance(loader.sampler, DreamZeroShardedSampler)
+        size = 12 if stream else len(loader)
+        assert size > 4
         indices = []
-        for _ in range(size):
-            batch = reader._fetch_batch_cpu("vla")
-            assert len(batch) == recipe.training_args.per_device_batch_size
-            indices.extend(index for index, _ in batch)
-        shards.append(indices)
-        for _ in range(2):
-            reader._fetch_batch_cpu("vla")
-        assert reader.current_epoch == 1
-        restart = _reader(recipe, rank, reader.current_epoch, reader._get_dataloader_state())
-        for step in range(size):
-            expected = reader._fetch_batch_cpu("vla")
-            assert restart._fetch_batch_cpu("vla") == expected, (rank, step)
-            assert restart.current_epoch == reader.current_epoch
-            assert all(epoch is None or epoch == reader.current_epoch for _, epoch in expected)
-    assert len(shards[0]) == len(shards[1])
-    assert shards[0] != shards[1]
-    if not sharded:
-        assert sorted(shards[0] + shards[1]) == list(range(len(_Samples())))
+        restarted = None
+        for step in range(2 * size + 2):
+            if step == size + 2 or (not stream and step == size + 4):
+                restarted = _reader(recipe, rank, monkeypatch, restarted or live)
+            expected = live._fetch_batch_cpu("vla")
+            assert len(expected) == recipe.training_args.per_device_batch_size
+            if restarted is not None:
+                assert restarted._fetch_batch_cpu("vla") == expected, (rank, step)
+                assert restarted.current_epoch == live.current_epoch
+            if family == Family.VLDA:
+                assert all(epoch == live.current_epoch for _, epoch in expected)
+                expected = [index for index, _ in expected]
+            if step < size:
+                indices.extend(expected)
+        assert live.current_epoch == (0 if stream else 2)
+        assert set(indices) <= set(range(48)) and len(set(indices)) > 1
+        partitions.append(indices)
+    assert len(partitions[0]) == len(partitions[1]) and partitions[0] != partitions[1]
+    if not (stream or trajectory):
+        assert sorted(partitions[0] + partitions[1]) == list(range(48))
+
+
+class _StreamPositionError(AssertionError):
+    pass
+
+
+@pytest.mark.xfail(strict=True, raises=_StreamPositionError, reason="Repeated replay loses the prior stream offset")
+def test_second_stream_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe = build_recipe("gr00t_n1_7", tmp_path, monkeypatch)
+    live = _reader(recipe, 0, monkeypatch)
+    for _ in range(14):
+        live._fetch_batch_cpu("vla")
+    once = _reader(recipe, 0, monkeypatch, live)
+    for _ in range(2):
+        assert live._fetch_batch_cpu("vla") == once._fetch_batch_cpu("vla")
+    twice = _reader(recipe, 0, monkeypatch, once)
+    expected, actual = live._fetch_batch_cpu("vla"), twice._fetch_batch_cpu("vla")
+    if expected != actual:
+        raise _StreamPositionError((expected, actual))
+
+
+@pytest.mark.parametrize("balanced", [None, "0", "1"])
+def test_cost_balancing_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, balanced: str | None) -> None:
+    from loongforge.data.embodied.lingbot_va.samplers import _LingBotBalancedDistributedSampler
+
+    recipe = build_recipe("lingbot_va_libero", tmp_path, monkeypatch)
+    if balanced is not None:
+        monkeypatch.setenv("LINGBOT_BALANCED_SAMPLER", balanced)
+    reader = _reader(recipe, 0, monkeypatch)
+    assert isinstance(reader.dataloaders["vla"].sampler, _LingBotBalancedDistributedSampler) == (balanced != "0")
+
+
+def test_fixed_epoch_order_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recipe = build_recipe("fastwam", tmp_path, monkeypatch, "--sampler-epoch-mode", "fixed")
+    live = _reader(recipe, 0, monkeypatch)
+    first = [live._fetch_batch_cpu("vla") for _ in range(len(live.dataloaders["vla"]))]
+    assert live._fetch_batch_cpu("vla") == first[0]
+    resumed = _reader(recipe, 0, monkeypatch, live)
+    assert [resumed._fetch_batch_cpu("vla") for _ in first[1:]] == first[1:]
