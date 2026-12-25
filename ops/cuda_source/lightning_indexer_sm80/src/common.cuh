@@ -8,7 +8,7 @@
 // masked to -inf outside [cu_seqlen_ks[m], cu_seqlen_ke[m]).
 //
 // This is the SM80 replacement for `deep_gemm.fp8_mqa_logits`, which only has
-// SM90/SM100 implementations.  Ampere has no FP8 tensor cores, so operands are
+// FP8 implementations.  Ampere has no FP8 tensor cores, so operands are
 // BF16 and the per-token dequant scales of the FP8 path disappear (the caller
 // folds `softmax_scale` into `weights` exactly as before).
 //

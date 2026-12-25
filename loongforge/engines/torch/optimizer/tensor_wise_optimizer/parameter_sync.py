@@ -45,7 +45,7 @@ def _import_te():
 def _fp8_quantizer():
     """Return the process-wide blockwise quantizer, building it on first use.
 
-    ``force_pow_2_scales`` is unconditional: on Blackwell TransformerEngine
+    ``force_pow_2_scales`` is unconditional: on newer TransformerEngine
     emulates FP8 block scaling with MXFP8, which requires power-of-two scales.
     ``all_gather_usage`` selects the COMPACT scale layout, i.e. without the GEMM
     padding, which is what a communication payload wants.

@@ -288,5 +288,5 @@ cat <<EOF
 Saved ModelOpt NVFP4 HuggingFace checkpoint to: $SAVE
 
 The checkpoint is intended for ModelOpt-aware runtimes such as vLLM/TensorRT-LLM
-on Blackwell-class GPUs. Conversion log: $LOG
+on supported GPUs. Conversion log: $LOG
 EOF

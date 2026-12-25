@@ -193,9 +193,9 @@ this repository with permission to write contents.
 - P-card regression runner: `self-hosted`, plus the registered P-card custom
   label (the example alias is `p`).
 - Candidate images are built on the same suite runner that performs regression.
-  The trusted image wrapper detects the runner target from `nvidia-smi`: compute
-  capability 8.x selects A/Ampere, while 10.x, 11.x, or 12.x selects
-  P/Blackwell. Mixed or unknown GPU architectures fail closed.
+  The trusted image wrapper reads compute capabilities from `nvidia-smi`.
+  It selects target `a` for 8.x and `p` for 10.x, 11.x, or 12.x. The build
+  stops if any GPU is unsupported or the GPUs map to different targets.
 
 ## First activation
 
