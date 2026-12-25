@@ -12,6 +12,7 @@ Per-benchmark reproduction guides (env setup, run, verification):
 - [ManiSkill](maniskill.md)
 - [RoboLab](robolab.md)
 - [RoboCasa365](robocasa365.md)
+- [VLABench](vlabench.md)
 
 ```{toctree}
 :hidden:
@@ -26,4 +27,5 @@ robodojo
 maniskill
 robolab
 robocasa365
+vlabench
 ```

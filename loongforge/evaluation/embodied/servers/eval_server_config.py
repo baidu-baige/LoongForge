@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from omegaconf import MISSING
 
@@ -76,10 +76,12 @@ class EvalServerArgs:
     # ``server:`` section; models that ignore it keep the default.
     embodiment_tag: str = "behavior_r1_pro"
 
-    # Eval-time preprocessing / unnormalization modes (e.g. Pi0.5).
-    # Defaults preserve historical behavior (ImageTransform "identity", Normalizer "q99").
+    # Eval-time preprocessing / unnormalization modes (e.g. Pi0.5, X-VLA).
+    # Defaults preserve historical behavior (ImageTransform "identity", Normalizer "q99",
+    # and omitting AutoImageProcessor use_fast when None).
     eval_image_normalize_mode: str = "identity"
     eval_normalization_mode: str = "q99"
+    eval_image_processor_use_fast: Optional[bool] = None
 
 
 def parse_eval_server_config(config_path: str) -> tuple[EvalServerArgs, Dict[str, Any]]:
@@ -111,7 +113,7 @@ def parse_eval_server_config(config_path: str) -> tuple[EvalServerArgs, Dict[str
     server_known = {k: v for k, v in server.items() if k in _EVAL_SERVER_FIELDS}
     # For eval preprocessing modes, explicit ``server:`` values take precedence.
     # ``model:`` is a compatibility fallback; dataclass defaults apply if neither is set.
-    for _mode_key in ("eval_image_normalize_mode", "eval_normalization_mode"):
+    for _mode_key in ("eval_image_normalize_mode", "eval_normalization_mode", "eval_image_processor_use_fast"):
         if _mode_key not in server_known and _mode_key in model:
             server_known[_mode_key] = model[_mode_key]
     model_type = model.get("model_type")
