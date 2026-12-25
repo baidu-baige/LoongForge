@@ -6,11 +6,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import List
 
+from loongforge.config_paths import CONFIGS_DIR
 
-_CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs" / "models"
+_CONFIGS_DIR = CONFIGS_DIR / "models"
 
 
 class _BaseFamilies(object):

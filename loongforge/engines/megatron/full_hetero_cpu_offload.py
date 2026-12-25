@@ -61,6 +61,7 @@ class CpuOffloadManager:
         with torch.cuda.stream(self._offload_stream):
             self._offload_stream.wait_event(ready_event)
             cpu_tensor.copy_(tensor, non_blocking=True)
+            tensor.record_stream(self._offload_stream)
             event = self._offload_stream.record_event()
 
         self._store[key] = (cpu_tensor, tensor.shape, tensor.dtype, tensor.device)
@@ -91,6 +92,7 @@ class CpuOffloadManager:
 
         gpu_tensor = torch.empty(shape, dtype=dtype, device=device)
 
+        self._reload_stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self._reload_stream):
             gpu_tensor.copy_(cpu_tensor, non_blocking=True)
             event = self._reload_stream.record_event()

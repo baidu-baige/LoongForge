@@ -12,12 +12,12 @@ import torch
 import concurrent.futures
 
 import logging
+from pathlib import Path
 
 logging.basicConfig(level=logging.INFO)
 
-from os.path import dirname
-SCRIPT_DIR = dirname(os.path.abspath(__file__))
-sys.path.append(dirname(dirname(SCRIPT_DIR)))
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mcore_checkpoint_convert.huggingface.huggingface_checkpoint import HuggingFaceCheckpoint, save_dsv41_hf_config
 from mcore_checkpoint_convert.huggingface.huggingface_base import is_dsv41_config
