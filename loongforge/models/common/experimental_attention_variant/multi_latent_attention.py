@@ -21,10 +21,8 @@ except ImportError:
 
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.models.common.embeddings import apply_rotary_pos_emb
-from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_group_commit,
-    fine_grained_offloading_group_start,
-    get_fine_grained_offloading_context,
+from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (
@@ -32,6 +30,7 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
     scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttention,
@@ -42,8 +41,9 @@ from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import deprecate_inference_params
 from megatron.core.fp8_utils import is_float8tensor
 
+from loongforge.engines.megatron import get_args
 from loongforge.models.common.experimental_attention_variant.dsa_fused_utils import (
-    shard_packed_cu_seqlens_for_sp_rank,
+    select_packed_sp_rotary_rows,
 )
 
 try:
@@ -73,6 +73,8 @@ class MLASelfAttentionFused(MLASelfAttention):
         cp_comm_type: Optional[str] = None,
         pg_collection: ProcessGroupCollection = None,
         is_mtp_layer: bool = False,
+        pp_layer_offset: Optional[int] = None,
+        name: Optional[str] = None,
     ) -> None:
         if config.enable_chunkpipe:
             patched_config = config
@@ -87,17 +89,11 @@ class MLASelfAttentionFused(MLASelfAttention):
             cp_comm_type=cp_comm_type,
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
+            pp_layer_offset=pp_layer_offset,
+            name=name,
         )
-        # Note: chunkpipe cache is initialized in parent class MLASelfAttention.__init__
-        # via init_chunk_key_value_cache_mla() when config.enable_chunkpipe is True
-
-        if self.config.enable_chunkpipe:
-            self.v_channels = self.config.v_head_dim
-            self.padding_v_head_dim = False
-
         self.absorb_backend = getattr(self.config, 'absorb_backend', None)
         if self.absorb_backend is None:
-            from megatron.training import get_args
             self.absorb_backend = getattr(get_args(), 'absorb_backend', 'te')
 
         if self.absorb_backend == "torch":
@@ -463,100 +459,6 @@ class MLASelfAttentionFused(MLASelfAttention):
                 else:
                     output_absorb_weight.copy_(v_up_proj[head_idx])
 
-    def concat_cached_chunk_key_value_dsa(self, curr_key):
-        """Concatenate all cached key chunks for DSA path in chunkpipe.
-        
-        Unlike standard MLA, DSA stores key as [kv_compressed, k_pos_emb] directly
-        without up-projection, and value is always None.
-        
-        Args:
-            attention_mask (Tensor): Attention mask tensor for the current chunk
-            curr_key (Tensor): Current chunk's key tensor with shape 
-                [chunksize, batch_size, kv_lora_rank + qk_pos_emb_head_dim]
-        
-        Returns:
-            tuple: (concatenated_key, None)
-        """
-        if not self.config.enable_chunkpipe:
-            raise RuntimeError("Chunk concatenation requires chunkpipe to be enabled.")
-        
-        is_forward = self.config.chunkpipe_forward
-        microbatch_idx = (self.config.chunkpipe_forward_microbatch if is_forward 
-                         else self.config.chunkpipe_backward_microbatch)
-        current_chunk_idx = microbatch_idx % self.num_chunks_per_seq
-        start_microbatch_idx = microbatch_idx - current_chunk_idx
-
-        # Calculate total sequence length after concatenation. cu_chunks is the
-        # prefix-sum of chunk_sizes; uniform mode: cu_chunks[k] == k * chunksize.
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        total_concatenated_tokens = self.config.cu_chunks[current_chunk_idx + 1]
-        # DSA key shape: [seq, batch, kv_lora_rank + qk_pos_emb_head_dim]
-        key_hidden_size = self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim
-        concatenated_key_shape = (total_concatenated_tokens, self.config.micro_batch_size, key_hidden_size)
-        
-        concatenated_key = torch.zeros(concatenated_key_shape,
-            device=self.kv_compressed_cache.device, dtype=self.kv_compressed_cache.dtype)
-
-        def kv_compressed_hook_fn(chunk_index):
-            """Hook function to accumulate gradient for cached compressed KV."""
-            def hook_fn(grad):
-                if chunk_index not in self.kv_compressed_cache_grad:
-                    self.kv_compressed_cache_grad[chunk_index] = grad
-                else:
-                    self.kv_compressed_cache_grad[chunk_index] += grad
-                return grad           
-            return hook_fn
-
-        def key_pos_emb_hook_fn(chunk_index):
-            """Hook function to accumulate gradient for cached key position embeddings."""
-            def hook_fn(grad):
-                if chunk_index not in self.key_pos_emb_cache_grad:
-                    self.key_pos_emb_cache_grad[chunk_index] = grad
-                else:
-                    self.key_pos_emb_cache_grad[chunk_index] += grad
-                return grad           
-            return hook_fn
-        
-        # Retrieve all previous chunks from cache
-        current_pos = 0
-        for prev_chunk_idx in range(current_chunk_idx):
-            cache_chunk_idx = self.micro_batch_to_cache_chunk_map[start_microbatch_idx + prev_chunk_idx]
-            
-            # prev_chunk_idx is the previous chunk's position in the group, so its
-            # length is chunk_sizes[prev_chunk_idx]; slots are slot_size-strided.
-            prev_len = self.config.chunk_sizes[prev_chunk_idx]
-            tp_size = parallel_state.get_tensor_model_parallel_world_size()
-            kv_indices = torch.arange(prev_len // tp_size) + \
-                (cache_chunk_idx * slot_size // tp_size)
-            pos_indices = torch.arange(prev_len) + (cache_chunk_idx * slot_size)
-
-            cached_kv_compressed = self.kv_compressed_cache[kv_indices, :, :]
-            cached_key_pos_emb = self.key_pos_emb_cache[pos_indices, :, 0:1, :]
-
-            # Set up gradient hooks for backward pass
-            if self.is_enable_grad_chunkpipe():
-                cached_kv_compressed.requires_grad = True
-                cached_key_pos_emb.requires_grad = True
-                cached_kv_compressed.register_hook(kv_compressed_hook_fn(prev_chunk_idx))
-                cached_key_pos_emb.register_hook(key_pos_emb_hook_fn(prev_chunk_idx))
-            
-            # For DSA: need to gather kv_compressed if sequence parallel, then cat
-            if self.config.sequence_parallel:
-                cached_kv_compressed_all = gather_from_sequence_parallel_region(cached_kv_compressed)
-            else:
-                cached_kv_compressed_all = cached_kv_compressed
-            
-            # Reconstruct key as [kv_compressed, k_pos_emb]
-            cached_key = torch.cat([cached_kv_compressed_all, cached_key_pos_emb.squeeze(1)], dim=-1)
-            
-            concatenated_key[current_pos : current_pos + prev_len, :, :] = cached_key
-            current_pos += prev_len
-
-        # Add current chunk's key
-        concatenated_key[current_pos : current_pos + curr_key.shape[0], :, :] = curr_key
-            
-        return concatenated_key, None
-
     def _pre_load_hook(
         self, module, state_dict, prefix, local_metadata, strict,
         missing_keys, unexpected_keys, error_msgs,
@@ -908,6 +810,9 @@ class MLASelfAttentionFused(MLASelfAttention):
         if self.config.cache_mla_latents:
             self.prepare_for_absorption()
 
+        chunk = get_decoder_chunk()
+        if chunk is not None and chunk.cp_group is not None:
+            raise ValueError("Fused DSA ChunkPipe requires CP1.")
         query, key, value, q_compressed, kv_compressed = self.get_query_key_value_tensors(
             hidden_states,
             key_value_states,
@@ -920,94 +825,88 @@ class MLASelfAttentionFused(MLASelfAttention):
             inference_context, query, key, value, rotary_pos_emb=None
         )
 
-        # Chunkpipe: concatenate cached KV chunks with current chunk
-        if self.config.enable_chunkpipe:
-            key, value = self.concat_cached_chunk_key_value_dsa(key)
+        if chunk is not None:
+            key = chunk.extend_keys(self, key)
 
         query = query.contiguous()
         key = key.contiguous()
         if value is not None:
             value = value.contiguous()
 
-        if self.checkpoint_core_attention and self.training:
-            core_attn_out = self._checkpointed_attention_forward(
-                query, key, value, attention_mask, packed_seq_params=packed_seq_params
-            )
-        else:
-            if self.offload_core_attention and self.training:
-                query = fine_grained_offloading_group_start(query, name="core_attn")
-
-            if inference_context is None or inference_context.is_static_batching():
-                extra_kwargs = {
-                    "x": hidden_states,
-                    "qr": q_compressed,
-                    # Per-forward carrier for cross-layer top-k index sharing (IndexShare).
-                    "index_share_carrier": index_share_carrier,
-                }
-                with get_fine_grained_offloading_context(self.offload_core_attention):
+        if inference_context is None or inference_context.is_static_batching():
+            extra_kwargs = {
+                "x": hidden_states,
+                "qr": q_compressed,
+                "index_share_carrier": index_share_carrier,
+            }
+            if self.checkpoint_core_attention and self.training:
+                core_attn_out = self._checkpointed_attention_forward(
+                    query, key, value, attention_mask,
+                    attn_mask_type=attn_mask_type,
+                    packed_seq_params=packed_seq_params,
+                    core_attention_extra_kwargs=extra_kwargs,
+                )
+            else:
+                core_manager = off_interface(
+                    self.offload_core_attention and self.training, query, "core_attn"
+                )
+                with core_manager as query:
                     core_attn_out = self.core_attention(
-                        query,
-                        key,
-                        value,
-                        attention_mask,
+                        query, key, value, attention_mask,
                         packed_seq_params=packed_seq_params,
                         attn_mask_type=attn_mask_type,
                         **extra_kwargs,
                     )
-
-                if self.absorb_backend == "torch":
-                    # core_attn_out: [..., num_heads, kv_lora_rank]
-                    # v_up: [num_heads, v_head_dim, kv_lora_rank]
-                    _, v_up = self._get_kv_up_slices()
-                    core_attn_out = torch.einsum(
-                        "...hk,hdk->...hd", core_attn_out, v_up
-                    )
-                else:
-                    num_heads_out = (
-                        self.config.num_attention_heads
-                        if self.use_dsa_sp_first
-                        else self.num_attention_heads_per_partition
-                    )
-                    m_splits_v = [math.prod(core_attn_out.size()[:-2])] * num_heads_out
-                    core_attn_out_permute = core_attn_out.movedim(-2, 0).contiguous()
-                    core_attn_out, _ = self.linear_kv_up_proj_absorb_output(
-                        core_attn_out_permute, m_splits_v
-                    )
-                    core_attn_out = core_attn_out.transpose(0, core_attn_out.ndim - 2)
-                core_attn_out = core_attn_out.flatten(-2, -1).contiguous()
-
-            elif self.cache_mla_latents:
-                q, k, v = (query, key, value)
-                cu_query_lengths, max_seqlen_q = inference_context.cu_query_lengths()
-                cu_kv_lengths, kv_lengths, max_seqlen_k = inference_context.cu_kv_lengths()
-
-                core_attn_out = self.flash_decode_and_prefill(
-                    q,
-                    k,
-                    v,
-                    max_seqlen_q,
-                    max_seqlen_k,
-                    cu_query_lengths,
-                    cu_kv_lengths,
-                    kv_lengths,
-                    block_table,
+                core_attn_out = core_manager.group_offload(
+                    core_attn_out,
+                    # Later chunks reuse the prefix key storage.
+                    forced_released_tensors=None if chunk is not None else [query, key],
                 )
-                if not inference_context.is_decode_only():
-                    core_attn_out = rearrange(core_attn_out, "s b h d -> s b (h d)")
-            if self.offload_core_attention and self.training:
-                (core_attn_out,) = fine_grained_offloading_group_commit(
-                    core_attn_out, name="core_attn", forced_released_tensors=[query, key, value]
+
+            if self.absorb_backend == "torch":
+                # core_attn_out: [..., num_heads, kv_lora_rank]
+                # v_up: [num_heads, v_head_dim, kv_lora_rank]
+                _, v_up = self._get_kv_up_slices()
+                core_attn_out = torch.einsum(
+                    "...hk,hdk->...hd", core_attn_out, v_up
                 )
+            else:
+                num_heads_out = (
+                    self.config.num_attention_heads
+                    if self.use_dsa_sp_first
+                    else self.num_attention_heads_per_partition
+                )
+                m_splits_v = [math.prod(core_attn_out.size()[:-2])] * num_heads_out
+                core_attn_out_permute = core_attn_out.movedim(-2, 0).contiguous()
+                core_attn_out, _ = self.linear_kv_up_proj_absorb_output(
+                    core_attn_out_permute, m_splits_v
+                )
+                core_attn_out = core_attn_out.movedim(0, -2)
+            core_attn_out = core_attn_out.flatten(-2, -1).contiguous()
+
+        elif self.cache_mla_latents:
+            q, k, v = (query, key, value)
+            cu_query_lengths, max_seqlen_q = inference_context.cu_query_lengths()
+            cu_kv_lengths, kv_lengths, max_seqlen_k = inference_context.cu_kv_lengths()
+
+            core_attn_out = self.flash_decode_and_prefill(
+                q,
+                k,
+                v,
+                max_seqlen_q,
+                max_seqlen_k,
+                cu_query_lengths,
+                cu_kv_lengths,
+                kv_lengths,
+                block_table,
+            )
+            if not inference_context.is_decode_only():
+                core_attn_out = rearrange(core_attn_out, "s b h d -> s b (h d)")
 
         if self.cache_mla_latents and inference_context.is_decode_only():
             core_attn_out = torch.einsum("sbhc,hdc->sbhd", core_attn_out, self.up_v_weight)
             core_attn_out = core_attn_out.contiguous()
             core_attn_out = core_attn_out.view(core_attn_out.size(0), core_attn_out.size(1), -1)
-
-        if self.padding_v_head_dim:
-            _prefix = core_attn_out.shape[:-1]
-            core_attn_out = core_attn_out.reshape(*_prefix, -1, self.v_channels)
-            core_attn_out = core_attn_out[..., : self.config.v_head_dim].reshape(*_prefix, -1)
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
             core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
@@ -1017,15 +916,10 @@ class MLASelfAttentionFused(MLASelfAttention):
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
             self.qkv_up_checkpoint = None
 
-        if self.offload_attn_proj:
-            core_attn_out = fine_grained_offloading_group_start(core_attn_out, name="attn_proj")
-        with get_fine_grained_offloading_context(self.offload_attn_proj):
+        proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
+        with proj_manager as core_attn_out:
             output, bias = self.linear_proj(core_attn_out)
-        if self.offload_attn_proj:
-            output, bias = fine_grained_offloading_group_commit(
-                output, bias, name="attn_proj", forced_released_tensors=[core_attn_out]
-            )
-
+        output = proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
         return output, bias
 
     def get_query_key_value_tensors(
@@ -1058,15 +952,13 @@ class MLASelfAttentionFused(MLASelfAttention):
             inference_context, None, hidden_states, self.config, packed_seq_params
         )
 
-        # Calculate position embedding offset for chunkpipe
+        chunk = get_decoder_chunk()
+        positions = chunk.rotary_positions if chunk is not None else None
         pos_emb_offset = 0
-        if self.config.enable_chunkpipe:
-            ck_fwd_mic = self.config.chunkpipe_forward_microbatch % self.num_chunks_per_seq
-            if not self.config.chunkpipe_forward:
-                ck_fwd_mic = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-            # Start token index of this chunk = prefix-sum offset.
-            # Uniform mode: cu_chunks[ck_fwd_mic] == ck_fwd_mic * chunksize.
-            pos_emb_offset = self.config.cu_chunks[ck_fwd_mic]
+        if positions is not None:
+            rotary_seq_len = chunk.rotary_length
+        elif chunk is not None:
+            pos_emb_offset = chunk.start
 
         mscale = 1.0
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
@@ -1082,6 +974,8 @@ class MLASelfAttentionFused(MLASelfAttention):
             else:
                 rotary_pos_emb, mscale = self.rotary_pos_emb(
                     rotary_seq_len, offset=pos_emb_offset, packed_seq=packed_seq)
+        if positions is not None:
+            rotary_pos_emb = rotary_pos_emb.index_select(0, positions[chunk.start:chunk.end])
 
         if packed_seq_params is not None:
             if packed_seq_params.cu_seqlens_q_padded is not None:
@@ -1152,7 +1046,7 @@ class MLASelfAttentionFused(MLASelfAttention):
 
             k_pos_emb_local = torch.unsqueeze(k_pos_emb, -2)
 
-            if self.config.sequence_parallel and not self.config.enable_chunkpipe:
+            if self.config.sequence_parallel:
                 kv_compressed = gather_from_sequence_parallel_region(kv_compressed)
 
             q_len = q.size()[0]
@@ -1224,9 +1118,7 @@ class MLASelfAttentionFused(MLASelfAttention):
                 elif packed_seq_params is None or self.config.context_parallel_size == 1:
                     if self.use_dsa_sp_first:
                         if packed_seq_params is not None:
-                            # Packed-seq + SP-first: pass the full rotary_pos_emb as freqs,
-                            # because per-fragment offsets (from shard_packed_cu_seqlens_for_sp_rank)
-                            # will index into it to get the correct within-sequence positions.
+                            # Packed SP selects the full table's document positions below.
                             rotary_pos_emb_q = rotary_pos_emb
                         else:
                             rope_offset = parallel_state.get_tensor_model_parallel_rank() * q_len
@@ -1245,28 +1137,28 @@ class MLASelfAttentionFused(MLASelfAttention):
                 # TP size, but cu_seqlens_q still describes the full packed sequence.
                 # Shard cu_seqlens to match the local token range on this TP rank,
                 # and pass per-fragment offsets so RoPE uses the correct global positions.
-                cu_seqlens_q_rope = cu_seqlens_q
-                rope_extra_kwargs_q = {}
-                if self.use_dsa_sp_first and cu_seqlens_q is not None:
-                    tp_rank = parallel_state.get_tensor_model_parallel_rank()
-                    tp_size = parallel_state.get_tensor_model_parallel_world_size()
-                    if tp_size > 1:
-                        cu_seqlens_q_rope, offsets_q = shard_packed_cu_seqlens_for_sp_rank(
-                            cu_seqlens_q,
-                            sp_rank=tp_rank,
-                            sp_world_size=tp_size,
-                        )
-                        rope_extra_kwargs_q["offsets"] = offsets_q
+                sp_sliced = (
+                    self.use_dsa_sp_first and cu_seqlens_q is not None
+                    and self.pg_collection.tp.size() > 1
+                )
+                if sp_sliced:
+                    rotary_pos_emb_q = select_packed_sp_rotary_rows(
+                        rotary_pos_emb_q, cu_seqlens_q, q_pos_emb.size(0),
+                        self.pg_collection.tp, self.pg_collection.cp,
+                    )
+                    q_pos_emb = q_pos_emb.unsqueeze(1)
 
                 q_pos_emb = apply_rotary_pos_emb(
                     q_pos_emb,
                     rotary_pos_emb_q,
                     config=self.config,
-                    cu_seqlens=cu_seqlens_q_rope,
+                    cu_seqlens=None if sp_sliced else cu_seqlens_q,
                     mscale=mscale,
                     cp_group=self.pg_collection.cp,
-                    **rope_extra_kwargs_q,
+                    mla_rotary_interleaved=True,
                 )
+                if sp_sliced:
+                    q_pos_emb = q_pos_emb.squeeze(1)
                 k_pos_emb_local = apply_rotary_pos_emb(
                     k_pos_emb_local,
                     rotary_pos_emb_k,
@@ -1274,35 +1166,8 @@ class MLASelfAttentionFused(MLASelfAttention):
                     cu_seqlens=cu_seqlens_kv,
                     mscale=mscale,
                     cp_group=self.pg_collection.cp,
+                    mla_rotary_interleaved=True,
                 )
-
-                # Chunkpipe: register gradient hooks and cache KV
-                if self.config.enable_chunkpipe:
-                    def kv_compressed_hook_fn(grad):
-                        """Hook function to combine compressed KV gradients from subsequent chunk."""
-                        chunks_in_current_sequence = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-                        if chunks_in_current_sequence == self.num_chunks_per_seq - 1:
-                            return grad
-                        else:
-                            grad_from_prev_chunk = self.kv_compressed_cache_grad.pop(chunks_in_current_sequence)
-                            return grad + grad_from_prev_chunk
-                    
-                    def key_pos_emb_hook_fn(grad):
-                        """Hook function to combine key position embedding gradients from subsequent chunk."""
-                        chunks_in_current_sequence = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-                        if chunks_in_current_sequence == self.num_chunks_per_seq - 1:
-                            return grad
-                        else:
-                            grad_from_prev_chunk = self.key_pos_emb_cache_grad.pop(chunks_in_current_sequence)
-                            return grad + grad_from_prev_chunk
-
-                    if self.is_enable_grad_chunkpipe():
-                        kv_compressed.register_hook(kv_compressed_hook_fn)
-                        k_pos_emb_local.register_hook(key_pos_emb_hook_fn)
-                    self.append_chunk_key_value_cache_mla(kv_compressed, k_pos_emb_local)
-
-                    if self.config.sequence_parallel:
-                        kv_compressed = gather_from_sequence_parallel_region(kv_compressed)
 
                 kv_cached = torch.cat([kv_compressed, k_pos_emb_local.squeeze(1)], dim=-1)
 
@@ -1310,7 +1175,6 @@ class MLASelfAttentionFused(MLASelfAttention):
                 if self.absorb_backend == "torch":
                     k_up, _ = self._get_kv_up_slices()
                     q_content = torch.einsum("...hd,hdk->...hk", q_no_pe, k_up)
-                    q_content = q_content.squeeze(1) if packed_seq_params is not None else q_content
                 else:
                     q_no_pe_4d = q_no_pe.unsqueeze(1) if q_no_pe.ndim == 3 else q_no_pe
                     q_content, _ = self.linear_kv_up_proj_absorb_q(

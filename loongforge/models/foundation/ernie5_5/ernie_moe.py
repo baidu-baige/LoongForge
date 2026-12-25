@@ -34,17 +34,19 @@ class Ernie55Router(TopKRouter):
             value = value.float()
             return F.linear(value, self.weight).sigmoid() + F.linear(value, self.weight_1).sigmoid()
 
-    def routing(self, logits, input_ids=None):
-        scores = self.apply_z_loss(logits.reshape(-1, self.config.num_moe_experts))
+    def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
+        scores = self.apply_z_loss(
+            logits.reshape(-1, self.config.num_moe_experts),
+            padding_mask=padding_mask.reshape(-1) if padding_mask is not None else None,
+        )
         indices = torch.topk(scores + self.expert_bias, self.topk, dim=-1).indices
         probabilities = scores.gather(-1, indices)
         if self.config.norm_topk_prob and self.topk > 1:
             probabilities = probabilities / (probabilities.sum(-1, keepdim=True) + 1e-20)
         probabilities = probabilities * self.routed_scaling_factor_param[indices]
         routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(-1, indices, True)
-        if self.config.moe_router_bias_update_rate and torch.is_grad_enabled():
-            with torch.no_grad():
-                self.local_tokens_per_expert += routing_map.sum(0)
+        if self.config.moe_router_bias_update_rate:
+            self._apply_expert_bias(routing_map, padding_mask=padding_mask)
         return torch.zeros_like(scores).scatter(-1, indices, probabilities), routing_map
 
 
@@ -62,7 +64,10 @@ class Ernie55LatentProjection(torch.nn.Module):
 
 
 class Ernie55MoELayer(MoELayer):
-    def __init__(self, config, submodules, layer_number=None, pg_collection=None, is_mtp_layer=False):
+    def __init__(
+        self, config, submodules, layer_number=None, pg_collection=None, is_mtp_layer=False,
+        hash_moe_layer_threshold=None, name=None,
+    ):
         if pg_collection is None:
             pg_collection = get_default_pg_collection()
         super().__init__(
@@ -71,12 +76,8 @@ class Ernie55MoELayer(MoELayer):
             layer_number=layer_number,
             pg_collection=pg_collection,
             is_mtp_layer=is_mtp_layer,
-        )
-        self.router = Ernie55Router(
-            config,
-            pg_collection=pg_collection,
-            layer_number=layer_number,
-            is_mtp_layer=is_mtp_layer,
+            hash_moe_layer_threshold=hash_moe_layer_threshold,
+            name=name,
         )
         self.fc1_latent_proj = None
         self.fc2_latent_proj = None
@@ -103,23 +104,24 @@ class Ernie55MoELayer(MoELayer):
         ordered.update((name, module) for name, module in self._modules.items() if name not in ordered)
         self._modules = ordered
 
-    def forward(self, hidden_states, input_ids=None):
+    def forward(self, hidden_states, padding_mask=None, input_ids=None, packed_seq_params=None):
         # BF16 input gradients depend on the shared/router/latent branch order.
         shared = self.shared_experts_compute(hidden_states)
-        probabilities, routing_map = self.router(hidden_states, input_ids=input_ids)
+        if padding_mask is not None:
+            padding_mask = padding_mask.transpose(0, 1).bool()
+        probabilities, routing_map = self.router(
+            hidden_states, padding_mask=padding_mask, input_ids=input_ids, packed_seq_params=packed_seq_params
+        )
         latent = self.fc1_latent_proj(hidden_states) if self.fc1_latent_proj is not None else hidden_states
-        metadata = self.token_dispatcher.preprocess(routing_map)
-        tokens, probabilities = self.token_dispatcher.dispatch_preprocess(latent, probabilities, metadata)
-        tokens, probabilities = self.dispatch(tokens, probabilities, metadata)
-        tokens, counts, probabilities = self.pre_routed_experts_compute(tokens, probabilities, metadata)
-        output, bias = self.routed_experts_compute(tokens, counts, probabilities)
-        output = self.post_routed_experts_compute(output, metadata)
-        output = self.combine(output, metadata)
-        output = self.post_combine(output, metadata, None)
+        tokens, probabilities = self.token_dispatcher.dispatch_preprocess(latent, routing_map, probabilities)
+        tokens, probabilities = self.dispatch(tokens, probabilities)
+        output, bias = self.routed_experts_compute(tokens, probabilities)
+        output = self.combine(output)
+        output = self.token_dispatcher.combine_postprocess(output)
         if self.fc2_norm is not None:
             output = self.fc2_norm(output)
         if self.fc2_latent_proj is not None:
             output = self.fc2_latent_proj(output)
         if shared is not None:
             output = output + shared
-        return output, bias
+        return self.token_dispatcher.finalize_layer_output(output), bias
