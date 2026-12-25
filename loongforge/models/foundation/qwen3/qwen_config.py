@@ -5,6 +5,10 @@
 
 from typing import List
 from dataclasses import dataclass
+
+import torch
+from megatron.core.transformer.enums import AttnBackend
+
 from loongforge.models.common.base_model_config import BaseModelConfig
 from loongforge.models.catalog import LanguageModelFamilies
 
@@ -41,3 +45,14 @@ class Qwen3Config(BaseModelConfig):
     model_type = LanguageModelFamilies.QWEN3
     word_embeddings_for_head: str = "lm_head"
 
+    @property
+    def sft_uses_implicit_causal_mask(self) -> bool:
+        """Allow an all-valid batch to use the default spec's causal TE mask."""
+        return (
+            self.model_spec is None
+            and self.transformer_impl == "transformer_engine"
+            and self.attention_backend == AttnBackend.auto
+            and self.cuda_graph_impl == "none"
+            and not self.mtp_num_layers
+            and torch.version.cuda is not None
+        )

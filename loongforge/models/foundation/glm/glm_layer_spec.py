@@ -83,11 +83,13 @@ def _get_glm_layer_with_te_spec(
                 attention_submodules = DSAttentionSubmodules
             # Use Omni optimized fused implementation of DSA, which has better performance.
             else:
-                from loongforge.models.common.experimental_attention_variant import (
+                from loongforge.models.common.experimental_attention_variant.dsa_fused import (
                     DSAIndexerFused,
                     DSAIndexerFusedSubmodules,
                     DSAttentionFused,
                     DSAttentionFusedSubmodules,
+                )
+                from loongforge.models.common.experimental_attention_variant.multi_latent_attention import (
                     MLASelfAttentionFused,
                 )
                 indexer_module = DSAIndexerFused

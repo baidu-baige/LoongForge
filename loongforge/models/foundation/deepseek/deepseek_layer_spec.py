@@ -6,6 +6,7 @@
 
 """Deepseek layer spec."""
 
+from functools import partial
 from typing import Tuple, Optional
 from omegaconf import ListConfig
 
@@ -29,9 +30,10 @@ from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttentionSubmodules,
 )
 
-from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
+from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
+from megatron.core.transformer.transformer_layer import MlpBuilder
 from megatron.core.enums import Fp8Recipe
 
 from loongforge.models.dispatch import multiacc_modules
@@ -83,11 +85,13 @@ def _get_deepseek_layer_with_te_spec(
                 attention_submodules = DSAttentionSubmodules
             # Use Omni optimized fused implementation of DSA, which has better performance.
             else:
-                from loongforge.models.common.experimental_attention_variant import (
+                from loongforge.models.common.experimental_attention_variant.dsa_fused import (
                     DSAIndexerFused,
                     DSAIndexerFusedSubmodules,
                     DSAttentionFused,
                     DSAttentionFusedSubmodules,
+                )
+                from loongforge.models.common.experimental_attention_variant.multi_latent_attention import (
                     MLASelfAttentionFused,
                 )
                 indexer_module = DSAIndexerFused
@@ -153,13 +157,13 @@ def _get_deepseek_layer_with_te_spec(
 def _get_mlp_module_spec(
     num_experts: int=None,
     moe_grouped_gemm: bool=False
-) -> ModuleSpec:
+) -> MlpBuilder:
     """Helper function to get module spec for MLP/MoE"""
 
     if num_experts is None:
         # Dense MLP w/ TE modules.
-        return ModuleSpec(
-            module=MLP,
+        return partial(
+            MLP.as_mlp_submodule,
             submodules=MLPSubmodules(
                 linear_fc1=multiacc_modules.TEColumnParallelLinear,
                 linear_fc2=multiacc_modules.TERowParallelLinear,
@@ -171,11 +175,13 @@ def _get_mlp_module_spec(
         # use TEGroupedLinear
         assert multiacc_modules.TEColumnParallelGroupedLinear is not None
         expert_module = TEGroupedMLP
+        expert_submodules = GroupedMLPSubmodules
         linear_fc1 = multiacc_modules.TEColumnParallelGroupedLinear
         linear_fc2 = multiacc_modules.TERowParallelGroupedLinear
 
     else:
         expert_module = SequentialMLP
+        expert_submodules = MLPSubmodules
         linear_fc1 = multiacc_modules.TEColumnParallelLinear
         linear_fc2 = multiacc_modules.TERowParallelLinear
 
@@ -183,20 +189,20 @@ def _get_mlp_module_spec(
     shared_linear_fc1 = multiacc_modules.TEColumnParallelLinear
     shared_linear_fc2 = multiacc_modules.TERowParallelLinear
 
-    return ModuleSpec(
-        module=MoELayer,
+    return partial(
+        MoELayer,
         submodules=MoESubmodules(
-            shared_experts=ModuleSpec(
-                module=SharedExpertMLP,
-                params={"gate": False},
+            shared_experts=partial(
+                SharedExpertMLP,
+                gate=False,
                 submodules=MLPSubmodules(
                     linear_fc1=shared_linear_fc1,
                     linear_fc2=shared_linear_fc2,
                 ),
             ),
-            experts=ModuleSpec(
-                module=expert_module,
-                submodules=MLPSubmodules(
+            experts=partial(
+                expert_module,
+                submodules=expert_submodules(
                     linear_fc1=linear_fc1,
                     linear_fc2=linear_fc2,
                 ),

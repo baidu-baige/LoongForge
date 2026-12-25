@@ -9,7 +9,19 @@ from functools import cache
 
 import torch
 from torch import nn
-from megatron.legacy.model.rms_norm import RMSNorm
+
+
+class RMSNorm(nn.Module):
+    """K3 checkpoint RMS norm with FP32 accumulation and an unshifted scale."""
+
+    def __init__(self, hidden_size: int, eps: float):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        normalized = torch.nn.functional.rms_norm(inputs.float(), self.weight.shape, eps=self.eps)
+        return normalized.to(inputs.dtype) * self.weight
 
 
 def kda(
@@ -25,11 +37,10 @@ def kda(
     cu_seqlens: torch.Tensor | None = None,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run Kimi Delta Attention while preserving packed-sequence boundaries.
 
-    The q/k L2 norm, the gate transform and sigmoid(beta) all happen inside the
-    kernel, so callers must not apply them.
+    The q/k L2 norm and gate transform run inside FLA. The caller supplies sigmoid(beta).
 
     ``initial_state`` / ``output_final_state`` carry the recurrent boundary state
     across ChunkPipe chunks.  When ``output_final_state`` is True, returns
@@ -37,7 +48,7 @@ def kda(
     """
     from fla.ops.kda import chunk_kda
 
-    _drop_broken_hopper_autotune()
+    _configure_kda_kernels()
     output, final_state = chunk_kda(
         q=q,
         k=k,
@@ -110,14 +121,25 @@ def attn_res_aggregate(
 def sum_grads_across_tp(module: nn.Module) -> None:
     """Mark replicated parameters for TP gradient reduction."""
     for parameter in module.parameters():
-        parameter.allreduce_gradients_across_tp_domain = True
+        parameter.sum_gradients_across_tp_domain = True
 
 
 @cache
-def _drop_broken_hopper_autotune() -> None:
-    """Drop an invalid Hopper autotune choice."""
+def _configure_kda_kernels() -> None:
+    """Use the Triton KDA backward with the pinned TileLang, and filter Hopper autotuning."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    from fla.ops.kda.backends.tilelang import KDATileLangBackend
     from fla.ops.kda.chunk_bwd import chunk_kda_bwd_kernel_wy_dqkg_fused
     from fla.utils import IS_NVIDIA_HOPPER
+
+    # FLA 0.5.2 expects four symbols from T.dynamic("T, NT, total_h, N_seqs").
+    # TileLang 0.1.7.post1 returns one. Respect an explicit FLA_TILELANG override.
+    try:
+        if version("tilelang") == "0.1.7.post1":
+            KDATileLangBackend.default_enable = False
+    except PackageNotFoundError:
+        pass
 
     if not IS_NVIDIA_HOPPER:
         return

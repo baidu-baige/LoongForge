@@ -321,7 +321,7 @@ class GatedDeltaNet(HuggingFaceModule):
             hidden_states = gather_from_sequence_parallel_region(hidden_states)
         
         cu_seqlens = None if packed_seq_params is None else packed_seq_params.cu_seqlens_q
-        cu_seqlens_cpu = None if packed_seq_params is None else packed_seq_params.cu_seqlens_cpu
+        cu_seqlens_cpu = getattr(packed_seq_params, "cu_seqlens_cpu", None)
         hidden_states = hidden_states.transpose(0, 1).contiguous() # [S, B, D] -> [B, S, D]
         if attention_mask is not None:
             if attention_mask.dim() >= 3 and attention_mask.shape[2] > 1: # [B, 1, S, S]

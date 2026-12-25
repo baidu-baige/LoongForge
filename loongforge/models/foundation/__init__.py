@@ -1,42 +1,54 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""foundation models"""
+"""Resolve foundation models and their Transformers registrations on demand."""
 
-from transformers import AutoModel
+from functools import cache
+from importlib import import_module
 
-from .qwen2 import Qwen2Model, Qwen2Config
-from .qwen3 import Qwen3Model, Qwen3Config
-from .qwen3_5 import Qwen35Model, Qwen35Config
-from .qwen3_next import Qwen3NextModel, Qwen3NextConfig
-from .kimi_k3 import KimiK3Model, KimiK3Config
-from .deepseek import DeepseekConfig, DeepseekModelWithMTP
-from .deepseek_v4 import DeepseekV4Config, DeepseekV4Model
-from .deepseek_v41 import DeepseekV41Config, DeepseekV41Model
-from .mimo import MimoConfig, MimoModelWithMTP
-from .minimax import MinimaxConfig, MinimaxModelWithMTP
-from .llama import LLaMAConfig, LLaMAModel
-from .internlm import InternLMModel, InternLMConfig
+from transformers import AutoModel, PretrainedConfig
 
-from .ernie4_5_vl import ErnieMoeModel, ErnieMoeConfig
-from .ernie5_5 import Ernie55Config, Ernie55Model
-from .glm import GlmConfig, GlmModelWithMTP
-from .glm5_next import Glm5NextConfig, Glm5NextModel
-# The config name should not be the same as the huggingface config name
-# or we can use exist_ok flag?
-AutoModel.register(Qwen2Config, Qwen2Model, exist_ok=True)  # overwrite existing Qwen2Config
-AutoModel.register(Qwen3Config, Qwen3Model, exist_ok=True)  # overwrite existing Qwen3Config
-AutoModel.register(Qwen3NextConfig, Qwen3NextModel, exist_ok=True)
-AutoModel.register(KimiK3Config, KimiK3Model, exist_ok=True)
-AutoModel.register(Qwen35Config, Qwen35Model, exist_ok=True)
-AutoModel.register(GlmConfig, GlmModelWithMTP, exist_ok=True)
-AutoModel.register(Glm5NextConfig, Glm5NextModel, exist_ok=True)
-AutoModel.register(InternLMConfig, InternLMModel)
-AutoModel.register(DeepseekConfig, DeepseekModelWithMTP)
-AutoModel.register(DeepseekV4Config, DeepseekV4Model, exist_ok=True)
-AutoModel.register(DeepseekV41Config, DeepseekV41Model, exist_ok=True)
-AutoModel.register(MimoConfig, MimoModelWithMTP)
-AutoModel.register(MinimaxConfig, MinimaxModelWithMTP)
-AutoModel.register(LLaMAConfig, LLaMAModel)
-AutoModel.register(ErnieMoeConfig, ErnieMoeModel)
-AutoModel.register(Ernie55Config, Ernie55Model)
+
+_MODELS = (
+    ("qwen2", "Qwen2Config", "Qwen2Model"),
+    ("qwen3", "Qwen3Config", "Qwen3Model"),
+    ("qwen3_5", "Qwen35Config", "Qwen35Model"),
+    ("qwen3_next", "Qwen3NextConfig", "Qwen3NextModel"),
+    ("kimi_k3", "KimiK3Config", "KimiK3Model"),
+    ("deepseek", "DeepseekConfig", "DeepseekModelWithMTP"),
+    ("deepseek_v4", "DeepseekV4Config", "DeepseekV4Model"),
+    ("deepseek_v41", "DeepseekV41Config", "DeepseekV41Model"),
+    ("mimo", "MimoConfig", "MimoModelWithMTP"),
+    ("minimax", "MinimaxConfig", "MinimaxModelWithMTP"),
+    ("llama", "LLaMAConfig", "LLaMAModel"),
+    ("internlm", "InternLMConfig", "InternLMModel"),
+    ("ernie4_5_vl", "ErnieMoeConfig", "ErnieMoeModel"),
+    ("ernie5_5", "Ernie55Config", "Ernie55Model"),
+    ("glm", "GlmConfig", "GlmModelWithMTP"),
+    ("glm5_next", "Glm5NextConfig", "Glm5NextModel"),
+)
+
+
+@cache
+def _register(module_name: str, config_name: str, model_name: str):
+    module = import_module(f".{module_name}", __name__)
+    config_class = getattr(module, config_name)
+    model_class = getattr(module, model_name)
+    AutoModel.register(config_class, model_class, exist_ok=True)
+    return config_class, model_class
+
+
+def register_foundation_model(config: PretrainedConfig) -> None:
+    """Register a foundation model whose config was constructed by Hydra."""
+    for module_name, config_name, model_name in _MODELS:
+        if type(config).__name__ == config_name:
+            _register(module_name, config_name, model_name)
+            return
+
+
+def __getattr__(name):
+    for module_name, config_name, model_name in _MODELS:
+        if name == config_name or name == model_name:
+            config, model = _register(module_name, config_name, model_name)
+            return config if name == config_name else model
+    raise AttributeError(name)

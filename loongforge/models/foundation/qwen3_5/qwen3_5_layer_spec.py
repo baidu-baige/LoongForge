@@ -26,7 +26,6 @@ from loongforge.models.foundation.qwen3_next.gated_deltanet import Qwen3NextRMSN
 from loongforge.models.foundation.qwen3_next.gated_attention import Qwen3NextSelfAttention
 from loongforge.models.foundation.qwen3_next.qwen3_next_layer_spec import (
     get_local_layer_specs,
-    get_moe_module_spec,
 )
 
 try:
@@ -70,16 +69,9 @@ def get_qwen3_5_transformer_layer_spec(config, vp_stage=None):
         moe_grouped_gemm=config.moe_grouped_gemm,
         qk_layernorm=config.qk_layernorm,
         multi_latent_attention=config.multi_latent_attention,
-        moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
     )
 
-    if is_dense:
-        mlp = _get_dense_mlp_module_spec()
-    else:
-        mlp = get_moe_module_spec(
-            num_experts=config.num_moe_experts,
-            moe_grouped_gemm=config.moe_grouped_gemm,
-        )
+    dense_mlp = _get_dense_mlp_module_spec() if is_dense else None
 
     # Build per-layer specs based on layer_types pattern
     layer_types = [
@@ -90,7 +82,6 @@ def get_qwen3_5_transformer_layer_spec(config, vp_stage=None):
     layer_specs = []
     for layer_type in layer_types:
         layer_spec = deepcopy(base_layer_spec)
-        mlp_spec = deepcopy(mlp)
 
         if layer_type == 'linear_attention':
             layer_spec.submodules.self_attention.module = GatedDeltaNet
@@ -106,6 +97,7 @@ def get_qwen3_5_transformer_layer_spec(config, vp_stage=None):
         # For MoE models, the base spec already provides a non-IdentityOp pre_mlp_layernorm.
         if is_dense:
             layer_spec.submodules.pre_mlp_layernorm = layer_norm_impl
+            layer_spec.submodules.mlp = deepcopy(dense_mlp)
         elif hasattr(layer_spec.submodules,
                      'pre_mlp_layernorm') and layer_spec.submodules.pre_mlp_layernorm is not IdentityOp:
             layer_spec.submodules.pre_mlp_layernorm = layer_norm_impl
@@ -114,7 +106,6 @@ def get_qwen3_5_transformer_layer_spec(config, vp_stage=None):
         if hasattr(layer_spec.submodules.self_attention.submodules, 'k_layernorm'):
             layer_spec.submodules.self_attention.submodules.k_layernorm = layer_norm_impl
 
-        layer_spec.submodules.mlp = mlp_spec
         layer_specs.append(layer_spec)
 
     # Slice layer specs for pipeline parallelism
