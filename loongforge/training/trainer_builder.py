@@ -6,7 +6,8 @@
 import logging
 from collections.abc import Callable
 
-from loongforge.models.catalog import TrainingEngine
+from loongforge.models.catalog import DiffusionModelFamilies, LanguageModelFamilies, TrainingEngine, VisionLanguageModelFamilies
+from loongforge.training import TrainingPhase
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -16,15 +17,30 @@ def _megatron():
     """Parse Megatron arguments and load the built-in Megatron recipes."""
     logging.basicConfig(level=logging.WARNING)
     from loongforge.engines.megatron.parser import parse_train_args
-
     args = parse_train_args()
-    from loongforge.training.llm import pretrain_llm  # noqa: F401
-    from loongforge.training.vlm import pretrain_vlm  # noqa: F401
-    from loongforge.training.llm import sft_llm  # noqa: F401
-    from loongforge.training.vlm import sft_vlm, sft_internvl, sft_ernie  # noqa: F401
-    from loongforge.training.diffusion import pretrain_wan, pretrain_qwen_image  # noqa: F401
-    from loongforge.training.vlm import pretrain_deepseek_v41  # noqa: F401 - registers family-specific recipes
-    return args.model_family, args.training_phase, (args,)
+    family, phase = args.model_family, args.training_phase
+    if family in LanguageModelFamilies.names():
+        from loongforge.training import llm  # noqa: F401 - registers the LLM pretrain recipe
+
+        if phase == TrainingPhase.SFT:
+            from loongforge.training.llm import sft_llm  # noqa: F401
+    elif family in VisionLanguageModelFamilies.names():
+        if family == VisionLanguageModelFamilies.DEEPSEEK_V41:
+            from loongforge.training.vlm import pretrain_deepseek_v41  # noqa: F401
+        elif phase == TrainingPhase.PRETRAIN:
+            from loongforge.training.vlm import pretrain_vlm  # noqa: F401
+        else:
+            from loongforge.training.vlm import sft_vlm  # noqa: F401 - load the default first
+
+            if family == VisionLanguageModelFamilies.INTERN_VL:
+                from loongforge.training.vlm import sft_internvl  # noqa: F401
+            elif family == VisionLanguageModelFamilies.ERNIE4_5_VL:
+                from loongforge.training.vlm import sft_ernie  # noqa: F401
+    elif family == DiffusionModelFamilies.QWEN_IMAGE:
+        from loongforge.training.diffusion import pretrain_qwen_image  # noqa: F401
+    elif family in DiffusionModelFamilies.names():
+        from loongforge.training.diffusion import pretrain_wan  # noqa: F401
+    return family, phase, (args,)
 
 
 def _torch():

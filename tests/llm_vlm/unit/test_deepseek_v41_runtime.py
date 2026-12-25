@@ -81,6 +81,7 @@ def test_config_accepts_virtual_pipeline_parallelism():
 def test_moe_spec_reuses_mcore_and_keeps_config_unchanged(monkeypatch):
     from megatron.core.models.backends import LocalSpecProvider
     from megatron.core.transformer.moe.experts import SequentialMLP
+    from megatron.core.transformer.spec_utils import get_submodules
 
     from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_layer_spec import get_deepseek_v41_moe_spec
@@ -98,16 +99,17 @@ def test_moe_spec_reuses_mcore_and_keeps_config_unchanged(monkeypatch):
         activation_func_clamp_value=10.0,
     )
     spec = get_deepseek_v41_moe_spec(config, LocalSpecProvider())
-    assert spec.module is DeepseekV41MoELayer
-    assert spec.submodules.shared_experts.module is ClampedSwiGLUSharedExpertMLP
-    assert spec.submodules.experts.module is DeepseekV41SequentialMLP
+    submodules = get_submodules(spec)
+    assert spec.func is DeepseekV41MoELayer
+    assert submodules.shared_experts.func is ClampedSwiGLUSharedExpertMLP
+    assert submodules.experts.func is DeepseekV41SequentialMLP
     captured = {}
 
-    def initialize(self, num_local_experts, config, submodules, pg_collection):
+    def initialize(self, num_local_experts, config, submodules, pg_collection, name=None):
         captured.update(config=config, activation=submodules.activation_func)
 
     monkeypatch.setattr(SequentialMLP, "__init__", initialize)
-    DeepseekV41SequentialMLP(1, config, spec.submodules.experts.submodules)
+    DeepseekV41SequentialMLP(1, config, get_submodules(submodules.experts))
     assert config.use_te_activation_func is False
     assert captured["config"] is not config
     assert captured["config"].use_te_activation_func is True
@@ -133,8 +135,9 @@ def single_rank_mcore(tmp_path_factory):
 @pytest.mark.parametrize("fusion", (False, True))
 def test_shared_experts_round_once(single_rank_mcore, family, fusion):
     from megatron.core.models.backends import LocalSpecProvider
+    from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
-    from megatron.core.transformer.spec_utils import build_module
+    from megatron.core.transformer.spec_utils import get_submodules
     from megatron.core.transformer.transformer_config import TransformerConfig
     from torch.nn.functional import silu
 
@@ -155,19 +158,19 @@ def test_shared_experts_round_once(single_rank_mcore, family, fusion):
     )
     backend = LocalSpecProvider()
     if family == "deepseek_v4":
-        for module_name in ("deep_gemm", "flashinfer", "lightning_indexer_bwd"):
-            pytest.importorskip(module_name)
-        from loongforge.models.foundation.deepseek_v4.deepseek_v4_layer_spec import (
-            _get_mlp_module_spec_for_backend,
-        )
+        from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
+        from loongforge.models.foundation.deepseek_v4.deepseek_v4_model import _with_clamped_shared_expert
 
-        spec = _get_mlp_module_spec_for_backend(backend, num_experts=config.num_moe_experts)
+        spec = _with_clamped_shared_expert(
+            get_moe_module_spec_for_backend(backend, num_experts=config.num_moe_experts)
+        )
     else:
         from loongforge.models.foundation.deepseek_v41.deepseek_v41_layer_spec import get_deepseek_v41_moe_spec
 
         spec = get_deepseek_v41_moe_spec(config, backend)
-    shared = spec.submodules.shared_experts
-    expert = build_module(shared, config=config)
+    shared = get_submodules(spec).shared_experts
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    expert = shared(config=config, gate=False, pg_collection=groups)
     with torch.no_grad():
         expert.linear_fc1.weight.zero_()
         expert.linear_fc1.weight[:, 0] = torch.tensor([12, -12, 0.5, -0.5, 12, -12, 3, -3])
@@ -177,7 +180,7 @@ def test_shared_experts_round_once(single_rank_mcore, family, fusion):
     gate, up = expert.linear_fc1(values)[0].chunk(2, dim=-1)
     expected = (silu(gate.float().clamp(max=10)) * up.float().clamp(-10, 10)).to(values.dtype)
     assert isinstance(expert, SharedExpertMLP)
-    baseline = SharedExpertMLP(config, shared.submodules, **shared.params)
+    baseline = SharedExpertMLP(config, get_submodules(shared), gate=False, pg_collection=groups)
     baseline.load_state_dict(expert.state_dict())
     assert torch.equal(baseline(values), expected) is fusion
     assert not config.use_te_activation_func

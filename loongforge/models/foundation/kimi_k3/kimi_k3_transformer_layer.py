@@ -83,9 +83,7 @@ class KimiK3TransformerLayer(TransformerLayer):
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply attention, MLP/MoE, and AttnRes state updates."""
-        # MLP and MoE in Loong-Megatron reject padding_mask; the argument stays
-        # on this layer only to satisfy the scheduler's calling contract.
-        del context_mask, input_ids, padding_mask, kwargs
+        del context_mask, kwargs
         layer_idx = self.layer_number - 1
 
         if context is not None:
@@ -144,7 +142,13 @@ class KimiK3TransformerLayer(TransformerLayer):
             self.mlp_res_proj,
             self.pre_mlp_layernorm,
         )
-        prefix_sum = prefix_sum + _add_bias(self.mlp(mlp_input))
+        if self.is_moe_layer:
+            mlp_output = self.mlp(
+                mlp_input, padding_mask=padding_mask, input_ids=input_ids, packed_seq_params=packed_seq_params,
+            )
+        else:
+            mlp_output = self.mlp(mlp_input)
+        prefix_sum = prefix_sum + _add_bias(mlp_output)
 
         if self.is_last_layer:
             prefix_sum = attn_res_aggregate(

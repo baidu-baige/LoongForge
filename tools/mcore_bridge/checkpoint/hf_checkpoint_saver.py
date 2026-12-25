@@ -6,13 +6,9 @@ HF Checkpoint Online Saving for Training
 Implements online saving of model to HF checkpoint format based on tools/mcore_bridge modules
 """
 import os
-import sys
 import json
 from typing import Optional
 import shutil
-
-# Add project root to Python path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 import torch
 import torch.distributed as dist
@@ -25,10 +21,10 @@ from mcore_bridge.core.tp_gather import TPGather
 from mcore_bridge.checkpoint.hf_checkpoint_converter import HfCheckpointConverter
 from mcore_bridge.utils import time_checkpoint_operation
 # Import the utility function for merging checkpoints
-from tools.mcore_checkpoint_convert.utils.utils import make_hf_sub_checkpoints, get_etp_map
-from tools.mcore_checkpoint_convert.utils.config_utils import get_yaml_config
-from tools.mcore_checkpoint_convert.huggingface.huggingface_base import is_dsv41_config
-from tools.mcore_checkpoint_convert.huggingface.huggingface_checkpoint import save_dsv41_hf_config
+from mcore_checkpoint_convert.utils.utils import make_hf_sub_checkpoints, get_etp_map
+from mcore_checkpoint_convert.utils.config_utils import get_yaml_config
+from mcore_checkpoint_convert.huggingface.huggingface_base import is_dsv41_config
+from mcore_checkpoint_convert.huggingface.huggingface_checkpoint import save_dsv41_hf_config
 
 
 def _consolidate_pp_checkpoints(save_hf_path: str, pp_size: int, original_hf_path: Optional[str] = None) -> None:
@@ -182,7 +178,7 @@ def save_hf_checkpoint_online(
 
     # Step 3: Extract model state_dict
     print_rank_0("Extracting model state_dict...")
-    from megatron.training.utils import unwrap_model
+    from megatron.core.utils import unwrap_model
 
     mem_before = 0.0
     if torch.cuda.is_available():

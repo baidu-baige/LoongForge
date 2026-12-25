@@ -13,14 +13,12 @@ from .omni_encoder_model import OmniEncoderModel
 from .utils import get_inputs_on_this_cp_rank
 from transformers.models.auto.modeling_auto import AutoModel
 from loongforge.models.common import BaseMegatronModule, BaseModelConfig
+from loongforge.models.foundation import register_foundation_model
 from megatron.core import InferenceParams, tensor_parallel
-from loongforge.engines.megatron.initialize import (
-    mpu,
-    get_encoder_dp_size,
-)
-from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_init_chunk_handler,
-)
+from megatron.core.process_groups_config import MultiModuleProcessGroupCollection
+from loongforge.engines.megatron import get_args
+from loongforge.engines.megatron.encoder_hetero_dp import align_encoder_deepstack, make_encoder_backward_hook
+from loongforge.engines.megatron.initialize import mpu
 
 class OmniCombinationModel(BaseMegatronModule):
     """Omni multimodal combination model"""
@@ -46,13 +44,16 @@ class OmniCombinationModel(BaseMegatronModule):
         seq_len_interpolation_factor: float = None,
         scatter_embedding_sequence_parallel=False,
         vp_stage: Optional[int] = None,
+        *,
+        module_process_groups: MultiModuleProcessGroupCollection,
     ) -> None:
         super().__init__(config.foundation)
         self.pre_process = pre_process
         self.post_process = post_process
         self.add_encoder = add_encoder
         self.add_decoder = add_decoder
-        self.disable_param_offloading = True
+        self.module_process_groups = module_process_groups
+        self.pg_collection = module_process_groups.get_language_model_collection()
 
         if config.image_encoder is not None and add_encoder:
             self.encoder_model = OmniEncoderModel(
@@ -63,6 +64,7 @@ class OmniCombinationModel(BaseMegatronModule):
                 scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
                 allow_missing_adapter_checkpoint=allow_missing_adapter_checkpoint,
                 vp_stage=vp_stage,
+                module_process_groups=module_process_groups,
             )
             self.vit_contexts = {}
         else:
@@ -80,6 +82,7 @@ class OmniCombinationModel(BaseMegatronModule):
             config.foundation.rotary_seq_len_interpolation_factor = seq_len_interpolation_factor
             config.foundation.untie_embeddings_and_output_weights = not share_embeddings_and_output_weights
             config.foundation.fp16_lm_cross_entropy = fp16_lm_cross_entropy
+            register_foundation_model(config.foundation)
             self.foundation_model = AutoModel.from_config(
                 config.foundation,  
                 pre_process=self.pre_process,
@@ -89,6 +92,7 @@ class OmniCombinationModel(BaseMegatronModule):
                 language_embedding=self.encoder_model.text_encoder if add_encoder else None,
                 rotary_dtype=language_rotary_dtype,
                 vp_stage=vp_stage,
+                pg_collection=self.pg_collection,
             )
         else:
             raise ValueError(
@@ -99,6 +103,11 @@ class OmniCombinationModel(BaseMegatronModule):
             self.foundation_model.share_embeddings_and_output_weights
         )
         
+    @property
+    def decoder(self):
+        """Return the language decoder for Megatron's layer schedule."""
+        return self.foundation_model.decoder
+
     def shared_embedding_or_output_weight(self):
         """Get shared embedding or output weight from foundation model.
         This is a convenience method to surface the language model's word embeddings, which is
@@ -167,19 +176,7 @@ class OmniCombinationModel(BaseMegatronModule):
 
     def preprocess_for_fine_grained_offloading(self):
         """Preprocess for fine-grained activation offloading."""
-        fine_grained_offloading_init_chunk_handler(
-            self.vp_stage, self.config.min_offloaded_tensor_size
-        )
-        if self.disable_param_offloading:
-            for param in self.foundation_model.decoder.parameters():
-                param.offloading_activation = False
-            if self.foundation_model.mtp_process:
-                for param in self.foundation_model.mtp.parameters():
-                    param.offloading_activation = False
-            if self.foundation_model.post_process:
-                for param in self.foundation_model.output_layer.parameters():
-                    param.offloading_activation = False
-            self.disable_param_offloading = False
+        self.foundation_model.preprocess_for_fine_grained_offloading()
 
     def hetero_dp_get_tensor_shape(
         self, group, src, local_rank, forward_group_id=None, tensor_name=None,
@@ -198,9 +195,9 @@ class OmniCombinationModel(BaseMegatronModule):
             if idx is not None:
                 local_tensor = local_tensor[idx]
         if local_rank == src:
-            shape = torch.tensor(local_tensor.shape, dtype=torch.long, device='cuda')
+            shape = torch.tensor(local_tensor.shape, dtype=torch.long, device=local_tensor.device)
         else:
-            shape = torch.zeros(local_tensor.dim(), dtype=torch.long, device='cuda')
+            shape = torch.zeros(local_tensor.dim(), dtype=torch.long, device=local_tensor.device)
 
         torch.distributed.broadcast(shape, group=group, src=src)
 
@@ -225,12 +222,13 @@ class OmniCombinationModel(BaseMegatronModule):
         if local_rank == src:
             tensor = local_tensor.detach()
         else:
-            tensor = torch.zeros(tuple(shape.tolist()), dtype=local_tensor.dtype, device='cuda')
+            tensor = local_tensor.new_zeros(tuple(shape.tolist()))
 
         if needs_grad:
             tensor.requires_grad_(needs_grad)
 
-        torch.distributed.broadcast(tensor, group=group, src=src)
+        if tensor.numel():
+            torch.distributed.broadcast(tensor, group=group, src=src)
 
         return tensor
 
@@ -264,7 +262,61 @@ class OmniCombinationModel(BaseMegatronModule):
             3. Offline foundation model: use preprocessed output_embeddings
             4. Decoder only: freeze encoder and foundation
         """
-        _ImageEncoderDataParallelSize = get_encoder_dp_size('image_encoder')
+        # Only the per-document loss accepts a list of independent source graphs.
+        packed_sources = None
+        if (
+            batch_list is not None
+            and inner_group_id is not None
+            and batch_list[inner_group_id].get("step_document_count") is not None
+            # VLM DP balance uses collectives per image batch. Splitting an
+            # uneven packed batch into per-document graphs can make ranks
+            # execute a different number of collectives.
+            and not get_args().use_vit_dp_balance
+        ):
+            packed_sources = self._split_packed_sources(
+                image_inputs=image_inputs,
+                video_inputs=video_inputs,
+                audio_inputs=audio_inputs,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                packed_seq_params=packed_seq_params,
+                labels=labels,
+                loss_mask=loss_mask,
+                inference_params=inference_params,
+                visual_pos_masks=visual_pos_masks,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+                enable_encoder_hetero_dp=enable_encoder_hetero_dp,
+                enable_full_hetero_dp=enable_full_hetero_dp,
+                extra_kwargs=kwargs,
+            )
+        if packed_sources is not None:
+            outputs = []
+            for source in packed_sources:
+                output = self.forward(
+                    image_inputs=source["image_inputs"],
+                    video_inputs=None,
+                    audio_inputs=None,
+                    input_ids=source["input_ids"],
+                    position_ids=source["position_ids"],
+                    attention_mask=source["attention_mask"],
+                    packed_seq_params=None,
+                    labels=source["labels"],
+                    loss_mask=source["loss_mask"],
+                    inference_params=None,
+                    visual_pos_masks=None,
+                    deepstack_visual_embeds=None,
+                    enable_encoder_hetero_dp=False,
+                    batch_list=None,
+                    forward_group_id=None,
+                    inner_group_id=None,
+                    enable_full_hetero_dp=False,
+                )
+                if hasattr(output, "loss") and output.loss is not None:
+                    output = output.loss
+                assert torch.is_tensor(output)
+                outputs.append(output)
+            return outputs
 
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
@@ -284,13 +336,16 @@ class OmniCombinationModel(BaseMegatronModule):
                     video_inputs=video_inputs,
                     inference_params=inference_params,
                     enable_encoder_hetero_dp=enable_encoder_hetero_dp,
+                    packed_seq_params=packed_seq_params,
                 )
 
                 if self.config.context_parallel_size > 1:
-                    combined_embeddings = get_inputs_on_this_cp_rank(combined_embeddings, packed_seq_params)
+                    combined_embeddings = get_inputs_on_this_cp_rank(
+                        combined_embeddings, packed_seq_params, cp_group=self.pg_collection.cp
+                    )
 
                 if self.config.sequence_parallel:
-                    combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings)
+                    combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings, group=self.pg_collection.tp)
                     # `scatter_to_sequence_parallel_region` returns a view into
                     # `combined_embeddings`, which keeps the full-seq tensor (and the
                     # text/vision embeddings merged into it) alive until the view is
@@ -298,15 +353,9 @@ class OmniCombinationModel(BaseMegatronModule):
                     if self.config.clone_scatter_output_in_embedding:
                         combined_embeddings = combined_embeddings.clone()
             elif enable_encoder_hetero_dp and inner_group_id == 0:
-                batch_id = mpu.get_tensor_model_parallel_rank()
+                batch_id = self.pg_collection.tp.rank()
 
-                input_embeds_list = []
-                for i in range(_ImageEncoderDataParallelSize):
-                    input_embeds = self.encoder_model.text_forward(
-                        batch_list[i]["tokens"], 
-                        batch_list[i]["position_ids"]
-                    )
-                    input_embeds_list.append(input_embeds)
+                input_embeds = self.encoder_model.hetero_text_forward(batch_list, self.pg_collection.tp)
 
                 (
                     local_images,
@@ -335,10 +384,15 @@ class OmniCombinationModel(BaseMegatronModule):
                         video_grid_thw=local_video_grid_thw,
                     ) if local_pixel_values_videos is not None else None,
                     inference_params=inference_params,
-                    inputs_embeds=input_embeds_list[batch_id],
+                    inputs_embeds=input_embeds,
                     enable_encoder_hetero_dp=enable_encoder_hetero_dp,
+                    packed_seq_params=local_packed_seq_params,
                 )
 
+                if getattr(self.encoder_model.config.image_encoder, "deepstack_visual_indexes", None):
+                    visual_pos_masks, deepstack_visual_embeds = align_encoder_deepstack(
+                        combined_embeddings, visual_pos_masks, deepstack_visual_embeds, self.pg_collection.tp,
+                    )
                 self.vit_contexts.setdefault(forward_group_id, {
                     "local_embedding": combined_embeddings,
                     "grads": None,
@@ -354,7 +408,7 @@ class OmniCombinationModel(BaseMegatronModule):
             combined_embeddings = None
 
         if self.add_encoder and mpu.is_pipeline_first_stage() and enable_encoder_hetero_dp:
-            group = mpu.get_tensor_model_parallel_group()
+            group = self.pg_collection.tp
             src = torch.distributed.get_global_rank(group, inner_group_id)
             local_rank = torch.distributed.get_rank()
 
@@ -365,45 +419,17 @@ class OmniCombinationModel(BaseMegatronModule):
                 "local_embedding", shape
             )
 
-            def vit_grad_hook_factory(forward_group_id, inner_group_id, vit_contexts):
-                def hook(grad):
-                    ctx = vit_contexts[forward_group_id]
-                    tp_id = mpu.get_tensor_model_parallel_rank()
-                    if tp_id == inner_group_id:
-                        ctx["grads"] = grad.clone()
-
-                    if inner_group_id == _ImageEncoderDataParallelSize - 1:
-                        bwd_tensors = [ctx["local_embedding"]]
-                        bwd_grads = [ctx["grads"]]
-                        if ctx["local_deepstack_visual_embeds"] is not None:
-                            for t, g in zip(
-                                ctx["local_deepstack_visual_embeds"],
-                                ctx["local_deepstack_visual_embeds_grads"]
-                            ):
-                                if t.requires_grad and t.grad_fn is not None and g is not None:
-                                    bwd_tensors.append(t)
-                                    bwd_grads.append(g)
-                        torch.autograd.backward(
-                            tensors=bwd_tensors,
-                            grad_tensors=bwd_grads,
-                            retain_graph=False
-                        )
-                        del vit_contexts[forward_group_id]
-                        
-                return hook
-
             combined_embeddings.register_hook(
-                vit_grad_hook_factory(forward_group_id, 
-                                    inner_group_id, 
-                                    self.vit_contexts
-                )
+                make_encoder_backward_hook(self.vit_contexts, forward_group_id, inner_group_id, group)
             )
 
             if self.config.context_parallel_size > 1:
-                combined_embeddings = get_inputs_on_this_cp_rank(combined_embeddings, packed_seq_params)
+                combined_embeddings = get_inputs_on_this_cp_rank(
+                        combined_embeddings, packed_seq_params, cp_group=self.pg_collection.cp
+                    )
 
             if self.config.sequence_parallel:
-                combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings)
+                combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings, group=self.pg_collection.tp)
                 # See the comment at the primary-path scatter call above: clone to
                 # break the view so the full-seq tensor can be garbage collected.
                 if self.config.clone_scatter_output_in_embedding:
@@ -436,7 +462,7 @@ class OmniCombinationModel(BaseMegatronModule):
                     def deepstack_visual_embeds_grad_hook_factory(forward_group_id, inner_group_id, vit_contexts, idx):
                         def hook(grad):
                             ctx = vit_contexts[forward_group_id]
-                            tp_id = mpu.get_tensor_model_parallel_rank()
+                            tp_id = self.pg_collection.tp.rank()
                             if tp_id == inner_group_id:
                                 ctx["local_deepstack_visual_embeds_grads"][idx] = grad.clone()
                                 
@@ -459,7 +485,7 @@ class OmniCombinationModel(BaseMegatronModule):
                 get_deepstack_grad_list,
             )
             from loongforge.engines.megatron.initialize import get_model_size
-            group = mpu.get_tensor_model_parallel_group()
+            group = self.pg_collection.tp
             src_rank = torch.distributed.get_global_rank(group, 0)
             local_rank = torch.distributed.get_rank()
 
@@ -497,11 +523,10 @@ class OmniCombinationModel(BaseMegatronModule):
                     if torch.distributed.get_rank(group=group) == 0:
                         grad = grad.clone()
                         grad_list = get_grad_list()
-                        grad_idx = len(grad_list)
-                        grad_list.append(grad)
                         if offload_mgr.enabled:
-                            offload_mgr.offload(f"grad_{grad_idx}", grad)
-                            grad_list[grad_idx] = None
+                            offload_mgr.offload(f"grad_{forward_group_id}", grad)
+                            grad = None
+                        grad_list[forward_group_id] = grad
                 return hook
 
             combined_embeddings.register_hook(
@@ -509,10 +534,12 @@ class OmniCombinationModel(BaseMegatronModule):
             )
 
             if self.config.context_parallel_size > 1:
-                combined_embeddings = get_inputs_on_this_cp_rank(combined_embeddings, packed_seq_params)
+                combined_embeddings = get_inputs_on_this_cp_rank(
+                        combined_embeddings, packed_seq_params, cp_group=self.pg_collection.cp
+                    )
 
             if self.config.sequence_parallel:
-                combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings)
+                combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(combined_embeddings, group=self.pg_collection.tp)
                 # See the comment at the primary-path scatter call above: clone to
                 # break the view so the full-seq tensor can be garbage collected.
                 if self.config.clone_scatter_output_in_embedding:
@@ -591,6 +618,169 @@ class OmniCombinationModel(BaseMegatronModule):
         )
 
         return output
+
+    def _split_packed_sources(
+        self,
+        *,
+        image_inputs,
+        video_inputs,
+        audio_inputs,
+        input_ids,
+        position_ids,
+        attention_mask,
+        packed_seq_params,
+        labels,
+        loss_mask,
+        inference_params,
+        visual_pos_masks,
+        deepstack_visual_embeds,
+        enable_encoder_hetero_dp,
+        enable_full_hetero_dp,
+        extra_kwargs,
+    ):
+        """Split supported packed VLM batches into independent per-source graphs."""
+        if (
+            packed_seq_params is None
+            or getattr(packed_seq_params, "qkv_format", None) != "thd"
+            or labels is None
+            or not self.pre_process
+            or not self.post_process
+            or inference_params is not None
+            or enable_encoder_hetero_dp
+            or enable_full_hetero_dp
+            or visual_pos_masks is not None
+            or deepstack_visual_embeds
+            or video_inputs is not None
+            or audio_inputs is not None
+            or extra_kwargs
+            or self.config.fine_grained_activation_offloading
+            or getattr(self.foundation_model.config, "mtp_num_layers", 0)
+            or getattr(self.foundation_model.config, "num_moe_experts", 0)
+            or getattr(self.foundation_model.config, "calculate_per_token_loss", False)
+            or getattr(self.foundation_model.config, "context_parallel_size", 1) != 1
+            or getattr(self.foundation_model.config, "sequence_parallel", False)
+        ):
+            return None
+
+        boundaries = packed_seq_params.cu_seqlens_q
+        if boundaries is None or boundaries.numel() <= 2:
+            return None
+        if (
+            input_ids is None
+            or input_ids.ndim != 2
+            or input_ids.shape[0] != 1
+            or labels.shape != input_ids.shape
+            or position_ids is None
+            or position_ids.shape[-1] != input_ids.shape[-1]
+        ):
+            return None
+        rows = input_ids.shape[-1]
+        if loss_mask is not None and loss_mask.shape != input_ids.shape:
+            return None
+        if attention_mask is not None and attention_mask.shape[-1] != rows:
+            return None
+
+        offsets = boundaries.detach().to(dtype=torch.long).cpu().tolist()
+        if offsets[0] != 0 or offsets[-1] != rows or any(
+            left >= right for left, right in zip(offsets[:-1], offsets[1:])
+        ):
+            return None
+
+        image_slices = [None] * (len(offsets) - 1)
+        if image_inputs is not None:
+            if (
+                not isinstance(image_inputs, dict)
+                or set(image_inputs) != {"images", "image_grid_thw"}
+                or self.encoder_model is None
+            ):
+                return None
+            images = image_inputs["images"]
+            image_grid_thw = image_inputs["image_grid_thw"]
+            if (
+                images is None
+                or image_grid_thw is None
+                or image_grid_thw.ndim != 2
+                or image_grid_thw.shape[-1] != 3
+            ):
+                return None
+            vision = getattr(self.encoder_model, "image_encoder", None)
+            vision_config = getattr(vision, "config", None)
+            image_token_id = getattr(vision_config, "image_token_id", None)
+            merge_unit = getattr(vision, "spatial_merge_unit", None)
+            if merge_unit is None:
+                merge_size = getattr(
+                    getattr(self.encoder_model, "config", None),
+                    "image_encoder",
+                    None,
+                )
+                merge_size = getattr(merge_size, "spatial_merge_size", None)
+                merge_unit = merge_size * merge_size if merge_size is not None else None
+            if image_token_id is None or merge_unit is None:
+                return None
+            patch_counts = image_grid_thw.long().prod(dim=-1).cpu().tolist()
+            if sum(patch_counts) != images.shape[0]:
+                return None
+            feature_counts = [
+                count // merge_unit if count % merge_unit == 0 else None
+                for count in patch_counts
+            ]
+            if any(count is None for count in feature_counts):
+                return None
+            patch_offsets = [0]
+            for count in patch_counts:
+                patch_offsets.append(patch_offsets[-1] + int(count))
+            image_cursor = 0
+            for doc_index, (start, stop) in enumerate(
+                zip(offsets[:-1], offsets[1:], strict=True)
+            ):
+                token_count = int(
+                    (input_ids[0, start:stop] == image_token_id).sum()
+                )
+                image_start = image_cursor
+                feature_count = 0
+                while (
+                    image_cursor < len(feature_counts)
+                    and feature_count < token_count
+                ):
+                    feature_count += feature_counts[image_cursor]
+                    image_cursor += 1
+                if feature_count != token_count:
+                    return None
+                if image_cursor > image_start:
+                    image_slices[doc_index] = {
+                        "images": images[
+                            patch_offsets[image_start]:patch_offsets[image_cursor]
+                        ].clone(),
+                        "image_grid_thw": image_grid_thw[
+                            image_start:image_cursor
+                        ].clone(),
+                    }
+            if image_cursor != image_grid_thw.shape[0]:
+                return None
+
+        sources = []
+        for index, (start, stop) in enumerate(
+            zip(offsets[:-1], offsets[1:], strict=True)
+        ):
+            sources.append(
+                {
+                    "image_inputs": image_slices[index],
+                    "input_ids": input_ids[:, start:stop].clone(),
+                    "position_ids": position_ids[..., start:stop].clone(),
+                    "attention_mask": (
+                        attention_mask[..., start:stop].clone()
+                        if attention_mask is not None
+                        else None
+                    ),
+                    "labels": labels[:, start:stop].clone(),
+                    "loss_mask": (
+                        loss_mask[:, start:stop].clone()
+                        if loss_mask is not None
+                        else None
+                    ),
+                }
+            )
+        return sources
 
     def build_schedule_plan(
         self,

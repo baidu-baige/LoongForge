@@ -26,6 +26,7 @@ from megatron.core.extensions.transformer_engine import (
     TENorm,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
+from loongforge.models.encoder.base_vision_models.base_vision_model import _vision_weight_grad
 from loongforge.models.common.local_layers.local_norm import LocalNorm
 
 from dataclasses import dataclass
@@ -69,10 +70,80 @@ def apply_rotary_pos_emb_vision(
     return t.to(orig_dtype)
 
 
+class _VisionLinear(torch.autograd.Function):
+    """Match the two BF16 partial sums of a TP2 vision layer on a single rank."""
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride):
+        from megatron.core.extensions.transformer_engine import te_general_gemm
+
+        ctx.save_for_backward(x, weight)
+        ctx.stride = stride
+        ctx.has_bias = bias is not None
+        rows = x.reshape(-1, x.shape[-1]).contiguous()
+        if stride:
+            y = te_general_gemm(weight, rows, out_dtype=x.dtype, bias=bias)[0]
+        else:
+            parts = [
+                te_general_gemm(w.contiguous(), a.contiguous(), out_dtype=x.dtype)[0]
+                for w, a in zip(weight.chunk(2, 1), rows.chunk(2, 1))
+            ]
+            y = parts[0] + parts[1]
+        return y.view(*x.shape[:-1], weight.size(0))
+
+    @staticmethod
+    def backward(ctx, grad):
+        from megatron.core.extensions.transformer_engine import te_general_gemm
+
+        x, weight = ctx.saved_tensors
+        dy = grad.reshape(-1, grad.size(-1)).contiguous()
+        if ctx.stride:
+            # GLU ranks own corresponding slices of both the gate and up projections.
+            def shard(t, dim, i):
+                return torch.cat([v.chunk(2, dim)[i] for v in t.chunk(ctx.stride, dim)], dim)
+
+            parts = [
+                te_general_gemm(shard(weight, 0, i), shard(dy, 1, i), out_dtype=x.dtype, layout="NN", grad=True)[0]
+                for i in range(2)
+            ]
+            dx = parts[0] + parts[1]
+        else:
+            dx = te_general_gemm(weight, dy, out_dtype=x.dtype, layout="NN", grad=True)[0]
+        dw = _vision_weight_grad(weight, x.reshape(-1, x.size(-1)).contiguous(), dy)
+        return dx.view_as(x), dw, dy.sum(0) if ctx.has_bias else None, None
+
+
+class _VisionRow(TERowParallelLinear):
+    def forward(self, x):
+        y = _VisionLinear.apply(x, self.weight, None, 0)
+        return self._bi_finish_bias(y, self.bias if self.use_bias else None)
+
+
+class _VisionColumn(TELayerNormColumnParallelLinear):
+    def __init__(self, input_size, output_size, **kwargs):
+        super().__init__(input_size, output_size, **kwargs)
+        norm = TENorm(self.config, input_size, eps=self.config.layernorm_epsilon)
+        # Keep the fused layer as the sole owner of the parameter and checkpoint key.
+        # TE reads the weight again during backward, after functional_call would restore it.
+        norm.register_parameter("weight", None)
+        object.__setattr__(self, "_norm", norm)
+
+    def forward(self, x):
+        self._norm.weight = self.layer_norm_weight
+        self._norm.train(self.training)
+        x = self._norm(x)
+        bias = self.bias if self.use_bias else None
+        y = _VisionLinear.apply(x, self.weight, None if self.te_return_bias else bias, self.stride)
+        return y, bias if self.te_return_bias else None
+
+
 def get_qwen2_vl_vision_model_layer_with_te_spec(
     config: TransformerConfig,
 ) -> ModuleSpec:
     """Use this spec for an implementation using transformer, local or multi-accel engine."""
+    local = getattr(config, "match_vision_tp2", False) and config.tensor_model_parallel_size == 1
+    column = _VisionColumn if local else TELayerNormColumnParallelLinear
+    row = _VisionRow if local else TERowParallelLinear
     return ModuleSpec(
         module=TransformerLayer,
         submodules=TransformerLayerSubmodules(
@@ -80,9 +151,9 @@ def get_qwen2_vl_vision_model_layer_with_te_spec(
                 module=SelfAttention,
                 params={"attn_mask_type": AttnMaskType.no_mask},
                 submodules=SelfAttentionSubmodules(
-                    linear_qkv=TELayerNormColumnParallelLinear,
+                    linear_qkv=column,
                     core_attention=TEDotProductAttention,
-                    linear_proj=TERowParallelLinear,
+                    linear_proj=row,
                     apply_rotary_fn=apply_rotary_pos_emb_vision,
                 ),
             ),
@@ -90,8 +161,8 @@ def get_qwen2_vl_vision_model_layer_with_te_spec(
             mlp=ModuleSpec(
                 module=MLP,
                 submodules=MLPSubmodules(
-                    linear_fc1=TELayerNormColumnParallelLinear,
-                    linear_fc2=TERowParallelLinear,
+                    linear_fc1=column,
+                    linear_fc2=row,
                 ),
             ),
             mlp_bda=get_bias_dropout_add,

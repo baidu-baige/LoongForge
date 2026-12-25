@@ -55,6 +55,8 @@ class Qwen2VisionRMSNormConfig(Qwen2VisionModelConfig):
 
     normalization: str = "RMSNorm"
 
+    # Opt in to TP2 reduction order on TP1 and a process-wide TE workspace limit.
+    match_vision_tp2: bool = False
     model_type = "qwen2_5_vit_rmsnorm"
 
 

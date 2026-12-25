@@ -7,7 +7,8 @@
 """Pretrain utilities."""
 
 import os
-import dataclasses
+import contextlib
+import functools
 import gc
 from datetime import datetime, timedelta
 import logging
@@ -23,6 +24,7 @@ except ImportError:
 from megatron.training.log_handler import CustomHandler
 
 from typing import Optional
+from megatron.core.optimizer.clip_grads import set_legacy_scalar_grad_norm
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 
 # Make default logging level INFO, but filter out all log messages not from MCore.
@@ -40,6 +42,7 @@ from megatron.core.utils import (
     check_param_hashes_across_dp_replicas,
     get_model_config,
     StragglerDetector,
+    unwrap_model,
 )
 from megatron.core.num_microbatches_calculator import (
     get_num_microbatches,
@@ -52,32 +55,23 @@ from megatron.core.transformer.module import Float16Module
 from megatron.core.enums import ModelType
 from megatron.core import tensor_parallel
 from megatron.training.utils import to_empty_if_meta_device
-from megatron.core.distributed import (
-    DistributedDataParallelConfig,
-    TorchFullyShardedDataParallelConfig,
-)
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
-
-try:
-    from megatron.core.distributed import TorchFullyShardedDataParallel as torch_FSDP
-
-    HAVE_FSDP2 = True
-except ImportError:
-    HAVE_FSDP2 = False
 
 from megatron.core.distributed import (
     DistributedDataParallel as DDP,
     finalize_model_grads,
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
-    FullyShardedDataParallel as megatron_FSDP,
+    FullyShardedDataParallelV1, FullyShardedDataParallelV2,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.optimizer import get_megatron_optimizer, OptimizerConfig
+from megatron.training.models.dist_utils import HAVE_FSDP2, _ddp_wrap
+from megatron.core.optimizer import get_megatron_optimizer, get_standard_config_overrides
+from megatron.core.optimizer.optimizer_config import ParamKey, ParamWithNamePredicate
 from megatron.core.rerun_state_machine import get_rerun_state_machine, RerunDataIterator, RerunState
 from megatron.core.transformer.moe import upcycling_utils
-from megatron.core.transformer.moe.moe_utils import track_moe_metrics
-from megatron.training.global_vars import get_energy_monitor
+from megatron.core.transformer.moe.moe_utils import get_moe_metrics_tracker
+from megatron.training.global_vars import get_energy_monitor, get_run_config, get_train_state
 
 from megatron.core.parallel_state import update_pg_timeout
 
@@ -100,13 +94,14 @@ from .checkpointing import (
 from megatron.training.utils import (
     calc_params_l2_norm,
     report_memory,
-    unwrap_model,
     update_use_dist_ckpt,
     logical_and_across_model_parallel_group,
     reduce_max_stat_across_model_parallel_group,
     is_last_rank,
 )
 from megatron.training.theoretical_memory_usage import report_theoretical_memory
+from megatron.training.checkpointing import checkpoint_exists as native_checkpoint_exists
+from megatron.training.checkpointing import load_checkpoint as load_native_checkpoint
 from megatron.training.async_utils import maybe_finalize_async_save
 from megatron.training.training import (
     append_to_progress_log,
@@ -124,27 +119,23 @@ from megatron.training.training import (
     post_training_step_callbacks,
     checkpoint_and_decide_exit,
 )
-from loongforge.models.common.peft.lora import LoRA, VLMLoRA
-from loongforge.models.common.peft.utils import apply_peft_transformation
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from dataclasses import asdict
 from loongforge.training import TrainingPhase
 from loongforge.engines.megatron import get_args
 from loongforge.engines.megatron.utils import global_vars
-from .initialize import initialize_loongforge_megatron
+from loongforge.engines.megatron.utils.runtime import add_checkpoint_tools_to_path, format_memory_stats, is_hf_checkpoint
+from .initialize import get_module_process_groups, initialize_loongforge_megatron
+from .encoder_hetero_dp import (
+    align_encoder_deepstack,
+    defer_grad_sync,
+    launch_grad_sync,
+    prepare_encoder_hetero_dp,
+)
 from loongforge.data.dp_balance.train_hooks import train_step_decorator, train_log_decorator
 
 
-# Add project root to Python path
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
-
-# Add tools directory to Python path
-tools_path = os.path.join(project_root, "tools")
-if tools_path not in sys.path:
-    sys.path.insert(0, tools_path)
-
+add_checkpoint_tools_to_path()
 from mcore_bridge.checkpoint.hf_checkpoint_loader import load_hf_checkpoint_online
 from mcore_bridge.checkpoint.hf_checkpoint_saver import save_hf_checkpoint_online
 
@@ -192,22 +183,6 @@ def register_per_microbatch_graph_wrapper(model_name: str, wrapper_cls: type):
 def get_per_microbatch_graph_wrapper(model_name: str):
     """Look up a registered per-microbatch CUDA graph wrapper, or None."""
     return _PER_MICROBATCH_GRAPH_REGISTRY.get(model_name)
-
-
-def is_hf_checkpoint(load_path):
-    """Check if the checkpoint is in HuggingFace format."""
-    if load_path is None:
-        return False
-    safe_index_path = os.path.join(load_path, "model.safetensors.index.json")
-    safe_path = os.path.join(load_path, "model.safetensors")
-    bin_index_path = os.path.join(load_path, "pytorch_model.bin.index.json")
-    bin_path = os.path.join(load_path, "pytorch_model.bin")
-    return (
-        os.path.exists(safe_index_path)
-        or os.path.exists(safe_path)
-        or os.path.exists(bin_index_path)
-        or os.path.exists(bin_path)
-    )
 
 
 def _resolve_convert_pp_layout(model_config):
@@ -433,28 +408,40 @@ def pretrain(
         iteration = inprocess_call_wrapper.iteration
         store = torch.distributed.PrefixStore(str(iteration), store)
 
-    # Initalize and get arguments, timers, and Tensorboard writer.
+    # Initialize and get arguments, timers, and Tensorboard writer.
     initialize_loongforge_megatron(
         args=train_args,
         get_embedding_ranks=get_embedding_ranks,
         get_position_embedding_ranks=get_position_embedding_ranks,
         store=store,
+        build_data_config=getattr(train_valid_test_dataset_provider, "build_data_config", None),
     )
 
     args = get_args()
     timers = get_timers()
 
     if args.log_progress:
-        append_to_progress_log("Starting job")
+        append_to_progress_log(args.save, "Starting job")
 
     # Initialize fault tolerance
     # NOTE: ft_integration functions other than `setup` are no-op if the FT is not initialized
-    if args.enable_ft_package:
-        ft_integration.setup(args)
+    run_config = get_run_config()
+    if run_config.fault_tolerance.enable_ft_package:
+        ft_integration.setup(
+            run_config.fault_tolerance,
+            checkpoint_dir=run_config.checkpoint.save,
+            async_save=run_config.checkpoint.async_save,
+        )
         ft_integration.maybe_setup_simulated_fault()
 
     # Set pytorch JIT layer fusion options and warmup JIT functions.
-    set_jit_fusion_options()
+    transformer = run_config.model.transformer
+    set_jit_fusion_options(
+        transformer,
+        sequence_length=transformer.max_seq_length_per_sample,
+        micro_batch_size=run_config.train.micro_batch_size,
+        tp_size=transformer.tensor_model_parallel_size,
+    )
 
     # Adjust the startup time so it reflects the largest value.
     # This will be closer to what scheduler will see (outside of
@@ -528,16 +515,16 @@ def pretrain(
 
     # Data stuff.
     timers("train/valid/test-data-iterators-setup", log_level=0).start(barrier=True)
+    train_state = get_train_state()
     if args.virtual_pipeline_model_parallel_size is not None:
         train_data_iterator = []
         valid_data_iterator = []
         test_data_iterator = []
         for i in range(len(model)):
             mpu.set_virtual_pipeline_model_parallel_rank(i)
-            iterators = build_train_valid_test_data_iterators(
-                train_valid_test_dataset_provider,
-                vp_stage=i,
-            )
+            provider = functools.partial(train_valid_test_dataset_provider, vp_stage=i)
+            provider.is_distributed = train_valid_test_dataset_provider.is_distributed
+            iterators = build_train_valid_test_data_iterators(provider)
             train_data_iterator.append(iterators[0])
             valid_data_iterator.append(iterators[1])
             test_data_iterator.append(iterators[2])
@@ -564,13 +551,8 @@ def pretrain(
     if not args.skip_train:
         print_rank_0("training ...")
 
-        if args.dataloader_type == "cyclic" and args.retro_project_dir:
-            assert args.retro_cyclic_train_iters is not None
-            args.train_iters = args.retro_cyclic_train_iters
-            print_rank_0("retro cyclic train iters : %d" % args.train_iters)
-
         iteration = 0
-        if args.do_train and args.train_iters > 0:
+        if train_state.do_train and args.train_iters > 0:
             iteration, num_floating_point_operations_so_far = train(
                 forward_step_func=forward_step_func,
                 model=model,
@@ -614,9 +596,9 @@ def pretrain(
     else:
         print_rank_0("skipping training (--skip-train is on) ...")
 
-        iteration = args.iteration
+        iteration = train_state.iteration
 
-    if args.do_valid:
+    if train_state.do_valid:
         prefix = f"iteration {iteration} on validation set"
         evaluate_and_print_results(
             prefix,
@@ -631,7 +613,7 @@ def pretrain(
             non_loss_data_func=non_loss_data_func,
         )
 
-    if args.do_test:
+    if train_state.do_test:
         prefix = f"iteration {iteration} on test set"
         evaluate_and_print_results(
             prefix,
@@ -816,6 +798,9 @@ def get_model(
         # Pre hook for peft
         if peft_class is None:
             return model
+        from loongforge.models.common.peft.lora import LoRA, VLMLoRA
+        from loongforge.models.common.peft.utils import apply_peft_transformation
+
         print_rank_0("Applying PEFT pre-wrap hook...")
 
         # Load pretrained checkpoint if available
@@ -910,30 +895,9 @@ def get_model(
 
     # Fp16 conversion.
     if args.fp16 or args.bf16:
-        param_pattern = args.use_fp32_dtype_for_param_pattern
-        if param_pattern and not isinstance(param_pattern, list):
-            param_pattern = [param_pattern]
-
         config = get_model_config(model[0])
-
         model = [Float16Module(config, model_module) for model_module in model]
-        fp32_training_weights = param_pattern
-        # covert fp32
-        if fp32_training_weights:
-            for module in zip(model):
-                if not isinstance(module, list):
-                    module = module[0]
-                for name, buf in module.module.named_parameters():
-                    if any(fp32_weight in name for fp32_weight in fp32_training_weights):
-                        buf.data = buf.data.to(dtype=torch.float32)
-                        print(f"check update param precison {name}")
-
-                for name, buf in module.module.named_buffers():
-                    if any(fp32_weight in name for fp32_weight in fp32_training_weights):
-                        buf.data = buf.data.to(dtype=torch.float32)
-                        print(f"check update buffer precison {name}")
-
-        if param_pattern:
+        if config.use_fp32_dtype_for_param_pattern:
             print_rank_0("> model param_dtypes:")
             print_module_param_dtypes(model[0])
 
@@ -953,71 +917,27 @@ def get_model(
     correct_amax_history_if_needed(model)
 
     if wrap_with_ddp:
-        if args.use_torch_fsdp2:
-            assert HAVE_FSDP2, "Torch FSDP2 requires torch>=2.4.0"
-            DP = torch_FSDP
-        elif args.use_megatron_fsdp:
-            DP = megatron_FSDP
-        else:
-            DP = DDP
-
-        config = get_model_config(model[0])
-
-        if getattr(args, "use_torch_fsdp2", False):
-            reshard_after_forward = getattr(args, "torch_fsdp2_reshard_after_forward", True)
-            ddp_config = TorchFullyShardedDataParallelConfig(reshard_after_forward=reshard_after_forward)
-        else:
-            kwargs = {}
-            for f in dataclasses.fields(DistributedDataParallelConfig):
-                if hasattr(args, f.name):
-                    kwargs[f.name] = getattr(args, f.name)
-            kwargs["grad_reduce_in_fp32"] = args.accumulate_allreduce_grads_in_fp32
-            kwargs["check_for_nan_in_grad"] = args.check_for_nan_in_loss_and_grad
-            kwargs["check_for_large_grads"] = args.check_for_large_grads
-            if args.ddp_num_buckets is not None:
-                assert args.ddp_bucket_size is None, "Cannot specify both --ddp-num-buckets and --ddp-bucket-size"
-                assert args.ddp_num_buckets > 0, "--ddp-num-buckets must be greater than 0"
-                kwargs["bucket_size"] = num_parameters // args.ddp_num_buckets
-            else:
-                kwargs["bucket_size"] = args.ddp_bucket_size
-            kwargs["pad_buckets_for_high_nccl_busbw"] = args.ddp_pad_buckets_for_high_nccl_busbw
-            kwargs["average_in_collective"] = args.ddp_average_in_collective
-            if args.use_megatron_fsdp and args.use_precision_aware_optimizer:
-                kwargs["preserve_fp32_weights"] = False
-
-            kwargs["force_turn_on_bucketing"] = args.force_turn_on_bucketing
-            ddp_config = DistributedDataParallelConfig(**kwargs)
-
-            # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
-            # If bucket_size is not provided as an input, use sane default.
-            # If using very large dp_sizes, make buckets larger to ensure that chunks used in NCCL
-            # ring-reduce implementations are large enough to remain bandwidth-bound rather than
-            # latency-bound.
-            if ddp_config.bucket_size is None:
-                ddp_config.bucket_size = max(
-                    40000000, 1000000 * mpu.get_data_parallel_world_size(with_context_parallel=True)
-                )
-            # Set bucket_size to infinity if overlap_grad_reduce is False.
-            if not ddp_config.overlap_grad_reduce:
-                ddp_config.bucket_size = None
-
-        with torch.cuda.stream(torch.cuda.Stream()):
-            model = [
-                DP(
-                    config=config,
-                    ddp_config=ddp_config,
-                    module=model_chunk,
-                    # Turn off bucketing for model_chunk 2 onwards, since communication for these
-                    # model chunks is overlapped with compute anyway.
-                    disable_bucketing=(model_chunk_idx > 0) or args.overlap_param_gather_with_optimizer_step,
-                )
-                for (model_chunk_idx, model_chunk) in enumerate(model)
-            ]
-
-        # Broadcast params from data parallel src rank to other data parallel ranks.
-        if args.data_parallel_random_init:
-            for model_module in model:
-                model_module.broadcast_params()
+        run_config = get_run_config()
+        pg_collection = get_module_process_groups().get_language_model_collection()
+        # A TP1 vision model is replicated across language TP ranks even
+        # when encoder work is not distributed among those ranks.
+        image_encoder = getattr(model_config, "image_encoder", None)
+        if image_encoder is not None:
+            prepare_encoder_hetero_dp(
+                model, args, pg_collection.tp,
+                image_encoder_replicated=image_encoder.tensor_model_parallel_size == 1,
+            )
+        model = _ddp_wrap(
+            model,
+            data_parallel_random_init=run_config.rng.data_parallel_random_init,
+            ddp_config=run_config.ddp,
+            overlap_param_gather_with_optimizer_step=run_config.optimizer.overlap_param_gather_with_optimizer_step,
+            use_megatron_fsdp=run_config.ddp.use_megatron_fsdp,
+            use_torch_fsdp2=args.use_torch_fsdp2,
+            pg_collection=pg_collection,
+            use_layer_wise_distributed_optimizer=run_config.optimizer.use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=run_config.optimizer.layer_wise_param_layout,
+        )
 
     return model, peft_class
 
@@ -1059,15 +979,22 @@ def _p2p_embedding_weights_for_mtp(unwrapped_model, args):
 def setup_model_and_optimizer(
     model_provider_func,
     model_type,
-    no_wd_decay_cond=None,
-    scale_lr_cond=None,
-    lr_mult=1.0,
     checkpointing_context=None,
 ):
     """Setup model and optimizer."""
     args = get_args()
+    train_state = get_train_state()
     timers = get_timers()
     model_config = global_vars.get_model_config()
+    kind = getattr(model_config, "model_type", None)
+    set_legacy_scalar_grad_norm(
+        args.training_phase == TrainingPhase.SFT
+        or (
+            args.training_phase == TrainingPhase.PRETRAIN
+            and kind not in ("omni", "mimo")
+            and (getattr(model_config, "image_encoder", None) is not None or kind == "llava_ov_1_5")
+        )
+    )
 
     def provider_with_freeze(*p_args, **p_kwargs):
         m = model_provider_func(*p_args, **p_kwargs)
@@ -1080,33 +1007,21 @@ def setup_model_and_optimizer(
     model, peft_class = get_model(provider_with_freeze, model_type, model_config=model_config)
     unwrapped_model = unwrap_model(model)
 
-    kwargs = {}
-    for f in dataclasses.fields(OptimizerConfig):
-        if hasattr(args, f.name):
-            kwargs[f.name] = getattr(args, f.name)
-    config = OptimizerConfig(**kwargs)
+    run_config = get_run_config()
+    config = run_config.optimizer
     config.timers = timers
-
-    # If the user is asking for a non-zero embedding init std, skip weight decay for embeddings
-    # to avoid embeddings from shrinking to zero as recommended in https://arxiv.org/abs/2312.16903
-    # default_skip_embedding_weight_decay=args.embedding_init_method_std is not None,
-
-    # Control whether to force every parameter into the weight‑decay group.
-    # Legacy default (flag unset) keeps the old behavior: force everything.
-    # When --force-all-weight-decay true/false is provided, we respect that choice.
+    config_overrides = get_standard_config_overrides(config)
     if getattr(args, "force_all_weight_decay", None):
-        no_wd_decay_cond = (False,)
+        config_overrides = {key: value for key, value in config_overrides.items() if "wd_mult" not in value}
+    elif args.embedding_init_method_std is not None:
+        embedding = ParamWithNamePredicate(name="embedding", fn=lambda param, name: "embedding" in name)
+        config_overrides[ParamKey(with_name_predicate=embedding)] = {"wd_mult": 0.0}
 
     optimizer = get_megatron_optimizer(
         config,
         model,
-        no_wd_decay_cond,
-        scale_lr_cond,
-        lr_mult,
-        use_gloo_process_groups=args.enable_gloo_process_groups,
-        # If the user is asking for a non-zero embedding init std, skip weight decay for embeddings
-        #  to avoid embeddings from shrinking to zero as recommended in https://arxiv.org/abs/2312.16903
-        default_skip_embedding_weight_decay=args.embedding_init_method_std is not None,
+        config_overrides=config_overrides,
+        use_gloo_process_groups=run_config.dist.use_gloo_process_groups,
     )
     opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -1138,7 +1053,7 @@ def setup_model_and_optimizer(
         args.ffn_hidden_size = moe_ffn_hidden_size
 
         # execute upcycling
-        _, args.num_floating_point_operations_so_far = upcycling_utils.load_and_upcycle_model(
+        _, train_state.num_floating_point_operations_so_far = upcycling_utils.load_and_upcycle_model(
             load_checkpoint,
             unwrapped_model,
             dense_model_for_upcycling,
@@ -1148,8 +1063,8 @@ def setup_model_and_optimizer(
                 "opt_param_scheduler": None,
             },
         )
-        args.iteration = 1
-        save_checkpoint(args.iteration, model, None, None, args.num_floating_point_operations_so_far)
+        train_state.iteration = 1
+        save_checkpoint(train_state.iteration, model, None, None, train_state.num_floating_point_operations_so_far)
         torch.distributed.barrier()
         del dense_model_for_upcycling
         if (args.fp16 or args.bf16) and optimizer is not None:
@@ -1174,23 +1089,39 @@ def setup_model_and_optimizer(
             # This is switched off here in order to load these states from the checkpoint
             args.finetune = False
     else:
-        should_load_checkpoint = (args.load is not None and checkpoint_exists(args.load)) or (
-            args.pretrained_checkpoint is not None and checkpoint_exists(args.pretrained_checkpoint)
-        )
+        should_load_checkpoint = native_checkpoint_exists(args.load) or native_checkpoint_exists(args.pretrained_checkpoint)
 
     if should_load_checkpoint and not args.moe_use_upcycling:
         timers("load-checkpoint", log_level=0).start(barrier=True)
         # Offline checkpoint loading (pre-converted sharded checkpoint)
-        args.iteration, args.num_floating_point_operations_so_far = load_checkpoint(
-            model,
-            optimizer,
-            opt_param_scheduler,
-            checkpointing_context=checkpointing_context,
-            skip_load_to_model_and_opt=HAVE_FSDP2
-            and getattr(args, "use_torch_fsdp2", False)
-            and args.ckpt_format == "torch_dist",
-            peft_class=peft_class,
-        )
+        skip_load_to_model_and_opt = HAVE_FSDP2 and args.use_torch_fsdp2 and args.ckpt_format == "torch_dist"
+        if peft_class is None and not args.wandb_project:
+            groups = get_module_process_groups().get_language_model_collection()
+            train_state.iteration, train_state.num_floating_point_operations_so_far = load_native_checkpoint(
+                model,
+                optimizer,
+                opt_param_scheduler,
+                checkpointing_context=checkpointing_context,
+                restore_training_state=True,
+                record_finetune=True,
+                legacy_add_position_embedding=False,
+                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                tp_group=groups.tp,
+                pp_group=groups.pp,
+                dp_cp_group=groups.dp_cp_gtp_remat,
+                dp_group=groups.dp,
+                expt_dp_group=groups.expt_dp,
+            )
+            update_num_microbatches(consumed_samples=train_state.consumed_train_samples, verbose=True)
+        else:
+            train_state.iteration, train_state.num_floating_point_operations_so_far = load_checkpoint(
+                model,
+                optimizer,
+                opt_param_scheduler,
+                checkpointing_context=checkpointing_context,
+                skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+                peft_class=peft_class,
+            )
         timers("load-checkpoint").stop(barrier=True)
         timers.log(["load-checkpoint"])
 
@@ -1219,27 +1150,38 @@ def setup_model_and_optimizer(
                 "[bridge] WARNING: no pipeline_model_parallel_layout on model_config or its "
                 "foundation; converter falls back to balanced VPP (likely wrong for custom layouts)."
             )
-        args.iteration, args.num_floating_point_operations_so_far = load_hf_checkpoint_online(
+        train_state.iteration, train_state.num_floating_point_operations_so_far = load_hf_checkpoint_online(
             model, optimizer, opt_param_scheduler, args
         )
         timers("load-checkpoint").stop(barrier=True)
         timers.log(["load-checkpoint"])
     else:
-        args.iteration = 0
-        args.num_floating_point_operations_so_far = 0
+        train_state.iteration = 0
+        train_state.num_floating_point_operations_so_far = 0
 
     if args.enable_ema:
-        ema = get_model(model_provider_func, model_type)
-        if args.iteration == 0:
-            for e, m in zip(ema, model):
-                update_ema(e, m, rate=0)
+        ema, _ = get_model(provider_with_freeze, model_type, model_config=model_config)
+        ema_path = args.load_ema
+        if ema_path is None and args.load is not None:
+            ema_path = os.path.join(args.load, "ema")
+        load_ema = train_state.iteration > 0 and ema_path is not None and native_checkpoint_exists(ema_path)
+        if load_ema:
+            load_native_checkpoint(
+                ema, None, None,
+                load_dir=ema_path, restore_training_state=False, load_rng=False, load_optim=False,
+                pretrained_checkpoint=None, non_persistent_ckpt_type=None,
+                legacy_add_position_embedding=False,
+            )
         else:
-            load_checkpoint(ema, None, None, load_arg="load_ema")
+            if train_state.iteration > 0 and args.load_ema is not None:
+                raise FileNotFoundError(f"EMA checkpoint not found at {args.load_ema!r}")
+            for ema_chunk, model_chunk in zip(ema, model, strict=True):
+                update_ema(ema_chunk, model_chunk, rate=0)
     else:
         ema = None
 
     # get model without FP16 and/or DDP wrappers
-    if args.iteration == 0 and len(unwrapped_model) == 1 and hasattr(unwrapped_model[0], "init_state_dict_from_bert"):
+    if train_state.iteration == 0 and len(unwrapped_model) == 1 and hasattr(unwrapped_model[0], "init_state_dict_from_bert"):
         print_rank_0("Initializing ICT from pretrained BERT model")
         unwrapped_model[0].init_state_dict_from_bert()
         if args.fp16:
@@ -1253,11 +1195,11 @@ def setup_model_and_optimizer(
         update_use_dist_ckpt(args)
 
         save_checkpoint(
-            args.iteration,
+            train_state.iteration,
             model,
             optimizer,
             opt_param_scheduler,
-            args.num_floating_point_operations_so_far,
+            train_state.num_floating_point_operations_so_far,
             preprocess_common_state_dict_fn=preprocess_common_state_dict,
             peft_class=peft_class,
         )
@@ -1266,20 +1208,24 @@ def setup_model_and_optimizer(
         torch.distributed.barrier()
         exit()
 
+    train_state.resume_iteration = train_state.iteration
+    train_state.resume_num_floating_point_operations = train_state.num_floating_point_operations_so_far
+
     return model, ema, optimizer, opt_param_scheduler, peft_class
 
 
 def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point_operations_so_far):
     """Compute throughputs and append to progress log."""
     args = get_args()
+    train_state = get_train_state()
     if args.save is None:
         return
 
     # Compute job throughput.
-    # args.num_floating_point_operations_so_far keeps track of floating-point operations
+    # train_state.num_floating_point_operations_so_far keeps track of floating-point operations
     # completed at the start of job.
     global _TRAIN_START_TIME
-    job_throughput = (num_floating_point_operations_so_far - args.num_floating_point_operations_so_far) / (
+    job_throughput = (num_floating_point_operations_so_far - train_state.resume_num_floating_point_operations) / (
         (time.time() - _TRAIN_START_TIME) * 10**12 * args.world_size
     )
 
@@ -1292,9 +1238,10 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
         elapsed_time * 10**12 * args.world_size
     )
 
-    tokens_so_far = args.consumed_train_samples * args.seq_length
+    tokens_so_far = train_state.consumed_train_samples * args.seq_length
     saved_ckpt_prefix = "Saving async checkpoint" if args.async_save else "Saved checkpoint"
     append_to_progress_log(
+        args.save,
         f"{saved_ckpt_prefix}\tIteration: {iteration}\t"
         f"Job throughput: {job_throughput:.1f} TFLOP/s/GPU\t"
         f"Cumulative throughput: {cumulative_throughput:.1f} TFLOP/s/GPU\t"
@@ -1326,7 +1273,7 @@ def save_checkpoint_and_time(
     timer_key = "save-checkpoint-non-persistent" if non_persistent_ckpt else "save-checkpoint"
     timers(timer_key, log_level=0).start(barrier=True)
 
-    if should_disable_forward_pre_hook(args):
+    if should_disable_forward_pre_hook(args, optimizer):
         disable_forward_pre_hook(model)
 
     save_checkpoint(
@@ -1345,7 +1292,7 @@ def save_checkpoint_and_time(
         # dequantized bf16 tensors that were temporarily created during fp8
         # model checkpoint saving.
         gc.collect()
-    if should_disable_forward_pre_hook(args):
+    if should_disable_forward_pre_hook(args, optimizer):
         enable_forward_pre_hook(model)
 
     if args.enable_ema and ema is not None:
@@ -1379,7 +1326,7 @@ def gather_variable_shape_embeddings(
 
     Args:
         local_embedding: shape = [batch_i, ...], batch_i may differ across ranks, other dims must match
-        dst_rank:        global rank of the receiver
+        dst_rank:        group rank of the receiver
         group:           process group, None means default group
 
     Returns:
@@ -1437,7 +1384,7 @@ def scatter_variable_shape_embeddings(
         embeddings:          list[Tensor] on src_rank, the i-th element has shape = [batch_i, ...]
                              pass None on non-src ranks
         local_embedding_ref: local tensor used to retrieve shape/dtype/device info
-        src_rank:            global rank of the sender
+        src_rank:            group rank of the sender
         group:               process group, None means default group
 
     Returns:
@@ -1460,6 +1407,9 @@ def scatter_variable_shape_embeddings(
     if local_rank == src_rank:
         scatter_list = []
         for i, emb in enumerate(embeddings):
+            if emb is None:
+                scatter_list.append(local_embedding_ref.new_zeros((max_batch, *other_dims)))
+                continue
             pad_len = max_batch - emb.shape[0]
             if pad_len > 0:
                 pad = torch.zeros(pad_len, *other_dims, dtype=dtype, device=device)
@@ -1478,6 +1428,25 @@ def scatter_variable_shape_embeddings(
     return recv[: batch_sizes[local_rank]]
 
 
+@contextlib.contextmanager
+def _defer_full_hetero_reductions(model, config, deferred_grad_sync):
+    """Keep DDP hooks from launching a bucket before both backwards finish."""
+    if deferred_grad_sync is None:
+        yield
+        return
+    # DDP.no_sync resets is_last_microbatch on exit, even when nested.
+    # Let this scope own it instead of the schedule's microbatch contexts.
+    no_sync = config.no_sync_func
+    with contextlib.ExitStack() as stack:
+        for chunk in model:
+            stack.enter_context(chunk.no_sync())
+        config.no_sync_func = None
+        try:
+            yield
+        finally:
+            config.no_sync_func = no_sync
+
+
 @train_step_decorator
 def train_step(
     forward_step_func,
@@ -1490,6 +1459,7 @@ def train_step(
 ):
     """Single training step."""
     args = get_args()
+    train_state = get_train_state()
     timers = get_timers()
 
     if args.enable_full_hetero_dp:
@@ -1509,9 +1479,11 @@ def train_step(
             get_encoder_data_iterator,
         )
 
-        num_microbatch, encoder_rounds = get_num_micro_batches_per_decoder_dp()
+        _, encoder_rounds = get_num_micro_batches_per_decoder_dp()
         num_real_microbatch = get_num_real_micro_batches_per_decoder_dp()
         unwrapped_model = unwrap_model(model[0])
+        decoder_groups = unwrapped_model.pg_collection
+        model_parallel_group = decoder_groups.mp
 
         encoder_iter = get_encoder_data_iterator()
         if encoder_iter is not None:
@@ -1527,9 +1499,9 @@ def train_step(
                 data_iterator, backup_iter = itertools.tee(data_iterator)
                 data_iterator = RerunDataIterator(data_iterator)
 
-        pp_layer = mpu.get_pipeline_model_parallel_rank()
-        tp_size = mpu.get_tensor_model_parallel_world_size()
-        model_size = num_microbatch // encoder_rounds
+        pp_layer = decoder_groups.pp.rank()
+        tp_size = decoder_groups.tp.size()
+        model_size = model_parallel_group.size()
 
         all_raw_batches = None
         if encoder_iter is None:
@@ -1544,7 +1516,6 @@ def train_step(
         for round in range(encoder_rounds):
             batch_list.clear()
             front = pp_layer * tp_size + round * model_size
-            all_mock_in_range = front >= num_real_microbatch
             for tp_idx in range(tp_size):
                 global_mb_idx = front + tp_idx
                 if global_mb_idx >= num_real_microbatch:
@@ -1552,30 +1523,25 @@ def train_step(
                     if not batch_list and last_real_batch is None:
                         # No real batch seen yet — need a reference for mock shape
                         if encoder_iter is not None and has_any_real:
-                            last_real_batch = get_batch(encoder_iter)
+                            last_real_batch = get_batch(encoder_iter, decoder_groups)
                         elif all_raw_batches is not None:
-                            last_real_batch = copy.deepcopy(get_batch(iter([all_raw_batches[num_real_microbatch - 1]])))
+                            last_real_batch = copy.deepcopy(get_batch(iter([all_raw_batches[-1]]), decoder_groups))
                         else:
                             iter_arg = data_iterator if not isinstance(data_iterator, list) else data_iterator[0]
-                            last_real_batch = get_batch(iter_arg)
+                            last_real_batch = get_batch(iter_arg, decoder_groups)
                     mock_ref = batch_list[-1] if batch_list else last_real_batch
                     batch_list.append(_create_mock_batch(mock_ref))
                 else:
                     if encoder_iter is not None:
-                        batch = get_batch(encoder_iter)
+                        batch = get_batch(encoder_iter, decoder_groups)
                     else:
-                        batch = copy.deepcopy(get_batch(iter([all_raw_batches[global_mb_idx]])))
+                        batch = copy.deepcopy(get_batch(iter([all_raw_batches[global_mb_idx]]), decoder_groups))
                     last_real_batch = batch
                     batch_list.append(batch)
 
-            input_embeds_list = []
-            for i in range(tp_size):
-                input_embeds = unwrapped_model.encoder_model.text_forward(
-                    batch_list[i]["tokens"], batch_list[i]["position_ids"]
-                )
-                input_embeds_list.append(input_embeds)
+            input_embeds = unwrapped_model.encoder_model.hetero_text_forward(batch_list, decoder_groups.tp)
 
-            batch_id = mpu.get_tensor_model_parallel_rank()
+            batch_id = decoder_groups.tp.rank()
             (
                 local_images,
                 local_image_grid_thw,
@@ -1612,10 +1578,13 @@ def train_step(
                 if local_pixel_values_videos is not None
                 else None,
                 inference_params=None,
-                inputs_embeds=input_embeds_list[batch_id],
+                inputs_embeds=input_embeds,
                 enable_encoder_hetero_dp=True,
             )
 
+            visual_pos_masks, deepstack_visual_embeds = align_encoder_deepstack(
+                combined_embeddings, visual_pos_masks, deepstack_visual_embeds, model_parallel_group,
+            )
             unwrapped_model.vit_contexts.setdefault(
                 round,
                 {
@@ -1628,12 +1597,12 @@ def train_step(
             )
 
             embedding_list.append(
-                gather_variable_shape_embeddings(combined_embeddings, group=mpu.get_model_parallel_group())
+                gather_variable_shape_embeddings(combined_embeddings, group=model_parallel_group)
             )
 
             if visual_pos_masks is not None:
                 visual_pos_masks_list.append(
-                    gather_variable_shape_embeddings(visual_pos_masks, group=mpu.get_model_parallel_group())
+                    gather_variable_shape_embeddings(visual_pos_masks, group=model_parallel_group)
                 )
             else:
                 visual_pos_masks_list.append(None)
@@ -1641,7 +1610,7 @@ def train_step(
             if deepstack_visual_embeds is not None:
                 deepstack_visual_embeds_list.append(
                     [
-                        gather_variable_shape_embeddings(embed, group=mpu.get_model_parallel_group())
+                        gather_variable_shape_embeddings(embed, group=model_parallel_group)
                         for embed in deepstack_visual_embeds
                     ]
                 )
@@ -1659,7 +1628,7 @@ def train_step(
             )
 
             _offload_mgr = get_cpu_offload_manager()
-            _local_rank_for_offload = torch.distributed.get_rank(mpu.get_model_parallel_group())
+            _local_rank_for_offload = model_parallel_group.rank()
             if _local_rank_for_offload == 0:
                 for _round_idx in range(encoder_rounds):
                     if embedding_list[_round_idx] is not None:
@@ -1670,15 +1639,6 @@ def train_step(
                         for _layer_idx, _layer_embeds in enumerate(deepstack_visual_embeds_list[_round_idx]):
                             offload_list_items(_offload_mgr, _layer_embeds, f"ds_r{_round_idx}_l{_layer_idx}")
             _offload_mgr.wait_all_offloads()
-
-        _encoder_bucket_groups = set()
-        if args.overlap_grad_reduce and isinstance(model[0], DDP):
-            _ddp_model = model[0]
-            for param in unwrapped_model.encoder_model.parameters():
-                if param in _ddp_model.param_to_bucket_group:
-                    _encoder_bucket_groups.add(_ddp_model.param_to_bucket_group[param])
-            for bg in _encoder_bucket_groups:
-                bg.is_last_microbatch = False
 
     rerun_state_machine = get_rerun_state_machine()
     while rerun_state_machine.should_run_forward_backward(data_iterator):
@@ -1697,32 +1657,37 @@ def train_step(
                     optim_instance._copy_main_params_to_param_buffer()
 
         # Forward pass.
-        tmp_num_microbatches = get_num_microbatches()
-        tmp_seq_length = args.seq_length
-        if args.enable_chunkpipe:
-            # P2P/activation shape hint: largest chunk. Uniform mode: == chunksize.
-            # (True variable-length P2P across PP additionally needs
-            # config.variable_seq_lengths.)
-            tmp_seq_length = getattr(args, "max_chunk_size", 0) or args.chunksize
-            if args.training_phase != "sft":
-                # Pretrain: DataLoader produces full sequences, ChunkDataIterator
-                # splits them, so num_microbatches must be inflated.
-                num_chunks = args.chunk_num_per_seq
-                tmp_num_microbatches *= num_chunks
-            # SFT: DataLoader already produces chunk-level micro-batches,
-            # num_microbatches is already correct.
+        # Full hetero-DP runs encoder backward outside the pipeline schedule.
+        # Preserve the schedule's token count, process groups and reduction mode.
+        finalize = config.finalize_model_grads_func
+        grad_sync = config.grad_sync_func
+        deferred_grad_sync = None
+        if args.enable_full_hetero_dp:
+            finalize_grads = None
 
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step_func,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=tmp_num_microbatches,
-            seq_length=tmp_seq_length,
-            micro_batch_size=args.micro_batch_size,
-            decoder_seq_length=args.decoder_seq_length,
-            forward_only=False,
-            adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
-        )
+            def defer_finalize(*args, **kwargs):
+                nonlocal finalize_grads
+                finalize_grads = functools.partial(finalize, *args, **kwargs)
+
+            config.finalize_model_grads_func = defer_finalize
+            deferred_grad_sync, config.grad_sync_func = defer_grad_sync(grad_sync, model)
+        try:
+            with _defer_full_hetero_reductions(model, config, deferred_grad_sync):
+                losses_reduced = forward_backward_func(
+                    forward_step_func=forward_step_func,
+                    data_iterator=data_iterator,
+                    model=model,
+                    num_microbatches=get_num_microbatches(),
+                    seq_length=args.seq_length,
+                    micro_batch_size=args.micro_batch_size,
+                    decoder_seq_length=args.decoder_seq_length,
+                    forward_only=False,
+                    adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
+                )
+        finally:
+            if args.enable_full_hetero_dp:
+                config.finalize_model_grads_func = finalize
+                config.grad_sync_func = grad_sync
 
     if args.enable_full_hetero_dp:
         from loongforge.training.vlm.pretrain_vlm import (
@@ -1730,50 +1695,18 @@ def train_step(
             get_deepstack_grad_list,
             clear_full_hetero_info,
         )
-        from loongforge.engines.megatron.initialize import (
-            get_num_micro_batches_per_decoder_dp,
-            get_num_real_micro_batches_per_decoder_dp,
-            get_model_size,
-        )
 
-        num_microbatch, encoder_rounds = get_num_micro_batches_per_decoder_dp()
-        num_real_microbatch = get_num_real_micro_batches_per_decoder_dp()
-        model_size = get_model_size()
         grad_list = get_grad_list()
 
-        # Reload offloaded grads from CPU before reshaping
         if args.full_hetero_dp_cpu_offload:
             from loongforge.engines.megatron.full_hetero_cpu_offload import get_cpu_offload_manager
 
-            _reload_mgr = get_cpu_offload_manager()
-            _reload_mgr.wait_all_offloads()
-            for _gi in range(len(grad_list)):
-                if grad_list[_gi] is None:
-                    _reloaded = _reload_mgr.reload(f"grad_{_gi}")
-                    if _reloaded is not None:
-                        _reload_mgr.reload_sync(f"grad_{_gi}")
-                        grad_list[_gi] = _reloaded
-
-        # Reshape grad_list into per-round lists and pad with zero grads for
-        # mock positions so that scatter_variable_shape_embeddings receives
-        # exactly model_size entries (one per rank in the model-parallel group).
-        reshaped_grad_list = []
-        real_idx = 0
-        for r in range(encoder_rounds):
-            round_grads = []
-            for pos in range(model_size):
-                global_mb_idx = r * model_size + pos
-                if global_mb_idx < num_real_microbatch and real_idx < len(grad_list):
-                    round_grads.append(grad_list[real_idx])
-                    real_idx += 1
-                else:
-                    # Zero grad placeholder for mock positions
-                    ref = grad_list[0] if grad_list else None
-                    if ref is not None:
-                        round_grads.append(torch.zeros_like(ref))
-                    else:
-                        round_grads.append(None)
-            reshaped_grad_list.append(round_grads)
+            manager = get_cpu_offload_manager()
+            manager.wait_all_offloads()
+            for slot in grad_list:
+                if grad_list[slot] is None:
+                    grad_list[slot] = manager.reload(f"grad_{slot}")
+                    manager.reload_sync(f"grad_{slot}")
 
         local_model = unwrap_model(model[0])
         _rsm = get_rerun_state_machine()
@@ -1782,66 +1715,55 @@ def train_step(
             _rsm.state = RerunState.INITIAL_RUN
 
         try:
-            if args.overlap_grad_reduce and _encoder_bucket_groups:
-                for bg in _encoder_bucket_groups:
-                    bg.is_last_microbatch = False
-
             for round in range(encoder_rounds):
-                if args.overlap_grad_reduce and _encoder_bucket_groups:
-                    for bg in _encoder_bucket_groups:
-                        bg.params_with_grad = set()
-
-                src_rank = 0
-                group = mpu.get_model_parallel_group()
-                local_rank = torch.distributed.get_rank(group=group)
+                is_root = model_parallel_group.rank() == 0
                 ctx = local_model.vit_contexts[round]
+                start = round * model_size
+                grad_slots = [
+                    grad_list.get(slot) if slot < num_real_microbatch else None
+                    for slot in range(start, start + model_size)
+                ] if is_root else None
                 ctx["grads"] = scatter_variable_shape_embeddings(
-                    reshaped_grad_list[round] if local_rank == src_rank else None,
-                    local_embedding_ref=ctx["local_embedding"],
-                    group=mpu.get_model_parallel_group(),
+                    grad_slots, local_embedding_ref=ctx["local_embedding"], group=model_parallel_group,
                 )
 
-                deepstack_grads_for_round = get_deepstack_grad_list()[round]
-                if deepstack_grads_for_round is not None:
-                    ctx["local_deepstack_visual_embeds_grads"] = []
-                    for i in range(len(ctx["local_deepstack_visual_embeds"])):
-                        # Pad None entries (mock positions) with zero tensors for scatter
-                        if local_rank == src_rank:
-                            padded_ds_grads = []
-                            for g in deepstack_grads_for_round[i]:
-                                if g is None:
-                                    padded_ds_grads.append(torch.zeros_like(ctx["local_deepstack_visual_embeds"][i]))
-                                else:
-                                    padded_ds_grads.append(g)
-                        else:
-                            padded_ds_grads = None
-                        ctx["local_deepstack_visual_embeds_grads"].append(
-                            scatter_variable_shape_embeddings(
-                                padded_ds_grads,
-                                local_embedding_ref=ctx["local_deepstack_visual_embeds"][i],
-                                group=mpu.get_model_parallel_group(),
-                            )
+                deepstack_grads = get_deepstack_grad_list()[round]
+                if deepstack_grads is not None:
+                    ctx["local_deepstack_visual_embeds_grads"] = [
+                        scatter_variable_shape_embeddings(
+                            deepstack_grads[i] if is_root else None,
+                            local_embedding_ref=embed,
+                            group=model_parallel_group,
                         )
+                        for i, embed in enumerate(ctx["local_deepstack_visual_embeds"])
+                    ]
 
-                backward_tensors = [ctx["local_embedding"]]
-                backward_grads = [ctx["grads"]]
-                if ctx["local_deepstack_visual_embeds_grads"] is not None:
-                    backward_tensors += ctx["local_deepstack_visual_embeds"]
-                    backward_grads += ctx["local_deepstack_visual_embeds_grads"]
+                backward_tensors, backward_grads = [], []
+                if ctx["local_embedding"].requires_grad:
+                    backward_tensors.append(ctx["local_embedding"])
+                    backward_grads.append(ctx["grads"])
+                if deepstack_grads is not None:
+                    for embed, grad in zip(
+                        ctx["local_deepstack_visual_embeds"], ctx["local_deepstack_visual_embeds_grads"], strict=True,
+                    ):
+                        if embed.requires_grad:
+                            backward_tensors.append(embed)
+                            backward_grads.append(grad)
 
-                torch.autograd.backward(
-                    tensors=backward_tensors,
-                    grad_tensors=backward_grads,
-                    retain_graph=False,
-                )
+                if backward_tensors:
+                    with _defer_full_hetero_reductions(model, config, deferred_grad_sync):
+                        torch.autograd.backward(
+                            tensors=backward_tensors,
+                            grad_tensors=backward_grads,
+                            retain_graph=False,
+                        )
                 del local_model.vit_contexts[round]
 
-            if args.overlap_grad_reduce and _encoder_bucket_groups:
-                for bg in _encoder_bucket_groups:
-                    bg.is_last_microbatch = True
-                    bg.start_grad_sync()
-                for bg in _encoder_bucket_groups:
-                    bg.finish_grad_sync()
+            # The last encoder backward has now populated the visual gradients.
+            # Start DP reductions only now so mixed language/vision buckets include both.
+            if deferred_grad_sync is not None:
+                launch_grad_sync(deferred_grad_sync, model)
+            finalize_grads()
         finally:
             _rsm.state = _prev_rsm_state
 
@@ -1861,7 +1783,7 @@ def train_step(
     # Vision gradients.
     if args.vision_pretraining and args.vision_pretraining_type == "dino":
         unwrapped_model = unwrap_model(model[0])
-        unwrapped_model.cancel_gradients_last_layer(args.curr_iteration)
+        unwrapped_model.cancel_gradients_last_layer(train_state.iteration)
 
     # Update parameters.
     timers("optimizer", log_level=1).start(barrier=args.barrier_with_L1_time)
@@ -1880,7 +1802,7 @@ def train_step(
     # Vision momentum.
     if args.vision_pretraining and args.vision_pretraining_type == "dino":
         unwrapped_model = unwrap_model(model[0])
-        unwrapped_model.update_momentum(args.curr_iteration)
+        unwrapped_model.update_momentum(train_state.iteration)
 
     # Update learning rate.
     if update_successful:
@@ -1906,7 +1828,12 @@ def train_step(
 
             val = [x[key].view(-1) for x in losses_reduced]
             if val[0].numel() == 2:
-                if args.enable_chunkpipe:
+                if args.training_phase == TrainingPhase.SFT and getattr(args, "enable_chunkpipe", False):
+                    totals = torch.stack(val).sum(dim=0)
+                    torch.distributed.all_reduce(totals, group=mpu.get_data_parallel_group(with_context_parallel=True))
+                    loss_reduced[key] = totals[0] / totals[1].clamp_min(1)
+                    continue
+                if getattr(args, "enable_chunkpipe", False):
                     # Skip microbatches with zero tokens (e.g. chunkpipe chunks that
                     # fall entirely in the prompt region where loss_mask=0) to avoid
                     # 0/0=NaN in per-token loss computation.
@@ -1922,12 +1849,12 @@ def train_step(
                             val,
                             group=mpu.get_data_parallel_group(with_context_parallel=True),
                         )
-                        loss_reduced[key] = val[0] / val[1]
+                        loss_reduced[key] = val[0] / val[1].clamp_min(1)
                     else:
                         # SFT non-ChunkPipe: normalize per sample (mean of S_i/n_i),
                         # in mcore the normalization happens on micro batch instead of global
                         val = torch.vstack(val)
-                        val = val[:, 0] / val[:, 1]
+                        val = val[:, 0] / val[:, 1].clamp_min(1)
                         val = val.mean()
                         torch.distributed.all_reduce(
                             val,
@@ -1945,7 +1872,7 @@ def train_step(
                         val,
                         group=mpu.get_data_parallel_group(with_context_parallel=True),
                     )
-                    loss_reduced[key] = val[0] / val[1]
+                    loss_reduced[key] = val[0] / val[1].clamp_min(1)
             elif val[0].numel() == 1:
                 # For the SFT chunkpipe per-sample loss path, each micro-batch
                 # reports D * S_{g,k}/(N_g * G_total), where:
@@ -1961,7 +1888,7 @@ def train_step(
                 # to log regardless of how groups are distributed among ranks.
                 # Other paths keep legacy mean-over-micro-batches behavior.
                 if (
-                    args.enable_chunkpipe
+                    getattr(args, "enable_chunkpipe", False)
                     and getattr(args, "sft_chunkpipe_mode", False)
                     and not args.calculate_per_token_loss
                 ):
@@ -1994,6 +1921,15 @@ def train_step(
     )
 
 
+def _training_flops(batch_size, sequence_length):
+    model_config = global_vars.get_model_config()
+    if hasattr(model_config, "estimate_training_flops"):
+        return model_config.estimate_training_flops(batch_size, sequence_length)
+    return num_floating_point_operations(
+        get_run_config().model, batch_size, sequence_length=sequence_length
+    )
+
+
 @train_log_decorator
 def training_log(
     loss_dict,
@@ -2010,6 +1946,7 @@ def training_log(
 ):
     """Log training information such as losses, timing, ...."""
     args = get_args()
+    train_state = get_train_state()
     timers = get_timers()
     writer = get_tensorboard_writer()
     wandb_writer = get_wandb_writer()
@@ -2086,55 +2023,55 @@ def training_log(
     # Tensorboard values.
     if writer and (iteration % args.tensorboard_log_interval == 0):
         if wandb_writer:
-            wandb_writer.log({"samples vs steps": args.consumed_train_samples}, iteration)
+            wandb_writer.log({"samples vs steps": train_state.consumed_train_samples}, iteration)
 
         writer.add_scalar("learning-rate", learning_rate, iteration)
-        writer.add_scalar("learning-rate vs samples", learning_rate, args.consumed_train_samples)
+        writer.add_scalar("learning-rate vs samples", learning_rate, train_state.consumed_train_samples)
         if wandb_writer:
             wandb_writer.log({"learning-rate": learning_rate}, iteration)
         if args.decoupled_lr is not None:
             writer.add_scalar("decoupled-learning-rate", decoupled_learning_rate, iteration)
-        if args.skipped_train_samples > 0:
-            writer.add_scalar("skipped-train-samples", args.skipped_train_samples, iteration)
+        if train_state.skipped_train_samples > 0:
+            writer.add_scalar("skipped-train-samples", train_state.skipped_train_samples, iteration)
             if wandb_writer:
-                wandb_writer.log({"skipped-train-samples": args.skipped_train_samples}, iteration)
+                wandb_writer.log({"skipped-train-samples": train_state.skipped_train_samples}, iteration)
         writer.add_scalar("batch-size", batch_size, iteration)
-        writer.add_scalar("batch-size vs samples", batch_size, args.consumed_train_samples)
+        writer.add_scalar("batch-size vs samples", batch_size, train_state.consumed_train_samples)
         if wandb_writer:
             wandb_writer.log({"batch-size": batch_size}, iteration)
         for key in loss_dict:
             writer.add_scalar(key, loss_dict[key], iteration)
-            writer.add_scalar(key + " vs samples", loss_dict[key], args.consumed_train_samples)
+            writer.add_scalar(key + " vs samples", loss_dict[key], train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({key: loss_dict[key]}, iteration)
 
         if args.log_loss_scale_to_tensorboard:
             writer.add_scalar("loss-scale", loss_scale, iteration)
-            writer.add_scalar("loss-scale vs samples", loss_scale, args.consumed_train_samples)
+            writer.add_scalar("loss-scale vs samples", loss_scale, train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({"loss-scale": loss_scale}, iteration)
 
         if args.log_world_size_to_tensorboard:
             writer.add_scalar("world-size", args.world_size, iteration)
-            writer.add_scalar("world-size vs samples", args.world_size, args.consumed_train_samples)
+            writer.add_scalar("world-size vs samples", args.world_size, train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({"world-size": args.world_size}, iteration)
 
         if grad_norm is not None:
             writer.add_scalar("grad-norm", grad_norm, iteration)
-            writer.add_scalar("grad-norm vs samples", grad_norm, args.consumed_train_samples)
+            writer.add_scalar("grad-norm vs samples", grad_norm, train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({"grad-norm": grad_norm}, iteration)
 
         if num_zeros_in_grad is not None:
             writer.add_scalar("num-zeros", num_zeros_in_grad, iteration)
-            writer.add_scalar("num-zeros vs samples", num_zeros_in_grad, args.consumed_train_samples)
+            writer.add_scalar("num-zeros vs samples", num_zeros_in_grad, train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({"num-zeros": num_zeros_in_grad}, iteration)
 
         if params_norm is not None:
             writer.add_scalar("params-norm", params_norm, iteration)
-            writer.add_scalar("params-norm vs samples", params_norm, args.consumed_train_samples)
+            writer.add_scalar("params-norm vs samples", params_norm, train_state.consumed_train_samples)
             if wandb_writer:
                 wandb_writer.log({"params-norm": params_norm}, iteration)
 
@@ -2160,6 +2097,7 @@ def training_log(
                 mem_stats["allocation.all.current"],
                 iteration,
             )
+    pg_collection = get_module_process_groups().get_language_model_collection()
     if args.num_experts is not None:
         moe_loss_scale = 1 / get_num_microbatches()
         track_names = []
@@ -2171,7 +2109,7 @@ def training_log(
             track_names.append("global_load_balancing_loss")
         if args.moe_z_loss_coeff is not None:
             track_names.append("z_loss")
-        track_moe_metrics(
+        get_moe_metrics_tracker().report(
             loss_scale=moe_loss_scale,
             iteration=iteration,
             writer=writer,
@@ -2183,7 +2121,11 @@ def training_log(
             num_layers=args.num_layers,
             moe_layer_freq=args.moe_layer_freq,
             mtp_num_layers=args.mtp_num_layers,
+            pg_collection=pg_collection,
         )
+    from megatron.core.transformer.moe.echo import dump_echo_statistics
+
+    dump_echo_statistics(iteration)
     if args.mtp_num_layers is not None:
         mtp_loss_scale = 1 / get_num_microbatches()
         MTPLossLoggingHelper.track_mtp_metrics(mtp_loss_scale, iteration, writer, wandb_writer, total_loss_dict)
@@ -2196,6 +2138,7 @@ def training_log(
             loss_scale=indexer_loss_scale,
             iteration=iteration,
             writer=writer,
+            pg_collection=pg_collection,
             wandb_writer=wandb_writer,
             total_loss_dict=total_loss_dict,
         )
@@ -2216,7 +2159,7 @@ def training_log(
             token_per_sec = total_inputs / elapsed_time_per_iteration
         token_throughput = token_per_sec / args.world_size
 
-        throughput = num_floating_point_operations(args, batch_size) / (
+        throughput = _training_flops(batch_size, args.seq_length) / (
             elapsed_time_per_iteration * 10**12 * args.world_size
         )
 
@@ -2228,10 +2171,10 @@ def training_log(
 
         log_string = f" [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
         log_string += " iteration {:8d}/{:8d} |".format(iteration, args.train_iters)
-        log_string += " consumed samples: {:12d} |".format(args.consumed_train_samples)
+        log_string += " consumed samples: {:12d} |".format(train_state.consumed_train_samples)
 
-        if args.skipped_train_samples > 0:
-            log_string += " skipped samples: {:12d} |".format(args.skipped_train_samples)
+        if train_state.skipped_train_samples > 0:
+            log_string += " skipped samples: {:12d} |".format(train_state.skipped_train_samples)
 
         log_string += " elapsed time per iteration (ms): {:.1f} |".format(elapsed_time_per_iteration * 1000.0)
         log_string += f" throughput (token/sec/GPU): {token_throughput:.1f} |"
@@ -2288,25 +2231,7 @@ def training_log(
             log_string += f" params norm: {params_norm:.3f} |"
 
         if hasattr(args, "log_memory_stats") and args.log_memory_stats:
-            mem_stats = torch.cuda.memory_stats()
-            world_size = torch.distributed.get_world_size()
-            allocated_bytes = torch.tensor(
-                [mem_stats["allocated_bytes.all.current"]],
-                dtype=torch.float,
-                device="cuda",
-            )
-            max_allocated_bytes = torch.tensor(
-                [mem_stats["allocated_bytes.all.peak"]],
-                dtype=torch.float,
-                device="cuda",
-            )
-            # sum across all ranks
-            torch.distributed.all_reduce(allocated_bytes, op=torch.distributed.ReduceOp.SUM)
-            torch.distributed.all_reduce(max_allocated_bytes, op=torch.distributed.ReduceOp.SUM)
-            avg_allocated_mb = allocated_bytes.item() / world_size / 1024 / 1024
-            avg_max_allocated_mb = max_allocated_bytes.item() / world_size / 1024 / 1024
-            log_string += f" mem-allocated-bytes-avg(MB): {avg_allocated_mb:.2f} |"
-            log_string += f" mem-max-allocated-bytes-avg(MB): {avg_max_allocated_mb:.2f} |"
+            log_string += format_memory_stats()
 
         log_string += " number of skipped iterations: {:3d} |".format(total_loss_dict[skipped_iters_key])
         log_string += " number of nan iterations: {:3d} |".format(total_loss_dict[nan_iters_key])
@@ -2319,10 +2244,25 @@ def training_log(
 
         if report_memory_flag:
             # Report memory after optimizer state has been initialized.
+            dp_group = pg_collection.dp
             if torch.distributed.get_rank() == 0:
-                num_microbatches = get_num_microbatches()
-                report_theoretical_memory(args, num_microbatches=num_microbatches, verbose=True)
-            report_memory(f"(after {iteration} iterations)")
+                run_config = get_run_config()
+                # The MLA estimator assumes one query group per head, unlike DSv4 CSA.
+                transformer = run_config.model.transformer
+                if not (
+                    transformer.multi_latent_attention
+                    and transformer.num_query_groups != transformer.num_attention_heads
+                ):
+                    report_theoretical_memory(
+                        run_config,
+                        sequence_length=args.seq_length,
+                        micro_batch_size=run_config.train.micro_batch_size,
+                        data_parallel_size=dp_group.size(),
+                        world_size=torch.distributed.get_world_size(),
+                        num_microbatches=get_num_microbatches(),
+                        verbose=True,
+                    )
+            report_memory(f"(after {iteration} iterations)", process_group=dp_group)
             report_memory_flag = False
 
     # Timer requires all the ranks to call.
@@ -2336,10 +2276,7 @@ def training_log(
             reset=False,
         )
 
-    if args.timing_log_level < 1 and iteration % args.detail_log_interval == 0:
-        # Only the time for one iteration is recorded, so the normalizer is set to 1.
-        timers.log(timers_to_log, None, normalizer=1)
-    elif iteration % args.log_interval == 0:
+    if iteration % args.log_interval == 0:
         timers.log(timers_to_log, None, normalizer=args.log_interval)
 
     return report_memory_flag
@@ -2360,6 +2297,7 @@ def train(
 ):
     """Train the model function."""
     args = get_args()
+    train_state = get_train_state()
     timers = get_timers()
 
     energy_monitor = get_energy_monitor()
@@ -2387,7 +2325,7 @@ def train(
     # Tracking loss.
     total_loss_dict = {}
     # Iterations.
-    iteration = args.iteration
+    iteration = train_state.iteration
 
     # Make sure rerun_state_machine has the right iteration loaded from checkpoint.
     rerun_state_machine = get_rerun_state_machine()
@@ -2398,12 +2336,12 @@ def train(
         )
         rerun_state_machine.current_iteration = iteration
 
-    num_floating_point_operations_so_far = args.num_floating_point_operations_so_far
+    num_floating_point_operations_so_far = train_state.num_floating_point_operations_so_far
 
     # Setup some training config params.
     config.grad_scale_func = optimizer.scale_loss
     config.timers = timers
-    if isinstance(model[0], (megatron_FSDP, DDP)) and args.overlap_grad_reduce:
+    if isinstance(model[0], (FullyShardedDataParallelV1, FullyShardedDataParallelV2, DDP)) and args.overlap_grad_reduce:
         assert config.no_sync_func is None, (
             "When overlap_grad_reduce is True, config.no_sync_func must be None; "
             "a custom no_sync_func is not supported when overlapping grad-reduce"
@@ -2411,7 +2349,13 @@ def train(
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:
             config.no_sync_func = config.no_sync_func[0]
-        if args.align_grad_reduce:
+        presplit_sft = (
+            args.training_phase == TrainingPhase.SFT and args.enable_chunkpipe and args.sft_chunkpipe_mode
+        )
+        # A reconstructed source can leave empty slots at the end of this step.
+        # Accumulate all slots before explicitly launching one reduction.
+        # Full hetero-DP also finishes its visual backward outside the schedule.
+        if args.align_grad_reduce or presplit_sft or args.enable_full_hetero_dp:
             config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
             if len(model) == 1:
                 config.grad_sync_func = config.grad_sync_func[0]
@@ -2420,24 +2364,6 @@ def train(
         if len(model) == 1:
             config.param_sync_func = config.param_sync_func[0]
     config.finalize_model_grads_func = finalize_model_grads
-
-    if args.enable_full_hetero_dp and args.overlap_grad_reduce:
-        _base_finalize = finalize_model_grads
-
-        def _finalize_model_grads_skip_encoder(model_chunks, num_tokens=None, pg_collection=None):
-            class _DummyHandle:
-                def wait(self):
-                    """No-op to satisfy the async handle interface."""
-                    pass
-
-            for model_chunk in model_chunks:
-                if isinstance(model_chunk, DDP):
-                    for bg in model_chunk.bucket_groups:
-                        if bg.grad_reduce_handle is None:
-                            bg.grad_reduce_handle = _DummyHandle()
-            _base_finalize(model_chunks, num_tokens, pg_collection=pg_collection)
-
-        config.finalize_model_grads_func = _finalize_model_grads_skip_encoder
 
     if args.log_energy:
         energy_monitor.setup()
@@ -2538,7 +2464,7 @@ def train(
     # Disable forward pre-hook to start training to ensure that errors in checkpoint loading
     # or random initialization don't propagate to all ranks in first all-gather (which is a
     # no-op if things work correctly).
-    if should_disable_forward_pre_hook(args):
+    if should_disable_forward_pre_hook(args, optimizer):
         disable_forward_pre_hook(model, param_sync=False)
         # Also remove param_sync_func temporarily so that sync calls made in
         # `forward_backward_func` are no-ops.
@@ -2588,7 +2514,7 @@ def train(
         # from the previous iteration, save a checkpoint. Then run consistency check
         # to make sure training configuration is still valid.
         # Standard microbatch update (sequence packing overrides this in rl_utils.py)
-        update_num_microbatches(args.consumed_train_samples, consistency_check=False, verbose=True)
+        update_num_microbatches(train_state.consumed_train_samples, consistency_check=False, verbose=True)
         # Skip automatic checkpoint on microbatch changes when sequence packing is active
         # as it intentionally reconfigures microbatches
         if get_num_microbatches() != num_microbatches and iteration != 0:
@@ -2608,14 +2534,14 @@ def train(
                     train_data_iterator=train_data_iterator,
                 )
         num_microbatches = get_num_microbatches()
-        update_num_microbatches(args.consumed_train_samples, consistency_check=True, verbose=True)
+        update_num_microbatches(train_state.consumed_train_samples, consistency_check=True, verbose=True)
 
         # Capture CUDA Graphs.
         if args.cuda_graph_impl == "transformer_engine" and iteration == args.cuda_graph_warmup_steps:
-            if iteration > start_iteration and should_disable_forward_pre_hook(args):
+            if iteration > start_iteration and should_disable_forward_pre_hook(args, optimizer):
                 disable_forward_pre_hook(model, param_sync=False)
             cuda_graph_helper.create_cudagraphs()
-            if iteration > start_iteration and should_disable_forward_pre_hook(args):
+            if iteration > start_iteration and should_disable_forward_pre_hook(args, optimizer):
                 enable_forward_pre_hook(model)
                 cuda_graph_helper.cuda_graph_set_manual_hooks()
 
@@ -2626,15 +2552,16 @@ def train(
             if iteration == start_iteration:
                 start_iteration = iteration + 1
             iteration += 1
+            train_state.iteration = iteration
             batch_size = mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
-            args.consumed_train_samples += batch_size
-            args.skipped_train_samples += batch_size
+            train_state.consumed_train_samples += batch_size
+            train_state.skipped_train_samples += batch_size
             continue
 
-        if args.log_detail and args.timing_log_level < 1 and (iteration + 1) % args.detail_log_interval == 0:
-            timers.set_show_detail_log(True)
-
-        args.curr_iteration = iteration
+        timers.set_show_detail_log(
+            args.log_detail and args.timing_log_level < 1 and (iteration + 1) % args.detail_log_interval == 0
+        )
+        train_state.iteration = iteration
         ft_integration.on_training_step_start()
         (
             loss_dict,
@@ -2682,7 +2609,7 @@ def train(
                 # Enable forward pre-hook after training step has successfully run. All subsequent
                 # forward passes will use the forward pre-hook / `param_sync_func` in
                 # `forward_backward_func`.
-                if should_disable_forward_pre_hook(args):
+                if should_disable_forward_pre_hook(args, optimizer):
                     enable_forward_pre_hook(model)
                     config.param_sync_func = param_sync_func
                     pre_hook_enabled = True
@@ -2692,14 +2619,14 @@ def train(
 
         iteration += 1
         batch_size = mpu.get_data_parallel_world_size() * args.micro_batch_size * get_num_microbatches()
-        args.consumed_train_samples += batch_size
+        train_state.consumed_train_samples += batch_size
         num_skipped_samples_in_batch = get_current_global_batch_size() - get_current_running_global_batch_size()
         if args.decrease_batch_size_if_needed:
             assert num_skipped_samples_in_batch >= 0
         else:
             assert num_skipped_samples_in_batch == 0
-        args.skipped_train_samples += num_skipped_samples_in_batch
-        num_floating_point_operations_in_batch = num_floating_point_operations(args, batch_size)
+        train_state.skipped_train_samples += num_skipped_samples_in_batch
+        num_floating_point_operations_in_batch = _training_flops(batch_size, args.seq_length)
         num_floating_point_operations_so_far += num_floating_point_operations_in_batch
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
 
@@ -2744,12 +2671,15 @@ def train(
             num_zeros_in_grad,
         )
 
+        train_state.iteration = iteration
+        train_state.num_floating_point_operations_so_far = num_floating_point_operations_so_far
+
         # Evaluation.
-        if args.eval_interval and iteration % args.eval_interval == 0 and args.do_valid:
+        if args.eval_interval and iteration % args.eval_interval == 0 and train_state.do_valid:
             if args.log_energy:
                 energy_monitor.pause()
             timers("interval-time").stop()
-            if should_disable_forward_pre_hook(args):
+            if should_disable_forward_pre_hook(args, optimizer):
                 disable_forward_pre_hook(model)
                 pre_hook_enabled = False
 
@@ -2779,7 +2709,7 @@ def train(
                 # Collect only the objects created and used in evaluation.
                 gc.collect(generation=0)
 
-            if should_disable_forward_pre_hook(args):
+            if should_disable_forward_pre_hook(args, optimizer):
                 enable_forward_pre_hook(model)
                 pre_hook_enabled = True
 
@@ -2811,10 +2741,9 @@ def train(
         if should_exit:
             break
 
-        # The timer will call cuda.sync, causing the asynchronous stream to be ineffective
-        # and leading to a decrease in performance. Therefore, considering performance,
-        # only the time of a single iteration is recorded to minimize the impact on performance.
         timers.set_show_detail_log(False)
+
+    timers.set_show_detail_log(False)
 
     # Flush TensorBoard, WandB writers and one-logger.
     writer = get_tensorboard_writer()

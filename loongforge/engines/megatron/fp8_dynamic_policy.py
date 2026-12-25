@@ -234,13 +234,13 @@ def selective_fp8_init_decision(config, *, te_cls, ub_name, init_kwargs) -> bool
         True  → keep FP8 for this module.
         False → disable FP8 (module runs in BF16).
     """
-    from megatron.core.fp8_utils import _keep_fp8_for_ub_name
+    allowed = getattr(config, "selective_fp8_allowed_ub_names", None) or ()
 
     policy_path = getattr(config, "fp8_dynamic_policy_path", None)
     policy = _get_fp8_dynamic_policy(policy_path)
     if policy is None:
         # No dynamic policy configured; fall back to static whitelist.
-        return _keep_fp8_for_ub_name(ub_name)
+        return ub_name in allowed
 
     is_expert = init_kwargs.get("is_expert", False)
     num_gemms = init_kwargs.get("num_gemms", 1)
@@ -257,14 +257,14 @@ def selective_fp8_init_decision(config, *, te_cls, ub_name, init_kwargs) -> bool
         )
 
     if module_kind is None:
-        return _keep_fp8_for_ub_name(ub_name)
+        return ub_name in allowed
 
     # Determine effective token count.
     dense_num_tokens = getattr(config, "fp8_dynamic_num_tokens", 0)
     if dense_num_tokens <= 0:
         dense_num_tokens = _auto_dense_num_tokens()
     if dense_num_tokens <= 0:
-        return _keep_fp8_for_ub_name(ub_name)
+        return ub_name in allowed
 
     tp = config.tensor_model_parallel_size
     etp = config.expert_tensor_parallel_size

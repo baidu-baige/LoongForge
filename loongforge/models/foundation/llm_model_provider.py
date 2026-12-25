@@ -15,6 +15,7 @@ from loongforge.engines.megatron import (
     get_args, get_model_config, print_rank_0
 )
 from loongforge.models.common import BaseMegatronLanguageModule
+from . import register_foundation_model
 
 
 def llm_model_provider(
@@ -39,9 +40,6 @@ def llm_model_provider(
 
     print_rank_0(f"Building {config.model_type} model...")
 
-    if args.use_legacy_models:
-        raise ValueError("Classic Megatron-LM models are not supported.")
-    
     # TODO: abstract this to a common dataclass
     config.padded_vocab_size = args.padded_vocab_size
     config.fp16_lm_cross_entropy = args.fp16_lm_cross_entropy
@@ -51,9 +49,6 @@ def llm_model_provider(
     config.max_position_embeddings = args.max_position_embeddings
     config.rotary_base = args.rotary_base
     config.rotary_percent = args.rotary_percent
-    config.use_rope_scaling = args.use_rope_scaling
-    config.rope_scaling_factor = args.rope_scaling_factor
-    config.rotary_seq_len_interpolation_factor = args.rotary_seq_len_interpolation_factor
 
     # copied from qwen model provider
     # TODO: remove or not?
@@ -74,6 +69,7 @@ def llm_model_provider(
                 "--fp8-param-gather requires `fp8_model_init` from TransformerEngine,but not found.")
 
     with build_model_context(**build_model_context_args):
+        register_foundation_model(config)
         model: BaseMegatronLanguageModule = AutoModel.from_config(
             config=config,
             pre_process=pre_process,
@@ -94,10 +90,7 @@ def llm_model_provider(
                 _has_selective_fp8 = True
                 break
     if _has_selective_fp8:
-        try:
-            from megatron.core.fp8_utils import validate_selective_fp8_coverage
-            validate_selective_fp8_coverage(model)
-        except ImportError:
-            pass
+        from megatron.core.fp8_utils import validate_selective_fp8_coverage
+        validate_selective_fp8_coverage(model)
 
     return model

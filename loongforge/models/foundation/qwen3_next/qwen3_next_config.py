@@ -42,3 +42,7 @@ class Qwen3NextConfig(BaseModelConfig):
     full_attention_interval: int = 4
     layer_types: list[str] = None
     model_type = LanguageModelFamilies.QWEN3_NEXT
+    def __post_init__(self, **kwargs):
+        if self.moe_shared_expert_intermediate_size is not None:
+            self.moe_shared_expert_gate = True
+        super().__post_init__(**kwargs)

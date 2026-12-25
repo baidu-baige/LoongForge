@@ -141,6 +141,7 @@ class DeepseekModelWithMTP(BaseGPTModel):
         extra_block_kwargs: dict = None,
         runtime_gather_output: Optional[bool] = None,
         loss_mask: Optional[Tensor] = None,
+        padding_mask: Optional[Tensor] = None,
     ) -> Tensor:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoeder and finally into the post
@@ -152,6 +153,8 @@ class DeepseekModelWithMTP(BaseGPTModel):
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
         """
+        if padding_mask is not None:
+            extra_block_kwargs = dict(extra_block_kwargs or {}, padding_mask=padding_mask)
         return super().forward(
             input_ids=input_ids,
             position_ids=position_ids,

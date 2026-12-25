@@ -4,7 +4,7 @@
 """utils for sft"""
 
 import logging
-from collections import deque, defaultdict, namedtuple
+from collections import deque, defaultdict
 
 from typing import TYPE_CHECKING, List, Optional, Union, Any, Type, Dict
 import os
@@ -14,13 +14,15 @@ from transformers.utils import PaddingStrategy
 
 from datasets.distributed import split_dataset_by_node
 
+from megatron.training.global_vars import get_run_config, get_train_state
 from megatron.core import mpu, tensor_parallel, parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 
-from megatron.legacy.data.data_samplers import MegatronPretrainingRandomSampler
+from megatron.training.datasets.data_samplers import MegatronPretrainingRandomSampler
 
 from loongforge.engines.megatron import get_args, get_model_config, get_tokenizer
 from loongforge.data import constants
+from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.data.llm.sft_data_collator import DataCollatorForSupervisedDataset
 from loongforge.engines.megatron.tokenizer import AutoTokenizerFromHF
 from loongforge.engines.megatron.checkpointing import get_checkpoint_name, read_tracker_iteration
@@ -29,22 +31,6 @@ from loongforge.engines.megatron.checkpointing import get_checkpoint_name, read_
 if TYPE_CHECKING:
     from datasets import Dataset, IterableDataset
 logger = logging.getLogger(__name__)
-
-
-# A scheduling slot consumed by `_schedule_step_aligned`. Each slot occupies
-# `len(chunks)` chunks of step capacity and contributes one or more real
-# source groups to the per-sample loss normalization.
-#
-# - chunks:     flat dataset indices, length k = sum(components).
-# - components: real-group sizes inside the slot, in chunk-placement order.
-#               * Real slot: components == [k] (single real group).
-#               * Synth slot: components == [c1, c2, ...] with sum == k,
-#                 stitched from short real groups in the synthesis path.
-#
-# MLA's KV chain resets at chunk_idx_in_group==0, so each component (real
-# group) inside a synth slot keeps an independent KV chain — no special
-# handling needed in the attention layer.
-Slot = namedtuple("Slot", ["chunks", "components"])
 
 
 ######## utils for build dataset ########
@@ -66,15 +52,12 @@ def _cyclic_iter(iter):
 
 
 
-def _bind_chunkpipe_queue_iter(base_iter, step_g_queue, composite_queue):
-    """Bind this iterator's ChunkPipe queues before yielding each batch."""
-    args = get_args()
-    for batch in base_iter:
-        # get_batch_on_this_tp_rank() calls next(data_iterator) first, then pops
-        # args.chunkpipe_step_g_queue / args.chunkpipe_composite_queue.
-        args.chunkpipe_step_g_queue = step_g_queue
-        args.chunkpipe_composite_queue = composite_queue
-        yield batch
+def use_fixed_sft_data_length(args) -> bool:
+    """Set physical data width independently of pipeline shape negotiation."""
+    return not args.variable_seq_lengths or (
+        getattr(args, "enable_chunkpipe", False)
+        and (bool(getattr(args, "num_experts", None)) or getattr(args, "chunk_sizes", None) is not None)
+    )
 
 
 def build_sft_data_collator(
@@ -101,22 +84,21 @@ def build_sft_data_collator(
     # https://github.com/NVIDIA/TransformerEngine/blob/v2.4/transformer_engine/pytorch/utils.py#L425
     # https://github.com/NVIDIA/TransformerEngine/blob/main/transformer_engine/common/gemm/cublaslt_gemm.cu#L151
     pad_to_multiple_of *= 128 if args.fp8 else 1
-    if args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False):
+    presplit_chunks = args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False)
+    if presplit_chunks:
         pad_to_multiple_of = args.chunksize
 
     padding = (
-        PaddingStrategy.LONGEST
-        if args.variable_seq_lengths
-        else PaddingStrategy.MAX_LENGTH
+        PaddingStrategy.MAX_LENGTH if use_fixed_sft_data_length(args) else PaddingStrategy.LONGEST
     )
 
     # When chunkpipe is enabled, all base chunks are already padded to chunksize.
     # If SFT chunkpipe + MTP is enabled, the collator temporarily strips bridge
     # tokens, pads only the base part to pad_to_multiple_of, then appends bridge
     # tokens back.
-    max_length = args.chunksize if args.enable_chunkpipe else args.seq_length
+    max_length = args.chunksize if presplit_chunks else args.seq_length
 
-    if args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False):
+    if presplit_chunks:
         kwargs["chunkpipe_base_length"] = args.chunksize
         kwargs["chunkpipe_mtp_num_layers"] = args.mtp_num_layers or 0
 
@@ -267,7 +249,7 @@ def build_savable_dataloader_iter(dataloader, preprocessor=None):
         train_iter = SavableCyclicIteratorWithPreprocessor(dataloader, preprocessor=preprocessor)
 
         # Restore dataloader state when resuming from a checkpoint.
-        # When --no-load-optim/--finetune resets args.iteration to 0, we cannot
+        # When --no-load-optim/--finetune resets get_train_state().iteration to 0, we cannot
         # rely on it to find the correct checkpoint directory. Instead, scan for
         # the latest checkpoint iteration that contains a dataloader state file.
         if dl_load is not None:
@@ -391,6 +373,8 @@ class ChunkPipeGroupBatchSampler:
         max_group_size = 0
         while idx < total_samples:
             size = group_sizes[idx]
+            if size < 1 or idx + size > total_samples or any(value != size for value in group_sizes[idx:idx + size]):
+                raise ValueError(f"Invalid pre-split SFT group at dataset row {idx}.")
             self.groups.append(list(range(idx, idx + size)))
             max_group_size = max(max_group_size, size)
             idx += size
@@ -406,45 +390,14 @@ class ChunkPipeGroupBatchSampler:
         # that still inspect these attributes. Resume positioning below uses
         # the exact shuffled schedule of each epoch instead.
         dummy_buckets = self._lpt_partition(range(len(self.groups)))
-        _, _, _, _, dummy_aligned = self._schedule_buckets(dummy_buckets)
-        self.usable_per_rank = dummy_aligned * self.step_capacity
+        dummy_steps = self._schedule_buckets(dummy_buckets)
+        self.usable_per_rank = len(dummy_steps) * self.step_capacity
         self.usable_total = self.usable_per_rank * self.data_parallel_size
 
         # Determine initial epoch and completed iteration offset for checkpoint
         # resume. ChunkPipe SFT only supports resuming from full training
         # iteration boundaries.
         self._epoch, self._resume_step_in_epoch = self._locate_resume_position(consumed_samples)
-        self._resume_offset = self._resume_step_in_epoch * self.step_capacity
-
-        # Per-microbatch G FIFO queue. Semantics: each entry is the GLOBAL
-        # source group count G_total for the step that the corresponding
-        # micro-batch belongs to (sum of step_gs across all DP ranks). This
-        # replaces the previous per-rank G_local convention; using G_total
-        # uniformly across ranks is required for the per-sample loss path to
-        # match the target normalization 1/G_total when attention_dp != expert_dp,
-        # and also fixes a latent precision drift in the equal-DP case where
-        # G_local could fluctuate across ranks.
-        #
-        # Populated yield-time in __iter__, consumed by get_batch via TP rank-0
-        # popleft + broadcast. The deque object itself is created once and
-        # never cleared, so downstream references (saved in
-        # args.chunkpipe_step_g_queue) stay valid across epochs. FIFO alignment
-        # with the DataLoader's actual batch production is guaranteed because
-        # sampler yield and get_batch consumption both run in the main process
-        # in strict order.
-        self._step_g_queue = deque()
-
-        # Per-microbatch composite-group descriptor queue. Each entry is the
-        # `component_sizes` list of the composite group that the corresponding
-        # micro-batch's chunk belongs to (e.g. [3, 2] for a composite of total
-        # size 5 made of a real group of size 3 followed by a real group of
-        # size 2). For trivial composites (every real group is its own
-        # composite, the equal-DP path), this is a single-element list
-        # [group_size]. Consumed by the SFT scheduler (via
-        # get_batch_on_this_tp_rank's TP rank-0 popleft + broadcast) to drive
-        # the outer composite loop and to attribute each chunk to its real
-        # group within the composite.
-        self._composite_queue = deque()
 
     def __len__(self):
         return self.total_samples
@@ -467,9 +420,7 @@ class ChunkPipeGroupBatchSampler:
             group_indices: iterable of indices into self.groups.
 
         Returns:
-            List[List[Slot]]: length `data_parallel_size`; `buckets[r]` is the
-            list of Real slots assigned to rank r. Each Slot wraps a single
-            real group (chunks=group, components=[len(group)]).
+            A slot list for each rank. Each slot initially wraps one source group.
         """
         buckets = [[] for _ in range(self.data_parallel_size)]
         loads = [0] * self.data_parallel_size
@@ -480,7 +431,7 @@ class ChunkPipeGroupBatchSampler:
         for gi in sorted_indices:
             r = min(range(self.data_parallel_size), key=lambda r: (loads[r], r))
             group = self.groups[gi]
-            buckets[r].append(Slot(chunks=list(group), components=[len(group)]))
+            buckets[r].append(list(group))
             loads[r] += len(group)
         return buckets
 
@@ -488,7 +439,7 @@ class ChunkPipeGroupBatchSampler:
         """Dispatch entry: choose LPT (homogeneous DP) or equal-size (synthesis)
         partition based on `self.enable_synthesis`.
 
-        Both branches return `List[List[Slot]]` — buckets[r] is the ordered
+        Both branches return per-rank slot lists. buckets[r] is the ordered
         list of slots assigned to rank r. Real slots wrap a single real group;
         synth slots stitch multiple short real groups into a virtual group of
         a target size, used only on the synthesis path.
@@ -522,7 +473,7 @@ class ChunkPipeGroupBatchSampler:
                 material per size class (deterministic, seeded per-epoch).
 
         Returns:
-            List[List[Slot]] of length D.
+            A slot list for each of the D ranks.
         """
         D = self.data_parallel_size
 
@@ -554,7 +505,7 @@ class ChunkPipeGroupBatchSampler:
                     gid = queue_k.popleft()
                     grp = self.groups[gid]
                     quotient_slots_per_rank[d].append(
-                        Slot(chunks=list(grp), components=[len(grp)])
+                        list(grp)
                     )
 
             if r == 0:
@@ -609,19 +560,14 @@ class ChunkPipeGroupBatchSampler:
             for d in range(r):
                 grp = self.groups[real_residuals[d]]
                 quotient_slots_per_rank[d].append(
-                    Slot(chunks=list(grp), components=[len(grp)])
+                    list(grp)
                 )
             for i, comp_gids in enumerate(synth_slots):
                 d = r + i
-                chunks = []
-                components = []
-                for cgid in comp_gids:
-                    grp = self.groups[cgid]
-                    chunks.extend(grp)
-                    components.append(len(grp))
-                quotient_slots_per_rank[d].append(
-                    Slot(chunks=chunks, components=components)
-                )
+                quotient_slots_per_rank[d].append([
+                    idx for gid in comp_gids for idx in self.groups[gid]
+                ])
+
             for d in range(D):
                 buckets[d].extend(quotient_slots_per_rank[d])
 
@@ -711,8 +657,7 @@ class ChunkPipeGroupBatchSampler:
         g.manual_seed(self.seed + epoch)
         group_order = torch.randperm(total_groups, generator=g).tolist()
         buckets = self._partition_groups(group_order)
-        _, _, _, _, aligned_count = self._schedule_buckets(buckets)
-        return aligned_count
+        return len(self._schedule_buckets(buckets))
 
     def _locate_resume_position(self, consumed_samples):
         """Locate resume epoch and completed step offset from consumed samples."""
@@ -736,55 +681,9 @@ class ChunkPipeGroupBatchSampler:
             epoch += 1
 
     def _schedule_buckets(self, buckets):
-        """Schedule all buckets and cross-rank-align their step counts.
-
-        Runs `_schedule_step_aligned` independently on every bucket (locally,
-        all ranks compute the same results) and truncates the current rank's
-        schedule to the minimum step count across all buckets. This guarantees
-        every rank yields the same number of complete steps per epoch, which
-        is required for DDP collectives to stay in lock-step.
-
-        Also computes G_total per step (sum of source group counts across all
-        DP ranks at the same step index), used by the per-sample loss path to
-        normalize independent of per-rank G_local fluctuations. G_local at
-        a step is the sum of `len(slot.components)` across all slots placed
-        in that step — real slots contribute 1, synth slots contribute the
-        number of real components they stitch. Computing G_total locally is
-        exact because partition + FFD scheduling are deterministic given the
-        same input — no collective communication required.
-
-        Args:
-            buckets: List[List[Slot]] from `_partition_groups`.
-
-        Returns:
-            Tuple (my_steps, my_step_gs, my_step_group_struct, g_total_per_step, aligned_count):
-              my_steps: List[List[int]] of complete steps for the current rank,
-                        already truncated to aligned_count.
-              my_step_gs: List[int], number of source groups placed in each
-                          step of my_steps (G_local for this rank, aligned).
-              my_step_group_struct: List[List[List[int]]], per-step list of
-                                    per-slot component_sizes for the current
-                                    rank, aligned. Outer = steps, middle =
-                                    slots within step, inner = real-group
-                                    sizes inside the slot (sums to slot k).
-              g_total_per_step: List[int] of length aligned_count, sum across
-                                all ranks' step_gs at each step index.
-              aligned_count: int, the common step count across all ranks.
-        """
-        step_counts = []
-        step_gs_per_rank = []
-        my_steps = None
-        my_step_gs = None
-        my_step_group_struct = None
-        for r, bucket in enumerate(buckets):
-            steps_r, step_gs_r, struct_r = self._schedule_step_aligned(bucket)
-            step_counts.append(len(steps_r))
-            step_gs_per_rank.append(step_gs_r)
-            if r == self.data_parallel_rank:
-                my_steps = steps_r
-                my_step_gs = step_gs_r
-                my_step_group_struct = struct_r
-        aligned_count = min(step_counts) if step_counts else 0
+        """Keep only complete steps available on every data-parallel rank."""
+        schedules = [self._schedule_step_aligned(bucket) for bucket in buckets]
+        aligned_count = min(map(len, schedules))
         assert aligned_count > 0, (
             f"ChunkPipe sampler: 0 complete steps per epoch. "
             f"total_chunks={len(self.groups)}, step_capacity={self.step_capacity}, DP={self.data_parallel_size}.\n"
@@ -793,84 +692,35 @@ class ChunkPipeGroupBatchSampler:
             f"  2. --global-batch-size too large (reduces step_capacity={self.step_capacity})\n"
             f"Suggestion: add more data into dataset or reduce --global-batch-size."
         )
-        g_total_per_step = [
-            sum(step_gs_per_rank[r][s] for r in range(self.data_parallel_size))
-            for s in range(aligned_count)
-        ]
-        return (
-            my_steps[:aligned_count],
-            my_step_gs[:aligned_count],
-            my_step_group_struct[:aligned_count],
-            g_total_per_step,
-            aligned_count,
-        )
+        return schedules[self.data_parallel_rank][:aligned_count]
 
     def _schedule_step_aligned(self, rank_slots):
-        """Arrange slots into a list of complete step windows.
-
-        For each step window of `step_capacity` chunks:
-          1. Greedily place multi-chunk slots (long sequences) that fit, in
-             size-descending order (FFD).
-          2. Fill remaining capacity with single-chunk slots.
-
-        Slots are atomic — a slot's chunks are never split across a step
-        boundary. This guarantees that every chunk group (real or synthetic)
-        starts at a fresh `chunk_idx_in_group==0` boundary that the MLA layer
-        relies on for KV chain reset.
-
-        Under-filled steps (when no single-slots remain and no deferred
-        multi-slot fits the current vacancy) are dropped but scheduling
-        continues — deferred multi-slots may still combine into complete
-        windows in subsequent iterations.
-
-        Args:
-            rank_slots: List[Slot] assigned to this DP rank.
-
-        Returns:
-            Tuple (steps, step_gs, step_group_struct):
-              steps: List[List[int]] — each inner list is exactly
-                `step_capacity` dataset indices, representing one complete
-                training step.
-              step_gs: List[int] — step_gs[i] is the total number of real
-                source groups placed in steps[i] (sum over slots of
-                len(slot.components); used as G_local for this rank).
-              step_group_struct: List[List[List[int]]] — step_group_struct[i]
-                is the list of per-slot component_sizes placed in steps[i]
-                in chunk order. Each inner list sums to that slot's k; the
-                concatenation across slots sums to step_capacity.
-        """
+        """First-fit decreasing over whole slots, with single rows filling gaps."""
         # FFD (first-fit decreasing): sort multi-chunk slots by size descending
         # so that large slots are placed first and small slots act as "glue"
         # to fill remaining capacity. Within-step order of slots does not
         # affect training correctness (gradients are accumulated across all
         # chunks in the step).
         multi_slots = deque(sorted(
-            (s for s in rank_slots if len(s.chunks) > 1),
-            key=lambda s: len(s.chunks), reverse=True,
+            (s for s in rank_slots if len(s) > 1),
+            key=lambda s: len(s), reverse=True,
         ))
-        single_slots = deque(s for s in rank_slots if len(s.chunks) == 1)
+        single_slots = deque(s for s in rank_slots if len(s) == 1)
 
         steps = []
-        step_gs = []
-        step_group_struct = []
 
         while multi_slots or single_slots:
             remaining = self.step_capacity
             step_indices = []
-            step_group_count = 0
-            placed_components = []
 
             # Phase 1: greedily place multi-chunk slots
             deferred = deque()
             while multi_slots:
                 slot = multi_slots.popleft()
-                slot_k = len(slot.chunks)
+                slot_k = len(slot)
                 if slot_k <= remaining:
-                    step_indices.extend(slot.chunks)
-                    placed_components.append(list(slot.components))
+                    step_indices.extend(slot)
                     remaining -= slot_k
-                    # Each slot contributes len(components) real groups to G.
-                    step_group_count += len(slot.components)
                 else:
                     deferred.append(slot)
             # Put back slots that didn't fit for future steps
@@ -879,10 +729,8 @@ class ChunkPipeGroupBatchSampler:
             # Phase 2: fill remaining slots with single-chunk slots
             while single_slots and remaining > 0:
                 slot = single_slots.popleft()
-                step_indices.extend(slot.chunks)
-                placed_components.append(list(slot.components))
+                step_indices.extend(slot)
                 remaining -= 1
-                step_group_count += len(slot.components)
 
             if len(step_indices) < self.step_capacity:
                 # Under-filled step: drop and keep scheduling. Same termination
@@ -891,10 +739,8 @@ class ChunkPipeGroupBatchSampler:
                 continue
 
             steps.append(step_indices)
-            step_gs.append(step_group_count)
-            step_group_struct.append(placed_components)
 
-        return steps, step_gs, step_group_struct
+        return steps
 
     def __iter__(self):
         total_groups = len(self.groups)
@@ -911,69 +757,26 @@ class ChunkPipeGroupBatchSampler:
         # locally and obtain identical assignments without any collective.
         buckets = self._partition_groups(group_order)
 
-        # Schedule every bucket and truncate the current rank's schedule to
-        # the cross-rank minimum step count. This guarantees every rank yields
-        # the same number of micro-batches per epoch, preventing DDP collective
-        # desync when one rank's iterator exhausts before others. Also derives
-        # G_total per step (cross-rank sum) for the per-sample loss path.
-        my_steps, _, my_step_group_struct, g_total_per_step, _ = self._schedule_buckets(buckets)
-
-        # Resume only from full training iteration boundaries. Skipped steps do
-        # not append queue entries, so chunkpipe metadata remains aligned with
-        # the first real batch consumed after resume.
+        # Keep the same number of complete steps on all data-parallel ranks.
+        my_steps = self._schedule_buckets(buckets)
         skip_steps = self._resume_step_in_epoch
         self._resume_step_in_epoch = 0
-        self._resume_offset = 0
-
-        # Yield one micro-batch at a time. Every micro-batch within a step
-        # shares the same G_total = total source groups in that step across
-        # all DP ranks. We append G_total to _step_g_queue and per-microbatch
-        # composite descriptor to _composite_queue immediately before yield
-        # (never clear them) so that get_batch's popleft order matches yield
-        # order strictly — robust to DataLoader prefetching and epoch
-        # boundaries. Skipped micro-batches (via resume) do NOT enter the
-        # queues, preserving FIFO alignment.
-        #
-        # Composite descriptor: each chunk maps to its enclosing slot's
-        # `components` list — for a real slot this is `[k]`, for a synth
-        # slot this is `[c1, c2, ...]` with sum(components)==k. Multiple
-        # chunks in the same slot share the same descriptor list (they're
-        # parts of the same composite); the consumer side uses
-        # chunk_idx_in_group==0 to decide when to (re-)apply the descriptor.
-        for step_idx, (step, G_total, step_components) in enumerate(
-            zip(my_steps, g_total_per_step, my_step_group_struct)
-        ):
-            if step_idx < skip_steps:
-                continue
-            # Per-chunk attribution to enclosing slot. step_components[i] is
-            # the components list of the i-th slot in this step; expand it
-            # to one entry per chunk in the slot, sharing the same list.
-            chunk_to_components = []
-            for slot_components in step_components:
-                slot_k = sum(slot_components)
-                for _ in range(slot_k):
-                    chunk_to_components.append(slot_components)
+        for step in my_steps[skip_steps:]:
             for mb_start in range(0, len(step), self.micro_batch_size):
-                batch = step[mb_start:mb_start + self.micro_batch_size]
-                self._step_g_queue.append(G_total)
-                # First chunk in this micro-batch maps to its slot's
-                # components. Under chunkpipe SFT micro_batch_size is
-                # typically 1 so the micro-batch's single chunk is
-                # unambiguously attributed.
-                self._composite_queue.append(chunk_to_components[mb_start])
                 self.consumed_samples += self.micro_batch_size * self.data_parallel_size
-                yield batch
+                yield step[mb_start:mb_start + self.micro_batch_size]
 
         # Epoch complete — next __iter__ call will use a different shuffle
         self._epoch += 1
         self._resume_step_in_epoch = 0
-        self._resume_offset = 0
 
 
 def _build_cylic_iterator(
     dataset: Union["Dataset", "IterableDataset"],
     consumed_samples: int,
     data_collator: DataCollatorForSupervisedDataset,
+    *,
+    evaluation: bool = False,
 ):
     """build data iterator for sft"""
     if dataset is None:
@@ -982,6 +785,7 @@ def _build_cylic_iterator(
     args = get_args()
 
     _dataloader_kwargs = {}
+    presplit_chunks = args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False)
     if args.sft_data_streaming:
         # split distributed dataset for streaming
         dataset = split_dataset_by_node(
@@ -1000,10 +804,17 @@ def _build_cylic_iterator(
         )
     else:
         # build distribued sampler for non-streaming dataset
-        if args.enable_chunkpipe:
-            num_microbatches = args.global_batch_size // (
-                args.micro_batch_size * mpu.get_data_parallel_world_size()
+        if presplit_chunks:
+            required = {"chunk_group_size", "group_total_tokens"}
+            if not required.issubset(dataset.column_names):
+                raise ValueError(
+                    "Pre-split SFT requires source group sizes and token counts. "
+                    "Regenerate tokenized data with the current ChunkPipe format."
+                )
+            global_batch_size = (
+                get_run_config().validation.eval_global_batch_size if evaluation else args.global_batch_size
             )
+            num_microbatches = global_batch_size // (args.micro_batch_size * mpu.get_data_parallel_world_size())
             _batch_sampler = ChunkPipeGroupBatchSampler(
                 dataset,
                 total_samples=len(dataset),
@@ -1044,13 +855,6 @@ def _build_cylic_iterator(
     else:
         base_iter = iter(_cyclic_iter(dataloader))
 
-    if args.enable_chunkpipe and not args.sft_data_streaming:
-        base_iter = _bind_chunkpipe_queue_iter(
-            base_iter,
-            _batch_sampler._step_g_queue,
-            _batch_sampler._composite_queue,
-        )
-
     return base_iter
 
 
@@ -1063,12 +867,13 @@ def build_sft_cyclic_iterators(
     """build data iterators for sft"""
     args = get_args()
     train_iter = _build_cylic_iterator(
-        train_ds, args.consumed_train_samples, data_collator
+        train_ds, get_train_state().consumed_train_samples, data_collator
     )
     valid_iter = _build_cylic_iterator(
-        valid_ds, 0 if args.skip_train else args.consumed_valid_samples, data_collator
+        valid_ds, 0 if args.skip_train else get_train_state().consumed_valid_samples, data_collator,
+        evaluation=True,
     )
-    test_iter = _build_cylic_iterator(test_ds, 0, data_collator)
+    test_iter = _build_cylic_iterator(test_ds, 0, data_collator, evaluation=True)
     return train_iter, valid_iter, test_iter
 
 
@@ -1128,6 +933,19 @@ def _get_position_ids(data: torch.Tensor):
     return position_ids
 
 
+def _get_packed_position_ids(documents: torch.Tensor) -> torch.Tensor:
+    """Count positions within each contiguous document in a packed row."""
+    positions = _get_position_ids(documents)
+    previous = torch.nn.functional.pad(documents[:, :-1], (1, 0))
+    starts = positions.masked_fill(documents == previous, 0)
+    return (positions - starts.cummax(dim=1).values).masked_fill(documents == 0, 0)
+
+
+def _packed_next_token_mask(documents: torch.Tensor) -> torch.Tensor:
+    next_documents = torch.nn.functional.pad(documents[:, 1:], (0, 1))
+    return (documents > 0) & (documents == next_documents)
+
+
 def _get_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
     """create attention mask"""
     args = get_args()
@@ -1159,7 +977,9 @@ def _get_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
     return attention_mask
 
 
-def _get_packed_sequence_params(attention_mask: torch.Tensor) -> PackedSeqParams:
+def _get_packed_sequence_params(
+    attention_mask: torch.Tensor, *, preserve_padding: bool = False,
+) -> PackedSeqParams:
     """create packed sequence params"""
     # assume micro_batch_size == 1
     assert attention_mask.shape[0] == 1, "attention_mask should be of shape [1, S]"
@@ -1174,12 +994,17 @@ def _get_packed_sequence_params(attention_mask: torch.Tensor) -> PackedSeqParams
     reduced_mask = torch.bincount(attention_mask.view(-1), minlength=max_num + 1)
     reduced_mask = reduced_mask[1:].to(dtype=torch.int32, device=attention_mask.device)
 
-    cu_seqlens = reduced_mask.cumsum(dim=0).to(torch.int32)
     zero = torch.zeros(1, dtype=torch.int32, device=attention_mask.device)
-    # The lengths of padding tokens must also be taken into account in cu_seqlens;
-    # otherwise, the attention calculation will be incorrect.
-    cu_seqlens[-1] = attention_mask.shape[1]
-    cu_seqlens = torch.cat((zero, cu_seqlens))
+    cu_seqlens = torch.cat((zero, reduced_mask.cumsum(dim=0, dtype=torch.int32)))
+    if preserve_padding:
+        if cu_seqlens.numel() == 1:
+            cu_seqlens = torch.cat((cu_seqlens, zero))
+        physical_offsets = cu_seqlens.clone()
+        physical_offsets[-1] = attention_mask.shape[1]
+        packed_seq_params.cu_seqlens_q_padded = physical_offsets
+        packed_seq_params.cu_seqlens_kv_padded = physical_offsets
+    else:
+        cu_seqlens[-1] = attention_mask.shape[1]
 
     packed_seq_params.cu_seqlens_q = cu_seqlens
     packed_seq_params.cu_seqlens_kv = cu_seqlens  # just for self-attention
@@ -1189,8 +1014,8 @@ def _get_packed_sequence_params(attention_mask: torch.Tensor) -> PackedSeqParams
     return packed_seq_params
 
 
-def get_batch_on_this_tp_rank(data_iterator):
-    """get batch on this tp rank"""
+def get_batch_on_this_tp_rank(data_iterator, *, allow_implicit_causal_mask: bool = False):
+    """Get the TP batch, optionally omitting an all-valid padding mask."""
     args = get_args()
     tokenizer = get_tokenizer()
 
@@ -1201,10 +1026,6 @@ def get_batch_on_this_tp_rank(data_iterator):
 
     # broadcast required keys across tp
     required_keys = ["attention_mask"]
-    if args.enable_chunkpipe:
-        required_keys.append("chunk_group_size")
-        required_keys.append("group_total_tokens")
-
     if args.pipeline_model_parallel_size == 1:
         required_keys += ["input_ids", "labels"] + (
             ["loss_mask"] if not args.eod_mask_loss else []
@@ -1218,96 +1039,51 @@ def get_batch_on_this_tp_rank(data_iterator):
             ["loss_mask"] if not args.eod_mask_loss else []
         )
 
+    omit_attention_mask = False
+    if (
+        allow_implicit_causal_mask
+        and data is not None
+        and not args.packing_sft_data
+        and args.context_parallel_size == args.tensor_model_parallel_size == 1
+    ):
+        # Check the source before broadcast to avoid synchronizing the device.
+        mask = data["attention_mask"]
+        omit_attention_mask = (
+            mask.device.type == "cpu" and mask.ndim == 2 and mask.numel() > 0 and bool(mask.eq(1).all())
+        )
     data_b = tensor_parallel.broadcast_data(required_keys, data, torch.int64)
 
-    sft_chunkpipe_mtp = (
-        args.enable_chunkpipe
-        and getattr(args, "sft_chunkpipe_mode", False)
-        and getattr(args, "mtp_num_layers", 0)
-        and args.mtp_num_layers > 0
-    )
-    base_length = args.chunksize if sft_chunkpipe_mtp else None
+    tokens = data_b.get("input_ids")
+    position_ids = _get_position_ids(tokens) if tokens is not None else None
 
-    # tokens & position ids
-    tokens_full = data_b["input_ids"].long() if "input_ids" in data_b else None
-    tokens = tokens_full
-    mtp_tokens = None
-    mtp_position_ids = None
-    if tokens_full is not None:
-        if sft_chunkpipe_mtp:
-            expected_length = base_length + args.mtp_num_layers
-            assert tokens_full.dim() == 2, (
-                f"SFT chunkpipe MTP expects 2D tokens, got shape "
-                f"{tuple(tokens_full.shape)}."
-            )
-            assert tokens_full.size(1) == expected_length, (
-                f"SFT chunkpipe MTP expects physical sequence length "
-                f"{expected_length}, got {tokens_full.size(1)}."
-            )
-            mtp_tokens = tokens_full
-            tokens = tokens_full[:, :base_length]
-            assert tokens.size(1) == base_length, (
-                f"SFT chunkpipe main tokens must have base length "
-                f"{base_length}, got {tokens.size(1)}."
-            )
-            mtp_position_ids = _get_position_ids(mtp_tokens)
-        position_ids = _get_position_ids(tokens)
-    else:
-        position_ids = None
+    labels = data_b.get("labels")
+    if labels is not None:
+        labels = torch.roll(labels, shifts=-1, dims=1)
+        labels[:, -1] = constants.IGNORE_INDEX
 
-    # labels & loss mask
-    labels_full = data_b["labels"].long() if "labels" in data_b else None
-    labels = labels_full
-    mtp_labels = None
-    if labels_full is not None:
-        if sft_chunkpipe_mtp:
-            mtp_labels = labels_full[:, :base_length + args.mtp_num_layers]
-            labels = labels_full[:, :base_length]
-        elif not args.enable_chunkpipe:
-            # Shift labels for next-token prediction; chunkpipe data is already pre-shifted
-            labels = torch.roll(labels, shifts=-1, dims=1)
-            labels[:, -1] = constants.IGNORE_INDEX
-        # labels[labels == tokenizer.pad] == constants.IGNORE_INDEX
-        # labels[labels == tokenizer.eos] == constants.IGNORE_INDEX
-
-    # create loss mask
-    loss_mask_full = data_b["loss_mask"].long() if "loss_mask" in data_b else None
-    loss_mask = loss_mask_full
-    mtp_loss_mask = None
-    if loss_mask_full is not None:
-        if sft_chunkpipe_mtp:
-            mtp_loss_mask = loss_mask_full[:, :base_length + args.mtp_num_layers]
-            loss_mask = loss_mask_full[:, :base_length]
-        elif not args.enable_chunkpipe:
-            # pp last && not eod_mask_loss; chunkpipe data is already pre-shifted
-            loss_mask = torch.roll(loss_mask, shifts=-1, dims=1)
-            loss_mask[:, -1] = 0
-
+    loss_mask = data_b.get("loss_mask")
+    if loss_mask is not None:
+        loss_mask = torch.roll(loss_mask, shifts=-1, dims=1)
+        loss_mask[:, -1] = 0
     elif labels is not None:
-        # pp last && eod_mask_loss
         assert args.eod_mask_loss, "eod_mask_loss should be true here!"
-        loss_mask = torch.ones(labels.size(), dtype=torch.float, device=labels.device)
-        loss_mask[labels == constants.IGNORE_INDEX] = 0.0
-        loss_mask[labels == tokenizer.pad] = 0.0
-        loss_mask[labels == tokenizer.eos] = 0.0
-        if sft_chunkpipe_mtp and mtp_labels is not None:
-            mtp_loss_mask = torch.ones(mtp_labels.size(), dtype=torch.float, device=mtp_labels.device)
-            mtp_loss_mask[mtp_labels == constants.IGNORE_INDEX] = 0.0
-            mtp_loss_mask[mtp_labels == tokenizer.pad] = 0.0
-            mtp_loss_mask[mtp_labels == tokenizer.eos] = 0.0
+        loss_mask = ((labels != constants.IGNORE_INDEX) & (labels != tokenizer.pad) & (labels != tokenizer.eos)).float()
 
-    # attention mask
     attention_mask = None
     packed_seq_params = None
     attention_mask_data = data_b["attention_mask"].long()
-    if sft_chunkpipe_mtp:
-        attention_mask_data = attention_mask_data[:, :base_length]
-
-    if not args.packing_sft_data:
+    if args.packing_sft_data:
+        position_ids = _get_packed_position_ids(attention_mask_data) if tokens is not None else None
+        if labels is not None:
+            same_document = _packed_next_token_mask(attention_mask_data)
+            labels.masked_fill_(~same_document, constants.IGNORE_INDEX)
+            loss_mask.masked_fill_(~same_document, 0)
+        packed_seq_params = _get_packed_sequence_params(
+            attention_mask_data,
+            preserve_padding=getattr(args, "model_family", None) == LanguageModelFamilies.GLM5_NEXT,
+        )
+    elif not omit_attention_mask:
         attention_mask = _get_attention_mask(attention_mask_data)
-    else:
-        # attention_mask will be ignored in te
-        packed_seq_params = _get_packed_sequence_params(attention_mask_data)
 
     batch = {
         "tokens": tokens,
@@ -1317,81 +1093,6 @@ def get_batch_on_this_tp_rank(data_iterator):
         "attention_mask": attention_mask,
         "packed_seq_params": packed_seq_params,
     }
-    if sft_chunkpipe_mtp:
-        if mtp_tokens is not None:
-            batch["mtp_tokens"] = mtp_tokens
-            batch["mtp_position_ids"] = mtp_position_ids
-        if mtp_labels is not None:
-            batch["mtp_labels"] = mtp_labels
-        if mtp_loss_mask is not None:
-            batch["mtp_loss_mask"] = mtp_loss_mask
-    if args.enable_chunkpipe and "chunk_group_size" in data_b:
-        batch["chunk_group_size"] = data_b["chunk_group_size"]
-        batch["group_total_tokens"] = data_b["group_total_tokens"]
-
-        # Per-step G (source sequence count). Unlike per-chunk fields, G is not
-        # carried through the dataset/collator path; it's produced by the
-        # sampler yield-time and delivered via a FIFO deque on args. TP rank 0
-        # pops the queue, other TP ranks receive the value via broadcast.
-        #
-        # VPP mode: get_batch is called multiple times per step (once per VP stage).
-        # To avoid popping the queue multiple times, only pop on the first VP stage.
-        vp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
-        vp_stage = mpu.get_virtual_pipeline_model_parallel_rank()
-        tp_rank = mpu.get_tensor_model_parallel_rank()
-        is_vpp_enabled = vp_size is not None and vp_size > 1
-
-        # Determine if this rank should pop the queue:
-        # - Non-VPP: only TP rank 0 pops
-        # - VPP: only TP rank 0 AND VP last stage pops，because args.chunkpipe_step_g_queue is last vp_stage,
-        #           and only last vp_stage will have loss_func calculations
-        should_pop = (tp_rank == 0) and ((not is_vpp_enabled) or (vp_stage == (vp_size - 1)))
-
-        if should_pop:
-            # Per-microbatch G_total (cross-rank source-group sum) and composite
-            # descriptor. Both are produced by the sampler yield-time and
-            # delivered via FIFO deques on args. TP rank 0 pops the queues; other
-            # TP ranks receive values via broadcast. Composite descriptor is
-            # variable-length, so we broadcast (G_total, num_components) first and
-            # then the components themselves.
-            step_num_groups = args.chunkpipe_step_g_queue.popleft()
-            component_sizes = list(args.chunkpipe_composite_queue.popleft())
-        else:
-            step_num_groups = 0
-            component_sizes = []
-        meta = torch.tensor(
-            [step_num_groups, len(component_sizes)],
-            dtype=torch.long,
-            device=torch.cuda.current_device(),
-        )
-        torch.distributed.broadcast(
-            meta,
-            mpu.get_tensor_model_parallel_src_rank(),
-            group=mpu.get_tensor_model_parallel_group(),
-        )
-        n_comp = int(meta[1].item())
-        if n_comp > 0:
-            if mpu.get_tensor_model_parallel_rank() == 0:
-                comp_tensor = torch.tensor(
-                    component_sizes,
-                    dtype=torch.long,
-                    device=torch.cuda.current_device(),
-                )
-            else:
-                comp_tensor = torch.zeros(
-                    n_comp, dtype=torch.long, device=torch.cuda.current_device()
-                )
-            torch.distributed.broadcast(
-                comp_tensor,
-                mpu.get_tensor_model_parallel_src_rank(),
-                group=mpu.get_tensor_model_parallel_group(),
-            )
-            component_sizes = comp_tensor.tolist()
-        else:
-            component_sizes = []
-        batch["step_num_groups"] = meta[:1]
-        batch["composite_component_sizes"] = component_sizes
-
     return batch
 
 
@@ -1420,12 +1121,6 @@ def get_batch_on_this_cp_rank(batch: Dict[str, Any]):
                 if key == 'packed_seq_params':
                     batch[key] = val
                     continue
-                if key == 'composite_component_sizes':
-                    # Plain Python list, not a sequence-dim tensor — leave
-                    # untouched so the SFT scheduler can read it on every CP
-                    # rank without slicing.
-                    continue
-          
                 seq_dim = 1 if key != 'attention_mask' else 2
                 if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
                     if cp_partition_mode == 'contiguous':

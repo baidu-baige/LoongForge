@@ -15,7 +15,7 @@ from megatron.core import tensor_parallel
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
-from megatron.core.utils import make_viewless_tensor
+from megatron.core.utils import deprecate_inference_params, make_viewless_tensor
 
 
 class LayerScale(nn.Module):
@@ -96,12 +96,16 @@ class TransformerLayerIntern(TransformerLayer):
         rotary_pos_cos=None,
         rotary_pos_sin=None,
         attention_bias=None,
-        inference_params=None,
+        inference_context=None,
         packed_seq_params=None,
         sequence_len_offset=None,
+        *,
+        rotary_pos_cos_sin=None,
+        inference_params=None,
         **kwargs,
     ):
         """ intern vit transforemr layer forward """
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         # hidden_states: [s, b, h]
         # Residual connection.
         residual = hidden_states
@@ -118,10 +122,11 @@ class TransformerLayerIntern(TransformerLayer):
         attention_output, attention_bias = self.self_attention(
             input_layernorm_output,
             attention_mask=attention_mask,
-            inference_params=inference_params,
+            inference_context=inference_context,
             rotary_pos_emb=rotary_pos_emb,
             rotary_pos_cos=rotary_pos_cos,
             rotary_pos_sin=rotary_pos_sin,
+            rotary_pos_cos_sin=rotary_pos_cos_sin,
             attention_bias=attention_bias,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
@@ -155,7 +160,7 @@ class TransformerLayerIntern(TransformerLayer):
             pre_cross_attn_layernorm_output,
             attention_mask=context_mask,
             key_value_states=context,
-            inference_params=inference_params,
+            inference_context=inference_context,
         )
 
         if isinstance(attention_output_with_bias, dict) and "context" in attention_output_with_bias:

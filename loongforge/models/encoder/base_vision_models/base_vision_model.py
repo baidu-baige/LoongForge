@@ -24,6 +24,7 @@
 """VisionTransformer module"""
 
 import torch
+import torch.nn.functional as F
 from typing import Optional
 
 from megatron.core.transformer.enums import ModelType
@@ -34,6 +35,34 @@ from loongforge.models.encoder.qwen2_vl_vision_models.qwen2_vl_config import (
 ) 
 from loongforge.models.common import BaseMegatronVisionModule
 from loongforge.models.utils import import_module
+
+
+def _vision_weight_grad(weight, rows, dy):
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+    main_grad = getattr(weight, "main_grad", None)
+    if main_grad is None or not hasattr(weight, "grad_added_to_main_grad"):
+        return te_general_gemm(rows, dy, out_dtype=weight.dtype, layout="NT", grad=True)[0].view_as(weight)
+    te_general_gemm(
+        rows, dy, out=main_grad.flatten(1), out_dtype=main_grad.dtype, layout="NT", grad=True, accumulate=True
+    )
+    weight.grad_added_to_main_grad = True
+    return get_dummy_wgrad(list(main_grad.flatten(1).shape), weight.dtype, zero=getattr(weight, "zero_out_wgrad", False)).view_as(weight)
+
+
+class _AccumulatePatchWeightGrad(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden_states, weight):
+        ctx.save_for_backward(hidden_states, weight)
+        return F.conv3d(hidden_states, weight, stride=weight.shape[2:])
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        hidden_states, weight = ctx.saved_tensors
+        # Each input covers exactly one patch, so dW is a single matrix product.
+        dy = grad_output.reshape(-1, weight.size(0)).contiguous()
+        return None, _vision_weight_grad(weight, hidden_states.flatten(1).contiguous(), dy)
 
 
 # adapted from https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modeling_qwen2_5_vl.py # pylint: disable=line-too-long
@@ -47,12 +76,14 @@ class PatchEmbed(torch.nn.Module):
         in_channels: int = 3,
         embed_dim: int = 1152,
         bias: bool = False,
+        gradient_accumulation_fusion: bool = False,
     ) -> None:
         super().__init__()
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.in_channels = in_channels
         self.embed_dim = embed_dim
+        self.gradient_accumulation_fusion = gradient_accumulation_fusion
 
         kernel_size = [temporal_patch_size, patch_size, patch_size]
         self.proj = torch.nn.Conv3d(
@@ -73,10 +104,24 @@ class PatchEmbed(torch.nn.Module):
             self.patch_size,
             self.patch_size,
         )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(
-            -1, self.embed_dim
-        )
-        return hidden_states
+        hidden_states = hidden_states.to(dtype=target_dtype)
+        weight = self.proj.weight
+        main_grad = getattr(weight, "main_grad", None)
+        if (
+            self.gradient_accumulation_fusion
+            and torch.version.cuda
+            and weight.is_cuda and weight.dtype == torch.bfloat16
+            and torch.is_grad_enabled() and weight.requires_grad
+            and not hidden_states.requires_grad and self.proj.bias is None
+            and main_grad is not None and main_grad.dtype == torch.float32
+            and hasattr(weight, "grad_added_to_main_grad")
+            and not getattr(weight, "zero_out_wgrad", False)
+            and not hasattr(weight, "__fsdp_param__")
+        ):
+            output = _AccumulatePatchWeightGrad.apply(hidden_states, weight)
+        else:
+            output = self.proj(hidden_states)
+        return output.view(-1, self.embed_dim)
 
 
 class VisionRotaryEmbedding(torch.nn.Module):
@@ -122,6 +167,7 @@ class BaseVisionModel(BaseMegatronVisionModule):
             patch_size=self.config.patch_size,
             in_channels=self.config.in_channels,
             embed_dim=self.config.hidden_size,
+            gradient_accumulation_fusion=getattr(self.config, "match_vision_tp2", False),
         )
     
         self.decoder = TransformerBlock(

@@ -101,15 +101,14 @@ class Qwen2VisionModelWithRMSNorm(BaseVisionModel):
         return window_index, cu_window_seqlens
 
     def forward(self, x: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
+        # Window packing and rotary positions use host-side shapes. Read the grid
+        # once instead of synchronizing on each individual dimension.
+        grid = image_grid_thw.cpu()
         x = self.patch_embed(x)
-        rotary_pos_emb = self.rot_pos_emb(image_grid_thw)
-        window_index, cu_window_seqlens = self.get_window_index(image_grid_thw)
-        cu_window_seqlens = torch.tensor(
-            cu_window_seqlens,
-            device=x.device,
-            dtype=image_grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-        )
-        cu_window_seqlens = torch.unique_consecutive(cu_window_seqlens)
+        rotary_pos_emb = self.rot_pos_emb(grid)
+        window_index, window_offsets = self.get_window_index(grid)
+        dtype = grid.dtype if torch.jit.is_tracing() else torch.int32
+        window_offsets = torch.tensor(window_offsets, dtype=dtype).unique_consecutive()
 
         seq_len, _ = x.size()
         x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
@@ -121,35 +120,26 @@ class Qwen2VisionModelWithRMSNorm(BaseVisionModel):
         rotary_pos_emb = rotary_pos_emb[window_index, :, :]
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
 
-        cu_seqlens = torch.repeat_interleave(
-            image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0]
-        ).cumsum(
-            dim=0,
-            # Select dtype based on the following factors:
-            #  - FA2 requires that cu_seqlens_q must have dtype int32
-            #  - torch.onnx.export requires that cu_seqlens_q must have same dtype as image_grid_thw
-            # See https://github.com/huggingface/transformers/pull/34852 for more information
-            dtype=image_grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-        )
-        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
+        frame_lengths = torch.repeat_interleave(grid[:, 1] * grid[:, 2], grid[:, 0])
+        frame_offsets = F.pad(frame_lengths.cumsum(0, dtype=dtype), (1, 0), value=0)
 
+        def attention_layout(offsets):
+            # Match TE's THD bucket once per layout, including during recompute.
+            # Low-precision padding can still change the final sequence length.
+            maximum = None
+            if not (self.config.fp8 or self.config.fp4 or torch.jit.is_tracing()):
+                maximum = (int(offsets.diff().max()) + 63) // 64 * 64
+            cu = offsets.to(device=x.device, non_blocking=True)
+            return dict(qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_kv=cu,
+                        max_seqlen_q=maximum, max_seqlen_kv=maximum)
+
+        full = attention_layout(frame_offsets)
+        window = attention_layout(window_offsets)
         x = x[:, None, :].contiguous()  # [s, h] -> [s, 1, h]
         x, _ = self.decoder(
             x,
             packed_seq_params=[
-                PackedSeqParams(
-                    qkv_format="thd",
-                    cu_seqlens_q=(
-                        cu_seqlens
-                        if i in self.fullatt_block_indexes
-                        else cu_window_seqlens
-                    ),
-                    cu_seqlens_kv=(
-                        cu_seqlens
-                        if i in self.fullatt_block_indexes
-                        else cu_window_seqlens
-                    ),
-                )
+                PackedSeqParams(**(full if i in self.fullatt_block_indexes else window))
                 for i in range(self.config.num_layers)
             ],
             rotary_pos_emb=rotary_pos_emb.unsqueeze(1).unsqueeze(2),

@@ -355,7 +355,8 @@ def cooker_chat_mix(sample: dict) -> ChatMixSample:
         obj = sample.get(name)
         if obj is None:
             continue
-        lower = name.lower()
+        # WebDataset exposes sample.jpg as "jpg" and sample.0.jpg as "0.jpg".
+        lower = "." + name.lower()
         if lower.endswith(_IMAGE_EXTS):
             image.append(obj)
         elif lower.endswith(_VIDEO_EXTS):

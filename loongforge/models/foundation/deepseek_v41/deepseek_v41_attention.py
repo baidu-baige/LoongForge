@@ -1,16 +1,22 @@
 # Copyright 2026 The LoongForge Authors.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause AND MIT
+# Adapted portions from NVIDIA Megatron-LM. See NOTICE.deepseek_v41.
 
 """Reference eager CSA2 attention for DeepSeek-V4.1-Flash."""
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
+from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+    _yarn_find_correction_range,
+    _yarn_linear_ramp_mask,
+)
+from megatron.core.transformer.experimental_attention_variant.csa import _pool_compressor_values
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import copy_to_tensor_model_parallel_region
 from megatron.core.utils import get_pg_size
@@ -77,7 +83,44 @@ def _fake_quantize(values: torch.Tensor, *, format: str, block_size: int) -> tor
     return values + (dequantized - values).detach()
 
 
-class _V41RMSNorm(nn.Module):
+# Chunk budget for stable top-k, adapted from NVIDIA Megatron-LM (BSD-3-Clause):
+# megatron/bridge/models/deepseek/deepseek_v41/modeling/ops.py, stable_topk.
+_STABLE_TOPK_CHUNK_BYTES = 256 << 20
+
+
+def _stable_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the ``k`` largest scores per row, breaking ties toward the lower index.
+
+    Adapted from the stable top-k in NVIDIA Megatron-LM
+    ``megatron/bridge/models/deepseek/deepseek_v41/modeling/ops.py`` (BSD-3-Clause).
+    ``torch.topk`` leaves ties to the backend, while rectified indexer scores tie at
+    zero routinely. Rows are sorted in chunks to bound the sort temporary; each narrow
+    slice is cloned because a slice would otherwise retain its full sorted chunk.
+
+    Args:
+        scores: ``[..., sequence, positions]``.
+        k: Entries to keep per query, at most ``positions``.
+
+    Returns:
+        Values and int64 indices, both ``[..., sequence, min(k, positions)]``, best
+        first; equal scores keep the lower index first.
+    """
+    row_bytes = max(scores[..., :1, :].numel() * (scores.element_size() + 8), 1)
+    chunk = max(1, _STABLE_TOPK_CHUNK_BYTES // row_bytes)
+    values, indices = [], []
+    for start in range(0, scores.size(-2), chunk):
+        ordered = scores[..., start : start + chunk, :].sort(dim=-1, descending=True, stable=True)
+        values.append(ordered.values[..., :k].clone())
+        indices.append(ordered.indices[..., :k].clone())
+    if not values:
+        empty = scores[..., :k]
+        return empty, torch.zeros_like(empty, dtype=torch.long)
+    return torch.cat(values, dim=-2), torch.cat(indices, dim=-2)
+
+
+class DeepseekV41RMSNorm(nn.Module):
+    """Normalize attention and residual streams in FP32 before casting back."""
+
     """Small local norm used for compressor and indexer-owned tensors."""
 
     def __init__(
@@ -101,7 +144,7 @@ class _CompressorLinear(nn.Linear):
 
     def __init__(self, input_size, output_size, init_method):
         super().__init__(input_size, output_size, bias=False, dtype=torch.float32)
-        self.weight._keep_in_float32 = True
+        mark_keep_in_fp32(self.weight)
         init_method(self.weight)
 
     def forward(self, value):
@@ -109,10 +152,9 @@ class _CompressorLinear(nn.Linear):
             return torch.nn.functional.linear(value, self.weight.to(value.dtype))
 
 
-def _apply_rope(values: torch.Tensor, angles: torch.Tensor, *, inverse: bool = False):
-    rotary_dim = angles.shape[-1] * 2
+def _apply_rope(values: torch.Tensor, frequencies: torch.Tensor, *, inverse: bool = False):
+    rotary_dim = frequencies.shape[-1] * 2
     pairs = torch.view_as_complex(values[..., -rotary_dim:].float().unflatten(-1, (-1, 2)).contiguous())
-    frequencies = torch.polar(torch.ones_like(angles), angles)
     if values.ndim == 4:
         frequencies = frequencies.unsqueeze(2)
     if inverse:
@@ -197,12 +239,12 @@ class DeepseekV41Attention(nn.Module):
             skip_bias_add=True,
             tp_group=pg_collection.tp,
         )
-        self.q_layernorm = _V41RMSNorm(config.q_lora_rank, config.layernorm_epsilon, config.params_dtype)
+        self.q_layernorm = DeepseekV41RMSNorm(config.q_lora_rank, config.layernorm_epsilon, config.params_dtype)
         # The column projection already sums the full-sequence input gradient.
         self.q_layernorm.weight.average_gradients_across_tp_domain = True
-        self.kv_layernorm = _V41RMSNorm(config.v_head_dim, config.layernorm_epsilon, config.params_dtype)
+        self.kv_layernorm = DeepseekV41RMSNorm(config.v_head_dim, config.layernorm_epsilon, config.params_dtype)
         self.attn_sink = nn.Parameter(torch.zeros(self.num_local_heads, dtype=torch.float32))
-        self.attn_sink._keep_in_float32 = True
+        mark_keep_in_fp32(self.attn_sink)
         set_tensor_model_parallel_attributes(
             self.attn_sink,
             is_parallel=True,
@@ -231,7 +273,7 @@ class DeepseekV41Attention(nn.Module):
         self.compressor_norm = None
         if self.is_kv_source and self.compress_ratio:
             self.compressor_wkv = _CompressorLinear(config.hidden_size, config.v_head_dim, config.init_method)
-            self.compressor_norm = _V41RMSNorm(config.v_head_dim, config.layernorm_epsilon, config.params_dtype)
+            self.compressor_norm = DeepseekV41RMSNorm(config.v_head_dim, config.layernorm_epsilon, config.params_dtype)
             if self.compress_ratio > 1:
                 self.compressor_wgate = _CompressorLinear(config.hidden_size, config.v_head_dim, config.init_method)
 
@@ -270,7 +312,9 @@ class DeepseekV41Attention(nn.Module):
                     bias=False,
                     skip_bias_add=False,
                 )
-                self.indexer_k_norm = _V41RMSNorm(config.index_head_dim, config.layernorm_epsilon, config.params_dtype)
+                self.indexer_k_norm = DeepseekV41RMSNorm(
+                    config.index_head_dim, config.layernorm_epsilon, config.params_dtype
+                )
             for module in (
                 self.indexer_wq_b,
                 self.indexer_wk,
@@ -280,25 +324,19 @@ class DeepseekV41Attention(nn.Module):
                 if module is not None:
                     module.requires_grad_(False)
 
-    def _angles(self, positions: torch.Tensor, *, compressed: bool) -> torch.Tensor:
+    def _rotations(self, positions: torch.Tensor) -> torch.Tensor:
+        compressed = self.compress_ratio
         dim = self.config.qk_rope_head_dim
         theta = self.config.compress_rope_theta if compressed else self.config.rotary_base
         frequencies = 1.0 / (theta ** (torch.arange(0, dim, 2, device=positions.device, dtype=torch.float32) / dim))
         if compressed and self.config.rope_type == "yarn":
-            original = self.config.original_max_position_embeddings
-            low = max(
-                math.floor(dim * math.log(original / (self.config.beta_fast * 2 * math.pi)) / (2 * math.log(theta))),
-                0,
+            low, high = _yarn_find_correction_range(
+                self.config.beta_fast, self.config.beta_slow, dim, theta, self.config.original_max_position_embeddings
             )
-            high = min(
-                math.ceil(dim * math.log(original / (self.config.beta_slow * 2 * math.pi)) / (2 * math.log(theta))),
-                dim - 1,
-            )
-            ramp = (
-                (torch.arange(dim // 2, device=positions.device, dtype=torch.float32) - low) / max(high - low, 1e-3)
-            ).clamp(0, 1)
+            ramp = _yarn_linear_ramp_mask(low, high, dim // 2, positions.device)
             frequencies = frequencies / self.config.rotary_scaling_factor * ramp + frequencies * (1 - ramp)
-        return positions.float().unsqueeze(-1) * frequencies
+        angles = positions.float().unsqueeze(-1) * frequencies
+        return torch.polar(torch.ones_like(angles), angles)
 
     def _compress(self, hidden_states: torch.Tensor):
         ratio = self.compress_ratio
@@ -306,13 +344,16 @@ class DeepseekV41Attention(nn.Module):
         values = hidden_states[:, :length]
         if ratio == 1:
             projected = self.compressor_wkv(values)
-            return _linear_output(self.compressor_norm(projected)), values[:, ::ratio]
+            return _linear_output(self.compressor_norm(projected))
         projected = self.compressor_wkv(values.float())
         scores = self.compressor_wgate(values.float())
-        projected = projected.float().unflatten(1, (-1, ratio))
-        scores = scores.float().unflatten(1, (-1, ratio))
-        pooled = (projected * scores.softmax(dim=2)).sum(dim=2).to(hidden_states.dtype)
-        return _linear_output(self.compressor_norm(pooled)), values[:, ::ratio]
+        # Core pools along dimension 1. Fold each non-overlapping group into the batch.
+        groups = (hidden_states.size(0), length // ratio)
+        shape = (-1, ratio, self.head_dim)
+        pooled = _pool_compressor_values(
+            projected.reshape(shape), scores.reshape(shape), hidden_states.dtype
+        ).unflatten(0, groups)
+        return _linear_output(self.compressor_norm(pooled))
 
     @torch.no_grad()
     def _update_index(
@@ -321,6 +362,7 @@ class DeepseekV41Attention(nn.Module):
         q_latent: torch.Tensor,
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
+        rotations: torch.Tensor,
     ) -> DeepseekV41AttentionState:
         if not self.is_index_source:
             return state
@@ -332,14 +374,16 @@ class DeepseekV41Attention(nn.Module):
             self.index_local_heads,
             self.config.index_head_dim,
         )
-        query = _apply_rope(query, self._angles(position_ids, compressed=bool(self.compress_ratio)))
-        query = _fake_quantize(query, format="mxfp4", block_size=32)
+        query = _apply_rope(query, rotations)
+        if self.config.attention_fake_quant:
+            query = _fake_quantize(query, format="mxfp4", block_size=32)
         keys = state.index_keys
         if keys is None or self.is_kv_source:
             keys = _linear_output(self.indexer_wk(state.compressed_latent))
             keys = _linear_output(self.indexer_k_norm(keys))
-            keys = _apply_rope(keys, self._angles(state.compressed_positions, compressed=True))
-            keys = _fake_quantize(keys, format="mxfp4", block_size=32)
+            keys = _apply_rope(keys, rotations[:, : keys.size(1) * self.compress_ratio : self.compress_ratio])
+            if self.config.attention_fake_quant:
+                keys = _fake_quantize(keys, format="mxfp4", block_size=32)
         weights = _linear_output(self.indexer_weights_proj(hidden_states))
         weights = weights * (self.config.index_head_dim**-0.5 * self.config.index_n_heads**-0.5)
         scores = torch.einsum("bshd,bkd->bshk", query, keys)
@@ -361,17 +405,20 @@ class DeepseekV41Attention(nn.Module):
             latest = ((position_ids + 1) // state.compression_ratio - 1) // block_size
             block_ids = torch.arange(blocks, device=scores.device)
             block_scores = block_scores.masked_fill(block_ids == latest.unsqueeze(-1), float("inf"))
-            keep = block_scores.topk(min(self.config.candidate_topk_blocks, blocks), dim=-1)
+            keep_values, keep_indices = _stable_topk(block_scores, min(self.config.candidate_topk_blocks, blocks))
             candidates = torch.zeros_like(block_scores, dtype=torch.bool)
-            candidates.scatter_(-1, keep.indices, keep.values > float("-inf"))
+            candidates.scatter_(-1, keep_indices, keep_values > float("-inf"))
         elif self.config.candidate_source_layer_id >= 0 and candidates is not None:
             block_ids = torch.arange(scores.shape[-1], device=scores.device) // self.config.candidate_block_size
             scores = scores.masked_fill(~candidates.gather(-1, block_ids.expand_as(scores)), float("-inf"))
 
         topk = min(self.config.index_topk, scores.shape[-1])
-        selected = scores.topk(topk, dim=-1, sorted=False).indices.sort(-1).values
-        valid = torch.isfinite(scores.gather(-1, selected))
-        selected = torch.where(valid, selected, torch.full_like(selected, -1))
+        values, indices = _stable_topk(scores, topk)
+        # Put invalid (-inf) slots past every real position so valid indices stay in
+        # position order and unused slots gather at the tail as -1.
+        indices = torch.where(values > float("-inf"), indices, scores.shape[-1])
+        selected = indices.sort(dim=-1).values
+        selected = torch.where(selected < scores.shape[-1], selected, -1)
         return replace(state, index_keys=keys, topk_indices=selected, candidates=candidates)
 
     def forward(
@@ -397,43 +444,34 @@ class DeepseekV41Attention(nn.Module):
             batch, sequence, self.num_local_heads, self.head_dim
         )
         current_kv = self.kv_layernorm(_linear_output(self.linear_kv_proj(hidden_states)))
-        query_angles = self._angles(position_ids, compressed=bool(self.compress_ratio))
-        query = _apply_rope(query, query_angles)
-        local_kv = _apply_rope(current_kv, query_angles)
-        local_kv = _fake_quantize(local_kv, format="fp8", block_size=32)
+        rotations = self._rotations(position_ids)
+        query = _apply_rope(query, rotations)
+        local_kv = _apply_rope(current_kv, rotations)
+        if self.config.attention_fake_quant:
+            local_kv = _fake_quantize(local_kv, format="fp8", block_size=32)
 
         next_state = state
         if self.compress_ratio and self.is_kv_source:
-            compressed_latent, compressed_positions = self._compress(hidden_states)
-            compressed_angles = self._angles(
-                position_ids[:, : compressed_positions.shape[1] * self.compress_ratio : self.compress_ratio],
-                compressed=True,
-            )
-            compressed_kv = _apply_rope(compressed_latent, compressed_angles)
-            compressed_kv = _fake_quantize(compressed_kv, format="nvfp4", block_size=16)
-            compressed_valid = (
-                valid[:, : compressed_positions.shape[1] * self.compress_ratio]
-                .view(batch, -1, self.compress_ratio)
-                .all(-1)
-            )
+            compressed_latent = self._compress(hidden_states)
+            length = compressed_latent.size(1) * self.compress_ratio
+            group_starts = slice(0, length, self.compress_ratio)
+            compressed_rotations = rotations[:, group_starts]
+            compressed_kv = _apply_rope(compressed_latent, compressed_rotations)
+            if self.config.attention_fake_quant:
+                compressed_kv = _fake_quantize(compressed_kv, format="nvfp4", block_size=16)
+            compressed_valid = valid[:, :length].view(batch, -1, self.compress_ratio).all(-1)
             next_state = DeepseekV41AttentionState(
                 compressed_kv=compressed_kv,
                 compressed_latent=compressed_latent,
-                compressed_positions=position_ids[
-                    :, : compressed_positions.shape[1] * self.compress_ratio : self.compress_ratio
-                ],
+                compressed_positions=position_ids[:, group_starts],
                 compressed_valid=compressed_valid,
-                compressed_sequence_ids=(
-                    None
-                    if sequence_ids is None
-                    else sequence_ids[:, : compressed_positions.shape[1] * self.compress_ratio : self.compress_ratio]
-                ),
+                compressed_sequence_ids=(None if sequence_ids is None else sequence_ids[:, group_starts]),
                 compression_ratio=self.compress_ratio,
             )
         if self.compress_ratio:
             if next_state.compressed_kv is None or next_state.compression_ratio != self.compress_ratio:
                 raise ValueError(f"DeepSeek-V4.1 layer {self.layer_idx} has no matching CSA2 source state")
-            next_state = self._update_index(next_state, q_latent, hidden_states, position_ids)
+            next_state = self._update_index(next_state, q_latent, hidden_states, position_ids, rotations)
 
         kv = local_kv
         if self.compress_ratio:
@@ -483,7 +521,7 @@ class DeepseekV41Attention(nn.Module):
         bias = torch.cat((bias, sink), dim=-1)
         probabilities = (scores + bias).softmax(-1)
         attended = torch.einsum("bhsk,bkd->bshd", probabilities, values.float()).to(query.dtype)
-        attended = _apply_rope(attended, query_angles, inverse=True)
+        attended = _apply_rope(attended, rotations, inverse=True)
         attended = attended.reshape(batch, sequence, self.num_local_groups, -1)
         group_proj = self.linear_o_group_proj.view(self.num_local_groups, self.o_lora_rank, -1)
         attended = torch.einsum("bsgd,god->bsgo", attended, group_proj).flatten(2)

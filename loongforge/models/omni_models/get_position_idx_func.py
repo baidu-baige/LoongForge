@@ -3,6 +3,7 @@
 
 """Get position index function"""
 import torch
+from megatron.training import get_args
 from loongforge.engines.megatron import get_model_config
 from typing import Tuple
 
@@ -196,7 +197,7 @@ def get_mrope_index(batch_data) -> Tuple[torch.Tensor, torch.Tensor]:
     if image_grid_thw is not None or video_grid_thw is not None:
         total_input_ids = input_ids
         if attention_mask is None:
-            attention_mask = torch.ones_like(total_input_ids)
+            attention_mask = torch.zeros_like(total_input_ids, dtype=torch.bool)
         position_ids = torch.ones(
             3,
             input_ids.shape[0],
@@ -310,7 +311,6 @@ def get_mrope_index(batch_data) -> Tuple[torch.Tensor, torch.Tensor]:
         mrope_position_deltas = torch.tensor(
             mrope_position_deltas, device=input_ids.device
         ).unsqueeze(1)
-        return position_ids, mrope_position_deltas
     else:
         if attention_mask is not None:
             position_ids = attention_mask.logical_not().long().cumsum(-1) - 1
@@ -334,7 +334,24 @@ def get_mrope_index(batch_data) -> Tuple[torch.Tensor, torch.Tensor]:
                 dtype=input_ids.dtype,
             )
 
-        return position_ids, mrope_position_deltas
+    # Offline WDS packs retain their original continuous mRoPE coordinates.
+    args = get_args()
+    reset_positions = args.packing_pretrain_data or args.packing_sft_data or args.reset_position_ids
+    cu_lengths = batch_data.get("cu_lengths") if reset_positions else None
+    if cu_lengths is not None and cu_lengths.shape[-1] > 2:
+        position_ids = position_ids.clone()
+        for row, boundaries in enumerate(cu_lengths.tolist()):
+            for start, end in zip(boundaries[1:-1], boundaries[2:]):
+                positions = position_ids[:, row, start:end]
+                if attention_mask is None:
+                    positions.sub_(positions[:, :1].clone())
+                else:
+                    valid = ~attention_mask[row, start:end].bool()
+                    values = positions[:, valid]
+                    positions[:, valid] = values - values[:, :1]
+        mrope_position_deltas = position_ids.amax(dim=(0, 2)).unsqueeze(1) + 1 - position_ids.size(-1)
+
+    return position_ids, mrope_position_deltas
 
 
 def get_position_ids(batch_data):

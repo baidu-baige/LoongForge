@@ -19,6 +19,7 @@ Main functions:
 
 import torch
 from functools import partial
+from megatron.training.global_vars import get_train_state
 from megatron.core import mpu
 import torch.distributed as dist
 
@@ -72,7 +73,7 @@ class _MicroBatchLoadTracker:
     def get_historical_costs(self, dp_size):
         """Get accumulated costs, auto-resetting on new iteration."""
         args = get_args()
-        iteration = args.curr_iteration
+        iteration = get_train_state().iteration
         if (
             self._iteration != iteration
             or self._dp_costs is None
@@ -196,6 +197,9 @@ def gather_sample_info_across_dp(local_seq_lengths: torch.Tensor):
 
     sample_num_list = [int(c.item()) for c in all_sample_count_list]
     max_sample_num = max(sample_num_list)
+    if max_sample_num == 0:
+        empty_index = local_seq_lengths.new_empty(0, dtype=torch.int)
+        return local_seq_lengths, empty_index, empty_index
 
     # ------------------------------------------------
     # Step 2: Pad local lengths and indices to max size
@@ -600,6 +604,8 @@ def redistribute_tensor_helper(
     all_local_sample_index,
     all_sample_src_dp_rank,
     reconstruct_func,
+    *,
+    preserve_plan_order=False,
 ):
     """
     Redistribute tensors across Data Parallel (DP) ranks according to a precomputed reorder plan.
@@ -697,25 +703,9 @@ def redistribute_tensor_helper(
     require_grad = send_tensor.requires_grad
 
     if require_grad:
-        # Use torch.distributed.nn.functional.all_to_all which supports gradient backprop
-        # This API supports backward but incurs slight additional overhead
-        from torch.distributed.nn.functional import all_to_all
+        from torch.distributed.nn.functional import all_to_all_single
 
-        send_list = list(send_tensor.split(send_splits))
-        # Prepare output buffer as list
-        recv_list = [
-            torch.empty(
-                recv_splits[i], dtype=send_tensor.dtype, device=send_tensor.device
-            )
-            for i in range(dp_size)
-        ]
-        # Perform all-to-all communication with gradient support
-        # all_to_all expects: all_to_all(output_list, input_list, group=group)
-        all_to_all(recv_list, send_list, group=dp_group)
-        # Concatenate received tensors
-        recv_tensor = torch.cat(recv_list)
-        # Free send_tensor and send_list immediately to save memory
-        del send_tensor, send_list, recv_list
+        recv_tensor = all_to_all_single(recv_tensor, send_tensor, recv_splits, send_splits, group=dp_group)
     else:
         # Execute DP all-to-all communication (no gradient needed)
         dist.all_to_all_single(
@@ -733,10 +723,20 @@ def redistribute_tensor_helper(
     redistributed_tensor_list = torch.split(recv_tensor, recv_tensor_lengths)
     redistributed_tensor_list = [reconstruct_func(t) for t in redistributed_tensor_list]
 
+    if preserve_plan_order:
+        # all-to-all concatenates sender ranks. Restore the receiver's own plan order.
+        receive_order = sorted(
+            range(len(dp_reorder_plan[cur_dp_rank])),
+            key=lambda index: dp_reorder_plan[cur_dp_rank][index][1],
+        )
+        restored = [None] * len(receive_order)
+        for index, tensor in zip(receive_order, redistributed_tensor_list, strict=True):
+            restored[index] = tensor
+        return restored
     return redistributed_tensor_list
 
 
-def redistribute_tensors(local_tensor_list, dp_reorder_plan, reconstruct_func):
+def redistribute_tensors(local_tensor_list, dp_reorder_plan, reconstruct_func, *, preserve_plan_order=False):
     """
     Redistribute tensors across DP ranks according to the reorder plan.
 
@@ -748,6 +748,7 @@ def redistribute_tensors(local_tensor_list, dp_reorder_plan, reconstruct_func):
         dp_reorder_plan: DP reorder plan specifying source and destination ranks.
             If None, tensors are reconstructed in place without redistribution.
         reconstruct_func: Function to reconstruct tensor shape from flattened data.
+        preserve_plan_order: Return tensors in the receiver's plan order.
 
     Returns:
         List[torch.Tensor]: Redistributed (or reconstructed) tensors.
@@ -775,6 +776,7 @@ def redistribute_tensors(local_tensor_list, dp_reorder_plan, reconstruct_func):
         local_tenosr_index,
         tensor_src_dp_rank,
         reconstruct_func,
+        preserve_plan_order=preserve_plan_order,
     )
 
 

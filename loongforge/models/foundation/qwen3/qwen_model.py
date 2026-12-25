@@ -14,45 +14,12 @@ from megatron.core import InferenceParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 
+from loongforge.engines.megatron.utils.runtime import ignore_qwen3_te_extra_state
 from loongforge.models.foundation.base import BaseGPTModel
+from loongforge.models.foundation.base.dynamic_rotary_embedding import DynamicRotaryEmbedding
 from loongforge.models.utils import import_module
-from loongforge.models.foundation.qwen2.qwen_model import (
-    Qwen2VLRotaryEmbedding,
-    DynamicRotaryEmbedding,
-)
+from loongforge.models.foundation.qwen2.qwen_model import Qwen2VLRotaryEmbedding
 from .qwen_config import Qwen3Config
-
-
-def _load_state_dict_hook_ignore_extra_state(module, incompatible_keys):
-    """Hook to ignore Transformer Engine _extra_state used for FP8.
-
-    This is for backwards-compatibility. Newer TE versions add _extra_state keys to the state dict,
-    while older models might not have those keys. Those keys can be ignored when not using FP8.
-
-    Args:
-        module (torch.nn.Module): The torch module this hook applies to. Required by the torch API.
-        incompatible_keys (namedtuple): Namedtuple with fields missing_keys and unexpected_keys,
-            which collect the missing and unexpected keys, respectively.
-    """
-    keys_to_remove = [
-        key
-        for key in incompatible_keys.missing_keys
-        if "input_layernorm._extra_state" in key
-        or "pre_mlp_layernorm._extra_state" in key
-        or "enorm._extra_state" in key
-        or "hnorm._extra_state" in key
-        or "eh_proj._extra_state" in key
-        or "output_layernorm._extra_state" in key
-        or "self_attention.q_layernorm._extra_state" in key
-        or "self_attention.k_layernorm._extra_state" in key
-        or "linear_fc1._extra_state" in key
-        or "linear_fc2._extra_state" in key
-        or "final_layernorm._extra_state" in key
-    ]
-
-    for key in keys_to_remove:
-        if key in incompatible_keys.missing_keys:
-            incompatible_keys.missing_keys.remove(key)
 
 
 class Qwen3VLRotaryEmbedding(Qwen2VLRotaryEmbedding):
@@ -172,7 +139,6 @@ class Qwen3Model(BaseGPTModel):
                 rotary_interleaved=config.rotary_interleaved,
                 seq_len_interpolation_factor=config.rotary_seq_len_interpolation_factor,
                 rotary_base=config.rotary_base,
-                dtype=rotary_dtype,
                 rope_scaling=config.use_rope_scaling,
                 rope_scaling_factor=config.rope_scaling_factor,
                 use_cpu_initialization=config.use_cpu_initialization,
@@ -216,7 +182,7 @@ class Qwen3Model(BaseGPTModel):
         )
 
         self.register_load_state_dict_post_hook(
-            _load_state_dict_hook_ignore_extra_state
+            ignore_qwen3_te_extra_state
         )
         if hasattr(config, 'freeze') and config.freeze:
             self.freeze()

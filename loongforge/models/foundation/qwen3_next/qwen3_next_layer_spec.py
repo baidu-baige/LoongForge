@@ -7,17 +7,10 @@
 """Qwen3Next layer spec."""
 
 from copy import deepcopy
-from typing import Optional
 
 from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.mlp import MLPSubmodules
-from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
-from megatron.core.models.backends import BackendSpecProvider, LocalSpecProvider
-from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
-from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.transformer.transformer_block import (
     TransformerBlockSubmodules,
     get_num_layers_to_build,
@@ -30,62 +23,6 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from .gated_deltanet import GatedDeltaNet, Qwen3NextRMSNorm
 from .gated_attention import Qwen3NextSelfAttention
 HAVE_TE = True
-
-
-def get_moe_module_spec(
-    use_te: Optional[bool] = True,
-    num_experts: Optional[int] = None,
-    moe_grouped_gemm: Optional[bool] = False,
-    moe_use_legacy_grouped_gemm: Optional[bool] = False,
-) -> ModuleSpec:
-    """Helper function to get module spec for MoE"""
-    if use_te is not None and use_te:
-        backend: BackendSpecProvider = TESpecProvider()
-    else:
-        backend = LocalSpecProvider()
-    return get_moe_module_spec_for_backend(
-        backend=backend,
-        num_experts=num_experts,
-        moe_grouped_gemm=moe_grouped_gemm,
-        moe_use_legacy_grouped_gemm=moe_use_legacy_grouped_gemm,
-    )
-
-
-def get_moe_module_spec_for_backend(
-    backend: BackendSpecProvider,
-    num_experts: Optional[int] = None,
-    moe_grouped_gemm: Optional[bool] = False,
-    moe_use_legacy_grouped_gemm: Optional[bool] = False,
-    use_te_activation_func: bool = False,
-) -> ModuleSpec:
-    """Helper function to get module spec for MoE"""
-    assert num_experts is not None
-
-    linear_fc1 = backend.column_parallel_linear()
-    linear_fc2 = backend.row_parallel_linear()
-    activation_func = backend.activation_func()
-
-    mlp = MLPSubmodules(
-        linear_fc1=linear_fc1, linear_fc2=linear_fc2, activation_func=activation_func
-    )
-
-    expert_module, expert_submodule = backend.grouped_mlp_modules(
-        moe_grouped_gemm is not None and moe_grouped_gemm,
-        moe_use_legacy_grouped_gemm is not None and moe_use_legacy_grouped_gemm,
-    )
-    if expert_submodule is not None:
-        expert_submodule.activation_func = activation_func
-
-    experts = ModuleSpec(module=expert_module, submodules=expert_submodule)
-
-    # shared experts spec
-    shared_experts = ModuleSpec(module=SharedExpertMLP, params={"gate": True}, submodules=mlp)
-
-    # MoE module spec
-    moe_module_spec = ModuleSpec(
-        module=MoELayer, submodules=MoESubmodules(experts=experts, shared_experts=shared_experts)
-    )
-    return moe_module_spec
 
 
 def get_local_layer_specs(config, layer_specs, vp_stage=None):
@@ -113,13 +50,7 @@ def get_qwen3_next_transformer_layer_spec(config, vp_stage=None):
         moe_grouped_gemm=config.moe_grouped_gemm,
         qk_layernorm=config.qk_layernorm,
         multi_latent_attention=config.multi_latent_attention,
-        moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
     )
-    mlp = get_moe_module_spec(
-        num_experts=config.num_moe_experts,
-        moe_grouped_gemm=config.moe_grouped_gemm,
-    )
-    
     layer_types = [
         'full_attention' if (i + 1) % config.full_attention_interval == 0 else 'linear_attention'
         for i in range(config.num_layers)
@@ -127,7 +58,6 @@ def get_qwen3_next_transformer_layer_spec(config, vp_stage=None):
     layer_specs = []
     for layer_type in layer_types:
         layer_spec = deepcopy(moe_layer_spec)
-        shard_moe_gate_spec = deepcopy(mlp)
         if layer_type == 'linear_attention':
             layer_spec.submodules.self_attention.module = GatedDeltaNet
         elif layer_type == 'full_attention':
@@ -144,7 +74,6 @@ def get_qwen3_next_transformer_layer_spec(config, vp_stage=None):
             layer_spec.submodules.self_attention.submodules.q_layernorm = layer_norm_impl
         if hasattr(layer_spec.submodules.self_attention.submodules, 'k_layernorm'):
             layer_spec.submodules.self_attention.submodules.k_layernorm = layer_norm_impl
-        layer_spec.submodules.mlp = shard_moe_gate_spec
         layer_specs.append(layer_spec)
 
     local_layer_specs = get_local_layer_specs(config, layer_specs, vp_stage=vp_stage)

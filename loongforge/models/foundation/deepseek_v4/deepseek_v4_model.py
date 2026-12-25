@@ -3,18 +3,81 @@
 
 """DeepSeek-V4 model"""
 
+from dataclasses import replace
+from functools import partial
 from typing import Optional
 
 import torch
 from torch import Tensor
 
 from megatron.core import InferenceParams
+from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
+from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+    get_transformer_block_with_experimental_attention_variant_spec,
+    get_transformer_layer_with_experimental_attention_variant_spec,
+)
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec_for_backend
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.spec_utils import get_submodules
+
+from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
 from loongforge.models.utils import import_module
 from loongforge.models.foundation.base import BaseGPTModel
 from .deepseek_v4_config import DeepseekV4Config
+
+
+def _with_clamped_shared_expert(mlp: partial) -> partial:
+    submodules = get_submodules(mlp)
+    shared = partial(
+        ClampedSwiGLUSharedExpertMLP,
+        submodules=get_submodules(submodules.shared_experts),
+    )
+    return partial(mlp.func, submodules=replace(submodules, shared_experts=shared))
+
+
+def _build_decoder_and_mtp_specs(config: DeepseekV4Config, vp_stage: int | None):
+    backend = TESpecProvider()
+    block = get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage)
+    for layer in block.layer_specs:
+        submodules = layer.submodules
+        if submodules.mlp.func is MoELayer:
+            submodules.mlp = _with_clamped_shared_expert(submodules.mlp)
+        else:
+            # Dense dev checkpoints store an unfused FC1 without a pre-MLP norm.
+            dense = get_submodules(submodules.mlp)
+            submodules.pre_mlp_layernorm = IdentityOp
+            submodules.mlp = partial(
+                MLP.as_mlp_submodule,
+                submodules=replace(
+                    dense,
+                    linear_fc1=backend.column_parallel_linear(),
+                    activation_func=backend.activation_func() if config.use_te_activation_func else None,
+                ),
+            )
+
+    mtp_block = None
+    if config.mtp_num_layers:
+        backbone = block
+        if not block.layer_specs:
+            # An MTP-only pipeline stage uses the same MoE template as dev.
+            layers = get_transformer_layer_with_experimental_attention_variant_spec(config, backend)
+            moe_layer = next(layer for layer in layers if layer.submodules.mlp.func is MoELayer)
+            moe_layer.submodules.mlp = _with_clamped_shared_expert(moe_layer.submodules.mlp)
+            backbone = replace(block, layer_specs=[moe_layer])
+        mtp_block = get_gpt_mtp_block_spec_for_backend(
+            config=config, spec=backbone, backend=backend, vp_stage=vp_stage
+        )
+        if mtp_block is not None:
+            projection = backend.column_parallel_linear()
+            for layer in mtp_block.layer_specs:
+                layer.submodules.e_proj = projection
+                layer.submodules.h_proj = projection
+    return block, mtp_block
 
 
 def _load_state_dict_hook_ignore_extra_state(module, incompatible_keys):
@@ -85,16 +148,11 @@ class DeepseekV4Model(BaseGPTModel):
     ) -> None:
 
         if config.model_spec is None:
-            model_spec = [
-                "loongforge.models.foundation.deepseek_v4.deepseek_v4_layer_spec",
-                "get_deepseek_v4_decoder_block_and_mtp_spec",
-            ]
+            transformer_layer_spec, mtp_layer_spec = _build_decoder_and_mtp_specs(config, vp_stage)
         else:
-            model_spec = config.model_spec
-
-        transformer_layer_spec, mtp_layer_spec = import_module(
-            model_spec, config, vp_stage=vp_stage
-        )
+            transformer_layer_spec, mtp_layer_spec = import_module(
+                config.model_spec, config, vp_stage=vp_stage
+            )
 
         super().__init__(
             config=config,

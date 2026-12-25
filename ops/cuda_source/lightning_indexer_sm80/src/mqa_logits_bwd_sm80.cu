@@ -75,7 +75,8 @@ __global__ __launch_bounds__(kBwdThreads) void mqa_logits_bwd_kernel(
     __nv_bfloat16* sQ = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     __nv_bfloat16* sKg = sQ + kSmemQBwd;
     __nv_bfloat16* sDs = sKg + kSmemKgBwd;
-    float* sdQ = reinterpret_cast<float*>(sDs + kSmemDs);
+    __nv_bfloat16* sDsLow = sDs + kSmemDs;
+    float* sdQ = reinterpret_cast<float*>(sDsLow + kSmemDs);
     float* sWsc = sdQ + kNumHeads * kHeadDim;
     float* sGw = sWsc + kNumHeads;
     float* sGl = sGw + kNumHeads;
@@ -167,7 +168,11 @@ __global__ __launch_bounds__(kBwdThreads) void mqa_logits_bwd_kernel(
                     const float gl = sGl[jj];
                     dw += gl * fmaxf(s, 0.f);
                     const float ds = (s > 0.f) ? gl * sWsc[h] : 0.f;
-                    sDs[h * kDsStride + jj] = __float2bfloat16(ds);
+                    // Keep the BF16 rounding residual. dK sums many signed query
+                    // contributions, so rounding before MMA loses cancellation.
+                    const int index = h * kDsStride + jj;
+                    sDs[index] = __float2bfloat16(ds);
+                    sDsLow[index] = __float2bfloat16(ds - __bfloat162float(sDs[index]));
                 }
                 dw += __shfl_xor_sync(0xffffffffu, dw, 1);
                 dw += __shfl_xor_sync(0xffffffffu, dw, 2);
@@ -181,12 +186,13 @@ __global__ __launch_bounds__(kBwdThreads) void mqa_logits_bwd_kernel(
         // transposed, hence the paired 16-bit loads.
         {
             float acc[2][2][4] = {};
-            for (int kk = 0; kk < kBlockJ / 16; ++kk) {
-                const int kcol = kk * 16 + 2 * p;
+            for (int kk = 0; kk < 2 * (kBlockJ / 16); ++kk) {
+                const auto* dsTile = kk < kBlockJ / 16 ? sDs : sDsLow;
+                const int kcol = (kk % (kBlockJ / 16)) * 16 + 2 * p;
                 uint32_t a[2][4];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    const __nv_bfloat16* arow = sDs + (mt * 16 + g) * kDsStride;
+                    const __nv_bfloat16* arow = dsTile + (mt * 16 + g) * kDsStride;
                     a[mt][0] = *reinterpret_cast<const uint32_t*>(arow + kcol);
                     a[mt][1] = *reinterpret_cast<const uint32_t*>(arow + 8 * kDsStride + kcol);
                     a[mt][2] = *reinterpret_cast<const uint32_t*>(arow + kcol + 8);
@@ -196,8 +202,8 @@ __global__ __launch_bounds__(kBwdThreads) void mqa_logits_bwd_kernel(
                 for (int nt = 0; nt < 2; ++nt) {
                     const int n = warp * 16 + nt * 8 + g;
                     uint32_t b[2];
-                    b[0] = load_pair_transposed(sKg, kSmemStride, kk * 16 + 2 * p, n);
-                    b[1] = load_pair_transposed(sKg, kSmemStride, kk * 16 + 2 * p + 8, n);
+                    b[0] = load_pair_transposed(sKg, kSmemStride, (kk % (kBlockJ / 16)) * 16 + 2 * p, n);
+                    b[1] = load_pair_transposed(sKg, kSmemStride, (kk % (kBlockJ / 16)) * 16 + 2 * p + 8, n);
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) mma_m16n8k16_bf16(acc[mt][nt], a[mt], b);
                 }
@@ -221,16 +227,17 @@ __global__ __launch_bounds__(kBwdThreads) void mqa_logits_bwd_kernel(
         // A = ds transposed (rows j, k = h); B = sQ transposed ([n = d][k = h]).
         {
             float acc[kBlockJ / 16][2][4] = {};
-            for (int kk = 0; kk < kNumHeads / 16; ++kk) {
-                const int k0 = kk * 16 + 2 * p;
+            for (int kk = 0; kk < 2 * (kNumHeads / 16); ++kk) {
+                const auto* dsTile = kk < kNumHeads / 16 ? sDs : sDsLow;
+                const int k0 = (kk % (kNumHeads / 16)) * 16 + 2 * p;
                 uint32_t a[kBlockJ / 16][4];
 #pragma unroll
                 for (int mt = 0; mt < kBlockJ / 16; ++mt) {
                     const int row = mt * 16 + g;
-                    a[mt][0] = load_pair_transposed(sDs, kDsStride, k0, row);
-                    a[mt][1] = load_pair_transposed(sDs, kDsStride, k0, row + 8);
-                    a[mt][2] = load_pair_transposed(sDs, kDsStride, k0 + 8, row);
-                    a[mt][3] = load_pair_transposed(sDs, kDsStride, k0 + 8, row + 8);
+                    a[mt][0] = load_pair_transposed(dsTile, kDsStride, k0, row);
+                    a[mt][1] = load_pair_transposed(dsTile, kDsStride, k0, row + 8);
+                    a[mt][2] = load_pair_transposed(dsTile, kDsStride, k0 + 8, row);
+                    a[mt][3] = load_pair_transposed(dsTile, kDsStride, k0 + 8, row + 8);
                 }
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
@@ -303,7 +310,7 @@ std::vector<at::Tensor> bf16_mqa_logits_bwd(
     auto grad_kv = at::zeros({s_kv, kHeadDim}, opts);
     auto grad_w = at::empty({s_q, kNumHeads}, opts);
 
-    const size_t smem = (kSmemQBwd + kSmemKgBwd + kSmemDs) * sizeof(__nv_bfloat16) +
+    const size_t smem = (kSmemQBwd + kSmemKgBwd + 2 * kSmemDs) * sizeof(__nv_bfloat16) +
                         (kNumHeads * kHeadDim + 2 * kNumHeads + kBlockJ) * sizeof(float) +
                         kBlockJ * sizeof(int);
     static bool attr_set = false;

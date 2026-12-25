@@ -46,6 +46,7 @@ class Ernie55Config(BaseModelMLAConfig):
     csa_window_size: int = 128
     csa_compress_rotary_base: float = 160000.0
     csa_dense_mode: bool = True
+    dsa_kernel_backend: str | None = "none"
     force_unfused_dsa: bool = True
     vocab_size_in_config_file: int = 200027
     make_vocab_size_divisible_by: int = 1
@@ -80,7 +81,7 @@ class Ernie55Config(BaseModelMLAConfig):
             raise ValueError("ERNIE 5.5 requires BF16 parameters and activations.")
         if self.hidden_dropout or self.attention_dropout:
             raise ValueError("ERNIE 5.5 requires zero dropout.")
-        if self.recompute_hyper_connections:
+        if self.recompute_granularity == "selective" and "mhc" in (self.recompute_modules or ()):
             raise ValueError("ERNIE 5.5 does not support selective hyper-connection recompute.")
         if self.mtp_num_layers not in (None, 0, 1):
             raise ValueError("ERNIE 5.5 supports one shared MTP layer.")
@@ -92,13 +93,21 @@ class Ernie55Config(BaseModelMLAConfig):
         self.use_te_activation_func = self.activation_situ_beta is not None
         self.bias_activation_fusion = False
         self.enable_hyper_connections = True
+        self.enable_mhc_connections = True
         self.num_residual_streams = self.hc_mult
+        self.mhc_num_residual_streams = self.hc_mult
         self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
         self.use_fused_mhc = False
         # compress_ratios is the checkpoint/ERNIE view (-2 marks a D layer);
         # Megatron-Core's inherited csa_compress_ratios is derived from it (0 marks D).
         self.csa_compress_ratios = [128 if ratio == 128 else 0 for ratio in self.compress_ratios]
         self.csa_compress_ratios += [0] * (self.mtp_num_layers or 0)
+        if self.force_unfused_dsa:
+            if self.dsa_kernel_backend not in (None, "none"):
+                raise ValueError("force_unfused_dsa requires dsa_kernel_backend='none'.")
+            self.dsa_kernel_backend = "none"
+        self.output_projection_groups = self.o_groups
+        self.output_projection_lora_rank = self.o_lora_rank
         self.dsa_indexer_n_heads = self.index_n_heads
         self.dsa_indexer_head_dim = self.index_head_dim
         self.dsa_indexer_topk = self.index_topk

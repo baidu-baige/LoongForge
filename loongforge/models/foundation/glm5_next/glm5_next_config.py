@@ -113,6 +113,7 @@ class Glm5NextConfig(BaseModelMLAConfig):
     pipeline_rank: int | None = None
 
     position_embedding_type: str = "none"
+    # MCore validates the legacy flag separately from the positional embedding type.
     add_position_embedding: bool = True
     normalization: str = "RMSNorm"
     layernorm_epsilon: float = 1e-5
@@ -187,6 +188,8 @@ class Glm5NextConfig(BaseModelMLAConfig):
         self.moe_router_group_topk = self.topk_group
         self.moe_router_topk_scaling_factor = self.routed_scaling_factor
         self.num_residual_streams = self.hc_mult
+        self.enable_mhc_connections = self.enable_hyper_connections
+        self.mhc_num_residual_streams = self.hc_mult
         self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
         self.layernorm_epsilon = self.rms_norm_eps
         self.activation_func_clamp_value = self.swiglu_limit

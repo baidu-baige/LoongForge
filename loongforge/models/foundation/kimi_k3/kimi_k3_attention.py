@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 from fla.modules import FusedRMSNormGated, ShortConvolution
+from fla.modules.conv import causal_conv1d
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -28,14 +29,14 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
 )
 from torch import nn
 
-from loongforge.models.common.chunkpipe_state_cache import ChunkPipeStateCacheMixin
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 
 from .kimi_k3_ops import RMSNorm, kda, sum_grads_across_tp
 
@@ -81,7 +82,7 @@ class KimiK3ShortConvolution(ShortConvolution):
         )
 
 
-class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
+class KimiK3Attention(MegatronModule):
     """Select KDA or Kimi's no-RoPE MLA by global layer number."""
 
     def __init__(
@@ -91,10 +92,11 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         cp_comm_type: str | None = None,
         pg_collection=None,
         pp_layer_offset: int | None = None,
+        is_mtp_layer: bool = False,
         name: str | None = None,
     ) -> None:
         super().__init__(config=config)
-        del pp_layer_offset, name
+        del pp_layer_offset, is_mtp_layer, name
         self.cp_comm_type = cp_comm_type
 
         if pg_collection is None:
@@ -116,8 +118,6 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         self.is_kda = layer_number in config.kimi_kda_layers
         if self.is_kda and self.cp_size > 1:
             raise ValueError("Kimi K3 KDA context parallelism is not supported yet")
-        if config.enable_chunkpipe:
-            self.setup_chunkpipe_cache_config()
         if self.is_kda:
             self._init_kda(config)
         else:
@@ -202,8 +202,8 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         self.dt_bias = nn.Parameter(
             torch.empty(self.local_projection_size, dtype=torch.float32, device=device)
         )
-        self.A_log._keep_in_float32 = True
-        self.dt_bias._keep_in_float32 = True
+        mark_keep_in_fp32(self.A_log)
+        mark_keep_in_fp32(self.dt_bias)
         set_tensor_model_parallel_attributes(self.A_log, True, 0, 1)
         set_tensor_model_parallel_attributes(self.dt_bias, True, 0, 1)
 
@@ -217,26 +217,7 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         sum_grads_across_tp(self.o_norm)
         self.o_proj = self._row_linear(self.projection_size, hidden_size)
         self.gate_lower_bound = config.kimi_kda_gate_lower_bound
-        # KDA has no TE dot-product attention; the chunkpipe scheduler's
-        # cache helpers do `getattr(self_attention.core_attention, 'indexer', None)`,
-        # so expose the attribute as None to keep that no-op path working.
         self.core_attention = None
-
-        if config.enable_chunkpipe:
-            # Recurrent boundary state is fp32 (chunk_kda asserts it): [b, HV, K, V].
-            self.register_state_cache(
-                "kda_state",
-                (config.micro_batch_size, self.local_num_heads, self.head_dim, self.head_dim),
-                torch.float32,
-            )
-            # Short-convolution boundary states: [b, local_projection_size, kernel_size].
-            conv_state_shape = (
-                config.micro_batch_size,
-                self.local_projection_size,
-                config.kimi_linear_conv_kernel_size,
-            )
-            for name in ("q_conv_state", "k_conv_state", "v_conv_state"):
-                self.register_state_cache(name, conv_state_shape, dtype)
 
     def _init_mla(self, config) -> None:
         hidden_size = config.hidden_size
@@ -301,60 +282,8 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
             pg_collection=self.pg_collection,
         )
 
-        if config.enable_chunkpipe:
-            if config.sft_chunkpipe_mode:
-                raise NotImplementedError(
-                    "K3 MLA chunk KV cache currently supports pretrain only"
-                )
-            self.init_chunk_key_value_cache_mla()
-
-    # ------------------------------------------------------------------
-    # Chunk KV cache (MLA, pretrain): mirrors multi_latent_attention.py,
-    # except K3's kv_a_proj_with_mqa is a duplicated linear, so the compressed
-    # KV and key-extra caches keep the full sequence on every rank (no // tp_size).
-    # ------------------------------------------------------------------
-    def init_chunk_key_value_cache_mla(self) -> None:
-        device = next(self.parameters()).device
-        dtype = next(self.parameters()).dtype
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        total_cache_tokens = self.kv_cache_chunk_size * slot_size
-        self.kv_compressed_cache = torch.zeros(
-            (total_cache_tokens, self.config.micro_batch_size, self.kv_lora_rank),
-            device=device,
-            dtype=dtype,
-        )
-        self.key_extra_cache = torch.zeros(
-            (total_cache_tokens, self.config.micro_batch_size, self.qk_extra_head_dim),
-            device=device,
-            dtype=dtype,
-        )
-        self.kv_compressed_cache_grad = {}
-        self.key_extra_cache_grad = {}
-
-    def append_chunk_key_value_cache_mla(self, normed_kv_compressed, key_extra) -> None:
-        """Cache a chunk of compressed KV and key-extra for MLA."""
-        if not self.config.enable_chunkpipe:
-            raise RuntimeError("Chunk key-value cache operations require chunkpipe to be enabled.")
-        # Backward recompute reuses forward-stored values; last chunk has no successor.
-        if not self.config.chunkpipe_forward:
-            return
-        if (self.config.chunkpipe_forward_microbatch + 1) % self.num_chunks_per_seq == 0:
-            return
-        if not self.empty_chunk_indices:
-            raise RuntimeError("No available cache chunks. Consider increasing cache size.")
-
-        chunk_id = self.empty_chunk_indices.pop(0)
-        self.micro_batch_to_cache_chunk_map[self.config.chunkpipe_forward_microbatch] = chunk_id
-
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        kv_len = normed_kv_compressed.shape[0]
-        indices = torch.arange(kv_len, device=normed_kv_compressed.device) + (chunk_id * slot_size)
-        if self.is_enable_grad_chunkpipe():
-            self.kv_compressed_cache[indices] = normed_kv_compressed.clone().detach()
-            self.key_extra_cache[indices] = key_extra.clone().detach()
-        else:
-            self.kv_compressed_cache[indices] = normed_kv_compressed
-            self.key_extra_cache[indices] = key_extra
+    def get_softmax_scale(self, query):
+        return self.q_head_dim**-0.5
 
     def recover_key_value_up_proj_tensors(self, normed_kv_compressed, key_extra):
         """Recover full key/value from the compressed KV latent + key-extra."""
@@ -374,102 +303,6 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         key_extra = key_extra.unsqueeze(-2).expand(*key_nope.shape[:-1], -1)
         key = torch.cat((key_nope, key_extra), dim=-1).contiguous()
         return key, value
-
-    def concat_cached_chunk_key_value_mla(self, curr_key, curr_value):
-        """Concatenate cached previous chunks with the current chunk's key/value."""
-        if not self.config.enable_chunkpipe:
-            raise RuntimeError("Chunk concatenation requires chunkpipe to be enabled.")
-
-        is_forward = self.config.chunkpipe_forward
-        microbatch_idx = (
-            self.config.chunkpipe_forward_microbatch
-            if is_forward
-            else self.config.chunkpipe_backward_microbatch
-        )
-        current_chunk_idx = microbatch_idx % self.num_chunks_per_seq
-        start_microbatch_idx = microbatch_idx - current_chunk_idx
-
-        cu = self.config.cu_chunks
-        chunk_sizes = self.config.chunk_sizes
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        total_tokens = cu[current_chunk_idx + 1]
-
-        concatenated_key = torch.zeros(
-            (total_tokens, self.config.micro_batch_size, self.local_num_heads, self.q_head_dim),
-            device=self.kv_compressed_cache.device,
-            dtype=self.kv_compressed_cache.dtype,
-        )
-        concatenated_value = torch.zeros(
-            (total_tokens, self.config.micro_batch_size, self.local_num_heads, self.v_channels),
-            device=self.kv_compressed_cache.device,
-            dtype=self.kv_compressed_cache.dtype,
-        )
-
-        def kv_hook_fn(chunk_index):
-            def hook_fn(grad):
-                grads = self.kv_compressed_cache_grad
-                if chunk_index not in grads:
-                    grads[chunk_index] = grad
-                else:
-                    grads[chunk_index] = grads[chunk_index] + grad
-                return grad
-            return hook_fn
-
-        def key_extra_hook_fn(chunk_index):
-            def hook_fn(grad):
-                grads = self.key_extra_cache_grad
-                if chunk_index not in grads:
-                    grads[chunk_index] = grad
-                else:
-                    grads[chunk_index] = grads[chunk_index] + grad
-                return grad
-            return hook_fn
-
-        current_pos = 0
-        for prev_chunk_idx in range(current_chunk_idx):
-            cache_chunk_idx = self.micro_batch_to_cache_chunk_map[
-                start_microbatch_idx + prev_chunk_idx
-            ]
-            prev_len = chunk_sizes[prev_chunk_idx]
-            indices = torch.arange(prev_len, device=self.kv_compressed_cache.device) + (
-                cache_chunk_idx * slot_size
-            )
-            cached_kv_compressed = self.kv_compressed_cache[indices]
-            cached_key_extra = self.key_extra_cache[indices]
-
-            if self.is_enable_grad_chunkpipe():
-                cached_kv_compressed.requires_grad = True
-                cached_key_extra.requires_grad = True
-                cached_kv_compressed.register_hook(kv_hook_fn(prev_chunk_idx))
-                cached_key_extra.register_hook(key_extra_hook_fn(prev_chunk_idx))
-
-            cached_key, cached_value = self.recover_key_value_up_proj_tensors(
-                cached_kv_compressed, cached_key_extra
-            )
-            concatenated_key[current_pos : current_pos + prev_len] = cached_key
-            concatenated_value[current_pos : current_pos + prev_len] = cached_value
-            current_pos += prev_len
-
-        curr_len = curr_key.shape[0]
-        concatenated_key[current_pos : current_pos + curr_len] = curr_key
-        concatenated_value[current_pos : current_pos + curr_len] = curr_value
-        return concatenated_key, concatenated_value
-
-    def _make_mla_kv_consume_hook(self):
-        def hook_fn(grad):
-            chunks_in_sequence = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-            if chunks_in_sequence == self.num_chunks_per_seq - 1:
-                return grad
-            return grad + self.kv_compressed_cache_grad.pop(chunks_in_sequence)
-        return hook_fn
-
-    def _make_mla_key_extra_consume_hook(self):
-        def hook_fn(grad):
-            chunks_in_sequence = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-            if chunks_in_sequence == self.num_chunks_per_seq - 1:
-                return grad
-            return grad + self.key_extra_cache_grad.pop(chunks_in_sequence)
-        return hook_fn
 
     def sharded_state_dict(
         self,
@@ -497,20 +330,6 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         )
         return sharded_state_dict
 
-    def _run_kda_conv(self, name, module, x, cu_seqlens, ties) -> torch.Tensor:
-        """Run a KDA short convolution, carrying its boundary state across chunks."""
-        use_chunkpipe = self.config.enable_chunkpipe
-        kwargs = {"output_final_state": use_chunkpipe, "cu_seqlens": cu_seqlens}
-        if use_chunkpipe:
-            kwargs["cache"] = self.load_prev_state(name)
-        y, final = module(x=x, **kwargs)
-        if use_chunkpipe:
-            self.store_current_state(name, final)
-            tie = self.inject_state_grad(name, final)
-            if tie is not None:
-                ties.append(tie)
-        return y
-
     def _forward_kda(
         self,
         hidden_states: torch.Tensor,
@@ -523,16 +342,57 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         if packed_seq_params is not None and cu_seqlens is None:
             raise ValueError("Packed KDA input requires cu_seqlens_q")
 
-        ties: list[torch.Tensor] = []
-        q = self._run_kda_conv(
-            "q_conv_state", self.q_conv1d, _linear(self.q_proj, x), cu_seqlens, ties
-        )
-        k = self._run_kda_conv(
-            "k_conv_state", self.k_conv1d, _linear(self.k_proj, x), cu_seqlens, ties
-        )
-        v = self._run_kda_conv(
-            "v_conv_state", self.v_conv1d, _linear(self.v_proj, x), cu_seqlens, ties
-        )
+        chunk = get_decoder_chunk()
+        packed_chunk = chunk is not None and chunk.sequence_ids is not None
+
+        def offsets(start):
+            ids = chunk.sequence_ids[start:chunk.end]
+            valid = chunk.row_valid[start:chunk.end]
+            boundaries = (ids[1:] != ids[:-1]) | (valid[1:] != valid[:-1])
+            splits = boundaries.nonzero().flatten() + 1
+            return torch.cat((ids.new_zeros(1), splits, ids.new_tensor([ids.numel()]))).int()
+
+        if packed_chunk:
+            cu_seqlens = offsets(chunk.start)
+
+        # FLA 0.5.2 drops the gradient through cached inputs when a chunk is
+        # shorter than the convolution history. Keep the actual input rows.
+        history = self.q_conv1d.weight.size(-1) - 1
+        prefix = min(history, chunk.start) if chunk is not None else 0
+        conv_offsets = offsets(chunk.start - prefix) if packed_chunk and prefix else cu_seqlens
+
+        def convolve(name, module, inputs):
+            if chunk is None:
+                return module(x=inputs, cu_seqlens=cu_seqlens)[0]
+            previous = chunk.get_state(self, name)
+            if prefix:
+                inputs = torch.cat((previous[0], inputs), dim=1)
+            # FLA returns each convolution weight gradient in the weight's dtype.
+            # Share one FP32 cast across this source's chunks so it rounds only
+            # after autograd has accumulated all chunk contributions.
+            if previous is None:
+                weight = module.weight.squeeze(1)
+                if weight.dtype == torch.bfloat16:
+                    weight = weight.float()
+            else:
+                weight = previous[1]
+            halo = inputs[:, -history:].clone() if history else None
+            chunk.set_state(self, name, (halo, weight))
+            # ShortConvolution.step updates caches in place for single-token
+            # segments. Keep those segments on the differentiable training path.
+            result, _ = causal_conv1d(
+                x=inputs,
+                weight=weight,
+                bias=module.bias,
+                activation=module.activation,
+                cu_seqlens=conv_offsets,
+                backend="triton",
+            )
+            return result[:, prefix:]
+
+        q = convolve("q_conv_state", self.q_conv1d, _linear(self.q_proj, x))
+        k = convolve("k_conv_state", self.k_conv1d, _linear(self.k_proj, x))
+        v = convolve("v_conv_state", self.v_conv1d, _linear(self.v_proj, x))
         q = rearrange(q, "b s (h d) -> b s h d", h=self.local_num_heads)
         k = rearrange(k, "b s (h d) -> b s h d", h=self.local_num_heads)
         v = rearrange(v, "b s (h d) -> b s h d", h=self.local_num_heads)
@@ -543,12 +403,14 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         )
         beta = _linear(self.b_proj, x).float().sigmoid()
 
-        kda_kwargs = {
-            "output_final_state": self.config.enable_chunkpipe,
-            "cu_seqlens": cu_seqlens,
-        }
-        if self.config.enable_chunkpipe:
-            kda_kwargs["initial_state"] = self.load_prev_state("kda_state")
+        state = chunk.get_state(self, "kda_state") if chunk is not None else None
+        if packed_chunk and state is not None:
+            start = chunk.start
+            valid = chunk.row_valid
+            ids = chunk.sequence_ids
+            continues = valid[start - 1] & valid[start] & (ids[start - 1] == ids[start])
+            zeros = state.new_zeros((cu_seqlens.numel() - 2, *state.shape[1:]))
+            state = torch.cat((torch.where(continues, state, 0.0), zeros))
         kda_result = kda(
             q,
             k,
@@ -558,14 +420,13 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
             self.A_log,
             self.dt_bias,
             self.gate_lower_bound,
-            **kda_kwargs,
+            cu_seqlens=cu_seqlens,
+            initial_state=state,
+            output_final_state=chunk is not None,
         )
-        if self.config.enable_chunkpipe:
+        if chunk is not None:
             output, kda_final = kda_result
-            self.store_current_state("kda_state", kda_final)
-            tie = self.inject_state_grad("kda_state", kda_final)
-            if tie is not None:
-                ties.append(tie)
+            chunk.set_state(self, "kda_state", kda_final[-1:] if packed_chunk else kda_final)
         else:
             output = kda_result
 
@@ -579,14 +440,13 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         )
         output = output.view(*gate.shape).flatten(-2)
         output = _linear(self.o_proj, output.to(hidden_states.dtype)).transpose(0, 1)
-        for tie in ties:
-            output = output + tie.to(output.dtype)
         return output
 
     def _forward_mla(
         self,
         hidden_states: torch.Tensor,
         packed_seq_params: PackedSeqParams | None,
+        attention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         x = hidden_states
         query = _linear(self.q_b_proj, self.q_a_layernorm(_linear(self.q_a_proj, x)))
@@ -600,41 +460,20 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         )
         normed_kv_compressed = self.kv_a_layernorm(kv_latent)
 
-        if self.config.enable_chunkpipe:
-            # The current chunk's compressed KV / key-extra feed its own key/value
-            # (so they are in the loss graph).  Register consume hooks that absorb
-            # the successor chunk's cached gradient, then store this chunk's values.
-            if self.is_enable_grad_chunkpipe():
-                normed_kv_compressed.register_hook(self._make_mla_kv_consume_hook())
-                key_extra.register_hook(self._make_mla_key_extra_consume_hook())
-            self.append_chunk_key_value_cache_mla(normed_kv_compressed, key_extra)
-
-        key, value = self.recover_key_value_up_proj_tensors(
-            normed_kv_compressed, key_extra
-        )
-
-        attn_mask_type = AttnMaskType.causal
-        if self.config.enable_chunkpipe:
-            key, value = self.concat_cached_chunk_key_value_mla(key, value)
-            # Decoder-with-cache semantics: the kernel applies the causal diagonal
-            # at the current chunk's offset (inferred from s_kv - s_q).
-            attn_mask_type = AttnMaskType.causal_bottom_right
-
-        is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
-        if is_thd:
-            query = query.squeeze(1)
-            key = key.squeeze(1)
-            value = value.squeeze(1)
-        output = self.core_attention(
-            query,
-            key,
-            value,
-            None,
-            packed_seq_params=packed_seq_params,
-            attn_mask_type=attn_mask_type,
-        )
-        if is_thd:
-            output = output.reshape(output.size(0), 1, -1)
+        key, value = self.recover_key_value_up_proj_tensors(normed_kv_compressed, key_extra)
+        chunk = get_decoder_chunk()
+        if chunk is not None:
+            output = chunk.attend(self, query, key, value, attention_mask)
+        else:
+            is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+            if is_thd:
+                query, key, value = (tensor.squeeze(1) for tensor in (query, key, value))
+            output = self.core_attention(
+                query, key, value, attention_mask,
+                packed_seq_params=packed_seq_params, attn_mask_type=AttnMaskType.causal,
+            )
+            if is_thd:
+                output = output.reshape(output.size(0), 1, -1)
         if self.padding_v_head_dim:
             prefix = output.shape[:-1]
             output = output.reshape(*prefix, self.local_num_heads, self.v_channels)
@@ -659,7 +498,6 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
     ) -> tuple[torch.Tensor, None]:
         """Run the attention implementation selected for this layer."""
         del (
-            attention_mask,
             key_value_states,
             inference_context,
             rotary_pos_emb,
@@ -679,7 +517,7 @@ class KimiK3Attention(ChunkPipeStateCacheMixin, MegatronModule):
         output = (
             self._forward_kda(hidden_states, packed_seq_params)
             if self.is_kda
-            else self._forward_mla(hidden_states, packed_seq_params)
+            else self._forward_mla(hidden_states, packed_seq_params, attention_mask)
         )
         if self.sequence_parallel:
             output = scatter_to_sequence_parallel_region(output, group=self.tp_group)

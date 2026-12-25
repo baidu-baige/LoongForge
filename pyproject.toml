@@ -136,7 +136,7 @@ gpu = [
     "nvidia-cudnn-cu13==9.24.0.43",
     # Megatron / Qwen
     "qwen-vl-utils==0.0.11",
-    "megatron-energon==5.0.0",
+    "megatron-energon==5.2.0",
     # GPU-specific
     "deepspeed==0.17.6",
     "flashinfer-python==0.6.2",
@@ -319,5 +319,15 @@ include = [
 packages = ["loongforge"]
 output-dir = "output/dist"
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs" = "loongforge/configs"
+"tools/mcore_bridge" = "mcore_bridge"
+"tools/mcore_checkpoint_convert" = "mcore_checkpoint_convert"
+
 [tool.hatch.build.targets.sdist]
 output-dir = "output/dist"
+
+[tool.hatch.build.targets.sdist.force-include]
+"configs" = "configs"
+"tools/mcore_bridge" = "tools/mcore_bridge"
+"tools/mcore_checkpoint_convert" = "tools/mcore_checkpoint_convert"

@@ -8,10 +8,10 @@ from typing import Dict, List, Union, Optional
 
 from transformers import AutoTokenizer
 
-from megatron.core.datasets.megatron_tokenizer import MegatronLegacyTokenizer
+from megatron.core.tokenizers import MegatronTokenizerBase
 
 
-class AutoTokenizerFromHF(MegatronLegacyTokenizer):
+class AutoTokenizerFromHF(MegatronTokenizerBase):
     """
     Here we adopt the approach of wrapping HF Tokenizer and inheriting from MegatronTokenizer. 
 	The purpose of this approach is:
@@ -31,7 +31,11 @@ class AutoTokenizerFromHF(MegatronLegacyTokenizer):
         split_special_tokens: bool,
         **kwargs,
     ):
-        super().__init__(name_or_path)
+        super().__init__(name_or_path, config={})
+        self.unique_identifiers = {
+            "class": f"{type(self).__module__}.{type(self).__qualname__}",
+            "tokenizer_path": self.path,
+        }
         self.tokenizer = AutoTokenizer.from_pretrained(
             name_or_path,
             use_fast=use_fast_tokenizer,
@@ -209,3 +213,7 @@ class AutoTokenizerFromHF(MegatronLegacyTokenizer):
     def hf_tokenizer(self):
         """return low level hf tokenizer"""
         return self.tokenizer
+
+    def apply_chat_template(self, *args, **kwargs):
+        """Apply the Hugging Face tokenizer's chat template."""
+        return self.tokenizer.apply_chat_template(*args, **kwargs)

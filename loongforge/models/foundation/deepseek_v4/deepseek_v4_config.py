@@ -3,8 +3,9 @@
 
 """DeepSeek-V4 model config."""
 
-from typing import Optional, Union, List
 from dataclasses import dataclass
+import os
+from typing import Optional, Union, List
 
 from loongforge.models.common.base_model_config import BaseModelMLAConfig
 from loongforge.models.catalog import LanguageModelFamilies
@@ -31,18 +32,22 @@ class DeepseekV4Config(BaseModelMLAConfig):
     num_attention_heads: int
 
     # ── MQA / MLA ──────────────────────────────────────────────────────────────
-    group_query_attention: bool = True
+    group_query_attention: bool = False
     num_query_groups: int = 1
     q_lora_rank: int = None
     head_dim: int = None
     qk_rope_head_dim: int = None
     multi_latent_attention: bool = True
+    # Legacy selectors remain accepted alongside dsa_kernel_backend in the model YAML.
+    use_mcore_fused: bool = False
+    force_unfused_dsa: bool = False
+    use_fused_indexer: bool = True
 
     # ── MoE ────────────────────────────────────────────────────────────────────
     num_experts: int = None
     moe_ffn_hidden_size: int = None
     moe_shared_expert_intermediate_size: int = None
-    moe_layer_freq: Optional[Union[int, List[int]]] = None
+    moe_layer_freq: Union[int, List[int]] = 1
     moe_n_hash_layers: int = 0
     actual_vocab_size: Optional[int] = None
     moe_router_topk_scaling_factor: Optional[float] = None
@@ -60,7 +65,34 @@ class DeepseekV4Config(BaseModelMLAConfig):
             self.num_moe_experts = self.num_experts
         if self.moe_ffn_hidden_size is None:
             self.moe_ffn_hidden_size = self.ffn_hidden_size
+        use_fused = self.use_mcore_fused or os.getenv("USE_MCORE_FUSED") == "1"
+        if self.dsa_kernel_backend is None:
+            self.dsa_kernel_backend = "cudnn" if use_fused else "none"
+        if self.force_unfused_dsa and self.dsa_kernel_backend != "none":
+            raise ValueError("force_unfused_dsa requires dsa_kernel_backend='none'.")
+        if not self.use_fused_indexer and self.dsa_kernel_backend == "cudnn":
+            raise ValueError("The cuDNN CSA backend requires its fused indexer.")
+        self.output_projection_groups = self.o_groups
+        self.output_projection_lora_rank = self.o_lora_rank
+        self.dsa_indexer_head_dim = self.index_head_dim
+        self.dsa_indexer_n_heads = self.index_n_heads
+        self.dsa_indexer_topk = self.index_topk
+        self.enable_mhc_connections = True
+        self.mhc_num_residual_streams = self.hc_mult
+        self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
+        self.mhc_init_gating_factor = self.hc_eps
+        self.moe_num_hash_layers = self.moe_n_hash_layers or self.moe_num_hash_layers
+        if self.actual_vocab_size is not None:
+            self.hash_moe_vocab_size = self.actual_vocab_size
+        self.enable_hyper_connections = True
+        self.num_residual_streams = self.hc_mult
+        self.qk_layernorm = True
+        self.activation_func_clamp_value = self.swiglu_limit
 
+        if not isinstance(self.moe_layer_freq, int):
+            self.moe_layer_freq = list(self.moe_layer_freq)
+            if any(value not in (0, 1) for value in self.moe_layer_freq):
+                raise ValueError(f"Invalid layer pattern: {self.moe_layer_freq}")
         super().__post_init__(**kwargs)
 
         assert self.num_moe_experts and self.num_moe_experts > 0, "DeepSeek-V4 requires MoE."
@@ -81,33 +113,6 @@ class DeepseekV4Config(BaseModelMLAConfig):
         assert not getattr(self, "mla_down_proj_fusion", False), (
             "MLA down projection fusion must be disabled for DeepSeek-V4 hybrid attention."
         )
-
-        # Map V4-specific HC fields to Megatron TransformerConfig fields
-        self.enable_hyper_connections = True
-        self.num_residual_streams = self.hc_mult
-        self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
-        self.mhc_init_gating_factor = self.hc_eps
-
-        # Map V4-specific DSA indexer fields to Megatron TransformerConfig fields
-        self.dsa_indexer_head_dim = self.index_head_dim
-        self.dsa_indexer_n_heads = self.index_n_heads
-        self.dsa_indexer_topk = self.index_topk
-
-        # DeepSeek-V4 always uses qk_layernorm
-        self.qk_layernorm = True
-
-        # DSv4 hybrid derives MLA latent dimensions from the HF-style head dimensions.
-        self.qk_head_dim = self.v_head_dim - self.qk_pos_emb_head_dim
-        self.kv_lora_rank = self.qk_head_dim
-        self.hetereogenous_dist_checkpoint = True
-
-        # Map swiglu_limit to activation_func_clamp_value for shared expert MLP
-        self.activation_func_clamp_value = self.swiglu_limit
-
-        if self.moe_n_hash_layers > 0:
-            assert self.actual_vocab_size is not None, (
-                "actual_vocab_size must be set when moe_n_hash_layers > 0."
-            )
 
     # ── CSA / HCA (Compressed Sparse Attention) ──────────────────────────────
     csa_window_size: int = 128
@@ -157,8 +162,4 @@ class DeepseekV4Config(BaseModelMLAConfig):
     mtp_num_layers: int = 0
     mtp_loss_coef: float = 0.1
 
-    model_spec = [
-        "loongforge.models.foundation.deepseek_v4.deepseek_v4_layer_spec",
-        "get_deepseek_v4_decoder_block_and_mtp_spec",
-    ]
     model_type = LanguageModelFamilies.DEEPSEEK_V4

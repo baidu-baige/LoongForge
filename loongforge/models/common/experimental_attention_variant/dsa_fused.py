@@ -38,6 +38,7 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     reduce_from_tensor_model_parallel_region,
 )
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -47,21 +48,17 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossLoggingHelper as DSAIndexerLossLoggingHelperFused,
     get_dsa_index_share_topk_holder,
     is_dsa_skip_topk_layer,
+    rotate_activation,
     source_dsa_compute_layer,
 )
 
 from loongforge.engines.megatron import get_args
 
-try:
-    from fast_hadamard_transform import hadamard_transform
-except ImportError:
-    hadamard_transform = None
-
 from .dsa_fused_utils import (
     all_to_all_hp2sp_with_padding,
     all_to_all_sp2hp_with_padding,
     gather_sequence_and_scatter_heads,
-    shard_packed_cu_seqlens_for_sp_rank
+    select_packed_sp_rotary_rows,
 )
 from .dsa_fused_kernels import (
     triton_attn_dist,
@@ -87,25 +84,6 @@ def sparse_mla_padded_heads(num_heads: int, backend: str) -> int:
     if backend == BACKEND_SM80:
         return -(-num_heads // _SM80_HEAD_BLOCK) * _SM80_HEAD_BLOCK
     return max(num_heads, _DSA_MIN_HEAD_DIM)
-
-
-def rotate_activation(x: torch.Tensor) -> torch.Tensor:
-    """Apply Hadamard rotation activation.
-    Reference:
-        https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L424-L428
-
-    Args:
-        x: Input tensor (must be bfloat16).
-
-    Returns:
-        Rotated tensor.
-    """
-    assert (
-        x.dtype == torch.bfloat16
-    ), f"rotate_activation only support bf16 input, but got {x.dtype}"
-    assert hadamard_transform is not None, "fast_hadamard_transform is not installed."
-    hidden_size = x.size(-1)
-    return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
 @dataclass
@@ -248,213 +226,7 @@ class DSAIndexerFused(MegatronModule):
             parallel_mode="duplicated",
         )
 
-        # Initialize chunkpipe configuration if enabled
-        if getattr(self.config, 'enable_chunkpipe', False):
-            self.setup_chunkpipe_indexer_cache_config()
-            self.init_chunk_indexer_key_cache()
-
         self.indexer_kernel = DSAIndexerKernel()
-
-    def setup_chunkpipe_indexer_cache_config(self) -> None:
-        """Configure chunkpipe-specific indexer key cache parameters."""
-        self.num_chunks_per_seq = self.config.chunk_num_per_seq
-
-        # Calculate cache chunk size based on pipeline parallelism configuration
-        pipeline_world_size = self.pg_collection.pp.size()
-        pipeline_rank = self.pg_collection.pp.rank()
-        if self.config.virtual_pipeline_model_parallel_size is not None:
-            self.indexer_key_cache_chunk_size = (pipeline_world_size - pipeline_rank - 1) * 2 \
-                + self.num_chunks_per_seq * self.config.virtual_pipeline_model_parallel_size
-        else:
-            self.indexer_key_cache_chunk_size = (pipeline_world_size - pipeline_rank - 1) * 2 + self.num_chunks_per_seq
-
-        # Initialize cache management data structures
-        self.micro_batch_to_cache_chunk_map = {}
-        self.empty_chunk_indices = list(range(self.indexer_key_cache_chunk_size))
-
-    def is_enable_grad_chunkpipe(self) -> bool:
-        """Determine if gradient is enabled in chunkpipe forward computation.
-
-        This method is used for determining if tensor hooks should be registered
-        in the forward pass.
-
-        Returns:
-            bool:
-                - Returns True if gradient should be enabled
-                - Returns False if gradient should be disabled
-
-        Raises:
-            RuntimeError: If chunkpipe is not enabled
-        """
-        # Validate chunkpipe configuration
-        if not self.config.enable_chunkpipe:
-            raise RuntimeError(
-                "This method is valid only for Chunkpipe, "
-                "please check config.enable_chunkpipe=True"
-            )
-
-        # In forward recomputation before backward pass, gradient should be enabled
-        if not self.config.chunkpipe_forward:
-            return True
-
-        # During inference, gradient should always be disabled
-        if not self.training:
-            return False
-
-        # During last 'keep_activations_chunks' chunks, gradient should be enabled
-        current_chunk_idx = self.config.chunkpipe_forward_microbatch % self.num_chunks_per_seq
-        return (current_chunk_idx + self.config.keep_activations_chunks >= self.num_chunks_per_seq)
-
-    def init_chunk_indexer_key_cache(self) -> None:
-        """Initialize the chunk indexer key cache memory allocations."""
-        device = next(self.parameters()).device
-        dtype = next(self.parameters()).dtype
-
-        # Must match the slot free-list built in setup_chunkpipe_indexer_cache_config, which
-        # holds indexer_key_cache_chunk_size entries.  That count exceeds num_chunks_per_seq on
-        # every pipeline stage but the last, because 1F1B keeps more microbatches in flight
-        # there; sizing the tensor by num_chunks_per_seq made append_chunk_indexer_key_cache
-        # index past the end as soon as PP > 1.
-        # Slots are sized by the largest chunk so a variable-length chunk table
-        # still maps to a constant-stride layout (slot k starts at k * slot_size).
-        # In uniform mode max_chunk_size == chunksize, so this is unchanged.
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        total_cache_tokens = self.indexer_key_cache_chunk_size * slot_size
-        cache_shape = (total_cache_tokens, self.config.micro_batch_size, self.index_head_dim)
-
-        self.indexer_key_cache = torch.zeros(cache_shape, device=device, dtype=dtype)
-        # Initialize gradient cache for backward pass
-        self.indexer_key_cache_grad = {}
-
-    def clear_chunk_indexer_key_cache(self) -> None:
-        """Clear all chunk indexer key cache data and reset cache management state."""
-        if not getattr(self.config, 'enable_chunkpipe', False):
-            raise RuntimeError(
-                "Chunk indexer key cache operations require chunkpipe to be enabled."
-            )
-
-        self.empty_chunk_indices = list(range(self.indexer_key_cache_chunk_size))
-        self.micro_batch_to_cache_chunk_map.clear()
-
-    def delete_chunk_indexer_key_cache(self, micro_batch_index: int) -> None:
-        """Remove a specific micro-batch's indexer key cache entry.
-
-        Args:
-            micro_batch_index: Index of the micro-batch whose cache should be deleted
-        """
-        if not getattr(self.config, 'enable_chunkpipe', False):
-            raise RuntimeError(
-                "Chunk indexer key cache operations require chunkpipe to be enabled."
-            )
-
-        if micro_batch_index not in self.micro_batch_to_cache_chunk_map:
-            return
-
-        cache_chunk_index = self.micro_batch_to_cache_chunk_map.pop(micro_batch_index)
-        self.empty_chunk_indices.append(cache_chunk_index)
-
-    def append_chunk_indexer_key_cache(self, indexer_key: torch.Tensor) -> None:
-        """Append indexer key for the current chunk to cache.
-
-        Args:
-            indexer_key: Tensor of shape [chunksize, batch, index_head_dim]
-        """
-        if not getattr(self.config, 'enable_chunkpipe', False):
-            return
-
-        # Only cache during forward pass
-        if not self.config.chunkpipe_forward:
-            return
-
-        current_microbatch = self.config.chunkpipe_forward_microbatch
-
-        # Skip caching for the last chunk in the sequence
-        if (current_microbatch + 1) % self.num_chunks_per_seq == 0:
-            return
-
-        if not self.empty_chunk_indices:
-            raise RuntimeError("No available cache chunks for indexer key.")
-
-        available_chunk_id = self.empty_chunk_indices.pop(0)
-        self.micro_batch_to_cache_chunk_map[current_microbatch] = available_chunk_id
-
-        # Write this chunk's actual length (indexer_key.shape[0]) into a
-        # max_chunk_size-strided slot. Uniform mode: length == chunksize and
-        # slot_size == chunksize, so indices match the previous fixed layout.
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        cur_len = indexer_key.shape[0]
-        cache_indices = torch.arange(cur_len, device=indexer_key.device) + \
-            (available_chunk_id * slot_size)
-        if self.is_enable_grad_chunkpipe():
-            # Detach to prevent gradient tracking of the same computational graph twice
-            self.indexer_key_cache[cache_indices, :, :] = indexer_key.clone().detach()
-        else:
-            self.indexer_key_cache[cache_indices, :, :] = indexer_key
-
-    def concat_cached_chunk_indexer_key(self, indexer_key: torch.Tensor) -> torch.Tensor:
-        """Concatenate all cached indexer keys with current chunk's key.
-
-        Args:
-            indexer_key: Current chunk's indexer key [chunksize, batch, index_head_dim]
-
-        Returns:
-            Concatenated indexer key [total_seq_len, batch, index_head_dim]
-        """
-        if not getattr(self.config, 'enable_chunkpipe', False):
-            return indexer_key
-
-        is_forward = self.config.chunkpipe_forward
-        current_microbatch = (
-            self.config.chunkpipe_forward_microbatch if is_forward
-            else self.config.chunkpipe_backward_microbatch
-        )
-
-        chunks_in_current_sequence = current_microbatch % self.num_chunks_per_seq
-        starting_microbatch_idx = current_microbatch - chunks_in_current_sequence
-
-        # Hook function to accumulate gradient from subsequent chunks during backward
-        def indexer_key_cache_hook_fn(chunk_index):
-            """
-            Hook function to accumulate gradient of loss of current chunk
-            with respect to cached indexer key of previous chunk during backward pass.
-            """
-            def hook_fn(grad):
-                if chunk_index not in self.indexer_key_cache_grad:
-                    self.indexer_key_cache_grad[chunk_index] = grad
-                else:
-                    self.indexer_key_cache_grad[chunk_index] += grad
-                return grad
-            return hook_fn
-
-        cached_keys = []
-
-        # Retrieve all previous chunks from cache
-        slot_size = self.config.max_chunk_size or self.config.chunksize
-        for chunk_offset in range(chunks_in_current_sequence):
-            microbatch_idx = starting_microbatch_idx + chunk_offset
-            cache_chunk_idx = self.micro_batch_to_cache_chunk_map[microbatch_idx]
-
-            # chunk_offset is the previous chunk's position in the group, so its
-            # length is chunk_sizes[chunk_offset]; the slot is slot_size-strided.
-            prev_len = self.config.chunk_sizes[chunk_offset]
-            chunk_indices = torch.arange(
-                prev_len, device=self.indexer_key_cache.device
-            ) + (cache_chunk_idx * slot_size)
-
-            cached_key = self.indexer_key_cache[chunk_indices, :, :]
-
-            # Register gradient hook for backward pass
-            if self.is_enable_grad_chunkpipe():
-                cached_key.requires_grad = True
-                cached_key.register_hook(indexer_key_cache_hook_fn(chunk_offset))
-
-            cached_keys.append(cached_key)
-
-        # Append current chunk's key
-        cached_keys.append(indexer_key)
-
-        # Concatenate along sequence dimension
-        return torch.cat(cached_keys, dim=0)
 
     def _apply_rope(
         self,
@@ -492,33 +264,25 @@ class DSAIndexerFused(MegatronModule):
                 x, [self.qk_pos_emb_head_dim, self.index_head_dim - self.qk_pos_emb_head_dim], dim=-1
             )
 
-            extra_kwargs = dict()
-            if is_sp:
-                cu_seqlens, offsets = shard_packed_cu_seqlens_for_sp_rank(
-                    cu_seqlens,
-                    sp_rank=self.pg_collection.tp.rank(),
-                    sp_world_size=self.pg_collection.tp.size()
+            sp_sliced = is_sp and self.pg_collection.tp.size() > 1
+            if sp_sliced:
+                rotary_pos_emb = select_packed_sp_rotary_rows(
+                    rotary_pos_emb, cu_seqlens, x_pe.size(0),
+                    self.pg_collection.tp, self.pg_collection.cp,
                 )
-                extra_kwargs["offsets"] = offsets
-
-            # `multi_latent_attention` is what selects the interleaved layout inside
-            # apply_rotary_pos_emb: it de-interleaves (x[0::2], x[1::2]) before rotate_half.
-            # DeepSeek-V3.2's indexer stores q_pe/k_pe non-interleaved, GLM-5.x stores them
-            # interleaved (HF indexer_rope_interleave), so drive it off the DSA config field.
-            indexer_rope_config = copy.copy(self.config)
-            indexer_rope_config.multi_latent_attention = getattr(
-                self.config, "dsa_indexer_rope_interleaved", False
-            )
-
+                x_pe = x_pe.unsqueeze(1)
+                cu_seqlens = None
             x_pe = apply_rotary_pos_emb(
                 x_pe,
                 rotary_pos_emb,
-                config=indexer_rope_config,
+                config=self.config,
                 cu_seqlens=cu_seqlens,
                 mscale=mscale,
                 cp_group=self.pg_collection.cp,
-                **extra_kwargs,
+                mla_rotary_interleaved=getattr(self.config, "dsa_indexer_rope_interleaved", False),
             )
+            if sp_sliced:
+                x_pe = x_pe.squeeze(1)
             # [seqlen, *, index_head_dim]
             x = torch.cat([x_pe, x_nope], dim=-1)
         return x
@@ -557,13 +321,13 @@ class DSAIndexerFused(MegatronModule):
             None, None, x, self.config, packed_seq_params
         )
 
-        # Calculate position embedding offset for chunkpipe
+        chunk = get_decoder_chunk()
+        positions = chunk.rotary_positions if chunk is not None else None
         pos_emb_offset = 0
-        if getattr(self.config, 'enable_chunkpipe', False):
-            ck_fwd_mic = self.config.chunkpipe_forward_microbatch % self.num_chunks_per_seq
-            if not self.config.chunkpipe_forward:
-                ck_fwd_mic = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-            pos_emb_offset = self.config.cu_chunks[ck_fwd_mic]
+        if positions is not None:
+            rotary_seq_len = chunk.rotary_length
+        elif chunk is not None:
+            pos_emb_offset = chunk.start
 
         # rotary_pos_emb:[s, b, 1, 64]
         mscale = 1.0
@@ -583,6 +347,8 @@ class DSAIndexerFused(MegatronModule):
             else:
                 rotary_pos_emb, mscale = self.rotary_pos_emb(
                     rotary_seq_len, offset=pos_emb_offset, packed_seq=packed_seq)
+        if positions is not None:
+            rotary_pos_emb = rotary_pos_emb.index_select(0, positions[chunk.start:chunk.end])
 
         if packed_seq_params is not None:
             if packed_seq_params.cu_seqlens_q_padded is not None:
@@ -642,27 +408,6 @@ class DSAIndexerFused(MegatronModule):
             k = rotate_activation(k)
 
         # =========================================
-        # Chunkpipe: register hook to combine gradients from subsequent chunks
-        # =========================================
-        if getattr(self.config, 'enable_chunkpipe', False) and packed_seq_params is None:
-            def indexer_key_hook_fn(grad):
-                """
-                Hook function to combine gradient of loss of subsequent chunk
-                with respect to that of current chunk's indexer key.
-                """
-                chunks_in_current_sequence = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-                if chunks_in_current_sequence == self.num_chunks_per_seq - 1:
-                    # Last chunk in sequence, no accumulated gradient to add
-                    return grad
-                else:
-                    # Add accumulated gradient from subsequent chunks
-                    grad_from_prev_chunk = self.indexer_key_cache_grad.pop(chunks_in_current_sequence)
-                    return grad + grad_from_prev_chunk
-
-            if self.is_enable_grad_chunkpipe():
-                k.register_hook(indexer_key_hook_fn)
-
-        # =========================================
         # weight linear
         # =========================================
         # weights: [s / TP, b, h]
@@ -707,23 +452,11 @@ class DSAIndexerFused(MegatronModule):
         indexer_key = indexer_key.squeeze(1).contiguous()  # [s, d]
         indexer_weights = indexer_weights.squeeze(1).contiguous()  # [s/TP, h]
 
-        # =========================================
-        # Chunkpipe: cache and concatenate indexer_key
-        # =========================================
-        if getattr(self.config, 'enable_chunkpipe', False) and packed_seq_params is None:
-            # Cache current chunk's indexer_key (only during forward pass, not last chunk)
-            self.append_chunk_indexer_key_cache(indexer_key.unsqueeze(1))
-            # Concatenate all cached chunks' indexer_key with current chunk
-            indexer_key = self.concat_cached_chunk_indexer_key(indexer_key.unsqueeze(1)).squeeze(1)
-
-        # Indexer forward to get indexer_topk_scores and topk_indices
+        chunk = get_decoder_chunk()
         kv_offset = self.pg_collection.tp.rank() * indexer_query.size(0)
-        # Calculate position embedding offset for chunkpipe
-        if self.config.enable_chunkpipe:
-            ck_fwd_mic = self.config.chunkpipe_forward_microbatch % self.num_chunks_per_seq
-            if not self.config.chunkpipe_forward:
-                ck_fwd_mic = self.config.chunkpipe_backward_microbatch % self.num_chunks_per_seq
-            kv_offset += self.config.cu_chunks[ck_fwd_mic]
+        if chunk is not None:
+            indexer_key = chunk.extend_keys(self, indexer_key)
+            kv_offset += chunk.start
         (
             index_score_topk,  # [s/TP, topk]
             topk_indices  # [s/TP, topk]
@@ -760,6 +493,8 @@ class DSAttentionFused(MegatronModule):
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L491-L597
     """
 
+    supports_dsa_mtp = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -788,10 +523,9 @@ class DSAttentionFused(MegatronModule):
         # Cross-layer top-k index sharing (IndexShare, GLM-5.2). MTP layers always own an indexer.
         self.index_topk_freq = getattr(self.config, "dsa_indexer_topk_freq", 1)
         self.index_skip_topk_offset = getattr(self.config, "dsa_indexer_skip_topk_offset", 0)
-        self.index_share = self.index_topk_freq > 1
+        self.index_share = self.index_topk_freq > 1 and not is_mtp_layer
         self.skip_topk = (
             self.index_share
-            and not is_mtp_layer
             and is_dsa_skip_topk_layer(
                 self.layer_number, self.index_skip_topk_offset, self.index_topk_freq
             )
@@ -914,9 +648,12 @@ class DSAttentionFused(MegatronModule):
         # ===================================
         # Run sparse attention kernel
         # ===================================
+        is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
         if self.use_dsa_sp_first:
             # query is already chunked [S/TP, B, H, D]
             chunk_query = query
+        elif is_thd:
+            chunk_query = all_to_all_hp2sp_with_padding(query.unsqueeze(1)).squeeze(1)
         else:
             # query: [S, B, H/TP, D] -> [S/TP, B, H, D] via All-to-All
             chunk_query = all_to_all_hp2sp_with_padding(query)
@@ -928,16 +665,14 @@ class DSAttentionFused(MegatronModule):
 
         chunk_sq = chunk_query.size(0)
         offset = self.pg_collection.tp.rank() * chunk_sq
-        if self.config.enable_chunkpipe:
-            ck_fwd_mic = self.config.chunkpipe_forward_microbatch % self.config.chunk_num_per_seq
-            if not self.config.chunkpipe_forward:
-                ck_fwd_mic = self.config.chunkpipe_backward_microbatch % self.config.chunk_num_per_seq
-            offset += self.config.cu_chunks[ck_fwd_mic]
+        chunk = get_decoder_chunk()
+        if chunk is not None:
+            offset += chunk.start
 
         output, p_out = self.sparse_attention(
             chunk_query,
             key,
-            topk_indices.unsqueeze(0).int(),
+            (topk_indices if is_thd else topk_indices.unsqueeze(0)).int(),
             offset,
             attn_mask_type=attn_mask_type,
             packed_seq_params=packed_seq_params,
@@ -947,8 +682,8 @@ class DSAttentionFused(MegatronModule):
 
         # Unpad output head dim back to original
         if self.num_attention_heads < self.num_attention_heads_padded:
-           output = output[:, :, :self.num_attention_heads, :]   # [B, S/TP, H, d_v]
-           p_out = p_out[:, :self.num_attention_heads, :]        # [S/TP, H, topk]
+            output = output[..., :self.num_attention_heads, :]
+            p_out = p_out[:, :self.num_attention_heads, :]
 
         # ===================================
         # Attach indexer loss
@@ -967,17 +702,16 @@ class DSAttentionFused(MegatronModule):
             loss = F.kl_div(
                 (index_attn_probs + 1e-10).log(),
                 main_attn_probs + 1e-10,
-                reduction="sum"
+                reduction="none" if chunk is not None and chunk.row_valid is not None else "sum",
             )
-            if self.use_dsa_sp_first:
+            if chunk is not None and chunk.row_valid is not None:
+                valid = chunk.row_valid[offset:offset + chunk_sq]
+                loss = loss.masked_fill(~valid[:, None], 0).sum()
+                loss_norm = chunk.row_valid.sum().clamp_min(1)
+            elif chunk is not None:
+                loss_norm = chunk.sequence_length
+            elif self.use_dsa_sp_first:
                 loss_norm = sq * self.pg_collection.tp.size()
-            elif getattr(self.config, 'enable_chunkpipe', False):
-                # Normalize each chunk's KL by the full (local) sequence length so
-                # the N chunk-microbatches sum to a sequence-level mean. sq is this
-                # chunk's local length; scale it up to the whole sequence via the
-                # prefix-sum total. Uniform mode: cu_chunks[-1]/chunk_sizes[cur]
-                # == chunk_num_per_seq, so this is exactly sq * chunk_num_per_seq.
-                loss_norm = sq * self.config.cu_chunks[-1] / self.config.chunk_sizes[ck_fwd_mic]
             else:
                 loss_norm = sq
             indexer_loss = indexer_loss_coeff * loss / loss_norm
@@ -988,14 +722,13 @@ class DSAttentionFused(MegatronModule):
                 DSAIndexerLossLoggingHelperFused.save_loss_to_tracker(
                     loss=indexer_loss,
                     layer_number=self.layer_number,
-                    num_layers=self.config.num_layers + getattr(self.config, "mtp_num_layers", 0),
+                    num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
                 )
 
             # Attach loss to output
             output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
         if not self.use_dsa_sp_first:
-            is_thd = output.dim() == 3
             if is_thd:
                 # thd format: [t, h, d] -> [t, 1, h, d] to get [s_local, b=1, h, d]
                 # Use all_to_all_sp2hp_with_padding directly (seq-first layout)
@@ -1007,4 +740,4 @@ class DSAttentionFused(MegatronModule):
             else:
                 output = gather_sequence_and_scatter_heads(output)
 
-        return output
+        return output if is_thd else output.transpose(0, 1).contiguous()

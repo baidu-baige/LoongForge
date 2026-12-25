@@ -50,6 +50,8 @@ class DeepseekV41Config(BaseModelMLAConfig):
     moe_router_enable_expert_bias: bool = True
     norm_topk_prob: bool = True
 
+    # Opt in to the inference reference's FP8 window KV, NVFP4 compressed KV and MXFP4 indexer.
+    attention_fake_quant: bool = False
     csa_window_size: int = 128
     csa_compress_ratios: Optional[List[int]] = None
     kv_source_layer_ids: Optional[List[int]] = None
@@ -128,6 +130,37 @@ class DeepseekV41Config(BaseModelMLAConfig):
     dsa_indexer_topk_freq: int = 1
     dsa_indexer_skip_topk_offset: int = 0
 
+    def estimate_training_flops(self, batch_size: int, sequence_length: int) -> int:
+        """Estimate text decoder GEMMs, excluding vision, routing and elementwise work.
+
+        V4.1 uses shared KV, grouped output projections and dense score matrices
+        before masking. Its compression ratios differ from MCore's DSv4 hybrid.
+        """
+        hidden = self.hidden_size
+        heads = self.num_attention_heads * self.v_head_dim
+        query = (hidden + heads) * self.q_lora_rank
+        output = (heads + self.o_groups * hidden) * self.o_lora_rank
+        experts = self.moe_router_topk * self.moe_ffn_hidden_size
+        mlp = 3 * hidden * (experts + (self.moe_shared_expert_intermediate_size or 0))
+        mix = self.hc_mult * hidden * self.hc_mult * (self.hc_mult + 2)
+        # Count multiply-add pairs per token, including the vocabulary projection.
+        macs = hidden * self.padded_vocab_size
+        for layer, ratio in enumerate(self.csa_compress_ratios[: self.num_layers]):
+            compressed = sequence_length // ratio if ratio else 0
+            macs += query + hidden * self.v_head_dim + output + mlp + 2 * mix
+            macs += 2 * heads * (sequence_length + compressed + 1)
+            if self.engram_enabled and layer in self.engram_layer_ids:
+                hash_width = (self.engram_max_ngram_size - 1) * self.engram_n_heads * self.engram_head_dim
+                macs += hash_width * (self.hc_mult + 1) * hidden
+            if ratio and layer in self.kv_source_layer_ids:
+                macs += hidden * self.v_head_dim * (2 if ratio > 1 else 1)
+            if ratio and layer in self.index_source_layer_ids:
+                macs += self.index_n_heads * (
+                    hidden + self.index_head_dim * (self.q_lora_rank + compressed)
+                )
+        # Two FLOPs per multiply-add, forward plus two backward products.
+        return 6 * batch_size * sequence_length * macs
+
     def __post_init__(self, **kwargs):
         if self.vocab_size_in_config_file is not None and self.padded_vocab_size is None:
             self.padded_vocab_size = self.vocab_size_in_config_file
@@ -173,7 +206,9 @@ class DeepseekV41Config(BaseModelMLAConfig):
         self.qk_head_dim = self.head_dim - self.qk_pos_emb_head_dim
         self.kv_lora_rank = self.qk_head_dim
         self.num_residual_streams = self.hc_mult
+        self.mhc_num_residual_streams = self.hc_mult
         self.enable_hyper_connections = True
+        self.enable_mhc_connections = True
         self.mhc_sinkhorn_iterations = self.hc_sinkhorn_iters
         self.mhc_init_gating_factor = self.hc_eps
         self.dsa_indexer_head_dim = self.index_head_dim

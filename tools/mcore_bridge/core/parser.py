@@ -9,11 +9,8 @@ from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 import torch
 
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-sys.path.insert(0, project_root)
-sys.path.insert(0, os.path.join(project_root, 'tools'))
-
 from mcore_bridge.config.parallel_config import ParallelConfig
+from loongforge.config_paths import CONFIGS_DIR
 from loongforge.models.catalog import get_config_from_model_name
 
 
@@ -47,6 +44,7 @@ class Parser:
             raise ValueError('Either --model-name or --config-file must be provided.')
 
         # Step 2: Load model config YAML to get convert_file
+        os.environ.setdefault("LOONGFORGE_PATH", str(CONFIGS_DIR.parent))
         model_cfg = load_config(model_config_file)
 
         self.config_file = model_config_file 

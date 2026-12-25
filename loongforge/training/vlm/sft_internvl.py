@@ -68,6 +68,21 @@ def get_packed_seq_params(attention_mask):
     return packed_seq_params
 
 
+def _valid_image_tiles(images: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """Remove strict packing padding on the source rank before TP broadcast."""
+    flags = flags.reshape(-1)
+    if images.shape[0] != flags.numel():
+        raise ValueError(f"image batch {images.shape[0]} != image_flags {flags.numel()}")
+    indices = flags.nonzero(as_tuple=True)[0]
+    if indices.numel() == 0:
+        # TP broadcast uses zero dimensions as shape terminators. A one-element
+        # vector represents a text-only batch in place of a 4D tile tensor.
+        return images.new_zeros(1)
+    if indices.numel() == images.shape[0]:
+        return images
+    return images.index_select(0, indices)
+
+
 def get_batch(data_iterator):
     """Generate a batch"""
     # get batches based on the TP rank you are on
@@ -79,6 +94,9 @@ def get_batch(data_iterator):
         data = {key_mapping.get(k, k): v for k, v in sample.items()}
     else:
         data = None
+
+    if data and (args.pipeline_model_parallel_size == 1 or mpu.is_pipeline_first_stage()):
+        data["pixel_values"] = _valid_image_tiles(data["pixel_values"], data["image_flags"])
 
     if data and data["loss_weight"] is not None:
         data["loss_weight"] = torch.tensor(data["loss_weight"], dtype=torch.float32)
@@ -117,6 +135,8 @@ def get_batch(data_iterator):
     labels = data_i["labels"] if "labels" in data_i else None
     image_flags = data_i["image_flags"] if "image_flags" in data_i else None
     pixel_values = data_f["pixel_values"] if "pixel_values" in data_f else None
+    if pixel_values is not None and pixel_values.shape == (1,):
+        pixel_values = None
     loss_weight = data_l["loss_weight"] if "loss_weight" in data_l else None
 
     if labels is not None:
@@ -173,7 +193,7 @@ def forward_step(data_iterator, model):
             input_ids=input_ids,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            image_inputs={"images": pixel_values, "image_flags": image_flags},
+            image_inputs={"images": pixel_values} if pixel_values is not None else None,
             labels=labels,
             packed_seq_params=packed_seq_params,
         )
