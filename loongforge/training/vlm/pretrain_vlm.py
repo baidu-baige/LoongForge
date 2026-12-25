@@ -11,6 +11,7 @@ import torch
 from functools import partial
 import copy
 
+from megatron.training.global_vars import get_train_state
 from megatron.training import get_timers
 
 from typing import List
@@ -18,7 +19,9 @@ from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 
 from megatron.core import mpu, tensor_parallel
 from megatron.core.enums import ModelType
+from megatron.core.optimizer.clip_grads import set_legacy_scalar_grad_norm
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
 from megatron.core import parallel_state
 
@@ -50,6 +53,7 @@ from loongforge.models.omni_models.omni_model_provider import (
 )
 from loongforge.models.omni_models.utils import get_batch_on_this_cp_rank
 from loongforge.engines.megatron.get_loss_func import default_loss_func
+from loongforge.training.vlm.packed_loss import PackedDocumentLossIterator, packed_document_loss
 from loongforge.engines.megatron.initialize import (
     change_parallel_state,
     get_encoder_dp_size,
@@ -69,9 +73,9 @@ def _batch_has_non_dummy_value(data, key):
     return v is not None
 
 
-def get_batch_on_this_tp_rank(data_iterator):
+def get_batch_on_this_tp_rank(data_iterator, tp_group: torch.distributed.ProcessGroup):
     """Get the current micro-batch on this rank."""
-    if data_iterator is not None and mpu.get_tensor_model_parallel_rank() == 0:
+    if data_iterator is not None and tp_group.rank() == 0:
         data = next(data_iterator)
         # Check if iterator is exhausted (data is None)
         if data is None:
@@ -79,47 +83,45 @@ def get_batch_on_this_tp_rank(data_iterator):
     else:
         data = None
 
-    tokens = tensor_parallel.broadcast_data(["tokens"], data, torch.int64)["tokens"]
-    labels = tensor_parallel.broadcast_data(["labels"], data, torch.int64)["labels"]
-    cu_lengths = tensor_parallel.broadcast_data(["cu_lengths"], data, torch.int32)["cu_lengths"]
-    max_lengths = tensor_parallel.broadcast_data(["max_lengths"], data, torch.int32)["max_lengths"]
-    position_ids = tensor_parallel.broadcast_data(["position_ids"], data, torch.int64)["position_ids"]
-    loss_mask = tensor_parallel.broadcast_data(["loss_mask"], data, torch.int64)["loss_mask"]
-    attn_mask = tensor_parallel.broadcast_data(["attn_mask"], data, torch.bool)["attn_mask"]
+    broadcast_data = partial(tensor_parallel.broadcast_data, tp_group=tp_group)
+    tokens = broadcast_data(["tokens"], data, torch.int64)["tokens"]
+    labels = broadcast_data(["labels"], data, torch.int64)["labels"]
+    cu_lengths = broadcast_data(["cu_lengths"], data, torch.int32)["cu_lengths"]
+    max_lengths = broadcast_data(["max_lengths"], data, torch.int32)["max_lengths"]
+    position_ids = broadcast_data(["position_ids"], data, torch.int64)["position_ids"]
+    loss_mask = broadcast_data(["loss_mask"], data, torch.int64)["loss_mask"]
+    attn_mask = broadcast_data(["attn_mask"], data, torch.bool)["attn_mask"]
 
-    # Rank 0 probes the batch; broadcast a 2-bit flag so every TP rank agrees
-    # before the optional image/video broadcasts.
-    tp_src = mpu.get_tensor_model_parallel_src_rank()
-    tp_group = mpu.get_tensor_model_parallel_group()
-    if mpu.get_tensor_model_parallel_rank() == 0:
+    # Rank 0 advertises optional payloads before the corresponding broadcasts.
+    tp_src = torch.distributed.get_global_rank(tp_group, 0)
+    if tp_group.rank() == 0:
         modality_flag = torch.tensor(
             [int(_batch_has_non_dummy_value(data, "imgs")),
-             int(_batch_has_non_dummy_value(data, "pixel_values_videos"))],
+             int(_batch_has_non_dummy_value(data, "pixel_values_videos")),
+             int(data is not None and "step_document_count" in data)],
             dtype=torch.int32, device="cuda",
         )
     else:
-        modality_flag = torch.zeros(2, dtype=torch.int32, device="cuda")
+        modality_flag = torch.zeros(3, dtype=torch.int32, device="cuda")
     torch.distributed.broadcast(modality_flag, src=tp_src, group=tp_group)
-    has_image = bool(modality_flag[0].item())
-    has_video = bool(modality_flag[1].item())
+    has_image, has_video, has_step_document_count = modality_flag.tolist()
 
     images = None
     image_grid_thw = None
     pixel_values_videos = None
     video_grid_thw = None
     if has_image:
-        images = tensor_parallel.broadcast_data(["imgs"], data, torch.float32)["imgs"]
-        image_grid_thw = tensor_parallel.broadcast_data(
+        images = broadcast_data(["imgs"], data, torch.float32)["imgs"]
+        image_grid_thw = broadcast_data(
             ["image_grid_thw"], data, torch.int32
         )["image_grid_thw"]
     if has_video:
-        pixel_values_videos = tensor_parallel.broadcast_data(
+        pixel_values_videos = broadcast_data(
             ["pixel_values_videos"], data, torch.float32
         )["pixel_values_videos"]
-        video_grid_thw = tensor_parallel.broadcast_data(
+        video_grid_thw = broadcast_data(
             ["video_grid_thw"], data, torch.int32
         )["video_grid_thw"]
-    cu_lengths_cpu = cu_lengths.clone()
     tokens = tokens.cuda(non_blocking=True)
     labels = labels.cuda(non_blocking=True)
     cu_lengths = cu_lengths.cuda(non_blocking=True)
@@ -131,13 +133,16 @@ def get_batch_on_this_tp_rank(data_iterator):
     packed_seq_params = None
     if cu_lengths.shape != torch.Size([1, 1]):
         assert cu_lengths.shape[0] == 1, "micro-batch-size must be 1 for packing"
+        cu_lengths_cpu = cu_lengths[0].cpu() if get_args().model_family == constants.VisionLanguageModelFamilies.QWEN3_5 else None
+        max_lengths = cu_lengths.diff(dim=-1).amax(dim=-1)
+        max_seqlen = max_lengths[0].item()
         packed_seq_params = PackedSeqParams(
             qkv_format="thd",
             cu_seqlens_q=cu_lengths[0],
             cu_seqlens_kv=cu_lengths[0],
-            cu_seqlens_cpu=cu_lengths_cpu[0],
-            max_seqlen_q=max_lengths[0].item(),
-            max_seqlen_kv=max_lengths[0].item(),
+            cu_seqlens_cpu=cu_lengths_cpu,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
         )
 
     batch = {
@@ -167,15 +172,20 @@ def get_batch_on_this_tp_rank(data_iterator):
         "packed_seq_params": packed_seq_params,
     }
 
+    if has_step_document_count:
+        batch["step_document_count"] = broadcast_data(
+            ["step_document_count"], data, torch.int64
+        )["step_document_count"]
+
     return batch
 
 
-def get_batch(data_iterator):
+def get_batch(data_iterator, pg_collection: ProcessGroupCollection):
     """Generate a batch"""
 
-    batch = get_batch_on_this_tp_rank(data_iterator)
+    batch = get_batch_on_this_tp_rank(data_iterator, pg_collection.tp)
 
-    batch = get_batch_on_this_cp_rank(batch)
+    batch = get_batch_on_this_cp_rank(batch, pg_collection.cp)
 
     return batch
 
@@ -203,7 +213,7 @@ forward_step_calling_count = 0
 _vpp0_batch_cache = []   # cached batch_list per forward_group_id from vp_stage=0
 _vpp_counters = {}       # counter for higher vpp chunks
 embedding_list = []
-grad_list = []
+grad_list = {}
 visual_pos_masks_list = []
 deepstack_visual_embeds_list = []
 deepstack_grad_list = []
@@ -229,7 +239,7 @@ def clear_embedding_list():
     embedding_list.clear()
 
 def get_grad_list():
-    """Return the global gradient list."""
+    """Return decoder embedding gradients keyed by forward slot."""
     return grad_list
 
 def clear_grad_list():
@@ -313,6 +323,7 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
 
     _ImageEncoderDataParallelSize = get_encoder_dp_size('image_encoder')
 
+    pg_collection = get_attr_wrapped_model(model, "pg_collection")
     model_add_encoder = get_attr_wrapped_model(model, 'add_encoder')
     is_higher_vpp_chunk = args.enable_full_hetero_dp and (not model_add_encoder) and mpu.is_pipeline_first_stage()
 
@@ -333,12 +344,12 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
                 for i in range(_ImageEncoderDataParallelSize):
                     mb_index = forward_step_calling_count + i
                     if args.enable_full_hetero_dp and is_mock_microbatch(mb_index) and mpu.is_pipeline_first_stage():
-                        mock_ref = batch_list[-1] if batch_list else get_batch(data_iterator)
+                        mock_ref = batch_list[-1] if batch_list else get_batch(data_iterator, pg_collection)
                         if not batch_list:
                             batch_list.append(copy.deepcopy(mock_ref))
                         batch_list.append(_create_mock_batch(mock_ref))
                     else:
-                        local_batch = copy.deepcopy(get_batch(data_iterator))
+                        local_batch = copy.deepcopy(get_batch(data_iterator, pg_collection))
                         batch_list.append(local_batch)
             if args.enable_full_hetero_dp and mpu.is_pipeline_first_stage():
                 _vpp0_batch_cache.append(list(batch_list))
@@ -346,6 +357,8 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     timers("batch-generator").stop()
 
     with stimer:
+        batch = batch_list[inner_group_id]
+        step_document_count = batch.get("step_document_count")
         (
             images,
             image_grid_thw,
@@ -359,13 +372,29 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
             position_ids,
             loss_mask,
             packed_seq_params,
-        ) = batch_list[inner_group_id].values()
+        ) = (
+            batch[key] for key in (
+                "images", "image_grid_thw", "pixel_values_videos", "video_grid_thw", "tokens",
+                "attn_mask", "labels", "cu_lengths", "max_lengths", "position_ids", "loss_mask",
+                "packed_seq_params",
+            )
+        )
+
+        if args.training_phase == TrainingPhase.SFT and getattr(model_config, "image_encoder", None) is not None:
+            set_legacy_scalar_grad_norm(packed_seq_params is None)
 
         dump_model_input_example_once(
             tokens, labels, attn_mask, cu_lengths, packed_seq_params,
         )
 
         loss_func = getattr(model_config, "loss_func", default_loss_func)
+        if step_document_count is not None:
+            loss_func = partial(
+                packed_document_loss,
+                cu_lengths=cu_lengths,
+                step_document_count=step_document_count,
+                dp_size=pg_collection.dp.size(),
+            )
 
         if not is_higher_vpp_chunk:
             forward_step_calling_count += 1
@@ -457,7 +486,7 @@ def train_valid_test_dataset_provider(train_val_test_num_samples, vp_stage=None)
             model_size = get_model_size()
             num_real_microbatch = get_num_real_micro_batches_per_decoder_dp()
             encoder_iter = build_full_hetero_encoder_data_iterator(
-                train_ds, args.consumed_train_samples, collator,
+                train_ds, get_train_state().consumed_train_samples, collator,
                 pp_rank=pp_rank, tp_size=tp_size, model_size=model_size,
                 num_real_microbatch=num_real_microbatch,
             )
@@ -476,6 +505,25 @@ def train_valid_test_dataset_provider(train_val_test_num_samples, vp_stage=None)
 
         collator = build_sft_data_collator(VLMPretrainCollator)
         train_dataloader = get_train_loader(train_dataset, collator)
+        if (
+            (args.packing_pretrain_data or args.packing_sft_data)
+            and args.micro_batch_size == 1
+            and args.context_parallel_size == 1
+            and not args.calculate_per_token_loss
+            and not args.mtp_num_layers
+            and not args.enable_full_hetero_dp
+            and not args.enable_encoder_hetero_dp
+            and getattr(get_model_config(), "loss_func", default_loss_func) is default_loss_func
+            and mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage)
+        ):
+            train_dataloader = PackedDocumentLossIterator(
+                train_dataloader,
+                mpu.get_data_parallel_group(),
+                num_workers=0 if args.use_vlm_dp_balance else args.num_workers,
+                packing_buffer_size=args.packing_buffer_size,
+                max_packed_tokens=task_encoder.max_packed_tokens,
+                num_images_expected=task_encoder.num_images_expected,
+            )
         valid_dataloader = None
         if args.eval_interval and args.eval_iters > 0:
             valid_dataset = get_val_dataset(task_encoder)

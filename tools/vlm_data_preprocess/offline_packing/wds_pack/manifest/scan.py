@@ -230,10 +230,11 @@ def parse_member_name(name: str) -> Optional[Tuple[str, str]]:
     """Split a WDS tar member name into base key and part key."""
     if "/" in name and Path(name).parts[0].startswith("__"):
         return None
-    base, dot, part = name.rpartition(".")
-    if not dot or "/" in part:
+    directory, slash, filename = name.rpartition("/")
+    base, dot, part = filename.partition(".")
+    if not dot or not base or not part:
         return None
-    return base, part
+    return directory + slash + base, part
 
 
 def iter_tar_groups(tar: tarfile.TarFile) -> Iterable[RawSampleGroup]:

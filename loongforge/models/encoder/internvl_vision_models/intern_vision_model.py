@@ -131,6 +131,12 @@ class InternVisionModel(BaseMegatronVisionModule):
         if hasattr(config, 'freeze') and config.freeze:
             self.freeze()
 
+    def get_dummy_input(self, device: torch.device) -> tuple[torch.Tensor]:
+        """Return a synthetic InternViT image in its native NCHW layout."""
+        size = self.config.image_size
+        return (torch.zeros((1, self.config.in_channels, size, size),
+                            dtype=torch.bfloat16, device=device),)
+
     def set_input_tensor(self, input_tensor: torch.Tensor) -> None:
         """Sets input tensor to the model.
 

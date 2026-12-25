@@ -9,12 +9,11 @@ from torch import Tensor
 
 from typing import Dict
 
-from megatron.core import  mpu
+from megatron.core import mpu
+from megatron.core.packed_seq_params import resolve_cp_group
 from megatron.core.models.common.embeddings.rope_utils import (
     get_pos_emb_on_this_cp_rank as mcore_get_pos_emb_on_this_cp_rank
 )
-
-from loongforge.engines.megatron import get_args
 
 try:
     import transformer_engine_torch as tex
@@ -29,10 +28,10 @@ class _Select(torch.autograd.Function):
     and distributes 2 chunks of every sequence onto a CP rank. 
     """
     @staticmethod
-    def forward(ctx, val, packed_seq_params):
+    def forward(ctx, val, packed_seq_params, cp_group):
         """Forward function."""
-        cp_size = mpu.get_context_parallel_world_size()
-        cp_rank = mpu.get_context_parallel_rank()
+        cp_size = cp_group.size()
+        cp_rank = cp_group.rank()
         if cp_size == 1:
             # no partitioning, passthrough
             ctx.cp_size = 1
@@ -73,6 +72,7 @@ class _Select(torch.autograd.Function):
 
         # Save for backward
         ctx.cp_size = cp_size
+        ctx.cp_group = cp_group
         ctx.seq_idx_val = seq_idx_val.long().to(device=val.device)
         ctx.origin_len = origin_len
         ctx.device = val.device
@@ -84,10 +84,10 @@ class _Select(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Backward function."""
         if grad_output is None:
-            return None, None
+            return None, None, None
 
         if getattr(ctx, "cp_size", 1) == 1:
-            return grad_output, None
+            return grad_output, None, None
         
         if getattr(ctx, "index", None) is not None:
             output = torch.zeros(
@@ -97,10 +97,9 @@ class _Select(torch.autograd.Function):
                 dtype=grad_output.dtype,
                 device=grad_output.device
             )
-            cp_rank = mpu.get_context_parallel_rank()
             output[ctx.index] = grad_output.view(2, -1, *grad_output.shape[1:])
             output = output.view(-1, *output.shape[2: ])
-            return output, None    
+            return output, None, None
 
         # grad_output.shape: [local_seq_len, ...]
         out_shape = (int(ctx.origin_len),) + tuple(grad_output.shape[1:])
@@ -112,10 +111,9 @@ class _Select(torch.autograd.Function):
 
         output.index_copy_(0, seq_idx, grad_output)
 
-        cp_group = mpu.get_context_parallel_group()
-        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=cp_group)
+        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=ctx.cp_group)
 
-        return output, None
+        return output, None, None
 
 def get_select_ids(cp_rank: int, cp_size: int):
     """ Get select ids for each gpu."""
@@ -123,7 +121,7 @@ def get_select_ids(cp_rank: int, cp_size: int):
         [cp_rank, (2 * cp_size - cp_rank - 1)], device="cpu", pin_memory=True
     ).cuda(non_blocking=True)
 
-def get_inputs_on_this_cp_rank(val: Tensor, packed_seq_params=None):
+def get_inputs_on_this_cp_rank(val: Tensor, packed_seq_params=None, *, cp_group: dist.ProcessGroup):
     """Get input on each cp_rank
 
     Args:
@@ -134,7 +132,7 @@ def get_inputs_on_this_cp_rank(val: Tensor, packed_seq_params=None):
         val (Tensor): Input on this rank
     """
 
-    return _Select.apply(val, packed_seq_params)
+    return _Select.apply(val, packed_seq_params, resolve_cp_group(cp_group, packed_seq_params))
 
 def get_pos_emb_on_this_cp_rank(pos_emb: Tensor, seq_dim: int, packed_seq_params=None) -> Tensor:
     """Get the position embedding on the current context parallel rank.
@@ -147,11 +145,12 @@ def get_pos_emb_on_this_cp_rank(pos_emb: Tensor, seq_dim: int, packed_seq_params
     Returns:
         pos_emb: Position embedding on this rank
     """
+    cp_group = resolve_cp_group(mpu.get_context_parallel_group(), packed_seq_params)
     if packed_seq_params is None:
-        return mcore_get_pos_emb_on_this_cp_rank(pos_emb, seq_dim)
+        return mcore_get_pos_emb_on_this_cp_rank(pos_emb, seq_dim, cp_group)
     else:
-        cp_size = mpu.get_context_parallel_world_size()
-        cp_rank = mpu.get_context_parallel_rank()
+        cp_size = cp_group.size()
+        cp_rank = cp_group.rank()
         
         cu_seqlens = packed_seq_params.cu_seqlens_q
         seq_idx_val = tex.thd_get_partitioned_indices(
@@ -162,20 +161,17 @@ def get_pos_emb_on_this_cp_rank(pos_emb: Tensor, seq_dim: int, packed_seq_params
         return pos_emb
 
 
-def get_batch_on_this_cp_rank(batch: Dict):
+def get_batch_on_this_cp_rank(batch: Dict, cp_group: dist.ProcessGroup):
     """slice batch along sequence dimension for context parallelism"""
-    # TODO: Currently only split labels and loss_mask, may split other parameters in the future
-    args = get_args()
-
-    if args.context_parallel_size > 1:
+    if cp_group.size() > 1:
         labels = batch.get('labels', None)
         loss_mask = batch.get('loss_mask', None)
         packed_seq_params = batch.get('packed_seq_params', None)
 
         assert labels is not None and loss_mask is not None, "labels and loss_mask must in batch"
 
-        labels = get_inputs_on_this_cp_rank(labels.transpose(0, 1), packed_seq_params).transpose(0, 1)
-        loss_mask = get_inputs_on_this_cp_rank(loss_mask.transpose(0, 1), packed_seq_params).transpose(0, 1)
+        labels = get_inputs_on_this_cp_rank(labels.transpose(0, 1), packed_seq_params, cp_group=cp_group).transpose(0, 1)
+        loss_mask = get_inputs_on_this_cp_rank(loss_mask.transpose(0, 1), packed_seq_params, cp_group=cp_group).transpose(0, 1)
 
         batch['labels'] = labels
         batch['loss_mask'] = loss_mask

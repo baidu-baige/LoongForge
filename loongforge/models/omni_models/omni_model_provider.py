@@ -11,6 +11,7 @@ from typing import Optional
 
 from .omni_combination_model import OmniCombinationModel
 from loongforge.engines.megatron import get_args
+from loongforge.engines.megatron.initialize import get_module_process_groups
 from megatron.core import mpu
 import torch
 from loongforge.engines.megatron import get_model_config
@@ -67,13 +68,15 @@ def omni_model_provider(
     for name in ["image_encoder", "image_projector"]:
         component_config = getattr(model_config, name)
         component_config.pipeline_model_parallel_size = 1
-        component_config.tensor_model_parallel_size = 1
         component_config.sequence_parallel = False
         component_config.tp_comm_overlap = False
         component_config.context_parallel_size = 1
         component_config.context_parallel_ulysses_degree = 1
         component_config.pipeline_model_parallel_layout = None
         component_config.mtp_num_layers = None
+    module_groups = get_module_process_groups()
+    model_config.image_encoder.tensor_model_parallel_size = module_groups.get_module_collection("image_encoder").tp.size()
+    model_config.image_projector.tensor_model_parallel_size = 1
 
     # TODO: fp8 support
     model = OmniCombinationModel(
@@ -93,6 +96,7 @@ def omni_model_provider(
         seq_len_interpolation_factor=args.rotary_seq_len_interpolation_factor,
         allow_missing_adapter_checkpoint=args.allow_missing_adapter_checkpoint,
         vp_stage=vp_stage,
+        module_process_groups=module_groups,
     )
 
     return model

@@ -19,12 +19,14 @@ import torch
 from collections import namedtuple
 from functools import partial
 from ..common import BaseMegatronModule, BaseModelConfig
+from megatron.core.tensor_parallel import copy_to_tensor_model_parallel_region
 from megatron.core.models.common.embeddings.language_model_embedding import (
     LanguageModelEmbedding,
 )
+from megatron.core.process_groups_config import MultiModuleProcessGroupCollection
 from transformers.models.auto.modeling_auto import AutoModel
 from loongforge.engines.megatron.initialize import change_parallel_state
-from loongforge.data.dp_balance.vit_balance import dp_balance_vit_encoder
+from loongforge.data.dp_balance.vit_balance import all_ranks_have_vit_inputs, dp_balance_vit_encoder
 from loongforge.engines.megatron import get_args
 
 
@@ -148,6 +150,8 @@ class OmniEncoderModel(torch.nn.Module):
         position_embedding_type: Literal["learned_absolute", "rope"] = "rope",
         scatter_embedding_sequence_parallel: bool = True,
         vp_stage: Optional[int] = None,
+        *,
+        module_process_groups: MultiModuleProcessGroupCollection,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -156,12 +160,15 @@ class OmniEncoderModel(torch.nn.Module):
         self.mix_used_vision_projector = getattr(
             config, "mix_used_vision_projector", True
         )
+        decoder_groups = module_process_groups.get_language_model_collection()
         self.text_encoder = LanguageModelEmbedding(
             config=self.config.foundation,
             vocab_size=vocab_size,
             max_sequence_length=max_sequence_length,
             position_embedding_type=position_embedding_type,
             scatter_to_sequence_parallel=scatter_embedding_sequence_parallel,
+            tp_group=decoder_groups.tp,
+            pg_collection=decoder_groups,
         )
         self.encoder_modality = {}
         if (
@@ -349,22 +356,62 @@ class OmniEncoderModel(torch.nn.Module):
         images: Optional[Dict[str, torch.Tensor]] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         inference_params: Optional[Dict] = None,
+        *,
+        use_vit_dp_balance: bool = False,
+        packed_seq_params=None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Forward function for image encoding."""
         args = get_args()
-        if args.use_vit_dp_balance:
+        # Offline THD batches already have their image layout prepared by the dataset.
+        packed_image_groups = None
+        # Per-token training uses the same packed vision batch with or without balancing.
+        if (
+            not args.calculate_per_token_loss
+            and not use_vit_dp_balance
+            and (args.packing_pretrain_data or args.packing_sft_data)
+        ):
+            packed_image_groups = self._packed_image_groups(
+                input_ids, images, image_grid_thw, packed_seq_params
+            )
+        if use_vit_dp_balance:
             if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
                 change_parallel_state("image_encoder")
             image_embeddings, window_index, deepstack_image_embeds = dp_balance_vit_encoder(
                 self.image_encoder, images, image_grid_thw
             )
+            if self.image_projector is not None:
+                image_embeddings = self.image_projector(image_embeddings, window_index)
+        elif packed_image_groups is not None:
+            image_embeddings = []
+            deepstack_features = []
+            for image_start, image_end, patch_start, patch_end in packed_image_groups:
+                group_images = images[patch_start:patch_end]
+                group_grid = image_grid_thw[image_start:image_end]
+                group_embeddings, group_window_index, group_deepstack = (
+                    self.image_encoder(group_images, image_grid_thw=group_grid)
+                )
+                if self.image_projector is not None:
+                    group_embeddings = self.image_projector(
+                        group_embeddings, group_window_index
+                    )
+                image_embeddings.append(group_embeddings)
+                if group_deepstack:
+                    if not deepstack_features:
+                        deepstack_features = [[] for _ in group_deepstack]
+                    for index, feature in enumerate(group_deepstack):
+                        deepstack_features[index].append(feature)
+            image_embeddings = self._concatenate_image_features(image_embeddings)
+            deepstack_image_embeds = [
+                self._concatenate_image_features(features)
+                for features in deepstack_features
+            ]
         else:
             image_embeddings, window_index, deepstack_image_embeds = self.image_encoder(
                 images, image_grid_thw=image_grid_thw
             )
-        if self.image_projector is not None:
-            image_embeddings = self.image_projector(image_embeddings, window_index)
+            if self.image_projector is not None:
+                image_embeddings = self.image_projector(image_embeddings, window_index)
 
         if isinstance(image_embeddings, (list, tuple)):
             image_embeddings = torch.cat([e.reshape(-1, e.shape[-1]) for e in image_embeddings], dim=0)
@@ -394,6 +441,107 @@ class OmniEncoderModel(torch.nn.Module):
         combined_embeddings = input_embeds.masked_scatter(images_mask, image_embeddings)
 
         return combined_embeddings, images_mask, deepstack_image_embeds
+
+    def _packed_image_groups(
+        self,
+        input_ids: torch.Tensor,
+        images: Optional[torch.Tensor],
+        image_grid_thw: Optional[torch.Tensor],
+        packed_seq_params,
+    ) -> Optional[List[Tuple[int, int, int, int]]]:
+        """Bound packed images by source document for document-local vision kernels."""
+        if (
+            packed_seq_params is None
+            or packed_seq_params.qkv_format != "thd"
+            or not torch.is_tensor(images)
+            or not torch.is_tensor(image_grid_thw)
+            or image_grid_thw.numel() == 0
+            or input_ids is None
+        ):
+            return None
+
+        image_token_id = getattr(self.image_encoder.config, "image_token_id", None)
+        merge_unit = getattr(self.image_encoder, "spatial_merge_unit", None)
+        if merge_unit is None:
+            merge_size = getattr(self.config.image_encoder, "spatial_merge_size", None)
+            merge_unit = merge_size * merge_size if merge_size is not None else None
+        if image_token_id is None or merge_unit is None:
+            return None
+
+        boundaries = (
+            packed_seq_params.cu_seqlens_q_padded
+            if packed_seq_params.cu_seqlens_q_padded is not None
+            else packed_seq_params.cu_seqlens_q
+        )
+        if boundaries is None or boundaries.numel() < 3:
+            return None
+        token_ids = input_ids.reshape(-1)
+        boundaries = boundaries.to(device=token_ids.device, dtype=torch.long).tolist()
+        if boundaries[0] != 0 or boundaries[-1] > token_ids.numel():
+            return None
+
+        image_counts = []
+        for start, end in zip(boundaries[:-1], boundaries[1:]):
+            document_tokens = token_ids[start:end]
+            image_counts.append(
+                int((document_tokens == image_token_id).sum().item())
+            )
+        patch_counts = (
+            image_grid_thw[:, 0] * image_grid_thw[:, 1] * image_grid_thw[:, 2]
+        ).to(device="cpu", dtype=torch.long).tolist()
+        if sum(patch_counts) != images.size(0):
+            return None
+        feature_counts = [
+            count // merge_unit if count % merge_unit == 0 else None
+            for count in patch_counts
+        ]
+        if any(count is None for count in feature_counts):
+            return None
+
+        image_counts_per_document = []
+        image_cursor = 0
+        for token_count in image_counts:
+            image_start = image_cursor
+            feature_count = 0
+            while image_cursor < len(feature_counts) and feature_count < token_count:
+                feature_count += feature_counts[image_cursor]
+                image_cursor += 1
+            if feature_count != token_count:
+                return None
+            image_counts_per_document.append(image_cursor - image_start)
+        if image_cursor != len(feature_counts):
+            return None
+
+        patch_offsets = [0]
+        for count in patch_counts:
+            patch_offsets.append(patch_offsets[-1] + int(count))
+
+        groups = []
+        image_cursor = 0
+        for image_count in image_counts_per_document:
+            image_end = image_cursor + image_count
+            if image_count:
+                groups.append(
+                    (
+                        image_cursor,
+                        image_end,
+                        patch_offsets[image_cursor],
+                        patch_offsets[image_end],
+                    )
+                )
+            image_cursor = image_end
+        return groups
+
+    @staticmethod
+    def _concatenate_image_features(features):
+        if not features:
+            return features
+        if torch.is_tensor(features[0]):
+            return torch.cat(
+                [feature.reshape(-1, feature.shape[-1]) for feature in features],
+                dim=0,
+            )
+        return features[0] if len(features) == 1 else features
 
     def video_forward(
         self,
@@ -456,6 +604,23 @@ class OmniEncoderModel(torch.nn.Module):
         input_embeds = self.text_encoder(input_ids=input_ids, position_ids=position_ids)
         return input_embeds
 
+    def hetero_text_forward(self, batches, tp_group):
+        # Each TP rank encodes one batch, but owns a vocabulary shard for every
+        # batch. Sum the disjoint embedding gradients before vocab backward.
+        rank = tp_group.rank()
+        outputs = [
+            self.text_encoder(b["tokens"], b["position_ids"], defer_dropout=True)
+            for b in batches
+        ]
+        if tp_group.size() > 1 and outputs[rank].requires_grad:
+            lengths = [x.size(0) for x in outputs]
+            all_embeddings = copy_to_tensor_model_parallel_region(torch.cat(outputs), group=tp_group)
+            outputs = list(all_embeddings.split(lengths))
+            outputs[rank] = outputs[rank].clone()
+        # Preserve the original RNG order on every TP rank, including for variable
+        # lengths. Only the owner's mask participates in the backward reduction.
+        return [self.text_encoder.apply_embedding_dropout(x) for x in outputs][rank]
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -466,6 +631,7 @@ class OmniEncoderModel(torch.nn.Module):
         audio_inputs: Optional[Dict[str, torch.Tensor]] = None,
         inference_params: Optional[Dict] = None,
         enable_encoder_hetero_dp: Optional[bool] = False,
+        packed_seq_params=None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Forward pass for the OmniEncoderModel.
@@ -498,6 +664,11 @@ class OmniEncoderModel(torch.nn.Module):
         deepstack_image_embeds, deepstack_video_embeds = [], []
         # Process image modality
         if "image" in self.encoder_modality:
+            if image_inputs is not None and image_inputs["images"].shape[0] == 0:
+                image_inputs = None
+            use_vit_dp_balance = get_args().use_vit_dp_balance and all_ranks_have_vit_inputs(
+                input_embeds, image_inputs is not None,
+            )
             if image_inputs is None and not self.encoder_modality["image"]:
                 input_embeds = self.encoder_dummy_forward(
                     input_embeds, self.image_encoder, self.image_projector
@@ -507,6 +678,8 @@ class OmniEncoderModel(torch.nn.Module):
                     input_ids=input_ids,
                     input_embeds=input_embeds,
                     inference_params=inference_params,
+                    use_vit_dp_balance=use_vit_dp_balance,
+                    packed_seq_params=packed_seq_params,
                     **image_inputs,
                 )
             self.encoder_modality["image"] = True

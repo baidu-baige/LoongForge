@@ -431,7 +431,9 @@ def _safe_target_name(part: str, sample_index: int, used_names: set) -> str:
     name = Path(part).name.replace(" ", "_")
     if not name:
         name = f"media_{sample_index:03d}.bin"
-    target = f"s{sample_index:03d}_{name}"
+    # A bare WDS part such as "jpg" must remain a file extension for Energon.
+    separator = "_" if Path(name).suffix else "."
+    target = f"s{sample_index:03d}{separator}{name}"
     if target not in used_names:
         used_names.add(target)
         return target
