@@ -234,10 +234,10 @@ def _interleave_worker_packs(
 
 
 class PackedDocumentLossIterator:
-    """Annotate the authoritative loader's packs with their step's document count."""
+    """Repack worker batches consistently and annotate loss-stage document counts."""
 
     def __init__(
-        self, loader, dp_group, *, max_packed_tokens: int, num_images_expected: int,
+        self, loader, dp_group: dist.ProcessGroup | None, *, max_packed_tokens: int, num_images_expected: int,
         num_workers=0, packing_buffer_size=0,
     ):
         self.loader = loader
@@ -264,6 +264,10 @@ class PackedDocumentLossIterator:
                     issue = "Packed VLM input ended before a complete training step."
                     break
 
+                batches.append(batch)
+                if self.dp_group is None:
+                    continue
+
                 bounds = batch["cu_lengths"]
                 mask = batch["loss_mask"]
                 if bounds.ndim != 2 or bounds.size(0) != 1 or bounds.size(1) < 2:
@@ -280,16 +284,19 @@ class PackedDocumentLossIterator:
                         issue = "Packed VLM loss mask supervises a document boundary or trailing padding."
                     else:
                         docs += offsets.numel() - 1
-                batches.append(batch)
 
-            counts = torch.tensor([docs, int(issue is not None)], dtype=torch.int64)
-            if self.dp_group.size() > 1:
-                if dist.get_backend(self.dp_group) == "nccl":
-                    counts = counts.cuda()
-                dist.all_reduce(counts, group=self.dp_group)
-                counts = counts.cpu()
-            if counts[1]:
-                raise ValueError(issue or "Another DP rank received invalid packed VLM input.")
+            counts = None
+            if self.dp_group is not None:
+                counts = torch.tensor([docs, int(issue is not None)], dtype=torch.int64)
+                if self.dp_group.size() > 1:
+                    if dist.get_backend(self.dp_group) == "nccl":
+                        counts = counts.cuda()
+                    dist.all_reduce(counts, group=self.dp_group)
+                    counts = counts.cpu()
+                if counts[1]:
+                    raise ValueError(issue or "Another DP rank received invalid packed VLM input.")
+            elif issue is not None:
+                raise ValueError(issue)
             batches = _interleave_worker_packs(
                 batches,
                 workers=self.num_workers,
@@ -297,8 +304,9 @@ class PackedDocumentLossIterator:
                 max_packed_tokens=self.max_packed_tokens,
                 num_images_expected=self.num_images_expected,
             )
-            for batch in batches:
-                self.pending.append(dict(batch, step_document_count=counts[:1].clone()))
+            if counts is not None:
+                batches = [dict(batch, step_document_count=counts[:1].clone()) for batch in batches]
+            self.pending.extend(batches)
         return self.pending.popleft()
 
     def save_state(self):
