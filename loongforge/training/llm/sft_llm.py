@@ -18,7 +18,6 @@ from megatron.core.enums import ModelType
 from megatron.core.utils import StragglerDetector
 from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.num_microbatches_calculator import get_num_microbatches
 
 from megatron.training import get_timers
 
@@ -57,94 +56,13 @@ stimer = StragglerDetector()
 
 def get_batch(data_iterator):
     """Generate a batch"""
-    # get batches based on the TP rank you are on
-    batch = get_batch_on_this_tp_rank(data_iterator)
+    batch = get_batch_on_this_tp_rank(
+        data_iterator,
+        allow_implicit_causal_mask=getattr(get_model_config(), "sft_uses_implicit_causal_mask", False),
+    )
 
     # slice batch along sequence dimension for context parallelism
     batch = get_batch_on_this_cp_rank(batch)
-
-    # Extract chunk_group_size into args (for scheduler) and config (for model-side code).
-    args = get_args()
-    if args.enable_chunkpipe and "chunk_group_size" in batch:
-        group_size = batch["chunk_group_size"][0].item()
-        args.chunkpipe_current_chunk_group_size = group_size
-        config = get_model_config()
-        if config is not None and getattr(config, 'sft_chunkpipe_mode', False):
-            # Always write chunkpipe_current_group_size from the batch data, regardless of
-            # chunk_idx_in_group. This breaks the circular dependency where:
-            #   1. group_size_cache missing group N → fallback gives wrong chunk_idx
-            #   2. wrong chunk_idx ≠ 0 → get_batch() would not write group_size
-            #   3. scheduler reads stale _discovered_gs → group_size_cache[N] = wrong value
-            # By always writing, the scheduler post-step always gets the correct group_size
-            # to update group_size_cache, even when chunk_idx was computed via fallback.
-            config.chunkpipe_current_group_size = group_size
-
-            # Loong-Megatron scheduler: the scheduler must set
-            # config.chunkpipe_chunk_idx_in_group = 0 **before** invoking forward_step, so
-            # that get_batch (called inside forward_step) observes the correct index here.
-            #
-            # Timing chain:
-            #   scheduler sets chunk_idx = 0
-            #     → forward_step()
-            #       → get_batch() reads chunk_group_size from batch
-            #         → writes config.chunkpipe_current_group_size   ← here
-            #           → model code reads config.chunkpipe_current_group_size
-            #
-            # The ordering is currently correct but depends on this implicit call sequence.
-            # If the scheduler logic is refactored, ensure this contract is preserved.
-            if config.chunkpipe_chunk_idx_in_group == 0:
-                # Composite scheduling info: applied at every real-group start
-                # within the composite. The composite descriptor is the same
-                # for every chunk inside one composite (sampler repeats it
-                # per micro-batch), so re-writing on each real-group's chunk 0
-                # is idempotent and preserves the value across the composite
-                # for downstream readers (schedule.py + MLA chunk_keys).
-                if "composite_component_sizes" in batch:
-                    components = batch["composite_component_sizes"]
-                    if components:
-                        config.chunkpipe_component_sizes = list(components)
-                        config.chunkpipe_composite_group_size = sum(components)
-                    else:
-                        # No composite info → fall back to trivial (single
-                        # real group). Keeps behavior sane if the queues are
-                        # somehow not populated (e.g. ad-hoc test paths).
-                        config.chunkpipe_component_sizes = [group_size]
-                        config.chunkpipe_composite_group_size = group_size
-
-        # N_g and G for the per-sample loss path. N_g is per-chunk (same value
-        # for all chunks in one source sequence), G_total is per-step (same
-        # for all chunks in one step) and is the cross-rank sum of source
-        # group counts. Both are read by loss_func from args. Because
-        # micro_batch_size >= 1 chunk all share the same step, picking index 0
-        # is correct.
-        if "group_total_tokens" in batch:
-            args.chunkpipe_group_total_tokens = batch["group_total_tokens"][0].item()
-        if "step_num_groups" in batch:
-            step_num_groups = batch["step_num_groups"][0].item()
-            args.chunkpipe_step_num_groups = step_num_groups
-            if config is not None and getattr(config, 'sft_chunkpipe_mode', False):
-                config.chunkpipe_step_num_groups = step_num_groups
-
-    mtp_batch = None
-    if args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False):
-        if "mtp_tokens" in batch:
-            expected_length = args.chunksize + (args.mtp_num_layers or 0)
-            assert batch["tokens"].size(1) == args.chunksize, (
-                f"SFT chunkpipe main tokens must have base length "
-                f"{args.chunksize}, got {batch['tokens'].size(1)}."
-            )
-            assert batch["mtp_tokens"].size(1) == expected_length, (
-                f"SFT chunkpipe MTP tokens must have physical length "
-                f"{expected_length}, got {batch['mtp_tokens'].size(1)}."
-            )
-            mtp_batch = {
-                "tokens": batch["mtp_tokens"],
-                "position_ids": batch["mtp_position_ids"],
-                "labels": batch.get("mtp_labels"),
-                "loss_mask": batch.get("mtp_loss_mask"),
-                "group_total_tokens": batch.get("group_total_tokens"),
-                "step_num_groups": batch.get("step_num_groups"),
-            }
 
     output = (
         batch["tokens"],
@@ -153,7 +71,6 @@ def get_batch(data_iterator):
         batch["position_ids"],
         batch["attention_mask"],
         batch["packed_seq_params"],
-        mtp_batch,
     )
 
     return output
@@ -163,7 +80,23 @@ def get_batch(data_iterator):
 SPIKY_LOSS_FACTOR = 10
 
 
-def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
+def _chunkpipe_uses_lf_model(train_args, is_kimi):
+    lf_model_families = {
+        constants.LanguageModelFamilies.QWEN3,
+        constants.LanguageModelFamilies.DEEPSEEK,
+        constants.LanguageModelFamilies.DEEPSEEK_V4,
+    }
+    return (
+        is_kimi
+        or train_args.use_dsa_fused
+        or train_args.model_family in lf_model_families
+    )
+
+
+def loss_func(
+    loss_mask: torch.Tensor, output_tensor: torch.Tensor, *,
+    source_mean_weight=None, source_loss_weight=None, source_count=None,
+):
     """Loss function.
 
     Args:
@@ -185,7 +118,8 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
     # turns a non-finite masked loss into NaN via ``inf * 0``; masked tokens must
     # contribute exactly 0. This keeps the loss (and its backward gradients)
     # finite on CP ranks whose shard contains only/mostly masked tokens.
-    loss = torch.sum(torch.where(loss_mask > 0, losses, torch.zeros_like(losses)) * loss_mask)
+    masked_losses = torch.where(loss_mask > 0, losses, torch.zeros_like(losses)) * loss_mask
+    loss = masked_losses.sum()
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
@@ -220,43 +154,10 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
         )
 
     num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-
-    # SFT chunkpipe per-sample loss path (default when sft_chunkpipe_mode=True
-    # and --calculate-per-token-loss is NOT set). Goal: final gradient equals
-    # (1/G_total) * sum_g (1/N_g) * sum_k d S_{g,k}/d theta, i.e. per-source-
-    # sequence equal weighting independent of chunk count per sequence and
-    # robust to per-rank G_local fluctuation.
-    #
-    # Derivation (legacy=True 2-tuple path, no CP for brevity; cp=1):
-    #   loss_func returns scaled = D * S_{g,k} * M_raw / (N_g * G_total * cp)
-    #   schedules legacy path multiplies by cp / M_raw
-    #   → backward sees D * S_{g,k} / (N_g * G_total)
-    #   DDP grad all-reduce averages by 1/D
-    #   → grad sees S_{g,k} / (N_g * G_total) accumulated over all chunks on
-    #     all ranks: (1/G_total) sum_g (1/N_g) sum_k S_{g,k}  ✓
-    #
-    # The D pre-compensation symmetrically applies to the reporting tensor so
-    # that the post-aggregation report (sum-across-mbs → all-reduce-sum →
-    # divide-by-DPxCP-world-size in engines/megatron/runner.py) recovers the same
-    # (1/G_total) sum_g (1/N_g) sum_k S_{g,k} value. Using G_total instead of
-    # G_local also fixes a latent precision bug in the equal-DP case where
-    # LPT did not strictly guarantee G_local = G_total / D across ranks.
-    config = get_model_config()
-    sft_cp_mode = config is not None and getattr(config, "sft_chunkpipe_mode", False)
-    if sft_cp_mode and not args.calculate_per_token_loss:
-        N_g = args.chunkpipe_group_total_tokens
-        G_total = args.chunkpipe_step_num_groups
-        M_raw = get_num_microbatches()
-        cp = mpu.get_context_parallel_world_size()
-        D = mpu.get_data_parallel_world_size()
-
-        denom = N_g * G_total * cp
-        scaled = loss * (D * M_raw / denom)
-        # Pre-compensate D*cp for the all_reduce + divide by (D*cp) in engines/megatron/runner.py.
-        # Without cp factor, the logged loss would be 1/cp times smaller than correct value.
-        reporting = (D * cp * loss / (N_g * G_total)).detach()
-        loss_reduced_dict = {'lm loss': reporting}
-        return scaled, loss_reduced_dict
+    if source_mean_weight is not None:
+        reporting = torch.stack(((masked_losses * source_mean_weight.view(-1)).sum().detach(), source_count[0]))
+        weighted_loss = (masked_losses * source_loss_weight.view(-1)).sum() if source_loss_weight is not None else loss
+        return weighted_loss, {"lm loss": reporting}
 
     reporting_loss = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
 
@@ -303,6 +204,14 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     """
     args = get_args()
     timers = get_timers()
+    if getattr(args, "enable_chunkpipe", False):
+        from . import chunkpipe_sft
+
+        if return_schedule_plan:
+            raise ValueError("Packed ChunkPipe SFT does not support overlapped MoE scheduling.")
+        return chunkpipe_sft.forward_step(
+            data_iterator, model, loss_func=loss_func, source_weighted=not args.calculate_per_token_loss,
+        )
 
     # Get the batch.
     timers("batch-generator", log_level=2).start()
@@ -316,17 +225,9 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
             position_ids,
             attention_mask,
             packed_seq_params,
-            mtp_batch,
         ) = get_batch(data_iterator)
 
     timers("batch-generator").stop()
-
-    # SFT chunkpipe + MTP: MTP bridge tokens are appended during preprocessing.
-    # The main model consumes the base chunksize slice; the MTP branch consumes
-    # the full chunksize + mtp_num_layers tensors via extra_block_kwargs.
-    extra_block_kwargs = None
-    if mtp_batch is not None and mpu.is_pipeline_last_stage():
-        extra_block_kwargs = {"mtp_batch": mtp_batch}
 
     with stimer:
         if return_schedule_plan:
@@ -349,7 +250,6 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
                 labels=labels,
                 packed_seq_params=packed_seq_params,
                 loss_mask=loss_mask,
-                extra_block_kwargs=extra_block_kwargs,
             )
             if hasattr(output_tensor, "loss") and output_tensor.loss is not None:
                 output_tensor = output_tensor.loss
@@ -405,8 +305,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
         sort_batch=args.sft_sort_batch,
         packing_buffer_size=args.packing_buffer_size,
         context_parallel_size=args.context_parallel_size,
-        enable_chunkpipe=args.enable_chunkpipe,
-        chunksize=args.chunksize,
+        enable_chunkpipe=args.enable_chunkpipe and getattr(args, "sft_chunkpipe_mode", False),
+        chunksize=getattr(args, "chunksize", None),
         mtp_num_layers=args.mtp_num_layers or 0,
     )
 
@@ -417,6 +317,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     train_ds, valid_ds, test_ds = BlendedHuggingFaceDatasetBuilder(
         cls=SFTDataset,
         sizes=train_val_test_num_samples,  # NOTE: not use now!
+        # Every ChunkPipe PP stage needs packed boundaries for its own attention.
+        # TP peers get the same metadata from their owning stage's data rank.
         is_built_on_rank=lambda: mpu.get_tensor_model_parallel_rank() == 0,
         config=config,
     ).build()
@@ -426,6 +328,12 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     train_iter, valid_iter, test_iter = build_sft_cyclic_iterators(
         train_ds, valid_ds, test_ds, data_collator
     )
+    if getattr(args, "enable_chunkpipe", False):
+        from .chunkpipe_sft import prepare_sft_iterator
+
+        train_iter = prepare_sft_iterator(train_iter, args=args, train=True)
+        valid_iter = prepare_sft_iterator(valid_iter, args=args, train=False)
+        test_iter = prepare_sft_iterator(test_iter, args=args, train=False)
     print_rank_0(f"> finished creating {args.model_name} sft datasets ...")
 
     return train_iter, valid_iter, test_iter
@@ -450,10 +358,38 @@ def get_embedding_ranks(pp_ranks: List[int]):
 )
 def sft_llm_trainer(train_args):
     """build trainer"""
+    model_provider = llm_model_provider
+    if getattr(train_args, "enable_chunkpipe", False):
+        from .chunkpipe_sft import model_provider as chunkpipe_model_provider
+
+        is_kimi = train_args.model_family == constants.LanguageModelFamilies.KIMI_K3_LLM
+        if (
+            train_args.micro_batch_size != 1
+            or train_args.context_parallel_size != 1
+            or getattr(train_args, "eval_micro_batch_size", None) not in (None, 1)
+        ):
+            raise ValueError("ChunkPipe SFT requires MBS1 and CP1 for training and evaluation.")
+        if train_args.overlap_moe_expert_parallel_comm:
+            raise ValueError("ChunkPipe SFT does not support overlapped MoE scheduling.")
+        if getattr(train_args, "chunkpipe_enable_synthesis", False) and train_args.virtual_pipeline_model_parallel_size:
+            raise ValueError("ChunkPipe SFT with different attention and expert DP sizes requires non-interleaved PP.")
+        if train_args.legacy_reporting_loss_reduction or train_args.dataloader_save is not None:
+            raise ValueError("Packed ChunkPipe SFT requires current loss reporting and iteration-level data resume.")
+        if train_args.sft_chunkpipe_mode:
+            if (
+                train_args.chunksize is None or train_args.sft_data_streaming
+                or getattr(train_args, "rampup_batch_size", None)
+                or getattr(train_args, "step_batch_size_schedule", None)
+            ):
+                raise ValueError("Pre-split SFT requires --chunksize and a fixed global batch over mappable data.")
+        # LF model classes own their layer specs and checkpoint key compatibility.
+        # Generic families can use the MCore builder without losing custom behavior.
+        if not _chunkpipe_uses_lf_model(train_args, is_kimi):
+            model_provider = chunkpipe_model_provider
     trainer = MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=train_valid_test_datasets_provider,
-        model_provider=llm_model_provider,
+        model_provider=model_provider,
         model_type=ModelType.encoder_or_decoder,
         forward_step_func=forward_step,
         get_embedding_ranks=get_embedding_ranks,

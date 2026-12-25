@@ -11,39 +11,20 @@ import torch
 from functools import partial
 
 from megatron.training import get_timers
-from typing import List, Optional
-from megatron.core import mpu
+from typing import List
 from megatron.core.enums import ModelType
 from megatron.core.utils import StragglerDetector
 
-from megatron.core.datasets.blended_megatron_dataset_builder import (
-    BlendedMegatronDatasetBuilder,
-)
-from megatron.core.datasets.utils import get_blend_from_list
-from megatron.core.datasets.gpt_dataset import (
-    GPTDatasetConfig,
-    MockGPTDataset,
-    GPTDataset,
-)
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-
-from megatron.training.utils import (
-    get_batch_on_this_cp_rank,
-    get_batch_on_this_tp_rank,
-    is_first_or_last_pipeline_stage,
-    get_next_batch_on_this_tp_rank,
-)
+from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 from megatron.core.utils import get_attr_wrapped_model
-from megatron.core import parallel_state
-from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank, get_mtp_ranks
+from megatron.training.datasets.providers import build_gpt_datasets
+from pretrain_gpt import BATCH_KEYS, forward_step as core_forward_step, get_batch as get_core_batch
 
-from loongforge.models import catalog as constants
-from loongforge.engines.megatron import get_args, get_tokenizer, print_rank_0
-
+from loongforge.engines.megatron import get_args
 
 from loongforge.engines.megatron.runner import MegatronTrainer
-from loongforge.training import TrainingPhase
-from loongforge.training.trainer_builder import register_model_trainer
+from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.models.foundation.llm_model_provider import llm_model_provider
 
 from loongforge.engines.megatron.utils.global_vars import get_model_config
@@ -52,30 +33,11 @@ from loongforge.engines.megatron.utils.global_vars import get_model_config
 stimer = StragglerDetector()
 
 
-def get_batch(data_iterator, vp_stage: Optional[int] = None):
-    """Generate a batch."""
-    # TODO: this is pretty hacky, find a better way
-    if not is_first_or_last_pipeline_stage(vp_stage) and (
-    (not mtp_on_this_rank(config=get_model_config(), ignore_virtual=False, vp_stage=vp_stage))):
-        return None, None, None, None, None
-
-    # get batches based on the TP rank you are on
-    batch = get_batch_on_this_tp_rank(
-        data_iterator,
-        mtp_on_this_rank=mtp_on_this_rank(config=get_model_config(), ignore_virtual=False, vp_stage=vp_stage)
-        )
-
-    # slice batch along sequence dimension for context parallelism
-    batch = get_batch_on_this_cp_rank(batch)
-
-    return batch.values()
-
-
 # define spiky loss as a loss that's 10x the max loss observed
 SPIKY_LOSS_FACTOR = 10
 
 
-def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor):
+def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, *, model=None):
     """Loss function.
 
     Args:
@@ -139,6 +101,8 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
         model: Megatron Model
     """
     args = get_args()
+    if getattr(args, "enable_chunkpipe", False):
+        return core_forward_step(data_iterator, model, return_schedule_plan, loss_func=loss_func)
     timers = get_timers()
 
     # Get the batch.
@@ -147,20 +111,18 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
     global stimer
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
-        tokens, labels, loss_mask, attention_mask, position_ids = get_batch(
+        batch = dict(zip(BATCH_KEYS, get_core_batch(
             data_iterator,
             vp_stage,
-        )
+            pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+        )))
+        tokens = batch['tokens']
+        labels = batch['labels']
+        loss_mask = batch['loss_mask']
+        attention_mask = batch['attention_mask']
+        position_ids = batch['position_ids']
 
     timers("batch-generator").stop()
-
-    next_batch = None
-    if args.enable_chunkpipe and args.mtp_num_layers and args.mtp_num_layers > 0 and mpu.is_pipeline_last_stage():
-        next_batch = get_next_batch_on_this_tp_rank(data_iterator)
-
-    extra_block_kwargs = None
-    if next_batch is not None:
-        extra_block_kwargs = {'next_batch': next_batch}
 
     with stimer:
         if return_schedule_plan:
@@ -173,7 +135,6 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
         else:
             output_tensor = model(
                 tokens, position_ids, attention_mask, labels=labels, loss_mask=loss_mask,
-                extra_block_kwargs=extra_block_kwargs,
             )
             if hasattr(output_tensor, "loss") and output_tensor.loss is not None:
                 output_tensor = output_tensor.loss
@@ -182,56 +143,9 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
 
 
 def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None):
-    """Build the train test and validation datasets.
+    """Build the GPT datasets from the run's data configuration."""
+    return build_gpt_datasets(train_val_test_num_samples, vp_stage)
 
-    For GPT-like models, if there are no special requirements, we should directly reuse the Megatron GPTDataset.
-    """
-    args = get_args()
-    tokenizer = get_tokenizer()
-
-    def _is_dataset_built_on_rank(vp_stage=None):
-        return (
-            is_first_or_last_pipeline_stage(vp_stage)
-            or mtp_on_this_rank(config=get_model_config(), ignore_virtual=False, vp_stage=vp_stage)
-        ) and parallel_state.get_tensor_model_parallel_rank() == 0
-
-
-    config = GPTDatasetConfig(
-        random_seed=args.seed,
-        sequence_length=args.seq_length,
-        blend=get_blend_from_list(args.data_path),
-        blend_per_split=[
-            get_blend_from_list(args.train_data_path),
-            get_blend_from_list(args.valid_data_path),
-            get_blend_from_list(args.test_data_path),
-        ],
-        split=args.split,
-        num_dataset_builder_threads=args.num_dataset_builder_threads,
-        path_to_cache=args.data_cache_path,
-        mmap_bin_files=args.mmap_bin_files,
-        tokenizer=tokenizer,
-        reset_position_ids=args.reset_position_ids,
-        reset_attention_mask=args.reset_attention_mask,
-        eod_mask_loss=args.eod_mask_loss,
-        create_attention_mask=args.create_attention_mask_in_dataloader,
-    )
-
-    print_rank_0(
-        f"> building train, validation, and test datasets for {args.model_name} ..."
-    )
-    
-    is_dataset_built = partial(_is_dataset_built_on_rank, vp_stage=vp_stage)
-
-    train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
-        GPTDataset if not args.mock_data else MockGPTDataset,
-        train_val_test_num_samples,
-        partial(_is_dataset_built_on_rank, vp_stage=vp_stage),
-        config,
-    ).build()
-
-    print_rank_0(f"> finished creating {args.model_name} datasets ...")
-
-    return train_ds, valid_ds, test_ds
 
 def get_embedding_ranks(pp_ranks: List[int]):
     """Get the embedding ranks."""
@@ -246,13 +160,19 @@ def get_embedding_ranks(pp_ranks: List[int]):
     embedding_ranks = sorted(embedding_ranks)
     return embedding_ranks
 
-@register_model_trainer(
-    model_family=constants.LanguageModelFamilies.names(),
-    training_phase=TrainingPhase.PRETRAIN,
-    engine=constants.TrainingEngine.MEGATRON,
-)
 def pretrain_llm_trainer(train_args):
     """build trainer"""
+    if getattr(train_args, "enable_chunkpipe", False):
+        if train_args.model_family not in (LanguageModelFamilies.DEEPSEEK, LanguageModelFamilies.KIMI_K3_LLM):
+            raise ValueError("ChunkPipe pretraining requires dense Qwen3, DeepSeek, or Kimi K3.")
+        if train_args.use_dsa_fused and (
+            train_args.context_parallel_size != 1
+            or train_args.micro_batch_size != 1
+            or getattr(train_args, "reset_attention_mask", False)
+            or getattr(train_args, "reset_position_ids", False)
+            or getattr(train_args, "dataloader_inter_document_masking", False)
+        ):
+            raise ValueError("Fused DSA ChunkPipe pretraining requires unpacked causal data with MBS1 and CP1.")
     trainer = MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=train_valid_test_datasets_provider,

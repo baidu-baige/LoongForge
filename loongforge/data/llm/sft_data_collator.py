@@ -62,6 +62,9 @@ class DataCollatorForSupervisedDataset:
         group_total_tokens = None
         if features and "group_total_tokens" in features[0]:
             group_total_tokens = [f.pop("group_total_tokens") for f in features]
+        chunk_valid_lengths = None
+        if features and "chunk_valid_length" in features[0]:
+            chunk_valid_lengths = [f.pop("chunk_valid_length") for f in features]
 
         split_bridge = (
             features
@@ -164,6 +167,8 @@ class DataCollatorForSupervisedDataset:
 
         if group_total_tokens is not None:
             result["group_total_tokens"] = torch.tensor(group_total_tokens, dtype=torch.long)
+        if chunk_valid_lengths is not None:
+            result["chunk_valid_length"] = torch.tensor(chunk_valid_lengths, dtype=torch.long)
 
         return result
 

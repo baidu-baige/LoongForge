@@ -3,14 +3,14 @@
 
 """Default SFT dataset configuration lookup."""
 
-from pathlib import Path
+from loongforge.config_paths import CONFIGS_DIR
 
 DEFAULT_DATASET_CONFIG = "sft_dataset_config.yaml"
 
 
 def get_default_sft_dataset_config() -> str | None:
     """Return the first existing default SFT dataset config, if any."""
-    config_dir = Path(__file__).parents[3] / "configs" / "data"
+    config_dir = CONFIGS_DIR / "data"
     candidates = [
         config_dir / DEFAULT_DATASET_CONFIG,
         config_dir / "sft_dataset_config.yml",

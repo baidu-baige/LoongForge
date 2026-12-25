@@ -22,7 +22,6 @@ from megatron.training.arguments import validate_args
 from megatron.training.utils import warn_rank_0
 from omegaconf import DictConfig
 
-from loongforge.data.chat_templates.template import get_support_templates
 from loongforge.data.llm.sft_dataset_config import get_default_sft_dataset_config
 from loongforge.engines.megatron import (
     convert_custom_pipeline_to_layout,
@@ -31,7 +30,8 @@ from loongforge.engines.megatron import (
     print_rank_0,
 )
 from loongforge.engines.megatron.tokenizer import get_default_tokenizer
-from loongforge.engines.megatron.utils.model_config import apply_model_config_args
+from loongforge.engines.megatron.utils.model_config import apply_model_config_args, get_model_config_node
+from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.training import TrainingPhase
 from loongforge.training.diffusion.args import (
     _align_wan_packing_seq_length,
@@ -53,6 +53,15 @@ from loongforge.training.vlm.args import (
 # =============================================================================
 # Tokenizer Arguments
 # =============================================================================
+
+
+def _chat_template(value: str) -> str:
+    from loongforge.data.chat_templates.template import get_support_templates
+
+    choices = get_support_templates()
+    if value not in choices:
+        raise argparse.ArgumentTypeError(f"expected one of {choices}, got {value!r}")
+    return value
 
 
 def _add_extra_tokenizer_args(parser: argparse.ArgumentParser):
@@ -136,8 +145,7 @@ def _add_extra_tokenizer_args(parser: argparse.ArgumentParser):
     # initialization, so these two arguments stay with the tokenizer.
     group.add_argument(
         "--chat-template",
-        type=str,
-        choices=get_support_templates(),
+        type=_chat_template,
         default=None,
         help="Chat template name to format instruction data. Templates define "
              "how prompts and responses are structured. "
@@ -198,13 +206,6 @@ def _add_extra_training_args(parser: argparse.ArgumentParser):
     group = parser.add_argument_group(
         title="Training Configuration",
         description="Arguments for training loop and checkpoint management"
-    )
-
-    group.add_argument(
-        "--variable-seq-lengths",
-        action="store_true",
-        help="[DEPRECATED] This flag is ignored. Variable sequence length support "
-             "is now automatic. Default: False"
     )
 
     group.add_argument(
@@ -472,6 +473,11 @@ def _add_recipe_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=str,
         default=None,
         help="Path to save Energon dataloader state for resumable training. Default: None",
+    )
+    group.add_argument(
+        "--sft-chunkpipe-mode",
+        action="store_true",
+        help="Schedule pre-split SFT rows and reconstruct each complete source before decoding.",
     )
     return parser
 
@@ -833,8 +839,10 @@ def validate_loongforge_extra_args(args: argparse.Namespace, config: DictConfig)
     _validate_vlm_model_args(args)
     _validate_llm_model_args(args)
     _validate_extra_tokenizer_args(args)
-    _validate_extra_sft_args(args)
+    _validate_extra_sft_args(args, config)
     _validate_extra_training_args(args)
+    if args.enable_ema and args.save is not None and args.save_ema is None:
+        args.save_ema = os.path.join(args.save, "ema")
     _validate_extra_multimodal_args(args)
     _validata_extra_custom_args(args)
     _validata_extra_parallel_args(args)
@@ -847,7 +855,34 @@ def validate_megatron_args(args):
     """Validate Megatron arguments"""
     _align_wan_packing_seq_length(args)
     _validate_legacy_pipeline_args(args)
+    if args.model_family == LanguageModelFamilies.DEEPSEEK_V4:
+        if args.num_query_groups != 1:
+            raise ValueError("DeepSeek-V4 requires exactly one shared KV group.")
+        # V4's MLA layer owns the shared KV projection. The generic GQA switch is for MHA.
+        args.group_query_attention = False
+        # CSA applies the causal mask internally. Explicit document masks still
+        # go through packed sequence metadata and are validated by the model.
+        if hasattr(args, "create_attention_mask_in_dataloader"):
+            args.create_attention_mask_in_dataloader = False
+    eval_batch_was_default = getattr(args, "eval_global_batch_size", None) is None
     validate_args(args)
+    if (
+        args.training_phase == TrainingPhase.SFT
+        and getattr(args, "enable_chunkpipe", False)
+        and args.sft_chunkpipe_mode
+        and args.chunksize
+    ):
+        # An optimizer step cannot break the KV/target sequence of one source.
+        max_chunks = (args.seq_length + args.chunksize - 1) // args.chunksize
+        step_rows = max_chunks * args.micro_batch_size * args.data_parallel_size
+        if args.global_batch_size < step_rows:
+            print_rank_0(
+                f"Pre-split SFT increased global_batch_size from {args.global_batch_size} to {step_rows} "
+                f"to fit one {max_chunks}-chunk source per DP rank.", args.rank,
+            )
+            args.global_batch_size = step_rows
+            if eval_batch_was_default:
+                args.eval_global_batch_size = step_rows
 
 
 def _validate_extra_tokenizer_args(args):
@@ -866,7 +901,7 @@ def _validate_extra_tokenizer_args(args):
         ]
 
 
-def _validate_extra_sft_args(args):
+def _validate_extra_sft_args(args, config):
     """Validate SFT arguments"""
     if args.training_phase != TrainingPhase.SFT:
         return
@@ -908,25 +943,25 @@ def _validate_extra_sft_args(args):
             args.sft_sort_batch is None or not args.sft_sort_batch
         ), '--sft-sort-batch" cannot be used together with --sft-data-streaming'
 
-    if args.use_fixed_seq_lengths:
-        args.variable_seq_lengths = False
-    else:
-        # Defaults to True but enforced as fixed-length for specific features (e.g., tp-comm-overlap/ moe allgather)
-        args.variable_seq_lengths = True
-        if args.tp_comm_overlap:
-            # tp_comm_overlap requires fixed-length
-            args.variable_seq_lengths = False
-
-        if (
+    if (
+        args.use_fixed_seq_lengths
+        or args.tp_comm_overlap
+        or (
             args.num_experts is not None
             and args.num_experts > 0
-            and args.moe_token_dispatcher_type in ["allgather", "alltoall_seq"]
-        ):
-            # allgather or alltoall_seq requires fixed-length
-            args.variable_seq_lengths = False
+            and args.moe_token_dispatcher_type in ("allgather", "alltoall_seq")
+        )
+    ):
+        args.variable_seq_lengths = False
+    elif args.variable_seq_lengths is None:
+        args.variable_seq_lengths = not (
+            getattr(args, "enable_chunkpipe", False) and getattr(args, "chunk_sizes", None) is not None
+        )
 
     if args.packing_sft_data:
         if args.micro_batch_size > 1:
+            if getattr(args, "enable_chunkpipe", False):
+                raise ValueError("Packed ChunkPipe SFT requires --micro-batch-size 1.")
             args.micro_batch_size = 1
             print_rank_0(
                 "WARING: Setting args.micro_batch_size to 1 since packing_sft_data is enabled",
@@ -951,107 +986,51 @@ def _validate_extra_sft_args(args):
             "WARING: Setting args.padding_side to right when run sft.", args.rank
         )
 
-    # NOTE on ordering: this validator runs BEFORE megatron's `validate_args`,
-    # so `args.sft_chunkpipe_mode` and `args.data_parallel_size` are not yet
-    # populated. We are already inside the SFT branch (early-return above),
-    # which is exactly the condition under which `sft_chunkpipe_mode` is later
-    # set to True in megatron arguments.py, so we don't need to re-check it.
-    # `data_parallel_size` is recomputed locally with megatron's formula.
     if getattr(args, "enable_chunkpipe", False):
-        # A-series (Ampere / sm80) fused-DSA backend only supports ChunkPipe in
-        # pretrain; the SFT ChunkPipe path is not implemented for it yet.
-        from loongforge.models.common.experimental_attention_variant.dsa_kernel_backend import (
-            BACKEND_SM80,
-            resolve_backend_name,
-        )
-
-        if resolve_backend_name(args) == BACKEND_SM80:
-            raise NotImplementedError(
-                "SFT ChunkPipe is not supported on the sm80 (A-series / Ampere) "
-                "fused-DSA backend yet; only pretrain is supported. Use "
-                "--training-phase pretrain, or select a non-sm80 "
-                "--dsa-kernel-backend."
+        model = get_model_config_node(config)
+        is_kimi = args.model_family == LanguageModelFamilies.KIMI_K3_LLM
+        supported_targets = {
+            "loongforge.models.foundation.Qwen3Config",
+            "loongforge.models.foundation.DeepseekConfig",
+            "loongforge.models.foundation.kimi_k3.KimiK3Config",
+            "loongforge.models.foundation.KimiK3Config",
+        }
+        if (
+            model.get("_target_") not in supported_targets
+            or model.get("model_spec")
+            or model.get("rotary_emb_func", "RotaryEmbedding") != "RotaryEmbedding"
+        ):
+            raise ValueError("ChunkPipe SFT requires a Qwen3, DeepSeek, or Kimi K3 decoder configuration.")
+        if args.use_dsa_fused:
+            from loongforge.models.common.experimental_attention_variant.dsa_kernel_backend import (
+                BACKEND_SM80, resolve_backend_name,
             )
+
+            if args.model_family != LanguageModelFamilies.DEEPSEEK or resolve_backend_name(args) == BACKEND_SM80:
+                raise ValueError("Fused DSA ChunkPipe SFT requires DeepSeek and a non-SM80 backend.")
         if args.sft_data_streaming:
-            raise NotImplementedError(
-                "SFT chunkpipe does not support --sft-data-streaming."
+            raise ValueError("ChunkPipe SFT requires mappable data.")
+        if getattr(args, "chunkpipe_streaming_p2p", None) is None:
+            args.chunkpipe_streaming_p2p = (
+                args.pipeline_model_parallel_size > 1 and not is_kimi and not args.use_dsa_fused
             )
-        if getattr(args, "dataloader_save", None):
-            raise NotImplementedError(
-                "SFT chunkpipe does not support --dataloader-save. "
-                "Please resume from iteration checkpoints via consumed_train_samples."
+        if args.use_dsa_fused and args.chunkpipe_streaming_p2p:
+            raise ValueError("Fused DSA ChunkPipe SFT uses LoongForge's non-streaming model provider.")
+        if is_kimi and args.pipeline_model_parallel_size > 1:
+            if args.chunkpipe_streaming_p2p:
+                raise ValueError("Kimi K3 AttnRes requires dynamic pipeline shapes without streaming ChunkPipe P2P.")
+            args.variable_seq_lengths = True
+        if args.num_experts:
+            # An expert group may span attention-DP ranks. Use the same chunk
+            # count on every rank, independently of the local document lengths.
+            if not is_kimi or args.pipeline_model_parallel_size == 1:
+                args.variable_seq_lengths = False
+            expert_tp = args.expert_tensor_parallel_size or args.tensor_model_parallel_size
+            args.chunkpipe_enable_synthesis = (
+                expert_tp * args.expert_model_parallel_size != args.tensor_model_parallel_size
             )
-        if args.context_parallel_size != 1:
-            raise NotImplementedError(
-                "SFT chunkpipe temporarily requires context_parallel_size == 1. "
-                f"Got context_parallel_size={args.context_parallel_size}."
-            )
-        if args.sequence_parallel and args.chunksize % args.tensor_model_parallel_size != 0:
-            raise ValueError(
-                "SFT chunkpipe requires chunksize to be divisible by "
-                "tensor_model_parallel_size when sequence_parallel is enabled. "
-                f"Got chunksize={args.chunksize}, "
-                f"tensor_model_parallel_size={args.tensor_model_parallel_size}."
-            )
-        if getattr(args, "mtp_num_layers", 0) and args.mtp_num_layers > 0:
-            if args.overlap_grad_reduce:
-                raise NotImplementedError(
-                    "SFT chunkpipe + MTP temporarily does not support "
-                    "--overlap-grad-reduce because MTP checkpoint/recompute can "
-                    "trigger duplicate grad-ready marking on output/shared embedding weights."
-                )
-
-        # SFT chunkpipe per-sample loss path: default when
-        # --calculate-per-token-loss is not set. Requires the new 2-tuple
-        # reporting format (legacy_reporting_loss_reduction=False); the new
-        # path returns a scalar S/(N*G), not the 2-tuple [loss, num_tokens]
-        # the legacy path expects.
-        if not args.calculate_per_token_loss:
-            assert not args.legacy_reporting_loss_reduction, (
-                "SFT chunkpipe per-sample loss path requires "
-                "legacy_reporting_loss_reduction=False. "
-                "Either drop --legacy-reporting-loss-reduction or pass "
-                "--calculate-per-token-loss to fall back to the "
-                "token-weighted path."
-            )
-            print_rank_0(
-                "INFO: SFT chunkpipe per-sample loss path enabled (default). "
-                "Pass --calculate-per-token-loss to fall back to the "
-                "token-weighted loss path.",
-                args.rank,
-            )
-
-        # Decide whether to enable the heterogeneous-DP synthesis path.
-        # attn_dp != expert_dp happens when EP > 1 or ETP differs from TP, in
-        # which case the LPT partition cannot guarantee identical group-size
-        # multisets across DP ranks; without synthesis the MoE All2All would
-        # desync. The sampler reads `args.chunkpipe_enable_synthesis` at
-        # construction time and switches to `_equal_size_partition`.
-        tp = args.tensor_model_parallel_size
-        pp = args.pipeline_model_parallel_size
-        cp = args.context_parallel_size
-        ep = getattr(args, "expert_model_parallel_size", 1) or 1
-        etp = getattr(args, "expert_tensor_parallel_size", None)
-        if etp is None:
-            etp = tp
-        attn_dp = args.world_size // (tp * pp * cp)
-        expert_dp = args.world_size // (etp * pp * ep)
-        vpp = args.num_virtual_stages_per_pipeline_rank or 1
-        if vpp != 1 and attn_dp != expert_dp:
-            raise NotImplementedError(
-                f"SFT chunkpipe with virtual pipeline parallelism (vpp={vpp}) is temporarily not supported "
-                f"when attn_dp ({attn_dp}) != expert_dp ({expert_dp}). "
-                f"Please set vpp=1, or ensure attn_dp == expert_dp."
-            )
-        args.chunkpipe_enable_synthesis = (attn_dp != expert_dp)
-        if args.chunkpipe_enable_synthesis:
-            print_rank_0(
-                f"INFO: SFT chunkpipe synthesis path enabled "
-                f"(attn_dp={attn_dp}, expert_dp={expert_dp}). "
-                f"Group-size multisets will be aligned across DP ranks via "
-                f"short-pool synthesis with all-or-nothing rollback.",
-                args.rank,
-            )
+    elif args.sft_chunkpipe_mode:
+        raise ValueError("--sft-chunkpipe-mode requires --enable-chunkpipe.")
 
 
 def _validata_extra_parallel_args(args):
@@ -1191,19 +1170,10 @@ def _check_arg_is_not_none(args, arg):
 # Adapted from megatron/training/arguments.py
 def validate_custom_model_args(name: str, args: argparse.Namespace, component_config: Mapping) -> None:
     """Validate non-foundation model arguments."""
-    if args.custom_pipeline_recompute_layers is not None:
+    if getattr(args, "custom_pipeline_recompute_layers", None) is not None:
         assert args.recompute_granularity == "full", \
             "recompute-granularity should be full, when custom-pipeline-recompute-layers is set."
 
-        pp_recompute_splits = []
-        if args.custom_pipeline_recompute_layers.find(',') != -1:
-            pp_recompute_splits = [int(s) for s in args.custom_pipeline_recompute_layers.split(',')]
-
-        assert len(pp_recompute_splits) == args.pipeline_model_parallel_size, (
-            f"the number of elements in --custom-pipeline-recompute-layers must be equal to "
-            f"pipeline size {args.pipeline_model_parallel_size}")
-
-        args.custom_pipeline_recompute_layers = pp_recompute_splits
     # Temporary model parallel size. Added by loongforge
     if args.pipeline_model_parallel_size > 1:
         warnings.warn(f"WARNING: Now for {name}, we only support pipeline model parallel size 1.")
@@ -1267,9 +1237,6 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
             raise RuntimeError('nvidia_resiliency_ext is required for local checkpointing') from e
 
     # Set args.use_dist_ckpt from args.ckpt_format.
-    if args.use_legacy_models:
-        assert args.ckpt_format == "torch", \
-            "legacy model format only supports the 'torch' checkpoint format."
     args.use_dist_ckpt = args.ckpt_format != "torch"
 
 
@@ -1408,20 +1375,11 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
     if args.rank == 0:
         print(f"Number of virtual stages per pipeline stage: {args.virtual_pipeline_model_parallel_size}")
 
-    if args.data_parallel_sharding_strategy == "optim_grads_params":
-        args.overlap_param_gather = True
-        args.overlap_grad_reduce = True
-
-    if args.data_parallel_sharding_strategy == "optim_grads":
-        args.overlap_grad_reduce = True
-
     if args.overlap_param_gather:
         assert args.use_distributed_optimizer, \
             '--overlap-param-gather only supported with distributed optimizer'
         assert args.overlap_grad_reduce, \
             'Must use --overlap-param-gather with --overlap-grad-reduce'
-        assert not args.use_legacy_models, \
-            '--overlap-param-gather only supported with MCore models'
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -1730,7 +1688,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
                 "settings for best performance. sequence parallelism requires setting the "
                 f"environment variable CUDA_DEVICE_MAX_CONNECTIONS to 1 while {fsdp_impl} "
                 "requires not setting CUDA_DEVICE_MAX_CONNECTIONS=1 for better parallelization.")
-    if args.preprocess_data_on_cpu is True:
+    if not torch.cuda.is_available():
         print("Skipping CUDA_DEVICE_MAX_CONNECTIONS checks because use megatron preprocess data")
     else:
         if os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') != "1" and get_device_arch_version() < 10:
@@ -1739,10 +1697,6 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
                 warnings.warn(
 		    "Using sequence parallelism requires setting the environment variable "
                     "CUDA_DEVICE_MAX_CONNECTIONS to 1")
-            if args.async_tensor_model_parallel_allreduce:
-                warnings.warn(
-                    "Using async gradient all reduce requires setting the environment "
-                    "variable CUDA_DEVICE_MAX_CONNECTIONS to 1")
 
     # Disable bias gelu fusion if we are disabling bias altogether
     if not args.add_bias_linear:
@@ -1752,17 +1706,11 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
     if args.add_bias_linear and "add_qkv_bias" not in component_config:
         args.add_qkv_bias = True
 
-    if args.decoupled_lr is not None or args.decoupled_min_lr is not None:
-        assert not args.use_legacy_models, \
-            '--decoupled-lr and --decoupled-min-lr is not supported in legacy models.'
-
     # Legacy RoPE arguments
     if args.use_rotary_position_embeddings:
         args.position_embedding_type = 'rope'
     if args.rotary_interleaved and args.apply_rope_fusion:
         raise RuntimeError('--rotary-interleaved does not work with rope_fusion.')
-    if args.rotary_interleaved and args.use_legacy_models:
-        raise RuntimeError('--rotary-interleaved is not supported in legacy models.')
     if args.position_embedding_type != 'rope' and not (
         args.position_embedding_type == 'none' and component_config.get("apply_rope_fusion") is True
     ):
@@ -1783,14 +1731,6 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         warnings.warn("Warning: For those non foundation model, num_experts must be None.")
         args.num_experts = None
 
-    # Context parallel
-    if args.context_parallel_size > 1:
-        assert not args.use_legacy_models, "Context parallelism is not supported in legacy models."
-
-    # Distributed checkpointing checks
-    if args.use_dist_ckpt and args.use_legacy_models:
-        raise RuntimeError('--use-dist-ckpt is not supported in legacy models.')
-
     # add loongforge for custom pipeline layers check
     if args.custom_pipeline_layers is not None:
         warnings.warn("Warning: For those non foundation model, custom_pipeline_layers must be None.")
@@ -1807,7 +1747,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         warnings.warn("Warning: For those non foundation model, custom_virtual_pipeline_layers must be None.")
         args.custom_virtual_pipeline_layers = None
 
-    # if args.custom_pipeline_recompute_layers is not None:
+    # if getattr(args, "custom_pipeline_recompute_layers", None) is not None:
     #     warnings.warn("Warning: For those non foundation model, custom_pipeline_recompute_layers must be None.")
     #     args.custom_pipeline_recompute_layers = None
 
@@ -1840,7 +1780,7 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         args.iterations_to_skip.extend(iterations_to_skip_from_file)
 
     # Make sure all functionality that requires Gloo process groups is disabled.
-    if not args.enable_gloo_process_groups:
+    if not args.use_gloo_process_groups:
         if args.use_distributed_optimizer:
             # If using distributed optimizer, must use distributed checkpointing.
             # Legacy checkpointing uses Gloo process groups to collect full distributed

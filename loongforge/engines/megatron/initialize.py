@@ -15,6 +15,8 @@ from megatron.core import mpu, tensor_parallel
 
 
 from megatron.training.async_utils import init_persistent_async_worker
+from megatron.training.argument_utils import core_transformer_config_from_args, gpt_config_from_args
+from megatron.training.argument_utils import gpt_data_config_from_args, pretrain_cfg_container_from_args
 from megatron.training.global_vars import (
     set_global_variables as set_megatron_global_variables,
 )
@@ -33,13 +35,17 @@ from megatron.training.initialize import (
     _initialize_tp_communicators,
 )
 from megatron.core.parallel_state import initialize_model_parallel
+from megatron.core.process_groups_config import MultiModuleProcessGroupCollection, ProcessGroupCollection
+from megatron.core.transformer import TransformerConfig
 
-from loongforge.engines.megatron.utils.global_vars import set_loongforge_extra_global_vars
+from loongforge.engines.megatron.utils.global_vars import get_tokenizer, set_loongforge_extra_global_vars
 from loongforge.engines.megatron import get_model_config
+from loongforge.models.catalog import LanguageModelFamilies
+from loongforge.training import TrainingPhase
 
-import inspect
 
 _ParallelStatesDict = {}
+_ModuleProcessGroups = {}
 _CurrentParallelStateModel = "defaults"
 _DecoderTensorParallelSize = 1
 _ImageEncoderDataParallelSize = 1
@@ -53,6 +59,11 @@ _ModelSize = 1
 def get_model_size():
     """Return the model parallel size."""
     return _ModelSize
+
+
+def get_module_process_groups() -> MultiModuleProcessGroupCollection:
+    """Return the process groups created for the decoder and local encoders."""
+    return MultiModuleProcessGroupCollection(_ModuleProcessGroups.copy(), language_model_module_name="text_decoder")
 
 def get_num_micro_batches_per_decoder_dp():
     """Return the number of micro-batches per decoder DP group
@@ -81,11 +92,80 @@ def get_encoder_dp_size(name):
     else:
         raise ValueError(f'Unknown encoder type: {name}')
 
+# Only module-local MCore state is switched. Teardown callbacks and other
+# process-wide resources remain bound across encoder and decoder switches.
+_MODULE_STATE_FIELDS = (
+    "_TENSOR_MODEL_PARALLEL_GROUP",
+    "_GTP_WEIGHT_REMAT_GROUP",
+    "_GTP_WEIGHT_REMAT_GLOBAL_RANKS",
+    "_WEIGHT_REPLICA_RANK_SETS",
+    "_PIPELINE_MODEL_PARALLEL_GROUP",
+    "_MODEL_PARALLEL_GROUP",
+    "_EMBEDDING_GROUP",
+    "_POSITION_EMBEDDING_GROUP",
+    "_DATA_PARALLEL_GROUP",
+    "_DATA_PARALLEL_GROUP_GLOO",
+    "_TENSOR_AND_DATA_PARALLEL_GROUP",
+    "_EXPERT_GTP_WEIGHT_REMAT_GROUP",
+    "_EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS",
+    "_EXPERT_MODEL_PARALLEL_GROUP",
+    "_EXPERT_TENSOR_PARALLEL_GROUP",
+    "_EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP",
+    "_EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP",
+    "_EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP",
+    "_EXPERT_DATA_PARALLEL_GROUP",
+    "_EXPERT_DATA_PARALLEL_GROUP_GLOO",
+    "_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP",
+    "_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO",
+    "_INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP",
+    "_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT",
+    "_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT",
+    "_MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE",
+    "_MPU_EXPERT_MODEL_PARALLEL_RANK",
+    "_MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE",
+    "_MPU_EXPERT_TENSOR_PARALLEL_RANK",
+    "_VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK",
+    "_VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE",
+    "_MPU_TENSOR_MODEL_PARALLEL_WORLD_SIZE",
+    "_MPU_PIPELINE_MODEL_PARALLEL_WORLD_SIZE",
+    "_MPU_DATA_PARALLEL_WORLD_SIZE",
+    "_MPU_DATA_PARALLEL_RANK",
+    "_MPU_TENSOR_MODEL_PARALLEL_RANK",
+    "_MPU_PIPELINE_MODEL_PARALLEL_RANK",
+    "_EMBEDDING_GLOBAL_RANKS",
+    "_POSITION_EMBEDDING_GLOBAL_RANKS",
+    "_PIPELINE_GLOBAL_RANKS",
+    "_DATA_PARALLEL_GLOBAL_RANKS",
+    "_TENSOR_MODEL_PARALLEL_GLOBAL_RANKS",
+    "_EXPERT_MODEL_PARALLEL_RANKS",
+    "_MODEL_PARALLEL_GLOBAL_RANKS",
+    "_CONTEXT_PARALLEL_GROUP",
+    "_CONTEXT_PARALLEL_GLOBAL_RANKS",
+    "_HIERARCHICAL_CONTEXT_PARALLEL_GROUPS",
+    "_DATA_PARALLEL_GROUP_WITH_GTP_REMAT",
+    "_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT",
+    "_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT",
+    "_DATA_PARALLEL_GROUP_WITH_CP",
+    "_DATA_PARALLEL_GROUP_WITH_CP_GLOO",
+    "_DATA_PARALLEL_GLOBAL_RANKS_WITH_CP",
+    "_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
+    "_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO",
+    "_INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
+    "_TENSOR_AND_CONTEXT_PARALLEL_GROUP",
+    "_TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP",
+    "_INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP",
+    "_GLOBAL_MEMORY_BUFFER",
+)
+_MODULE_STATE_MAPS = ("_DYNAMIC_DP_CP_GROUPS", "_DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS")
+
+
 def destroy_model_parallel_group():
-    """Set the groups to none."""
-    for k, v in vars((mpu)).items():
-        if k.startswith('_') and not k.startswith('__') and not inspect.isfunction(v):
-            setattr(mpu, k, None)
+    """Unbind the active module without destroying its saved process groups."""
+    for name in _MODULE_STATE_FIELDS:
+        setattr(mpu, name, None)
+    for name in _MODULE_STATE_MAPS:
+        setattr(mpu, name, {})
+
 
 def change_parallel_state(module_name):
     """
@@ -94,16 +174,13 @@ def change_parallel_state(module_name):
     global _CurrentParallelStateModel
     if module_name == _CurrentParallelStateModel:
         return
-    target_globals = vars(mpu)
-    source_globals = _ParallelStatesDict[module_name]
+    target = _ParallelStatesDict[module_name]
     if _CurrentParallelStateModel in _ParallelStatesDict:
-        current_globals = _ParallelStatesDict[_CurrentParallelStateModel]
-        for k in current_globals:
-            if k in target_globals:
-                current_globals[k] = target_globals[k]
-    for k, v in source_globals.items():
-        if k in target_globals:
-            target_globals[k] = v
+        current = _ParallelStatesDict[_CurrentParallelStateModel]
+        for name in current:
+            current[name] = getattr(mpu, name)
+    for name, value in target.items():
+        setattr(mpu, name, value)
     _CurrentParallelStateModel = module_name
 
 def save_parallel_state(module_name):
@@ -111,10 +188,9 @@ def save_parallel_state(module_name):
     Save the current parallel state of the model
     """
     state_snapshot = {
-        k: v for k, v in vars((mpu)).items()
-        if k.startswith('_') and not k.startswith('__') and not inspect.isfunction(v)
+        name: getattr(mpu, name) for name in _MODULE_STATE_FIELDS + _MODULE_STATE_MAPS
     }
-    
+
     # The gloo communication groups of image_encoder, video_encoder, and audio_encoder
     # are kept consistent with text_decoder.
     if module_name in ['image_encoder', 'video_encoder', 'audio_encoder']:
@@ -155,7 +231,7 @@ def create_parallel_state(
     if enable_full_hetero_dp:
         assert tp_size == 1, f"encoder_tp_size must be 1 when enable_full_hetero_dp is True, but got {tp_size}"
 
-    initialize_model_parallel(
+    _ModuleProcessGroups[module_name] = initialize_model_parallel(
         tensor_model_parallel_size=tp_size,
         pipeline_model_parallel_size=1,
         virtual_pipeline_model_parallel_size=None,
@@ -191,14 +267,43 @@ def initialize_loongforge_megatron(
         assert torch.cuda.is_available(), "Megatron requires CUDA."
 
     if args.async_save and args.use_persistent_ckpt_worker:
-        init_persistent_async_worker()
+        init_persistent_async_worker(args.rank, 'forkserver')
 
-    # set global args, build tokenizer, and set adlr-autoresume,
-    # tensorboard-writer, and timers.
-    set_megatron_global_variables(args, build_tokenizer=False)
-
-    # set loongforge extra global args
     set_loongforge_extra_global_vars(args, build_tokenizer=True)
+    from .parser import parse_args_from_config
+
+    parse_args_from_config(args)
+    model_config = get_model_config()
+    vision = getattr(model_config, "image_encoder", None)
+    if getattr(vision, "match_vision_tp2", False):
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            _enable_te_native_workspace_starvation,
+        )
+
+        if (
+            vision.tensor_model_parallel_size not in (1, 2)
+            or vision.params_dtype != torch.bfloat16
+            or vision.normalization != "RMSNorm"
+            or vision.fp8 or vision.fp4 or vision.tp_comm_overlap
+            or not vision.gradient_accumulation_fusion
+        ):
+            raise ValueError("match_vision_tp2 requires TP1/2 BF16 RMSNorm, fused wgrad and no TP overlap")
+        # Pin TE before the first GEMM. Changing the local patch count otherwise changes split-K.
+        _enable_te_native_workspace_starvation()
+    transformer_config = getattr(model_config, 'foundation', model_config)
+    if not isinstance(transformer_config, TransformerConfig):
+        transformer_config = core_transformer_config_from_args(args)
+    if transformer_config.max_seq_length_per_sample is None:
+        transformer_config.max_seq_length_per_sample = args.seq_length
+    gpt_pretrain = args.training_phase == TrainingPhase.PRETRAIN and args.model_family in LanguageModelFamilies.names()
+    run_config = pretrain_cfg_container_from_args(
+        args,
+        gpt_config_from_args(args, config=transformer_config),
+        data_cfg=gpt_data_config_from_args(args) if gpt_pretrain else None,
+    )
+    set_megatron_global_variables(args, run_config, build_tokenizer=False)
+    if gpt_pretrain:
+        run_config.data.bind_tokenizer(get_tokenizer())
 
     # set logging level
     setup_logging(args)
@@ -230,13 +335,17 @@ def initialize_loongforge_megatron(
     def finish_mpu_init():
         """torch.distributed initialization"""
 
-        from .parser import parse_args_from_config
-        # set model config from args and hydra config (must be before _initialize_distributed,
-        # because get_embedding_ranks may depend on get_model_config())
-        parse_args_from_config(args)
-
-        # Pytorch distributed.
-        _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store)
+        decoder_groups = _initialize_distributed(
+            get_embedding_ranks,
+            get_position_embedding_ranks,
+            store,
+            model_config=transformer_config,
+            num_distributed_optimizer_instances=run_config.ddp.num_distributed_optimizer_instances,
+            expert_num_distributed_optimizer_instances=run_config.ddp.expert_num_distributed_optimizer_instances,
+        )
+        if decoder_groups is None:
+            decoder_groups = ProcessGroupCollection.use_mpu_process_groups()
+        _ModuleProcessGroups['text_decoder'] = decoder_groups
 
         save_parallel_state('text_decoder')
         global _DecoderTensorParallelSize
@@ -341,8 +450,12 @@ def initialize_loongforge_megatron(
         _compile_dependencies()
 
         if args.tp_comm_overlap:
-            # TODO: Should this be activated with just decoder-tp-comm-overlap too?
-            _initialize_tp_communicators()
+            _initialize_tp_communicators(
+                transformer_config,
+                sequence_length=transformer_config.max_seq_length_per_sample,
+                micro_batch_size=run_config.train.micro_batch_size,
+                tp_comm_overlap_cfg=run_config.model.tp_comm_overlap_cfg,
+            )
 
         # No continuation function
         return None

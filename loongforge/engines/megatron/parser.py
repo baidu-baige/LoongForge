@@ -16,6 +16,7 @@ from megatron.training.arguments import add_megatron_arguments, moe_freq_type
 from megatron.training.checkpointing import load_args_from_checkpoint
 from omegaconf import DictConfig, OmegaConf
 
+from loongforge.config_paths import CONFIGS_DIR
 from loongforge.engines.megatron.get_loss_func import default_loss_func, loss_func_internvl
 from loongforge.engines.megatron.utils.global_vars import (
     get_hydra_config,
@@ -32,12 +33,6 @@ from loongforge.engines.megatron.utils.model_config import (
 from loongforge.engines.megatron.utils.runtime import get_config_from_file
 from loongforge.models import catalog as constants
 from loongforge.models.catalog import get_config_from_model_name
-from loongforge.models.omni_models.get_position_idx_func import (
-    get_mrope_index,
-    get_position_ids,
-    get_rope_index_internvl,
-    get_rope_index_qwen3vl,
-)
 from loongforge.training.megatron_args import (
     loongforge_extra_train_args_provider,
     validate_custom_model_args,
@@ -55,12 +50,15 @@ def register_custom_resolvers():
         "silu": F.silu,
         "gelu_tanh": functools.partial(F.gelu, approximate="tanh"),
     }
-    POSITION_IDX_FUNC_MAP = {
-        "position_ids": get_position_ids,
-        "mrope_ids": get_mrope_index,
-        "rope_ids_internvl": get_rope_index_internvl,
-        "rope_ids_qwen3vl": get_rope_index_qwen3vl
-    }
+    def position_index_function(name):
+        from loongforge.models.omni_models import get_position_idx_func
+
+        return {
+            "position_ids": get_position_idx_func.get_position_ids,
+            "mrope_ids": get_position_idx_func.get_mrope_index,
+            "rope_ids_internvl": get_position_idx_func.get_rope_index_internvl,
+            "rope_ids_qwen3vl": get_position_idx_func.get_rope_index_qwen3vl,
+        }[name.lower()]
     LOSS_FUNC_MAP = {
         "default": default_loss_func,
         "loss_func_internvl": loss_func_internvl
@@ -69,7 +67,7 @@ def register_custom_resolvers():
         "act", lambda name: ACTIVATION_MAP[name.lower()], replace=True
     )
     OmegaConf.register_new_resolver(
-        "position_func", lambda name: POSITION_IDX_FUNC_MAP[name.lower()], replace=True
+        "position_func", position_index_function, replace=True
     )
     OmegaConf.register_new_resolver(
         "loss_func", lambda name: LOSS_FUNC_MAP[name.lower()], replace=True
@@ -124,6 +122,7 @@ def load_and_merge_config(config_path, config_name, hydra_overrides):
     3. Handle package redirection with the @ symbol.
     4. Apply command-line overrides.
     """
+    os.environ.setdefault("LOONGFORGE_PATH", str(CONFIGS_DIR.parent))
     # Convert to absolute path
     config_path = os.path.abspath(config_path)
 
@@ -208,6 +207,8 @@ def parse_arguments(
                 component_args.use_dsa_fused = False
                 component_args.use_dsa_sp_first = False
                 component_args.dsa_indexer_topk_freq = 1
+            if name != "foundation":
+                component_args.custom_pipeline_recompute_layers = None
             apply_model_config_args(component_args, hydra_cfg, inherited_by=component)
             validate(component_args, component, name)
             args_dict[name] = component_args
@@ -238,11 +239,8 @@ def _register_selective_fp8_decision():
     The callback itself falls back to static whitelist when no dynamic policy is
     configured in a given model config.
     """
-    try:
-        from loongforge.engines.megatron.fp8_dynamic_policy import selective_fp8_init_decision
-        from megatron.core.fp8_utils import register_selective_fp8_init_decision
-    except ImportError:
-        return
+    from loongforge.engines.megatron.fp8_dynamic_policy import selective_fp8_init_decision
+    from megatron.core.fp8_utils import register_selective_fp8_init_decision
 
     register_selective_fp8_init_decision(selective_fp8_init_decision)
 
