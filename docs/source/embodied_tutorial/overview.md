@@ -469,7 +469,7 @@ Constraints:
 
 - Requires `--distributed-strategy ddp`. TensorWise rejects `--zero-optimizer`, `--fp8`, `--init-on-meta` and DDP wrapper settings such as `--ddp-static-graph`.
 - To save TensorWise training state, use `--save-format dcp` with LoRA disabled. Keep the same world size, parameter ownership and communication precision on resume. Older shards that contain only the inner optimizer state lack the FP32 master weights required for an exact resume. To export weights only, use `--no-save-training-state`.
-- With `bf16_ef` or `bf16_ef_delta`, restoring weights publishes them again and can change the compute replicas. With a shuffled `StatefulDistributedSampler`, resuming after the first epoch can also change the next batch.
+- With `bf16_ef` or `bf16_ef_delta`, restoring weights publishes them again and can change the compute replicas.
 - Module buffers (for example BatchNorm statistics) are not synchronized. Check this before moving a model onto tensor_wise.
 
 ### 4.3 Stability and Runtime Control

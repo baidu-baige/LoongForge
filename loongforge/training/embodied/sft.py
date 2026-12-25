@@ -530,20 +530,16 @@ class FinetuneTrainer(BaseTrainer):
         mirrors self.current_epoch (set by checkpoint resume) so its shuffle
         stream is aligned; other loaders start at 0 unless restored.
 
-        SKIP `set_epoch` when this loader's state was just restored via
-        `dl.load_state_dict()` — `StatefulDistributedSampler.set_epoch` clears
-        the `_yielded` progress counter, which would re-emit the epoch from
-        sample 0 and silently undo the in-epoch resume position.
+        Always call `set_epoch`, also after `dl.load_state_dict()`: the state of
+        `StatefulDistributedSampler` holds only its position, not the epoch, so
+        skipping it would continue in the permutation of epoch 0. The loader
+        applies the restored state in `iter(dl)` below, i.e. after `set_epoch`,
+        so the in-epoch position is kept.
         """
         dl = self.dataloaders[name]
         epoch = self._epochs.get(name, self.current_epoch if name == "vla" else 0)
         sampler = getattr(dl, "sampler", None)
-        restored_from_state = name in self._resume_dataloader_state
-        if (
-            sampler is not None
-            and hasattr(sampler, "set_epoch")
-            and not restored_from_state
-        ):
+        if sampler is not None and hasattr(sampler, "set_epoch"):
             sampler.set_epoch(epoch)
         self._epochs[name] = epoch
         self._data_iters[name] = iter(dl)
