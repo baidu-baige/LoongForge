@@ -121,19 +121,10 @@ def test_get_train_dataset_forwards_read_order_kwargs(data_path, expected_path):
 
 
 def test_multimodal_argument_defaults_and_overrides():
-    class LanguageModelFamilies:
-        @staticmethod
-        def names():
-            return ["llama"]
-
     namespace = _load_functions(
         "loongforge/training/vlm/args.py",
-        {"add_vlm_args"},
-        {
-            "argparse": argparse,
-            "get_support_model_archs": lambda values: values,
-            "constants": SimpleNamespace(LanguageModelFamilies=LanguageModelFamilies),
-        },
+        {"add_vlm_args", "_language_model_type"},
+        {"argparse": argparse},
     )
     parser = namespace["add_vlm_args"](argparse.ArgumentParser())
 
