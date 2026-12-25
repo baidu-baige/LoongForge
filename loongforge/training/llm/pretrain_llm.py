@@ -18,6 +18,7 @@ from megatron.core.utils import StragglerDetector
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 from megatron.core.utils import get_attr_wrapped_model
+from megatron.training.argument_utils import gpt_data_config_from_args
 from megatron.training.datasets.providers import build_gpt_datasets
 from pretrain_gpt import BATCH_KEYS, forward_step as core_forward_step, get_batch as get_core_batch
 
@@ -145,6 +146,9 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
 def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None):
     """Build the GPT datasets from the run's data configuration."""
     return build_gpt_datasets(train_val_test_num_samples, vp_stage)
+
+
+train_valid_test_datasets_provider.build_data_config = gpt_data_config_from_args
 
 
 def get_embedding_ranks(pp_ranks: List[int]):

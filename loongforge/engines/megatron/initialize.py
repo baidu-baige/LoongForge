@@ -6,6 +6,8 @@
 
 """LoongForge initialization."""
 
+from collections.abc import Callable
+from argparse import Namespace
 import os
 import logging
 
@@ -15,8 +17,12 @@ from megatron.core import mpu, tensor_parallel
 
 
 from megatron.training.async_utils import init_persistent_async_worker
-from megatron.training.argument_utils import core_transformer_config_from_args, gpt_config_from_args
-from megatron.training.argument_utils import gpt_data_config_from_args, pretrain_cfg_container_from_args
+from megatron.training.argument_utils import (
+    core_transformer_config_from_args,
+    gpt_config_from_args,
+    pretrain_cfg_container_from_args,
+)
+from megatron.training.config.dataset_config import DataConfig
 from megatron.training.global_vars import (
     set_global_variables as set_megatron_global_variables,
 )
@@ -40,8 +46,6 @@ from megatron.core.transformer import TransformerConfig
 
 from loongforge.engines.megatron.utils.global_vars import get_tokenizer, set_loongforge_extra_global_vars
 from loongforge.engines.megatron import get_model_config
-from loongforge.models.catalog import LanguageModelFamilies
-from loongforge.training import TrainingPhase
 
 
 _ParallelStatesDict = {}
@@ -253,6 +257,8 @@ def initialize_loongforge_megatron(
     get_embedding_ranks=None,
     get_position_embedding_ranks=None,
     store=None,
+    *,
+    build_data_config: Callable[[Namespace], DataConfig] | None = None,
 ):
     """Set global variables, initialize distributed, and
     set autoresume and random seeds.
@@ -295,14 +301,13 @@ def initialize_loongforge_megatron(
         transformer_config = core_transformer_config_from_args(args)
     if transformer_config.max_seq_length_per_sample is None:
         transformer_config.max_seq_length_per_sample = args.seq_length
-    gpt_pretrain = args.training_phase == TrainingPhase.PRETRAIN and args.model_family in LanguageModelFamilies.names()
     run_config = pretrain_cfg_container_from_args(
         args,
         gpt_config_from_args(args, config=transformer_config),
-        data_cfg=gpt_data_config_from_args(args) if gpt_pretrain else None,
+        data_cfg=build_data_config(args) if build_data_config is not None else None,
     )
     set_megatron_global_variables(args, run_config, build_tokenizer=False)
-    if gpt_pretrain:
+    if build_data_config is not None:
         run_config.data.bind_tokenizer(get_tokenizer())
 
     # set logging level

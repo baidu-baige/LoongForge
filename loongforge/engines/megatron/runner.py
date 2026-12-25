@@ -408,12 +408,13 @@ def pretrain(
         iteration = inprocess_call_wrapper.iteration
         store = torch.distributed.PrefixStore(str(iteration), store)
 
-    # Initalize and get arguments, timers, and Tensorboard writer.
+    # Initialize and get arguments, timers, and Tensorboard writer.
     initialize_loongforge_megatron(
         args=train_args,
         get_embedding_ranks=get_embedding_ranks,
         get_position_embedding_ranks=get_position_embedding_ranks,
         store=store,
+        build_data_config=getattr(train_valid_test_dataset_provider, "build_data_config", None),
     )
 
     args = get_args()
