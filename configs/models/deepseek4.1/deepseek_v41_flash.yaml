@@ -29,6 +29,7 @@ moe_router_enable_expert_bias: true
 norm_topk_prob: true
 moe_layer_freq: 1
 
+attention_fake_quant: false
 csa_window_size: 128
 csa_compress_ratios: [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]

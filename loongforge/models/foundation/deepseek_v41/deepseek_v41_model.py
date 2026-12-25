@@ -10,6 +10,7 @@ from megatron.core import InferenceParams, tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.module import mark_keep_in_fp32
 from torch import Tensor
 
 from loongforge.models.foundation.base import BaseGPTModel
@@ -82,7 +83,7 @@ class DeepseekV41Model(BaseGPTModel):
         if post_process:
             # The released head stores BF16 weights but computes logits in FP32.
             self.output_layer.weight.data = self.output_layer.weight.data.float()
-            self.output_layer.weight._keep_in_float32 = True
+            mark_keep_in_fp32(self.output_layer.weight)
         self.vision = None
         self.aligner = None
         if pre_process:
@@ -97,7 +98,7 @@ class DeepseekV41Model(BaseGPTModel):
                     *(block.norm1 for block in self.vision.blocks),
                     *(block.norm2 for block in self.vision.blocks),
                 ):
-                    module.weight._keep_in_float32 = True
+                    mark_keep_in_fp32(module.weight)
                     module.weight.data = module.weight.data.float()
             self.image_start = torch.nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = torch.nn.Parameter(torch.empty(config.hidden_size))
