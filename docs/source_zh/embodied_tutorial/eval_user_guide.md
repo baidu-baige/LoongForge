@@ -344,6 +344,7 @@ RoboDojo 是基于 Isaac Sim 5.1 的双臂 ARX X5（`arx_x5`）基准：42 个�
 | `fastwam_joint14` | FastWAM | 14 维关节（绝对），每块执行 24 步 |
 | `gr00t_n17_joint14` / `gr00t_n16_joint14` | GR00T-N1.7 / N1.6 | 14 维关节，16 步动作块 |
 | `dreamzero_joint14` | DreamZero-AgiBot | 14 维关节，24 步动作块 |
+| `vpp2_ee16` | VPP2 (Joint2B 100k) | 16 维绝对末端姿态（`ee16`），24 步动作块，25-Hz 历史条件（`skip_intra_chunk_obs: false`） |
 
 需要两个互不替代的 Python：`env.robodojo_python` 是跑 `scripts/eval_policy.sh` 的 Isaac Sim 环境（RoboDojo 固定 `websockets 12`）；`env.policy_python` 跑承载 LoongForge bridge 的 XPolicyLab 策略服务器（需要 `websockets>=14`）。
 

@@ -45,6 +45,7 @@ from loongforge.engines.torch.utils.global_vars import (
     set_model_config,
     set_training_args,
 )
+from loongforge.engines.torch.fp8.config import fp8_recipe_name, fp8_weight_enabled
 from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine, get_config_path, get_model_spec
 from loongforge.training import TrainingPhase
 from loongforge.training.utils import (
@@ -1036,8 +1037,9 @@ class _FP8Args:
             "help": "Comma-separated qualified module-key patterns whose "
                     "nn.Linear descendants are converted for FP8. Unlike "
                     "--activation-checkpoint-module-patterns, a pattern selects "
-                    "a subtree, not one module. Unset falls back to the model's "
-                    "default_fp8_targets().",
+                    "a subtree, not one module. Unset falls back to the FP8 model "
+                    "policy, then the model's default_fp8_targets(), then "
+                    "every eligible nn.Linear.",
         },
     )
     fp8_skip_modules: Optional[list[str]] = field(
@@ -1064,26 +1066,61 @@ class _FP8Args:
         },
     )
 
-    # TransformerEngine-only recipe and scaling parameters.
-    fp8_te_recipe: str = field(
-        default="blockwise",
+    fp8_param: bool = field(
+        default=False,
         metadata={
-            "choices": ["blockwise", "current", "delayed", "mxfp8"],
-            "help": "TransformerEngine FP8 scaling recipe: blockwise "
-                    "(Float8BlockScaling), "
-                    "current (Float8CurrentScaling), delayed (DelayedScaling), "
-                    "or mxfp8 (MXFP8BlockScaling microscaling).",
+            "help": "Store selected weights in FP8. Requires --fp8 --fp8-backend te "
+                    "--fp8-recipe blockwise. By default FP8 compute quantizes "
+                    "high-precision weights online.",
         },
     )
+    fp8_te_recipe: str = field(
+        default="blockwise",
+        metadata={"help": "Legacy TE recipe; --fp8-recipe takes precedence.",
+                  "choices": ("blockwise", "current", "tensorwise", "delayed", "mxfp8")},
+    )
+    fp8_recipe: Optional[str] = field(
+        default=None,
+        metadata={
+            "choices": ["blockwise", "tensorwise", "current", "delayed", "mxfp8"],
+            "help": "FP8 recipe (Megatron-compatible --fp8-recipe). current is a "
+                    "legacy alias for tensorwise. TorchAO supports tensorwise "
+                    "only.",
+        },
+    )
+    fp8_param_gather: bool = field(
+        default=False,
+        metadata={"help": "Command-parity flag; embodied weights are unsharded "
+                          "and do not use parameter gathering."},
+    )
+    fp8_wgrad: bool = field(
+        default=False,
+        metadata={"help": "Command-parity flag; does not change the backend's "
+                          "weight-gradient precision policy."},
+    )
+    fp8_weight_master_dtype: str = field(
+        default="native",
+        metadata={
+            "choices": ["native", "fp32"],
+            "help": "Master dtype for --fp8-param. native follows --dtype, "
+                    "independent of checkpoint/source dtype, and covers FP8 "
+                    "weights only; fp32 covers all trainable parameters. "
+                    "Masters start from exact preserved source values. "
+                    "Optimizer state precision follows the optimizer backend.",
+        },
+    )
+
+    # TransformerEngine-only recipe and scaling parameters.
     fp8_te_format: Optional[str] = field(
         default=None,
         metadata={
             "choices": ["e4m3", "e5m2", "hybrid"],
-            "help": "TransformerEngine-only FP8 data format override. Unset preserves each "
-                    "TransformerEngine recipe's native default: E4M3 for "
-                    "blockwise and HYBRID for current/delayed/mxfp8. E5M2 "
-                    "requires a TransformerEngine recipe that supports pure "
-                    "E5M2 and is not supported by MXFP8.",
+            "help": "FP8 data format override (Megatron-compatible --fp8-te-format). "
+                    "Unset preserves each TransformerEngine recipe's native "
+                    "default: E4M3 for blockwise and HYBRID for "
+                    "current/delayed/mxfp8. E5M2 requires a TransformerEngine "
+                    "recipe that supports pure E5M2 and is not supported by "
+                    "MXFP8.",
         },
     )
     fp8_te_margin: int = field(
@@ -1152,10 +1189,9 @@ class _FP8Args:
     fp8_torchao_recipe: str = field(
         default="tensorwise",
         metadata={
-            "choices": ["tensorwise", "rowwise", "rowwise_with_gw_hp"],
-            "help": "TorchAO Float8Linear recipe. Tensorwise is fastest; "
-                    "rowwise improves outlier handling; rowwise_with_gw_hp "
-                    "keeps grad-weight GEMM in high precision.",
+            "choices": ["tensorwise"],
+            "help": "Legacy TorchAO recipe option. Supports tensorwise only; "
+                    "prefer --fp8-recipe tensorwise.",
         },
     )
     fp8_torchao_pad_inner_dim: bool = field(
@@ -1775,6 +1811,38 @@ def _validate_fsdp_ignored_frozen_args(training_args):
             )
 
 
+def _validate_fp8_weight(training_args, model_cfg=None):
+    """Reject unsupported primary storage independently of compute enablement."""
+    if not fp8_weight_enabled(training_args):
+        fp8_recipe_name(training_args)
+        return
+    if not training_args.fp8:
+        raise ValueError("--fp8-param requires --fp8.")
+    if training_args.fp8_backend != "te":
+        raise ValueError("--fp8-param requires --fp8-backend te.")
+    if fp8_recipe_name(training_args) != "blockwise":
+        raise ValueError("--fp8-param supports only --fp8-recipe blockwise.")
+    # Per-model validation status is reported by the FP8 model policy when
+    # the model is converted; any model can use the generic DDP/FSDP2 path.
+    if training_args.distributed_strategy not in ("ddp", "fsdp"):
+        raise ValueError(
+            "--fp8-param requires a DDP or FSDP2 adapter."
+        )
+    if training_args.zero_optimizer:
+        raise ValueError("--fp8-param does not support --zero-optimizer.")
+    if training_args.optimizer.lower() in ("muon", "dmuon"):
+        raise ValueError(
+            f"--fp8-param does not support stock --optimizer {training_args.optimizer.lower()}: "
+            "this path has no shared master-weight guard."
+        )
+    if training_args.distributed_strategy == "fsdp" and training_args.save_format == "dcp":
+        raise ValueError(
+            "Primary FP8 FSDP2 does not support --save-format dcp."
+        )
+    if training_args.save_format != "safetensors" and training_args.distributed_strategy == "ddp":
+        raise ValueError("--fp8-param supports only --save-format safetensors.")
+
+
 def validate(training_args, model_cfg, data_cfg):
     """Validate the combination of TrainingArgs + ModelConfig + DataConfig.
 
@@ -2040,10 +2108,15 @@ def validate(training_args, model_cfg, data_cfg):
 
     # ── FP8 ──
     if training_args.fp8:
-        if training_args.init_on_meta:
+        if (
+            training_args.init_on_meta
+            and training_args.fp8_backend == "te"
+            and fp8_weight_enabled(training_args)
+        ):
             raise ValueError(
-                "--fp8 does not currently support --init-on-meta in the "
-                "embodied model wrapping lifecycle."
+                "--fp8-param with TransformerEngine cannot convert meta "
+                "parameters: primary FP8 storage needs the source weights "
+                "before wrapping."
             )
         if training_args.use_lora:
             raise ValueError(
@@ -2054,17 +2127,19 @@ def validate(training_args, model_cfg, data_cfg):
         if training_args.fp8_skip_modules and not training_args.fp8_module_patterns:
             logger.warning(
                 "--fp8-skip-modules is set without --fp8-module-patterns; it "
-                "will be applied against the model's default_fp8_targets()."
+                "will be applied against the model's default FP8 targets."
             )
         if (
             training_args.fp8_backend == "te"
             and getattr(model_cfg, "compile_model", False)
+            and getattr(model_cfg, "compile_fullgraph", False)
         ):
             raise ValueError(
-                "--fp8 conflicts with model.compile_model=true: te.Linear.forward "
+                "--fp8 with TransformerEngine conflicts with model.compile_fullgraph=true: te.Linear.forward "
                 "carries torch.compiler.disable, so Dynamo raises "
                 "'Skip inlining torch.compiler.disable()d function' instead of "
-                "graph-breaking. Pass model.compile_model=false to run FP8."
+                "graph-breaking. Pass model.compile_fullgraph=false to allow "
+                "graph breaks at te.Linear, or model.compile_model=false."
             )
         if training_args.fp8_backend == "torchao":
             te_overrides = (
@@ -2093,7 +2168,7 @@ def validate(training_args, model_cfg, data_cfg):
                 )
             if (
                 training_args.fp8_torchao_fsdp_float8_all_gather
-                and training_args.fp8_torchao_recipe != "tensorwise"
+                and fp8_recipe_name(training_args) != "tensorwise"
             ):
                 raise ValueError(
                     "TorchAO FP8 FSDP all-gather currently supports only "
@@ -2107,6 +2182,8 @@ def validate(training_args, model_cfg, data_cfg):
             raise ValueError(
                 "TorchAO-specific FP8 options require --fp8-backend=torchao."
             )
+
+    _validate_fp8_weight(training_args, model_cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -2214,7 +2291,7 @@ def _import_catalog_ref(ref: str) -> Any:
 def parse_train_args():
     """Parse CLI + YAML into (TrainingArgs, ModelConfig, DataConfig) instances."""
     parser = build_arg_parser()
-    raw = parser.parse_args()
+    raw = parser.parse_intermixed_args()
     raw_dict = vars(raw)
     overrides = raw_dict.pop("overrides", [])
 
