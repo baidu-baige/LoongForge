@@ -199,12 +199,13 @@
 <table width="100%">
 <thead><tr><th align="left" width="170">Model</th><th align="left" width="170">Benchmark</th><th align="left" width="170">Suite</th><th align="left" width="170">Baseline</th><th align="left" width="170">LoongForge</th></tr></thead>
 <tbody>
-<tr><td rowspan="6">Pi0.5</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>97.0%</td><td>99.6%</td></tr>
+<tr><td rowspan="7">Pi0.5</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>97.0%</td><td>99.6%</td></tr>
 <tr><td>Object</td><td>99.0%</td><td>99.6%</td></tr>
 <tr><td>Goal</td><td>98.0%</td><td>98.8%</td></tr>
 <tr><td>Long</td><td>96.0%</td><td>97.0%</td></tr>
 <tr><td>Avg.</td><td>97.50%</td><td>98.75%</td></tr>
-<tr><td>RoboTwin</td><td>Easy</td><td>67.91%</td><td>77.56%</td></tr>
+<tr><td rowspan="2">RoboTwin<sup>2</sup></td><td>Easy</td><td>81.46%</td><td>86.26%</td></tr>
+<tr><td>Hard</td><td>84.02%</td><td>85.48%</td></tr>
 <tr><td rowspan="7">GR00T N1.7</td><td rowspan="5">LIBERO</td><td>Spatial</td><td>97.65%</td><td>98.0%</td></tr>
 <tr><td>Object</td><td>98.45%</td><td>98.5%</td></tr>
 <tr><td>Goal</td><td>97.50%</td><td>96.5%</td></tr>
@@ -226,6 +227,8 @@
 </table>
 
 <sup>1</sup> LingBot-VA 的基线是使用开源的 shared-backbone 权重和公开数据集，按相同配置用[社区代码复现训练](./docs/source_zh/embodied_tutorial/quick_start_lingbot_va.md)得到的结果。
+
+<sup>2</sup> Pi0.5 在 RoboTwin 上使用官方的逐任务步数上限（400–1,700 步）评测。此前按 LeRobot 0.5.2 协议（所有任务统一 300 步）的对比结果列在 [Pi0.5 RoboTwin 结果](./examples/pi05/RoboTwin/README.md#earlier-results-lerobot-protocol)末尾。
 
 <a id="llm-vlm"></a>
 ## 🚀 LLM · VLM · Diffusion
