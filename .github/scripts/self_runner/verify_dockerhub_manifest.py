@@ -2,9 +2,10 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify a Docker Hub tag through the authenticated Registry API."""
+"""Verify a Docker Hub tag through the authenticated Registry API.
 
-from __future__ import annotations
+Keep this script compatible with Python 3.6 on the remote publisher.
+"""
 
 import hashlib
 import http.client
