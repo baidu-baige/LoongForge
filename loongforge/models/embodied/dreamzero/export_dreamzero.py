@@ -57,7 +57,7 @@ SUPPORTED_BACKBONE_VARIANTS = frozenset({"wan21_14b"})
 
 # ---------------------------------------------------------------------
 # G9: the field names PhyAI declares, inlined so that nothing here
-# imports PhyAI. ``test_arch_export.py`` parses
+# imports PhyAI. ``test_composable_export.py`` parses
 # ``models/dreamzero/configuration_dreamzero.py`` with ``ast`` and
 # compares these sets field by field.
 # ---------------------------------------------------------------------
@@ -110,7 +110,7 @@ CONFIG_SCHEMA = ConfigSchema(
 # pinned by the LoongForge constructor defaults rather than by the
 # model config. The numbers are repeated here instead of read off the
 # live module because the modules do not expose all of them as
-# attributes; ``test_arch_export.py`` compares each entry against the
+# attributes; ``test_composable_export.py`` compares each entry against the
 # constructor default via ``inspect.signature``.
 _TEXT_ENCODER_GEOMETRY: Mapping[str, Any] = {
     "vocab": 256384,

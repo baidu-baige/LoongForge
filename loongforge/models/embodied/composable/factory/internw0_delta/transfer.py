@@ -1,0 +1,113 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Checkpoint mapping for the T5 and VLM InternW0-Delta action paths."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Mapping
+
+
+from ..base import RenameRules, remap_state_dict
+from ..families.video_stream_transfer import VIDEO_STREAM_RENAME_RULES, attach_proprio
+
+if TYPE_CHECKING:
+    from ...spec.world import WorldModelSpec
+
+__all__ = ["FUTURE_DELTA_QUERY_PREFIX", "INTERNW0_DELTA_REJECTED",
+           "INTERNW0_DELTA_RENAME_RULES", "internw0_delta_to_arch"]
+
+
+_FUTURE_DELTA_RULES: RenameRules = (
+    # The second cross-layer move in this family. The future-delta head is
+    # ``Sequential(LayerNorm, Linear)`` grown **inside the video expert**
+    # (``wan_video_dit.py:557-563``), while in the new architecture it is the
+    # standalone L4 head ``future_delta``, a normalized linear head whose two
+    # submodules are ``norm`` and ``head``. Index 0 is the LayerNorm and index
+    # 1 the Linear, so the two Sequential indices split into two rules rather
+    # than one prefix swap.
+    (r"^mixtures\.video\.future_delta_head\.0\.", "heads.future_delta.norm."),
+    (r"^mixtures\.video\.future_delta_head\.1\.", "heads.future_delta.head."),
+)
+
+INTERNW0_DELTA_RENAME_RULES: RenameRules = _FUTURE_DELTA_RULES + VIDEO_STREAM_RENAME_RULES
+"""The shared T5 rules and the future-delta head. The VLM rules take precedence for action K/V."""
+
+FUTURE_DELTA_QUERY_PREFIX = "mixtures.video.future_delta_queries"
+"""Legacy key for the query bank, moved into ``blocks.video`` by the family rule."""
+
+_ACTION_VLM_RULES: RenameRules = (
+    (r"^mixtures\.action\.blocks\.(\d+)\.cross_attn\.(k|v|norm_k)\.",
+     r"blocks.action.blocks.\1.cross_attn.kv.vlm.\2."),
+)
+
+INTERNW0_DELTA_REJECTED: dict[str, str] = {
+    "understanding":
+        "weights for trainable Qwen-VL. This model uses frozen VLM features",
+    "track_bridge":
+        "the 4D distillation student with its learned track_queries "
+        "(track_bridge.py:84-93). The base four-objective recipe does not "
+        "construct track parameters; a separate distillation recipe is required",
+}
+"""Unsupported top-level parameters that would be skipped when mapping the MoT subtree."""
+
+
+def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | None = None,
+                           target_spec: WorldModelSpec | None = None,
+                           drop: Iterable[str] = ()) -> dict[str, Any]:
+    """Map an InternW0-Delta checkpoint onto ``WorldModel.state_dict()`` keys.
+
+    ``payload`` may be the whole checkpoint written by
+    ``save_wam_checkpoint`` (``wam/training/checkpoint.py:9-25``) or the
+    ``mot`` subtree alone. ``step`` and ``torch_dtype`` are ignored; the four
+    optional siblings are handled explicitly. Both proprio encoders keep all
+    their parameters. An empty ``understanding`` is the normal shape for the
+    frozen VLM. Non-empty unsupported siblings are listed in
+    ``INTERNW0_DELTA_REJECTED``.
+
+    Checkpoints predating the alias cleanup may spell expert keys with an extra
+    ``.base.`` segment, which the legacy loader strips on the fly
+    (``checkpoint.py:45-56``) and this function does not: converting such a
+    file means running it through the legacy loader and re-saving, so the
+    normalisation happens once rather than in two places.
+
+    Args:
+        payload: Either the full checkpoint dict or the ``mot`` subtree.
+        action_vlm: Override the action slot for bare ``mot`` payloads. The
+            full checkpoint selects the slot by its action proprio encoder.
+        target_spec: Unused; strict loading checks the action condition slot and width.
+        drop: Key prefixes to discard, forwarded to ``remap_state_dict``.
+
+    Returns:
+        A dict keyed by the new architecture's parameter names.
+
+    Raises:
+        ValueError: The payload carries unsupported parameters or conflicts
+            with ``action_vlm``.
+    """
+    present = [key for key in INTERNW0_DELTA_REJECTED if payload.get(key)]
+    if present:
+        detail = "; ".join(f"{key}: {INTERNW0_DELTA_REJECTED[key]}"
+                           for key in present)
+        raise ValueError(
+            f"this InternW0-Delta checkpoint carries {present}, which the new "
+            f"architecture has no module for -- {detail}"
+        )
+    tree = payload.get("mot", payload)
+    has_action_proprio = bool(payload.get("action_proprio_encoder"))
+    if action_vlm is None:
+        action_vlm = has_action_proprio
+    elif "mot" in payload and action_vlm != has_action_proprio:
+        raise ValueError("action_vlm conflicts with the checkpoint's action_proprio_encoder")
+    rules = (_ACTION_VLM_RULES if action_vlm else ()) + INTERNW0_DELTA_RENAME_RULES
+    out = remap_state_dict(tree, rules, drop=drop)
+    if action_vlm:
+        # Only the two unused Linear layers are known. Leave extra keys visible to strict loading.
+        for suffix in ("0.weight", "0.bias", "2.weight", "2.bias"):
+            if f"mixtures.action.text_embedding.{suffix}" in tree:
+                out.pop(f"blocks.action.context_embedding.text.{suffix}", None)
+    attach_proprio(out, payload, fold_type_embedding=False)
+    attach_proprio(out, payload, payload_key="action_proprio_encoder",
+                   condition="action_proprio", fold_type_embedding=False)
+    return out
