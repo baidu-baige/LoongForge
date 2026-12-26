@@ -182,14 +182,13 @@ def summarize_suites(
 
     rows: List[Dict[str, Any]] = []
     for (benchmark, task_suite), suite_records in sorted(grouped.items()):
-        evaluated = [record for record in suite_records if not is_infra_failure(record)]
-        infra_failed = len(suite_records) - len(evaluated)
-        successes = sum(int(record.get("success", 0)) for record in evaluated)
-        n_episodes = len(evaluated)
+        expected = _expected_for_suite(expected_counts, benchmark, task_suite)
+        task_episode_counts = _task_episode_counts(suite_records, expected)
+        n_episodes = sum(task_episode_counts.values())
+        infra_failed = len(suite_records) - n_episodes
+        successes = sum(int(record.get("success", 0)) for record in suite_records)
         success_rate = successes / n_episodes if n_episodes else 0.0
         ci_low, ci_high = _wilson_ci(successes, n_episodes)
-        expected = _expected_for_suite(expected_counts, benchmark, task_suite)
-        task_episode_counts = _task_episode_counts(evaluated, expected)
         violations = _floor_violations(task_episode_counts, min_episodes, expected)
         rows.append(
             {
@@ -228,9 +227,8 @@ def validate_episode_floor(
     violations = []
     grouped = _group_records_by_suite(records, expected_counts)
     for (benchmark, task_suite), suite_records in sorted(grouped.items()):
-        evaluated = [record for record in suite_records if not is_infra_failure(record)]
         expected = _expected_for_suite(expected_counts, benchmark, task_suite)
-        counts = _task_episode_counts(evaluated, expected)
+        counts = _task_episode_counts(suite_records, expected)
         for task_id, count in sorted(counts.items()):
             required = int(expected[task_id]) if expected and task_id in expected else int(min_episodes)
             if count < required:
@@ -363,11 +361,13 @@ def _floor_violations(
 def _task_episode_counts(
     records: Iterable[Dict[str, Any]], expected: Optional[Dict[int, int]] = None
 ) -> Dict[int, int]:
-    """Count valid episodes per task, keeping expected-but-absent tasks at zero."""
+    """Count valid episodes, keeping infra-only and missing expected tasks at zero."""
     counts: Dict[int, int] = {}
     for record in records:
         task_id = record_task_id(record)
-        counts[task_id] = counts.get(task_id, 0) + 1
+        counts.setdefault(task_id, 0)
+        if not is_infra_failure(record):
+            counts[task_id] += 1
     if expected:
         for task_id in expected:
             counts.setdefault(int(task_id), 0)
