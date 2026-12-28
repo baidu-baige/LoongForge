@@ -51,8 +51,6 @@ from megatron.core.num_microbatches_calculator import (
     get_current_global_batch_size,
     get_current_running_global_batch_size,
 )
-from megatron.core.fp8_utils import correct_amax_history_if_needed
-from megatron.core.transformer.module import Float16Module
 from megatron.core.enums import ModelType
 from megatron.core import tensor_parallel
 from megatron.training.utils import to_empty_if_meta_device
@@ -66,7 +64,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV1, FullyShardedDataParallelV2,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.training.models.dist_utils import HAVE_FSDP2, _ddp_wrap
+from megatron.training.models.dist_utils import HAVE_FSDP2, prepare_existing_model_chunks_for_distributed_training
 from megatron.core.optimizer import get_megatron_optimizer, get_standard_config_overrides
 from megatron.core.optimizer.optimizer_config import ParamKey, ParamWithNamePredicate
 from megatron.core.rerun_state_machine import get_rerun_state_machine, RerunDataIterator, RerunState
@@ -777,14 +775,6 @@ def get_model(
     if not isinstance(model, list):
         model = [model]
 
-    # Set tensor model parallel attributes if not set.
-    # Only parameters that are already tensor model parallel have these
-    # attributes set for them. We should make sure the default attributes
-    # are set for all params so the optimizer can use them.
-    for model_module in model:
-        for param in model_module.parameters():
-            tensor_parallel.set_defaults_if_not_set_tensor_model_parallel_attributes(param)
-
     peft_class = model_config.peft_config if hasattr(model_config, "peft_config") else None
 
     def peft_pre_wrap_hook(args, model, peft_class):
@@ -802,6 +792,10 @@ def get_model(
         from loongforge.models.common.peft.lora import LoRA, VLMLoRA
         from loongforge.models.common.peft.utils import apply_peft_transformation
 
+        # PEFT can load the base model before the distributed lifecycle runs.
+        for module in model:
+            for param in module.parameters():
+                tensor_parallel.set_defaults_if_not_set_tensor_model_parallel_attributes(param)
         print_rank_0("Applying PEFT pre-wrap hook...")
 
         # Load pretrained checkpoint if available
@@ -870,75 +864,38 @@ def get_model(
         # Use pre wrap hook to handle PEFT transformation
         model, peft_class = peft_pre_wrap_hook(args, model, peft_class)
 
-    # Set tensor model parallel attributes if not set
-    # In case pre_wrap_hook augmented the model (e.g. adding PEFT adapters)
-    for model_module in model:
-        for param in model_module.parameters():
-            tensor_parallel.set_defaults_if_not_set_tensor_model_parallel_attributes(param)
-    # Print number of parameters.
-    num_parameters = sum([sum([p.nelement() for p in model_module.parameters()]) for model_module in model])
-    if mpu.get_data_parallel_rank() == 0 and mpu.get_context_parallel_rank() == 0:
-        print(
-            " > number of parameters on (tensor, pipeline) model parallel rank ({}, {}): {}".format(
-                mpu.get_tensor_model_parallel_rank(),
-                mpu.get_pipeline_model_parallel_rank(),
-                num_parameters,
-            ),
-            flush=True,
+    run_config = get_run_config()
+    config = get_model_config(model[0])
+    pg_collection = get_module_process_groups().get_language_model_collection()
+    image_encoder = getattr(model_config, "image_encoder", None)
+
+    def prepare_encoder(chunks):
+        prepare_encoder_hetero_dp(
+            chunks, args, pg_collection.tp,
+            image_encoder_replicated=image_encoder.tensor_model_parallel_size == 1,
         )
 
-    # GPU allocation.
-    # For FSDP2, we don't allocate GPU memory here. We allocate GPU memory
-    # in the fully_shard function of FSDP2 instead.
-    if not (args.use_torch_fsdp2 and args.use_cpu_initialization) and not args.init_model_with_meta_device:
-        for model_module in model:
-            model_module.cuda(torch.cuda.current_device())
-
-    # Fp16 conversion.
-    if args.fp16 or args.bf16:
-        config = get_model_config(model[0])
-        model = [Float16Module(config, model_module) for model_module in model]
-        if config.use_fp32_dtype_for_param_pattern:
-            print_rank_0("> model param_dtypes:")
-            print_module_param_dtypes(model[0])
-
-    # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
-    if args.init_model_with_meta_device and not args.use_torch_fsdp2 and not args.use_megatron_fsdp:
-        # for model_module in model:
-        model = [
-            _to_empty_preserving_parameter_attributes(model_module, device=torch.device("cuda"))
-            for model_module in model
-        ]
-
-    # Before TE2.x: The model_module.bfloat16()/model_module.half() above will call the inplace
-    #               copy of TE's Float8Tensor, which will write an unwanted value (amax calculated
-    #               from the current fp8 param) to its amax_history. The below function will correct
-    #               the amax_history back.
-    # After TE2.x: Below function is an empty function and does nothing.
-    correct_amax_history_if_needed(model)
-
-    if wrap_with_ddp:
-        run_config = get_run_config()
-        pg_collection = get_module_process_groups().get_language_model_collection()
-        # A TP1 vision model is replicated across language TP ranks even
-        # when encoder work is not distributed among those ranks.
-        image_encoder = getattr(model_config, "image_encoder", None)
-        if image_encoder is not None:
-            prepare_encoder_hetero_dp(
-                model, args, pg_collection.tp,
-                image_encoder_replicated=image_encoder.tensor_model_parallel_size == 1,
-            )
-        model = _ddp_wrap(
-            model,
-            data_parallel_random_init=run_config.rng.data_parallel_random_init,
-            ddp_config=run_config.ddp,
-            overlap_param_gather_with_optimizer_step=run_config.optimizer.overlap_param_gather_with_optimizer_step,
-            use_megatron_fsdp=run_config.ddp.use_megatron_fsdp,
-            use_torch_fsdp2=args.use_torch_fsdp2,
-            pg_collection=pg_collection,
-            use_layer_wise_distributed_optimizer=run_config.optimizer.use_layer_wise_distributed_optimizer,
-            layer_wise_param_layout=run_config.optimizer.layer_wise_param_layout,
-        )
+    # CPU-initialized LF models still train on CUDA unless FSDP owns placement.
+    fsdp = args.use_torch_fsdp2 or run_config.ddp.use_megatron_fsdp
+    model = prepare_existing_model_chunks_for_distributed_training(
+        model,
+        transformer_config=config,
+        pg_collection=pg_collection,
+        ddp_config=run_config.ddp,
+        wrap_with_ddp=wrap_with_ddp,
+        data_parallel_random_init=run_config.rng.data_parallel_random_init,
+        overlap_param_gather_with_optimizer_step=run_config.optimizer.overlap_param_gather_with_optimizer_step,
+        use_megatron_fsdp=run_config.ddp.use_megatron_fsdp,
+        use_torch_fsdp2=args.use_torch_fsdp2,
+        use_layer_wise_distributed_optimizer=run_config.optimizer.use_layer_wise_distributed_optimizer,
+        layer_wise_param_layout=run_config.optimizer.layer_wise_param_layout,
+        device="cuda" if config.use_cpu_initialization and not fsdp else None,
+        materialize_meta=_to_empty_preserving_parameter_attributes,
+        pre_ddp_hook=prepare_encoder if image_encoder is not None else None,
+    )
+    if (config.fp16 or config.bf16) and config.use_fp32_dtype_for_param_pattern:
+        print_rank_0("> model param_dtypes:")
+        print_module_param_dtypes(model[0])
 
     return model, peft_class
 
