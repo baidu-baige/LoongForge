@@ -22,7 +22,7 @@ from megatron.training.arguments import validate_args
 from megatron.training.utils import warn_rank_0
 from omegaconf import DictConfig
 
-from loongforge.data.llm.sft_dataset_config import get_default_sft_dataset_config
+from loongforge.data.llm.sft_dataset_config import get_default_sft_dataset_config, uses_presplit_sft_data
 from loongforge.engines.megatron import (
     convert_custom_pipeline_to_layout,
     get_device_arch_version,
@@ -477,7 +477,7 @@ def _add_recipe_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     group.add_argument(
         "--sft-chunkpipe-mode",
         action="store_true",
-        help="Schedule pre-split SFT rows and reconstruct each complete source before decoding.",
+        help="Pre-split raw SFT data during preprocessing. Saved pre-split datasets are detected automatically.",
     )
     return parser
 
@@ -1010,6 +1010,22 @@ def _validate_extra_sft_args(args, config):
                 raise ValueError("Fused DSA ChunkPipe SFT requires DeepSeek and a non-SM80 backend.")
         if args.sft_data_streaming:
             raise ValueError("ChunkPipe SFT requires mappable data.")
+        if args.is_tokenized_data:
+            presplit = uses_presplit_sft_data(
+                args.data_path, (args.train_data_path, args.valid_data_path, args.test_data_path)
+            )
+            if presplit and not args.sft_chunkpipe_mode:
+                print_rank_0("Detected saved pre-split ChunkPipe SFT rows.", args.rank)
+                args.sft_chunkpipe_mode = True
+        if args.sft_chunkpipe_mode:
+            if (
+                args.chunksize is None
+                or getattr(args, "rampup_batch_size", None)
+                or getattr(args, "step_batch_size_schedule", None)
+            ):
+                raise ValueError("Pre-split SFT requires --chunksize and a fixed global batch over mappable data.")
+            if args.sft_data_mix_strategy != "concat":
+                raise ValueError("Pre-split SFT requires concatenation to keep source group rows adjacent.")
         if getattr(args, "chunkpipe_streaming_p2p", None) is None:
             args.chunkpipe_streaming_p2p = (
                 args.pipeline_model_parallel_size > 1 and not is_kimi and not args.use_dsa_fused

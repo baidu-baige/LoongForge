@@ -101,6 +101,20 @@ def reconstruct_presplit_group(
         widths.append(valid_width)
     if not all(width == chunksize for width in widths[:-1]) or not 0 < widths[-1] <= chunksize:
         raise ValueError("Invalid logical lengths in a pre-split SFT source group.")
+    # Legacy long groups marked the entire physical tail valid, even when its
+    # padding reached past the configured maximum logical source length.
+    attention_widths = widths.copy()
+    overflow = sum(widths) - seq_length
+    if overflow > 0 and size > 1 and recorded_widths[0] is None and overflow < widths[-1]:
+        last = rows[-1]
+        tail = slice(widths[-1] - overflow, widths[-1])
+        if (
+            not torch.all(last["input_ids"][:, tail] == pad_id)
+            or not torch.all(last["labels"][:, tail] == IGNORE_INDEX)
+            or ("loss_mask" in last and last["loss_mask"][:, tail].any())
+        ):
+            raise ValueError("Pre-split SFT source has non-padding tokens beyond the configured sequence length.")
+        widths[-1] -= overflow
     if any(int(row["chunk_group_size"].item()) != size for row in rows) or sum(widths) > seq_length:
         raise ValueError("Pre-split SFT group size does not match the sampler or the configured sequence length.")
     recorded_tokens = rows[0]["group_total_tokens"]
@@ -134,10 +148,10 @@ def reconstruct_presplit_group(
     if not eod_mask_loss:
         bridge_fields.append(("loss_mask", join("loss_mask"), 0))
     offset = 0
-    for row, width in zip(rows, widths, strict=True):
+    for row, width, attention_width in zip(rows, widths, attention_widths, strict=True):
         if row["input_ids"].shape != (1, chunksize + mtp_layers):
             raise ValueError("Pre-split SFT rows have a different base or MTP bridge width.")
-        if not torch.all(row["attention_mask"][:, width:] == 0):
+        if not torch.all(row["attention_mask"][:, attention_width:] == 0):
             raise ValueError("Pre-split SFT tail and bridge must be marked as padding.")
         offset += width
         for key, joined, fill in bridge_fields:

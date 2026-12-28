@@ -24,6 +24,7 @@ from loongforge.engines.megatron import get_args, get_model_config, get_tokenize
 from loongforge.data import constants
 from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.data.llm.sft_data_collator import DataCollatorForSupervisedDataset
+from loongforge.data.llm.sft_dataset_config import PRESPLIT_SFT_FIELDS
 from loongforge.engines.megatron.tokenizer import AutoTokenizerFromHF
 from loongforge.engines.megatron.checkpointing import get_checkpoint_name, read_tracker_iteration
 
@@ -805,8 +806,7 @@ def _build_cylic_iterator(
     else:
         # build distribued sampler for non-streaming dataset
         if presplit_chunks:
-            required = {"chunk_group_size", "group_total_tokens"}
-            if not required.issubset(dataset.column_names):
+            if not PRESPLIT_SFT_FIELDS.issubset(dataset.column_names):
                 raise ValueError(
                     "Pre-split SFT requires source group sizes and token counts. "
                     "Regenerate tokenized data with the current ChunkPipe format."

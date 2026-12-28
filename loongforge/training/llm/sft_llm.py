@@ -375,13 +375,6 @@ def sft_llm_trainer(train_args):
             raise ValueError("ChunkPipe SFT with different attention and expert DP sizes requires non-interleaved PP.")
         if train_args.legacy_reporting_loss_reduction or train_args.dataloader_save is not None:
             raise ValueError("Packed ChunkPipe SFT requires current loss reporting and iteration-level data resume.")
-        if train_args.sft_chunkpipe_mode:
-            if (
-                train_args.chunksize is None or train_args.sft_data_streaming
-                or getattr(train_args, "rampup_batch_size", None)
-                or getattr(train_args, "step_batch_size_schedule", None)
-            ):
-                raise ValueError("Pre-split SFT requires --chunksize and a fixed global batch over mappable data.")
         # LF model classes own their layer specs and checkpoint key compatibility.
         # Generic families can use the MCore builder without losing custom behavior.
         if not _chunkpipe_uses_lf_model(train_args, is_kimi):
