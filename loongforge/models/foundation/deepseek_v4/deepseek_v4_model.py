@@ -29,6 +29,7 @@ from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
 from loongforge.models.utils import import_module
 from loongforge.models.foundation.base import BaseGPTModel
 from .deepseek_v4_config import DeepseekV4Config
+from .packed_csa import packed_flash_mla
 
 
 def _with_clamped_shared_expert(mlp: partial) -> partial:
@@ -40,10 +41,22 @@ def _with_clamped_shared_expert(mlp: partial) -> partial:
     return partial(mlp.func, submodules=replace(submodules, shared_experts=shared))
 
 
+def _with_packed_flash_mla(layer) -> None:
+    attention = layer.submodules.self_attention
+    core = attention.submodules.core_attention
+    core = partial(core, submodules=replace(get_submodules(core), packed_attention=packed_flash_mla))
+    layer.submodules.self_attention = replace(
+        attention, submodules=replace(attention.submodules, core_attention=core)
+    )
+
+
 def _build_decoder_and_mtp_specs(config: DeepseekV4Config, vp_stage: int | None):
     backend = TESpecProvider()
     block = get_transformer_block_with_experimental_attention_variant_spec(config, vp_stage)
+    use_packed_flash_mla = config.dsa_kernel_backend == "none" and not config.force_unfused_dsa
     for layer in block.layer_specs:
+        if use_packed_flash_mla:
+            _with_packed_flash_mla(layer)
         submodules = layer.submodules
         if submodules.mlp.func is MoELayer:
             submodules.mlp = _with_clamped_shared_expert(submodules.mlp)
@@ -67,6 +80,8 @@ def _build_decoder_and_mtp_specs(config: DeepseekV4Config, vp_stage: int | None)
             # An MTP-only pipeline stage uses the same MoE template as dev.
             layers = get_transformer_layer_with_experimental_attention_variant_spec(config, backend)
             moe_layer = next(layer for layer in layers if layer.submodules.mlp.func is MoELayer)
+            if use_packed_flash_mla:
+                _with_packed_flash_mla(moe_layer)
             moe_layer.submodules.mlp = _with_clamped_shared_expert(moe_layer.submodules.mlp)
             backbone = replace(block, layer_specs=[moe_layer])
         mtp_block = get_gpt_mtp_block_spec_for_backend(
