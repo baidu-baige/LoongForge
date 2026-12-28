@@ -1,6 +1,26 @@
 /* LoongForge-VLDA project page. Loaded only by vlda.html, on top of style.css.
    Everything is prefixed .vl- so it cannot leak into other pages. */
 
+/* ---- Acceptance announcement ---- */
+.vl-venue {
+  display: inline-block;
+  margin-top: 1.5rem;
+  padding: .65rem 1.25rem;
+  border: 1px solid #C7D2FE;
+  border-radius: 1rem;
+  background: #EEF2FF;
+  color: #4338CA;
+  font-size: clamp(1.125rem, 2.5vw, 1.5rem);
+  font-weight: 800;
+  line-height: 1.4;
+}
+
+.dark .vl-venue {
+  border-color: #4F46E5;
+  background: #1E1B4B;
+  color: #C7D2FE;
+}
+
 /* ---- Hero extras ---- */
 .vl-authors {
   display: flex;
