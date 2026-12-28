@@ -19,7 +19,6 @@ from megatron.core.transformer.multi_token_prediction import get_mtp_ranks
 
 from megatron.core import mpu, tensor_parallel
 from megatron.core.enums import ModelType
-from megatron.core.optimizer.clip_grads import set_legacy_scalar_grad_norm
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
@@ -379,9 +378,6 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
                 "packed_seq_params",
             )
         )
-
-        if args.training_phase == TrainingPhase.SFT and getattr(model_config, "image_encoder", None) is not None:
-            set_legacy_scalar_grad_norm(packed_seq_params is None)
 
         dump_model_input_example_once(
             tokens, labels, attn_mask, cu_lengths, packed_seq_params,

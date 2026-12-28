@@ -24,7 +24,6 @@ except ImportError:
 from megatron.training.log_handler import CustomHandler
 
 from typing import Optional
-from megatron.core.optimizer.clip_grads import set_legacy_scalar_grad_norm
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 
 # Make default logging level INFO, but filter out all log messages not from MCore.
@@ -944,15 +943,6 @@ def setup_model_and_optimizer(
     train_state = get_train_state()
     timers = get_timers()
     model_config = global_vars.get_model_config()
-    kind = getattr(model_config, "model_type", None)
-    set_legacy_scalar_grad_norm(
-        args.training_phase == TrainingPhase.SFT
-        or (
-            args.training_phase == TrainingPhase.PRETRAIN
-            and kind not in ("omni", "mimo")
-            and (getattr(model_config, "image_encoder", None) is not None or kind == "llava_ov_1_5")
-        )
-    )
 
     def provider_with_freeze(*p_args, **p_kwargs):
         m = model_provider_func(*p_args, **p_kwargs)
@@ -967,6 +957,16 @@ def setup_model_and_optimizer(
 
     run_config = get_run_config()
     config = run_config.optimizer
+    # Choose once per optimizer. Validation and mixed offline packs must not
+    # change how a training step rounds its norm based on the last microbatch.
+    kind = getattr(model_config, "model_type", None)
+    has_vision = getattr(model_config, "image_encoder", None) is not None
+    if args.training_phase == TrainingPhase.SFT:
+        config.legacy_scalar_grad_norm = not (
+            has_vision and (args.packing_sft_data or args.packing_pretrain_data)
+        )
+    elif args.training_phase == TrainingPhase.PRETRAIN:
+        config.legacy_scalar_grad_norm = kind not in ("omni", "mimo") and (has_vision or kind == "llava_ov_1_5")
     config.timers = timers
     config_overrides = get_standard_config_overrides(config)
     if getattr(args, "force_all_weight_decay", None):
