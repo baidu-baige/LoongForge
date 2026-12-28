@@ -166,7 +166,7 @@ def save_hf_checkpoint_online(
     parser = Parser(args)
 
     # Get parallel config
-    parallel_config = parser.get_parallel_config()
+    parallel_config = parser.get_parallel_config(model=model)
 
     print_rank_0(f"Model type: {parser.type}")
 

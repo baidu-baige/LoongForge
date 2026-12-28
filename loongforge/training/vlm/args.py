@@ -304,7 +304,8 @@ def add_vlm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--encoder-tensor-model-parallel-size",
         type=int,
         default=None,
-        help="Encoder Tensor Model Parallel Size for Heterogeneous TP Training.",
+        help="Image encoder TP size. Defaults to the model component or inherited training TP. "
+             "An explicit model.image_encoder.tensor_model_parallel_size must agree.",
     )
 
     # Encoder heterogeneous data parallelism

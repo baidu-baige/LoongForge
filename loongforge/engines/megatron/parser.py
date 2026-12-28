@@ -145,6 +145,20 @@ def load_and_merge_config(config_path, config_name, hydra_overrides):
         raise
 
 
+def _apply_image_encoder_tp(args: argparse.Namespace, component: DictConfig) -> None:
+    requested = args.encoder_tensor_model_parallel_size
+    configured = component.get("tensor_model_parallel_size")
+    if requested is not None:
+        if configured is not None and configured != requested:
+            raise ValueError(
+                f"--encoder-tensor-model-parallel-size={requested} conflicts with "
+                f"model.image_encoder.tensor_model_parallel_size={configured}."
+            )
+        args.tensor_model_parallel_size = requested
+    if args.tensor_model_parallel_size is None or args.tensor_model_parallel_size < 1:
+        raise ValueError("Image encoder TP must be positive.")
+
+
 def parse_arguments(
     extra_args_provider=None,
     validate_extra_args_provider=None,
@@ -210,12 +224,24 @@ def parse_arguments(
             if name != "foundation":
                 component_args.custom_pipeline_recompute_layers = None
             apply_model_config_args(component_args, hydra_cfg, inherited_by=component)
+            if name == "image_encoder":
+                _apply_image_encoder_tp(component_args, component)
             validate(component_args, component, name)
             args_dict[name] = component_args
 
         if "foundation" not in args_dict:
             raise ValueError("args_dict does not contain 'foundation'")
         args = args_dict["foundation"]
+        if "image_encoder" in args_dict:
+            encoder_tp = args_dict["image_encoder"].tensor_model_parallel_size
+            if args.tensor_model_parallel_size % encoder_tp:
+                raise ValueError(
+                    f"Image encoder TP ({encoder_tp}) must divide "
+                    f"decoder TP ({args.tensor_model_parallel_size})."
+                )
+            if encoder_tp != 1 and (args.enable_encoder_hetero_dp or args.enable_full_hetero_dp):
+                raise ValueError("Image encoder TP must be 1 with heterogeneous data parallelism.")
+            args.encoder_tensor_model_parallel_size = encoder_tp
         set_args_dict(args_dict)
     elif args.model_family in constants.get_all_model_families():
         validate(args, hydra_cfg)

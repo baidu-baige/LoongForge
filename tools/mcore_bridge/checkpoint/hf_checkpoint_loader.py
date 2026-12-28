@@ -22,29 +22,6 @@ from mcore_checkpoint_convert.utils.utils import get_etp_map
 from mcore_checkpoint_convert.utils.config_utils import get_yaml_config
 
 
-def _model_encoder_tp_size(model) -> int | None:
-    """Read the effective encoder TP size from the online model configuration."""
-    try:
-        from loongforge.engines.megatron.utils.global_vars import get_model_config
-
-        model_config = get_model_config()
-    except ImportError:
-        model_config = None
-
-    image_config = getattr(model_config, "image_encoder", None)
-    encoder_tp_size = getattr(image_config, "tensor_model_parallel_size", None)
-    if encoder_tp_size is not None:
-        return int(encoder_tp_size)
-
-    for module in unwrap_model(model):
-        encoder = getattr(module, "encoder_model", None)
-        encoder_config = getattr(getattr(encoder, "config", None), "image_encoder", None)
-        encoder_tp_size = getattr(encoder_config, "tensor_model_parallel_size", None)
-        if encoder_tp_size is not None:
-            return int(encoder_tp_size)
-    return None
-
-
 def _is_hf_checkpoint(checkpoint_path: str) -> bool:
     """
     Detect if checkpoint is in HF format
@@ -186,12 +163,7 @@ def load_hf_checkpoint_online(
     parser = Parser(args)
 
     # Get parallel config
-    parallel_config = parser.get_parallel_config()
-    if parallel_config.encoder_tp_size is None:
-        encoder_tp_size = _model_encoder_tp_size(model)
-        if encoder_tp_size is not None:
-            parallel_config.encoder_tp_size = encoder_tp_size
-            print_rank_0(f"Encoder TP resolved from model config: {encoder_tp_size}")
+    parallel_config = parser.get_parallel_config(model=model)
 
     print_rank_0(f"Model type: {parser.type}")
 
