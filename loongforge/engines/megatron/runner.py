@@ -36,6 +36,7 @@ import time
 _TRAIN_START_TIME = time.time()
 import torch
 from collections import OrderedDict
+from . import wandb_checkpoint
 from .checkpointing import load_checkpoint, _load_checkpoint_from_path
 from megatron.core import mpu
 from megatron.core.utils import (
@@ -1095,7 +1096,7 @@ def setup_model_and_optimizer(
         timers("load-checkpoint", log_level=0).start(barrier=True)
         # Offline checkpoint loading (pre-converted sharded checkpoint)
         skip_load_to_model_and_opt = HAVE_FSDP2 and args.use_torch_fsdp2 and args.ckpt_format == "torch_dist"
-        if peft_class is None and not args.wandb_project:
+        if peft_class is None:
             groups = get_module_process_groups().get_language_model_collection()
             train_state.iteration, train_state.num_floating_point_operations_so_far = load_native_checkpoint(
                 model,
@@ -1105,6 +1106,11 @@ def setup_model_and_optimizer(
                 restore_training_state=True,
                 record_finetune=True,
                 legacy_add_position_embedding=False,
+                on_load_success=(
+                    wandb_checkpoint.on_load_checkpoint_success
+                    if args.wandb_project and (not torch.distributed.is_initialized() or is_last_rank())
+                    else None
+                ),
                 skip_load_to_model_and_opt=skip_load_to_model_and_opt,
                 tp_group=groups.tp,
                 pp_group=groups.pp,
