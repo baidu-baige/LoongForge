@@ -828,3 +828,86 @@ def test_move_eef_rejects_same_axis_abs_and_delta_independent_of_key_order(rgb_l
     assert ok_res["outcome"] == "reached"
     assert float(tools.obs.arms["left"].eef_pos[0]) == pytest.approx(0.15, abs=1e-4)
     assert float(tools.obs.arms["left"].eef_pos[2]) == pytest.approx(float(initial_pos[2]) + 0.02, abs=1e-4)
+
+
+def test_controller_joint_unwrap_and_canonical_ik_recovery() -> None:
+    from loongforge.embodied.agent.embodiments.robodojo.controller import _canonicalize_joints
+
+    lo = np.array([-10.0, -10.0, -10.0, -10.0, -10.0, -3.14])
+    hi = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 3.14])
+    cur = np.array([1.46, 0.72, 0.60, -1.06, 1.09, -2.87])
+    # Respect periodic limits: j1/j4 shift -2*pi, j6 stays at +3.01 since -3.27 < -3.14.
+    goal = np.array([2 * np.pi, 0.72, 0.60, -1.06 + 2 * np.pi, 1.09, 3.01])
+    assert np.allclose(_canonicalize_joints(goal, cur, (lo, hi)), [0.0, 0.72, 0.60, -1.06, 1.09, 3.01], atol=1e-6)
+
+    names = [f"joint{i}" for i in range(1, 7)]
+    limits_obj = SimpleNamespace(joint_names=names, position=np.stack([lo, hi], axis=0))
+    mp = SimpleNamespace(kinematics=SimpleNamespace(get_joint_limits=lambda: limits_obj))
+    robot = SimpleNamespace(robot_name="right", entity_origin_pose=[0.3, -0.45, 0.765, 0.707, 0.0, 0.0, 0.707])
+    cur_pose = (np.array([0.2, -0.1, 0.9]), np.array(rd_pose.TOP_DOWN_QUAT_XYZW))
+    tgt_pose = (np.array([0.3, -0.2, 0.92]), rd_pose.angles_to_quat_xyzw(90.0, 0.0, 0.0))
+
+    def _run(planner, start_q):
+        mgr = SimpleNamespace(
+            planner={"right": planner} if planner is not None else {},
+            get_robot_by_arm_name=lambda _: robot,
+            get_joint=lambda r, env_idx_list: {env_idx_list[0]: start_q.copy()},
+            solve_ik=lambda **_: {"status": "Success", "joint_value": [2 * np.pi, 0, 0, 0, 0, 0]},
+        )
+        return RoboDojoController._plan_arm(SimpleNamespace(robot_manager=mgr), "right", tgt_pose, cur_pose, start_q)
+
+    def _planner(plan_fn, ik_fn=None, pj_fn=None):
+        ns = SimpleNamespace(active_joints_name=names, motion_planner=mp, plan_path=plan_fn)
+        if ik_fn is not None:
+            ns.solve_ik_to_joint = ik_fn
+        if pj_fn is not None:
+            ns.plan_joint = pj_fn
+        return ns
+
+    ok_joint = lambda s, g: {"status": "Success", "position": np.stack([s, g], axis=0)}
+    q0 = np.array([1.46, 0.72, 0.60, -1.06, 1.09, 1.34])
+
+    # 1) Wrapped plan_path (+2*pi) -> unwrapped cleanly via plan_joint without calling IK.
+    ik_calls = []
+    p1 = _planner(
+        lambda q, *a, **k: {"status": "Success", "position": np.stack([q, [2 * np.pi, 0, 0, 0, 0, 0]])},
+        lambda *a, **k: ik_calls.append(1) or {"status": "Fail"},
+        ok_joint,
+    )
+    path, err, mid = _run(p1, q0)
+    assert err is None and not mid and np.allclose(path[-1], 0.0, atol=1e-6) and not ik_calls
+
+    # 2) plan_path Fail + first IK branch fails plan_joint -> second IK branch succeeds & unwraps.
+    ik_seq = iter([[3.0, 2.0, 5.1, -5.5, 0.0, -3.0], [2 * np.pi, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    p2 = _planner(
+        lambda *a, **k: {"status": "Fail"},
+        lambda *a, **k: {"status": "Success", "joint_value": next(ik_seq)},
+        lambda s, g: {"status": "Fail"} if abs(g[5] + 3.0) < 0.1 else ok_joint(s, g),
+    )
+    path, err, mid = _run(p2, q0)
+    assert err is None and not mid and np.allclose(path[-1], 0.0, atol=1e-6)
+
+    # 3) Elbow drifted past pi (j3=4.45): nearest 2*pi (+2*pi) collides -> falls back to principal 0.0.
+    q_drift = np.array([-0.81, 2.83, 4.45, -2.23, -0.21, -0.98])
+    pj_goals = []
+    p3 = _planner(
+        lambda *a, **k: {"status": "Fail"},
+        lambda *a, **k: {"status": "Success", "joint_value": [2 * np.pi, 0, 0, 0, 0, 0]},
+        lambda s, g: (pj_goals.append(g.copy()), {"status": "Fail"} if g[2] > 3.5 else ok_joint(s, g))[1],
+    )
+    path, err, mid = _run(p3, q_drift)
+    assert err is None and not mid and len(pj_goals) == 2 and np.allclose(path[-1], 0.0, atol=1e-6)
+
+    # 4) solve_ik-only manager (no planner) also unwraps +2*pi.
+    path, err, mid = _run(None, q0)
+    assert err is None and not mid and np.allclose(path[-1], 0.0, atol=1e-6)
+
+    # 5) Normal short move invokes neither plan_joint nor solve_ik_to_joint.
+    extra = []
+    p5 = _planner(
+        lambda q, *a, **k: {"status": "Success", "position": np.stack([q, q + 0.2])},
+        lambda *a, **k: extra.append("ik") or {"status": "Fail"},
+        lambda *a, **k: extra.append("pj") or {"status": "Fail"},
+    )
+    path, err, mid = _run(p5, q0)
+    assert err is None and not mid and np.allclose(path[-1], q0 + 0.2) and not extra

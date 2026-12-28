@@ -4,14 +4,16 @@
 """Closed-loop bimanual motion controller for RoboDojo's dual ARX X5 rig.
 
 Plans collision-checked Cartesian paths via RoboDojo's CuRobo planner (with IK
-fallback when a planner is unavailable), resamples trajectories at the tracked
-per-step joint speed limit so the Isaac Sim position controller tracks cleanly,
-and sequences gripper opening/closing after arm arrival.
+fallback when a planner is unavailable), canonicalizes revolute joint targets
+across 2*pi periods to prevent 360-degree wind-up spins, resamples trajectories
+at the tracked per-step joint speed limit so the Isaac Sim position controller
+tracks cleanly, and sequences gripper opening/closing after arm arrival.
 """
 
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -29,6 +31,9 @@ from loongforge.embodied.agent.embodiments.robodojo.pose import (
 DEFAULT_TRACKED_ARM_STEP_RAD = 0.05
 DEFAULT_GRIPPER_DWELL_STEP = 0.18
 DEFAULT_MAX_DURATION_S = 10.0
+_TWO_PI = 2.0 * math.pi
+_JOINT_GOAL_TOL_RAD = 0.05
+_IK_CANONICAL_ATTEMPTS = 3
 
 
 def _resample_path(path: np.ndarray, steps: int) -> np.ndarray:
@@ -59,6 +64,143 @@ def _extract_path_positions(plan_result: Mapping[str, Any]) -> Optional[np.ndarr
     if arr.ndim != 2 or arr.shape[0] == 0 or not np.isfinite(arr).all():
         return None
     return arr
+
+
+def _max_joint_travel(path: np.ndarray) -> float:
+    """Maximum per-joint cumulative travel (rad) along an ``(N, D)`` path."""
+    return 0.0 if len(path) <= 1 else float(np.max(np.sum(np.abs(np.diff(path, axis=0)), axis=0)))
+
+
+def _canonicalize_joints(
+    goal_q: np.ndarray,
+    ref_q: np.ndarray,
+    limits: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> np.ndarray:
+    """Shift revolute joints by integer multiples of ``2*pi`` closest to ``ref_q`` within ``limits``."""
+    goal = np.asarray(goal_q, dtype=np.float64).reshape(-1)
+    ref = np.asarray(ref_q, dtype=np.float64).reshape(-1)
+    if goal.shape != ref.shape or not (np.isfinite(goal).all() and np.isfinite(ref).all()):
+        return goal.copy()
+    k = np.round((ref - goal) / _TWO_PI)
+    if limits is not None:
+        lo, hi = limits
+        k_min, k_max = np.ceil((lo - goal) / _TWO_PI), np.floor((hi - goal) / _TWO_PI)
+        k = np.where(k_min <= k_max, np.clip(k, k_min, k_max), 0.0)
+    return goal + k * _TWO_PI
+
+
+def _joint_limits(planner: Any, n_joints: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Read active-arm ``(lower, upper)`` joint limits from CuRobo kinematics when available."""
+    try:
+        jl = planner.motion_planner.kinematics.get_joint_limits()
+        pos = jl.position.detach().cpu().numpy() if hasattr(jl.position, "detach") else jl.position
+        arr = np.asarray(pos, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] != 2:
+            return None
+        names = list(getattr(jl, "joint_names", None) or [])
+        active = list(getattr(planner, "active_joints_name", None) or [])
+        idx: Any = (
+            [names.index(n) for n in active]
+            if len(active) == n_joints and all(n in names for n in active)
+            else slice(None, n_joints)
+        )
+        lo, hi = arr[0, idx], arr[1, idx]
+        if lo.shape == (n_joints,) and np.isfinite(lo).all() and np.isfinite(hi).all() and np.all(lo <= hi):
+            return lo.copy(), hi.copy()
+    except Exception:
+        return None
+    return None
+
+
+def _plan_joint_unwrapped(
+    planner: Any,
+    start_q: np.ndarray,
+    goal_q: np.ndarray,
+    limits: Optional[Tuple[np.ndarray, np.ndarray]],
+    *,
+    skip_goal: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Plan a C-space path to the nearest ``2*pi`` equivalent, falling back to the principal branch."""
+    if not hasattr(planner, "plan_joint"):
+        return None
+    seen: List[np.ndarray] = [skip_goal] if skip_goal is not None else []
+    for ref in (start_q, np.zeros_like(goal_q)):
+        cand = _canonicalize_joints(goal_q, ref, limits)
+        if any(np.allclose(cand, prev, atol=1e-6) for prev in seen):
+            continue
+        seen.append(cand)
+        try:
+            path = _extract_path_positions(planner.plan_joint(start_q, cand))
+        except Exception:
+            continue
+        if path is not None and path.shape[1] == cand.shape[0] and float(np.max(np.abs(path[-1] - cand))) <= _JOINT_GOAL_TOL_RAD:
+            return path
+    return None
+
+
+def _plan_canonical_ik(
+    planner: Any,
+    robot: Any,
+    start_q: np.ndarray,
+    flange_pose: np.ndarray,
+    limits: Optional[Tuple[np.ndarray, np.ndarray]],
+) -> Optional[np.ndarray]:
+    """Solve IK, unwrap ``2*pi`` periods around ``start_q``, and plan a collision-checked C-space path."""
+    if not (hasattr(planner, "solve_ik_to_joint") and hasattr(planner, "plan_joint")):
+        return None
+    tried: List[np.ndarray] = []
+    for _ in range(_IK_CANONICAL_ATTEMPTS):
+        try:
+            ik = planner.solve_ik_to_joint(
+                start_q, flange_pose.tolist(), real_robot_pose=copy.deepcopy(robot.entity_origin_pose)
+            )
+        except Exception:
+            return None
+        if not isinstance(ik, Mapping) or ik.get("status") != "Success" or ik.get("joint_value") is None:
+            return None
+        goal_q = np.asarray(ik["joint_value"], dtype=np.float64).reshape(-1)
+        if goal_q.shape != start_q.shape or not np.isfinite(goal_q).all():
+            return None
+        q_near = _canonicalize_joints(goal_q, start_q, limits)
+        if any(np.allclose(q_near, prev, atol=1e-4) for prev in tried):
+            continue
+        tried.append(q_near)
+        path = _plan_joint_unwrapped(planner, start_q, q_near, limits)
+        if path is not None:
+            return path
+    return None
+
+
+def _plan_single_pose(
+    planner: Any,
+    robot: Any,
+    start_q: np.ndarray,
+    flange_pose: np.ndarray,
+    limits: Optional[Tuple[np.ndarray, np.ndarray]],
+) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """Plan one Cartesian pose with CuRobo, unwrapping ``2*pi`` wind-up and recovering wrap-induced fails."""
+    result = planner.plan_path(
+        start_q, flange_pose.tolist(), real_robot_pose=copy.deepcopy(robot.entity_origin_pose)
+    )
+    path = _extract_path_positions(result)
+    if path is not None:
+        if path.shape[1] == start_q.shape[0]:
+            q_near = _canonicalize_joints(path[-1], start_q, limits)
+            if not np.allclose(q_near, path[-1], atol=1e-6):
+                unwrapped = _plan_joint_unwrapped(planner, start_q, q_near, limits, skip_goal=path[-1])
+                if unwrapped is not None and _max_joint_travel(unwrapped) < _max_joint_travel(path):
+                    path = unwrapped
+            if _max_joint_travel(path) > math.pi:
+                ik_path = _plan_canonical_ik(planner, robot, start_q, flange_pose, limits)
+                if ik_path is not None and _max_joint_travel(ik_path) < _max_joint_travel(path):
+                    path = ik_path
+        return path, None
+
+    ik_path = _plan_canonical_ik(planner, robot, start_q, flange_pose, limits)
+    if ik_path is not None:
+        return ik_path, None
+    status = result.get("status", "Failed") if isinstance(result, Mapping) else "Failed"
+    return None, str(status)
 
 
 class RoboDojoController:
@@ -233,9 +375,7 @@ class RoboDojoController:
         for path in paths.values():
             if len(path) <= 1:
                 continue
-            diffs = np.abs(np.diff(path, axis=0))
-            joint_travel = np.sum(diffs, axis=0)
-            steps = int(np.ceil(float(np.max(joint_travel)) / self.arm_step_rad))
+            steps = int(np.ceil(_max_joint_travel(path) / self.arm_step_rad))
             needed = max(needed, steps)
         return needed
 
@@ -265,25 +405,21 @@ class RoboDojoController:
         pos, quat = target_pose
         flange_pose = np.concatenate([grasp_to_flange_xyzw(pos, quat), xyzw_to_wxyz(quat)])
         robot = manager.get_robot_by_arm_name(f"{arm}_arm")
-        live_qpos = current_qpos
+        n_joints = int(np.asarray(current_qpos).size)
+        live_qpos = np.asarray(current_qpos, dtype=np.float64).reshape(-1)
         if hasattr(manager, "get_joint"):
             try:
                 live = manager.get_joint(robot, env_idx_list=[env_idx])[env_idx]
                 if live is not None:
-                    live_qpos = np.asarray(live, dtype=np.float64)
+                    live_qpos = np.asarray(live, dtype=np.float64).reshape(-1)[:n_joints]
             except Exception:
                 pass
         planner = getattr(manager, "planner", {}).get(robot.robot_name)
+        limits = _joint_limits(planner, n_joints) if planner is not None else None
         if planner is not None and hasattr(planner, "plan_path"):
-            result = planner.plan_path(
-                live_qpos,
-                flange_pose.tolist(),
-                real_robot_pose=copy.deepcopy(robot.entity_origin_pose),
-            )
-            path = _extract_path_positions(result)
+            path, status = _plan_single_pose(planner, robot, live_qpos, flange_pose, limits)
             if path is not None:
                 return path, None, False
-            status = result.get("status", "Failed") if isinstance(result, Mapping) else "Failed"
 
             cur_pos, cur_quat = current_pose
             # The normalized sum of unit quaternions on the same hemisphere is their SLERP midpoint.
@@ -292,22 +428,18 @@ class RoboDojoController:
             mid_wxyz = start + (goal if np.dot(start, goal) >= 0 else -goal)
             mid_wxyz /= np.linalg.norm(mid_wxyz)
             mid_pos = grasp_to_flange_xyzw((cur_pos + pos) / 2, wxyz_to_xyzw(mid_wxyz))
-            midpoint_result = planner.plan_path(
-                live_qpos,
-                np.concatenate([mid_pos, mid_wxyz]).tolist(),
-                real_robot_pose=copy.deepcopy(robot.entity_origin_pose),
+            path, midpoint_status = _plan_single_pose(
+                planner, robot, live_qpos, np.concatenate([mid_pos, mid_wxyz]), limits
             )
-            path = _extract_path_positions(midpoint_result)
             if path is not None:
                 return path, None, True
-            midpoint_status = midpoint_result.get("status", "Failed") if isinstance(midpoint_result, Mapping) else "Failed"
             return None, f"Cartesian target (status={status}) and 50% fallback (status={midpoint_status}) failed", False
 
         if hasattr(manager, "solve_ik"):
             ik = manager.solve_ik(target_pose=flange_pose.tolist(), env_idx=env_idx, robot=robot)
             if isinstance(ik, Mapping) and ik.get("status") == "Success":
-                goal_q = np.asarray(ik["joint_value"], dtype=np.float64)
-                return np.stack([np.asarray(current_qpos, dtype=np.float64), goal_q], axis=0), None, False
+                goal_q = _canonicalize_joints(np.asarray(ik["joint_value"], dtype=np.float64), live_qpos, limits)
+                return np.stack([live_qpos, goal_q], axis=0), None, False
             return None, "target refused by IK solver", False
         return None, "has neither CuRobo planner nor IK solver", False
 
