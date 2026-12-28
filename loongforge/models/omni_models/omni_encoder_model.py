@@ -16,6 +16,7 @@ import logging
 from typing import Dict, List, Optional, Tuple, Literal
 
 import torch
+from torch.utils.checkpoint import checkpoint
 from collections import namedtuple
 from functools import partial
 from ..common import BaseMegatronModule, BaseModelConfig
@@ -349,6 +350,18 @@ class OmniEncoderModel(torch.nn.Module):
         else:
             raise ValueError("image_encoder is None, cannot set input tensor.")
 
+    @torch.no_grad()
+    def balance_packed_images(self, image_inputs, sources):
+        """Dispatch once and restore unprojected features to their document owners."""
+        features, _, _ = dp_balance_vit_encoder(
+            self.image_encoder.encode_individual_images,
+            image_inputs["images"],
+            image_inputs["image_grid_thw"],
+        )
+        sizes = [src["image_inputs"]["images"].size(0) for src in sources]
+        for src, feature in zip(sources, features.split(sizes), strict=True):
+            src["image_inputs"]["balanced_features"] = feature
+
     def image_forward(
         self,
         input_ids: torch.Tensor,
@@ -358,6 +371,7 @@ class OmniEncoderModel(torch.nn.Module):
         inference_params: Optional[Dict] = None,
         *,
         use_vit_dp_balance: bool = False,
+        balanced_features: Optional[torch.Tensor] = None,
         packed_seq_params=None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -374,7 +388,23 @@ class OmniEncoderModel(torch.nn.Module):
             packed_image_groups = self._packed_image_groups(
                 input_ids, images, image_grid_thw, packed_seq_params
             )
-        if use_vit_dp_balance:
+        if balanced_features is not None:
+            # Reentrant checkpointing replays the encoder on the document owner.
+            # This keeps BF16 gradient accumulation order and DDP hook counts
+            # independent of how many images were sent to each rank.
+            def encode(features):
+                if torch.is_grad_enabled():
+                    return self.image_encoder(images, image_grid_thw)[0]
+                return features
+
+            image_embeddings = checkpoint(
+                encode, balanced_features.detach().requires_grad_(), use_reentrant=True
+            )
+            window_index = self.image_encoder.get_window_index(image_grid_thw.cpu())[0]
+            deepstack_image_embeds = []
+            if self.image_projector is not None:
+                image_embeddings = self.image_projector(image_embeddings, window_index)
+        elif use_vit_dp_balance:
             if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
                 change_parallel_state("image_encoder")
             image_embeddings, window_index, deepstack_image_embeds = dp_balance_vit_encoder(
@@ -666,8 +696,10 @@ class OmniEncoderModel(torch.nn.Module):
         if "image" in self.encoder_modality:
             if image_inputs is not None and image_inputs["images"].shape[0] == 0:
                 image_inputs = None
-            use_vit_dp_balance = get_args().use_vit_dp_balance and all_ranks_have_vit_inputs(
-                input_embeds, image_inputs is not None,
+            use_vit_dp_balance = (
+                get_args().use_vit_dp_balance
+                and (image_inputs is None or "balanced_features" not in image_inputs)
+                and all_ranks_have_vit_inputs(input_embeds, image_inputs is not None)
             )
             if image_inputs is None and not self.encoder_modality["image"]:
                 input_embeds = self.encoder_dummy_forward(

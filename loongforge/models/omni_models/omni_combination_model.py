@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 from torch import Tensor
 from .omni_encoder_model import OmniEncoderModel
+from loongforge.data.dp_balance.vit_balance import all_ranks_have_vit_inputs
 from .utils import get_inputs_on_this_cp_rank
 from transformers.models.auto.modeling_auto import AutoModel
 from loongforge.models.common import BaseMegatronModule, BaseModelConfig
@@ -274,8 +275,7 @@ class OmniCombinationModel(BaseMegatronModule):
             # Balance the entire image batch before splitting the decoder.
             # A single-image document cannot benefit from redistribution.
             balance_vit = get_args().use_vit_dp_balance and self.add_encoder
-            packed_sources = self._split_packed_sources(
-                image_inputs=None if balance_vit else image_inputs,
+            split_args = dict(
                 video_inputs=video_inputs,
                 audio_inputs=audio_inputs,
                 input_ids=input_ids,
@@ -291,6 +291,33 @@ class OmniCombinationModel(BaseMegatronModule):
                 enable_full_hetero_dp=enable_full_hetero_dp,
                 extra_kwargs=kwargs,
             )
+            vision = getattr(self.encoder_model, "image_encoder", None) if balance_vit else None
+            if (
+                hasattr(vision, "encode_individual_images")
+                and vision.training and torch.is_grad_enabled()
+                and not vision.config.freeze
+                and not (get_args().use_torch_fsdp2 or get_args().use_megatron_fsdp)
+                and vision.config.recompute_granularity == "full"
+                and not (vision.config.hidden_dropout or vision.config.attention_dropout)
+                and not (vision.config.fp8 or vision.config.fp4)
+            ):
+                sources = self._split_packed_sources(image_inputs=image_inputs, **split_args)
+                # Every rank must take the same collective path, even with mixed or
+                # single-document batches. Only one image per document can be
+                # dispatched independently without changing its GEMM shapes.
+                eligible = bool(sources) and all(
+                    src["image_inputs"] is not None
+                    and src["image_inputs"]["image_grid_thw"].size(0) == 1
+                    for src in sources
+                )
+                if all_ranks_have_vit_inputs(input_ids, eligible):
+                    self.encoder_model.balance_packed_images(image_inputs, sources)
+                    packed_sources = sources
+                    balance_vit = False
+            if packed_sources is None:
+                packed_sources = self._split_packed_sources(
+                    image_inputs=None if balance_vit else image_inputs, **split_args
+                )
         if packed_sources is not None and not balance_vit:
             outputs = []
             for source in packed_sources:

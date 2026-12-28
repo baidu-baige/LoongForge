@@ -1403,9 +1403,19 @@ def scatter_variable_shape_embeddings(
     return recv[: batch_sizes[local_rank]]
 
 
+def _packed_vit_grad_sync(args):
+    # A pack can switch between a single graph and one graph per document.
+    # DDP cannot infer the final hook count from the previous step.
+    return (
+        args.use_vit_dp_balance and (args.packing_pretrain_data or args.packing_sft_data)
+        and not args.calculate_per_token_loss and args.pipeline_model_parallel_size == 1
+        and args.overlap_grad_reduce and not (args.use_megatron_fsdp or args.use_torch_fsdp2)
+    )
+
+
 @contextlib.contextmanager
-def _defer_full_hetero_reductions(model, config, deferred_grad_sync):
-    """Keep DDP hooks from launching a bucket before both backwards finish."""
+def _defer_grad_reductions(model, config, deferred_grad_sync):
+    """Keep DDP hooks from launching a bucket before all backward passes finish."""
     if deferred_grad_sync is None:
         yield
         return
@@ -1637,7 +1647,8 @@ def train_step(
         finalize = config.finalize_model_grads_func
         grad_sync = config.grad_sync_func
         deferred_grad_sync = None
-        if args.enable_full_hetero_dp:
+        defer_reductions = args.enable_full_hetero_dp or _packed_vit_grad_sync(args)
+        if defer_reductions:
             finalize_grads = None
 
             def defer_finalize(*args, **kwargs):
@@ -1647,7 +1658,7 @@ def train_step(
             config.finalize_model_grads_func = defer_finalize
             deferred_grad_sync, config.grad_sync_func = defer_grad_sync(grad_sync, model)
         try:
-            with _defer_full_hetero_reductions(model, config, deferred_grad_sync):
+            with _defer_grad_reductions(model, config, deferred_grad_sync):
                 losses_reduced = forward_backward_func(
                     forward_step_func=forward_step_func,
                     data_iterator=data_iterator,
@@ -1659,8 +1670,11 @@ def train_step(
                     forward_only=False,
                     adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
                 )
+            if defer_reductions and not args.enable_full_hetero_dp:
+                launch_grad_sync(deferred_grad_sync, model)
+                finalize_grads()
         finally:
-            if args.enable_full_hetero_dp:
+            if defer_reductions:
                 config.finalize_model_grads_func = finalize
                 config.grad_sync_func = grad_sync
 
@@ -1726,7 +1740,7 @@ def train_step(
                             backward_grads.append(grad)
 
                 if backward_tensors:
-                    with _defer_full_hetero_reductions(model, config, deferred_grad_sync):
+                    with _defer_grad_reductions(model, config, deferred_grad_sync):
                         torch.autograd.backward(
                             tensors=backward_tensors,
                             grad_tensors=backward_grads,
@@ -2340,7 +2354,7 @@ def train(
         # A reconstructed source can leave empty slots at the end of this step.
         # Accumulate all slots before explicitly launching one reduction.
         # Full hetero-DP also finishes its visual backward outside the schedule.
-        if args.align_grad_reduce or presplit_sft or args.enable_full_hetero_dp:
+        if args.align_grad_reduce or presplit_sft or args.enable_full_hetero_dp or _packed_vit_grad_sync(args):
             config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
             if len(model) == 1:
                 config.grad_sync_func = config.grad_sync_func[0]

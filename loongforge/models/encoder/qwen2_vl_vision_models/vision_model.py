@@ -51,6 +51,16 @@ class Qwen2VisionModelWithRMSNorm(BaseVisionModel):
         self.window_size = window_size
         self.spatial_merge_unit = self.spatial_merge_size * self.spatial_merge_size
 
+    def encode_individual_images(self, images, grid):
+        """Keep the single-document GEMM shapes on the destination rank."""
+        patches = images.split(grid.prod(-1).tolist())
+        features = [
+            self(pixels, shape)[0]
+            for pixels, shape in zip(patches, grid.split(1), strict=True)
+        ]
+        # The projector uses the original document's window index after inverse dispatch.
+        return torch.cat(features), None, []
+
     def get_window_index(self, grid_thw):
         """Get window index for each token"""
 
