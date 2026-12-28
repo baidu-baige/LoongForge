@@ -13,7 +13,7 @@ materialized result. The signatures follow
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AttentionMaskBuilder", "AttentionPlan", "Capability",
     "Scenario", "CompiledMask", "LayerAttentionOverride", "KNOWN_BACKENDS",
-    "pack_key_masks", "validate_attention_masks", "ATTENTION_KEYS_VALID",
+    "pack_key_masks", "validate_attention_masks", "ATTENTION_KEYS_VALID", "self_loop_mask",
 ]
 
 KNOWN_BACKENDS = ("dense", "sdpa", "flex", "varlen")
@@ -86,6 +86,76 @@ def _block_mask(structural: Tensor, *, block_size: int,
 
 ATTENTION_KEYS_VALID = "attention_keys_valid"
 """Batch key of the host bool reporting that every sample-dependent attention key is valid."""
+
+
+def _self_loop_blocks(structural: Tensor | None, n: int, block_size: int, device: torch.device,
+                      cache: dict | None) -> tuple[Any, Tensor | None]:
+    """Keep one static candidate layout per engine, independent of batch validity."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    # Inference tensors have no version counter and cannot be saved for backward.
+    if torch.is_inference_mode_enabled() or (structural is not None and structural.is_inference()):
+        cache = None
+    if cache is not None:
+        version = structural._version if structural is not None else None
+        key = (structural, version, n, block_size, device)
+        if key in cache:
+            return cache[key]
+    if structural is not None:
+        # Freeze the structure captured by the two closures, even on the same device.
+        structural = structural.to(device=device, copy=True)
+
+    def candidates(b, h, q, k):
+        inside = (q < n) & (k < n)
+        if structural is None:
+            return inside
+        return inside & ((q == k) | structural[q.clamp_max(n - 1), k.clamp_max(n - 1)])
+
+    mask = create_block_mask(candidates, B=None, H=None, Q_LEN=n, KV_LEN=n,
+                             device=device, BLOCK_SIZE=block_size)
+    if cache is not None:
+        cache.clear()
+        cache[key] = mask, structural
+    return mask, structural
+
+
+def self_loop_mask(plan: AttentionPlan, queries: Tensor, *, backend: str,
+                   block_size: int | None, cache: dict | None = None) -> tuple[Any, Callable | None]:
+    """Keep invalid queries on their diagonal, without admitting them as keys.
+
+    Dense and SDPA accept the same boolean mask here. True allows attention.
+    The Flex block mask contains only static candidate edges. Capture fresh
+    validity tensors for each forward so checkpoint recomputation sees the
+    original batch, including when the caller reuses its input buffers.
+    """
+    n = queries.shape[1]
+    keys = plan.key_valid
+    if backend in ("dense", "sdpa"):
+        eye = torch.eye(n, dtype=torch.bool, device=queries.device)
+        if plan.structural is None:
+            base = True if keys is None else keys[:, None, None, :]
+        else:
+            base = plan.dense_bool()
+        return torch.where(queries[:, None, :, None], base, eye), None
+
+    if backend != "flex":
+        raise ValueError(f"Unsupported self-loop attention backend: {backend!r}")
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError("Flex self loops require a positive block size")
+    mask, structural = _self_loop_blocks(plan.structural, n, block_size, queries.device, cache)
+    queries = queries.clone()
+    keys = torch.ones_like(queries) if keys is None else keys.clone()
+
+    def score_mod(score, b, h, q, k):
+        i, j = q.clamp_max(n - 1), k.clamp_max(n - 1)
+        allowed = keys[b, j]
+        if structural is not None:
+            # Diagonal candidates added for invalid rows must not relax valid rows.
+            allowed = allowed & ((q != k) | structural[i, i])
+        keep = torch.where(queries[b, i], allowed, q == k)
+        return torch.where(keep & (q < n) & (k < n), score, float("-inf"))
+
+    return mask, score_mod
 
 
 @dataclass(frozen=True)
