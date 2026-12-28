@@ -81,12 +81,13 @@ def test_config_accepts_virtual_pipeline_parallelism():
 def test_moe_spec_reuses_mcore_and_keeps_config_unchanged(monkeypatch):
     from megatron.core.models.backends import LocalSpecProvider
     from megatron.core.transformer.moe.experts import SequentialMLP
+    from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
 
     from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_layer_spec import get_deepseek_v41_moe_spec
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_layers import (
-        DeepseekV41MoELayer,
+        DeepseekV41Router,
         DeepseekV41SequentialMLP,
         DeepseekV41SwiGLU,
     )
@@ -100,7 +101,8 @@ def test_moe_spec_reuses_mcore_and_keeps_config_unchanged(monkeypatch):
     )
     spec = get_deepseek_v41_moe_spec(config, LocalSpecProvider())
     submodules = get_submodules(spec)
-    assert spec.func is DeepseekV41MoELayer
+    assert spec.func is MoELayer
+    assert submodules.router is DeepseekV41Router
     assert submodules.shared_experts.func is ClampedSwiGLUSharedExpertMLP
     assert submodules.experts.func is DeepseekV41SequentialMLP
     captured = {}
@@ -129,6 +131,49 @@ def single_rank_mcore(tmp_path_factory):
     finally:
         parallel_state.destroy_model_parallel()
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_vision_bias_only_changes_expert_selection_for_image_tokens(single_rank_mcore, normalize):
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    from loongforge.models.foundation.deepseek_v41.deepseek_v41_layers import DeepseekV41Router
+
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=2,
+        num_moe_experts=3,
+        moe_ffn_hidden_size=8,
+        moe_router_topk=2,
+        moe_router_score_function="sqrtsoftplus",
+        moe_router_load_balancing_type="none",
+        moe_router_topk_scaling_factor=1.5,
+        use_cpu_initialization=True,
+    )
+    config.norm_topk_prob = normalize
+    router = DeepseekV41Router(config, ProcessGroupCollection.use_mpu_process_groups())
+    router.bias_vl[2] = 10
+    logits = torch.tensor([3.0, 2.0, 1.0]).repeat(3, 2, 1)
+    visual = torch.tensor([[False, True, True], [False, False, True]])
+    router.set_vision_mask(visual)
+    probs, selected = router.routing(logits)
+    expected = torch.tensor([[True, True, False]]).repeat(6, 1)
+    expected[visual.T.reshape(-1)] = torch.tensor([True, False, True])
+    assert torch.equal(selected, expected)
+    scores = torch.nn.functional.softplus(logits.view(-1, 3)).sqrt() * expected
+    if normalize:
+        scores /= scores.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(probs, 1.5 * scores)
+    config.moe_expert_capacity_factor = 0.2
+    text_probs, text_only = router.routing(logits)
+    assert not text_only[:, 2].any()
+    assert (text_only.sum(dim=-1) == 2).all()
+    router.set_vision_mask(torch.zeros_like(visual))
+    masked_probs, masked_selection = router.routing(logits)
+    assert torch.equal(text_only, masked_selection)
+    torch.testing.assert_close(text_probs, masked_probs, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("family", ("deepseek_v4", "deepseek_v41"))
@@ -436,6 +481,21 @@ def test_csa2_unavailable_topk_slots_do_not_erase_the_first_visible_key():
     torch.testing.assert_close(wide[:, :3], narrow[:, :3], atol=1e-7, rtol=1e-7)
 
 
+def test_chunked_sparse_attention_keeps_output_and_gradients(monkeypatch):
+    from loongforge.models.foundation.deepseek_v41 import deepseek_v41_attention as attention
+
+    query = torch.randn(2, 5, 2, 8, requires_grad=True)
+    kv = torch.randn(2, 7, 8, requires_grad=True)
+    sink = torch.randn(2, requires_grad=True)
+    indices = torch.tensor([[-1, -1], [0, 1], [2, 5], [3, -1], [4, 6]]).expand(2, -1, -1)
+    expected = attention._sparse_attention(query, kv, sink, indices)
+    monkeypatch.setattr(attention, "_SCORE_CHUNK_BYTES", 512)
+    actual = attention._sparse_attention(query, kv, sink, indices)
+    torch.testing.assert_close(actual, expected)
+    inputs = (query, kv, sink)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(expected.sum(), inputs))
+
+
 def test_pipeline_carry_keeps_padding_metadata_and_source_gradients():
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_attention import DeepseekV41AttentionState
     from loongforge.models.foundation.deepseek_v41.deepseek_v41_layers import (
@@ -501,6 +561,38 @@ def test_carry_survives_two_virtual_chunk_boundaries():
     torch.testing.assert_close(second[-1].compressed_kv, compressed, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_linear_ce_accumulates_only_head_gradients_in_fp32(monkeypatch, tied, dtype):
+    from loongforge.training.vlm import pretrain_deepseek_v41 as training
+
+    monkeypatch.setattr(training, "MegatronTrainer", lambda **kwargs: SimpleNamespace(**kwargs))
+    args = SimpleNamespace(
+        task_encoder=None,
+        training_phase="pretrain",
+        params_dtype=dtype,
+        accumulate_allreduce_grads_in_fp32=False,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="linear",
+        gradient_accumulation_fusion=False,
+        untie_embeddings_and_output_weights=not tied,
+        ddp_param_name_patterns_for_fp32_local_accumulation=["*router.weight"],
+    )
+    training._build_trainer(args)
+    assert args.ddp_param_name_patterns_for_fp32_local_accumulation == ["*router.weight"]
+    args.gradient_accumulation_fusion = True
+    args.accumulate_allreduce_grads_in_fp32 = True
+    training._build_trainer(args)
+    assert args.ddp_param_name_patterns_for_fp32_local_accumulation == ["*router.weight"]
+    args.accumulate_allreduce_grads_in_fp32 = False
+    training._build_trainer(args)
+    training._build_trainer(args)
+    expected = ["*router.weight", "*output_layer.weight"]
+    if tied:
+        expected.append("*word_embeddings.weight")
+    assert args.ddp_param_name_patterns_for_fp32_local_accumulation == expected
+
+
 def test_native_pretrain_passes_its_loader_through_megatron(monkeypatch):
     from loongforge.training.vlm import pretrain_deepseek_v41 as training
 
@@ -511,6 +603,7 @@ def test_native_pretrain_passes_its_loader_through_megatron(monkeypatch):
         packing_pretrain_data=False,
         packing_sft_data=False,
         packing_buffer_size=10000,
+        params_dtype=torch.float32,
     )
     trainer = training._build_trainer(args)
     assert args.dataloader_type == "external"

@@ -133,8 +133,8 @@ class DeepseekV41Config(BaseModelMLAConfig):
     def estimate_training_flops(self, batch_size: int, sequence_length: int) -> int:
         """Estimate text decoder GEMMs, excluding vision, routing and elementwise work.
 
-        V4.1 uses shared KV, grouped output projections and dense score matrices
-        before masking. Its compression ratios differ from MCore's DSv4 hybrid.
+        MCore CSA scores the local window and selected compressed slots.
+        The indexer still scores all compressed positions at each index source.
         """
         hidden = self.hidden_size
         heads = self.num_attention_heads * self.v_head_dim
@@ -144,11 +144,12 @@ class DeepseekV41Config(BaseModelMLAConfig):
         mlp = 3 * hidden * (experts + (self.moe_shared_expert_intermediate_size or 0))
         mix = self.hc_mult * hidden * self.hc_mult * (self.hc_mult + 2)
         # Count multiply-add pairs per token, including the vocabulary projection.
+        window = min(sequence_length, self.csa_window_size)
         macs = hidden * self.padded_vocab_size
         for layer, ratio in enumerate(self.csa_compress_ratios[: self.num_layers]):
             compressed = sequence_length // ratio if ratio else 0
             macs += query + hidden * self.v_head_dim + output + mlp + 2 * mix
-            macs += 2 * heads * (sequence_length + compressed + 1)
+            macs += 2 * heads * (window + min(compressed, self.index_topk))
             if self.engram_enabled and layer in self.engram_layer_ids:
                 hash_width = (self.engram_max_ngram_size - 1) * self.engram_n_heads * self.engram_head_dim
                 macs += hash_width * (self.hc_mult + 1) * hidden

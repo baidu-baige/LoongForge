@@ -16,7 +16,7 @@ from megatron.core.transformer.transformer_layer import MlpBuilder
 
 from loongforge.models.common.clamped_swiglu import ClampedSwiGLUSharedExpertMLP
 
-from .deepseek_v41_layers import DeepseekV41MoELayer, DeepseekV41Router, DeepseekV41SequentialMLP
+from .deepseek_v41_layers import DeepseekV41Router, DeepseekV41SequentialMLP
 
 
 def get_deepseek_v41_moe_spec(config: TransformerConfig, backend) -> MlpBuilder:
@@ -31,12 +31,8 @@ def get_deepseek_v41_moe_spec(config: TransformerConfig, backend) -> MlpBuilder:
     experts = submodules.experts
     if experts.func is SequentialMLP:
         experts = partial(DeepseekV41SequentialMLP, submodules=get_submodules(experts))
-    shared_experts = partial(
-        ClampedSwiGLUSharedExpertMLP, submodules=get_submodules(submodules.shared_experts)
-    )
+    shared_experts = partial(ClampedSwiGLUSharedExpertMLP, submodules=get_submodules(submodules.shared_experts))
     return partial(
-        DeepseekV41MoELayer,
-        submodules=replace(
-            submodules, router=DeepseekV41Router, experts=experts, shared_experts=shared_experts
-        ),
+        spec,
+        submodules=replace(submodules, router=DeepseekV41Router, experts=experts, shared_experts=shared_experts),
     )

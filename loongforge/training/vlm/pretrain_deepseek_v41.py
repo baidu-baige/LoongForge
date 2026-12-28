@@ -160,6 +160,21 @@ def _build_trainer(train_args):
             raise ValueError("DeepSeek-V4.1 native sequence packing is not supported")
         train_args.packing_buffer_size = None
         train_args.dataloader_type = "external"
+    if (
+        train_args.params_dtype in (torch.float16, torch.bfloat16)
+        and not train_args.accumulate_allreduce_grads_in_fp32
+        and train_args.cross_entropy_loss_fusion
+        and train_args.cross_entropy_fusion_impl == "linear"
+        and train_args.gradient_accumulation_fusion
+    ):
+        # Linear CE accumulates fused weight gradients in FP32 even when DDP communicates in lower precision.
+        patterns = train_args.ddp_param_name_patterns_for_fp32_local_accumulation
+        required = ["*output_layer.weight"]
+        if not train_args.untie_embeddings_and_output_weights:
+            required.append("*word_embeddings.weight")
+        if "all" not in patterns:
+            missing = [name for name in required if name not in patterns]
+            train_args.ddp_param_name_patterns_for_fp32_local_accumulation = [*patterns, *missing]
     text_trainer = sft_llm if train_args.training_phase == TrainingPhase.SFT else pretrain_llm
     return MegatronTrainer(
         train_args=train_args,

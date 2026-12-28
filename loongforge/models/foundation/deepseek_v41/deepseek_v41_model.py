@@ -80,10 +80,6 @@ class DeepseekV41Model(BaseGPTModel):
             vp_stage=vp_stage,
             decoder_cls=DeepseekV41DecoderBlock,
         )
-        if post_process:
-            # The released head stores BF16 weights but computes logits in FP32.
-            self.output_layer.weight.data = self.output_layer.weight.data.float()
-            mark_keep_in_fp32(self.output_layer.weight)
         self.vision = None
         self.aligner = None
         if pre_process:

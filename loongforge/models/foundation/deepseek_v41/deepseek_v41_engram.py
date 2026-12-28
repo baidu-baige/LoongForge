@@ -14,11 +14,7 @@ from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attri
 from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
 from torch import nn
 
-from .deepseek_v41_linear import build_deepseek_v41_linear
-
-
-def _linear_output(value):
-    return value[0] if isinstance(value, tuple) else value
+from .deepseek_v41_linear import linear_output, projection_builders
 
 
 def _next_prime(start: int, used: set[int]) -> int:
@@ -294,7 +290,7 @@ class DeepseekV41ParallelEmbedding(nn.Module):
 class DeepseekV41Engram(nn.Module):
     """Lookup hash rows and inject the V4.1 signed square-root gated residual."""
 
-    def __init__(self, config, layer_id: int, process_group=None):
+    def __init__(self, config, layer_id: int, backend, process_group=None):
         super().__init__()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
@@ -310,15 +306,8 @@ class DeepseekV41Engram(nn.Module):
             process_group=process_group,
             dtype=getattr(config, "params_dtype", torch.bfloat16),
         )
-        self.wkv = build_deepseek_v41_linear(
-            config,
-            self.hash_heads * self.head_dim,
-            self.streams * self.hidden_size + self.hidden_size,
-            mode="duplicated",
-            init_method=config.init_method,
-            bias=False,
-            skip_bias_add=False,
-        )
+        replicated, _, _ = projection_builders(config, backend, process_group)
+        self.wkv = replicated(self.hash_heads * self.head_dim, (self.streams + 1) * self.hidden_size)
         self.q_weight = nn.Parameter(torch.ones(self.streams, self.hidden_size, dtype=config.params_dtype))
         self.k_weight = nn.Parameter(torch.ones(self.streams, self.hidden_size, dtype=config.params_dtype))
         self.eps = config.layernorm_epsilon
@@ -339,7 +328,7 @@ class DeepseekV41Engram(nn.Module):
         ):
             raise ValueError("Engram hash IDs do not match hidden states")
         values = self.embed(hash_ids.long()).flatten(-2)
-        key, value = _linear_output(self.wkv(values)).split([self.streams * self.hidden_size, self.hidden_size], dim=-1)
+        key, value = linear_output(self.wkv(values)).split([self.streams * self.hidden_size, self.hidden_size], dim=-1)
         streams = hidden_states.float()
         key = key.float().view(*key.shape[:2], self.streams, self.hidden_size)
         weights = self.q_weight.float() * self.k_weight.float()

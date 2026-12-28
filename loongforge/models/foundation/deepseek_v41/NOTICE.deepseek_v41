@@ -1,4 +1,4 @@
-deepseek_v41_attention.py adapts stable selection and rotary operations from
+deepseek_v41_attention.py adapts index scoring, query chunking, stable selection and rotary operations from
 NVIDIA Megatron-LM, commit 4c887f62212468fe209b6dd8effc25992076f16b,
 megatron/bridge/models/deepseek/deepseek_v41/modeling/ops.py.
 
