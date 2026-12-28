@@ -35,7 +35,7 @@ from ..geometry.spec import GeometrySpec
 from ..heads.hidden_ref import HiddenStateRef, captures_from_refs
 from ..heads.spec import HeadSpec
 from ..losses.loss import LossSpec, WeightRamp
-from ..losses.protocols import LossMaskBuilder, SpecCheckable, _check_loss_mask
+from ..losses.protocols import LossMaskBuilder, SpecCheckable, StagedLoss, _check_loss_mask
 from ..streams.conditions import ConditionSpec, InjectionKind
 from ..streams.engine import AttentionGroup
 from ..streams.spec import StreamSpec
@@ -94,6 +94,7 @@ class WorldModelSpec:
         diffusion: Timestep samplers, schedule and stream noising policies.
         heads: Output head declarations.
         losses: Supervision targets, objectives and reductions.
+        staged_loss: Optional component that groups and reduces the declared losses by stage.
         loss_masks: Ordered (stream name, mask builder) pairs. True units or cells count toward the loss.
         conditions: Condition declarations (channel concat, cross-attention,
             append-to-slot).
@@ -144,6 +145,7 @@ class WorldModelSpec:
     attention_masks: AttentionMaskBuilder | None = None
     step_layout: StepLayout | None = None
     flex_kernel: Callable[..., Tensor] | None = None
+    staged_loss: StagedLoss | None = None
 
     def __post_init__(self) -> None:
         check_pairs("WorldModelSpec.visibility", self.visibility, Visibility)
@@ -154,10 +156,13 @@ class WorldModelSpec:
             ("attention_masks", self.attention_masks),
             ("step_layout", self.step_layout),
             ("flex_kernel", self.flex_kernel),
+            ("staged_loss", self.staged_loss),
         ):
             if hook is not None and not callable(hook):
                 raise ValueError(f"WorldModelSpec.{name} must be callable, got {type(hook).__name__}")
         self._validate_stream_layer()
+        if self.step_layout is not None and self.diffusion is not None and self.diffusion.joint_noising is not None:
+            raise ValueError("Joint noising requires a static token layout")
         self._validate_diffusion_layer()
         self._validate_head_layer()
         self._validate_loss_layer()
@@ -227,14 +232,20 @@ class WorldModelSpec:
             add_hook(loss.reducer, f"{source}.reducer")
             add_hook(loss.target_fn, f"{source}.target_fn")
         for cond in self.conditions:
-            if cond.enabled and cond.mask_key is not None:
-                add_mask((cond.mask_key,), f"condition {cond.name!r}.mask_key")
+            if cond.enabled:
+                add_hook(cond.source, f"condition {cond.name!r}.source")
+                if cond.mask_key is not None:
+                    add_mask((cond.mask_key,), f"condition {cond.name!r}.mask_key")
         add_hook(self.attention_masks, "attention_masks")
         if self.attention_masks is not None and self.attention_backend == "flex":
             add(ATTENTION_KEYS_VALID, None, "flex attention_masks")
+        add_hook(self.staged_loss, "staged_loss")
         if self.diffusion is not None:
+            add_hook(self.diffusion.joint_noising, "diffusion.joint_noising")
             for stream, policy in self.diffusion.stream_noising:
                 add_hook(policy.value_mask, f"stream_noising[{stream!r}].value_mask")
+        for stream in self.streams:
+            add_hook(stream.source, f"stream {stream.name!r}.source")
         return tuple((key, dtype) for key, (dtype, _) in declared.items()), tuple(targets)
 
     # ---- queries ----
@@ -744,7 +755,7 @@ class WorldModelSpec:
     def effective_loss_mask(self, loss: LossSpec, *, is_stream_target: bool | None = None) -> LossMaskBuilder | None:
         """Return the mask builder used to validate and compute ``loss``.
 
-        Resolution matches ``WorldModel._loss_value``:
+        Resolution matches ``WorldModel._loss_inputs``:
           1. Explicit per-term ``loss.loss_mask`` always wins.
           2. Otherwise, stream-level ``self.loss_mask_of(stream)`` applies when
              ``loss`` supervises the stream flow target (``is_stream_target``) or

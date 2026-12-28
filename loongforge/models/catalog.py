@@ -91,6 +91,7 @@ class EmbodiedModelFamilies(_BaseFamilies):
     VPP2 = "vpp2"
     GIGA_BRAIN07 = "giga_brain07"
     INTERNW0_DELTA = "internw0_delta"
+    WALL_WM_2_0_VAP = "wall_wm_2_0_vap"
 
 
 def get_all_model_families() -> List[str]:
@@ -430,6 +431,22 @@ MODEL_CONFIG_REGISTRY = {
                 resolve_model_config=(
                     "loongforge.data.embodied.internw0_delta.transforms."
                     "data_configuration_internw0_delta:resolve_internw0_model_config"
+                ),
+            ),
+        },
+        EmbodiedModelFamilies.WALL_WM_2_0_VAP: {
+            "wall_wm_2_0_vap": TorchConfigBinding(
+                yaml_file="wall_wm_2_0_vap/composable/wall_wm_2_0_vap.yaml",
+                model_config_cls=(
+                    "loongforge.models.embodied.composable.factory.wall_wm_2_0_vap.config:WallWm20VapConfig"
+                ),
+                data_config_cls=(
+                    "loongforge.data.embodied.wall_wm_2_0_vap.transforms."
+                    "data_configuration_wall_wm_2_0_vap:WallWm20VapDataConfig"
+                ),
+                resolve_model_config=(
+                    "loongforge.data.embodied.wall_wm_2_0_vap.transforms."
+                    "data_configuration_wall_wm_2_0_vap:resolve_vap_model_config"
                 ),
             ),
         },

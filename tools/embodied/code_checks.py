@@ -388,7 +388,7 @@ _SHARED_FACTORY_PACKAGES = frozenset({"families"})
 # declared, with a do-nothing default, on ArchModelBase or SplitCheckpointMixin.
 MODEL_ATTRIBUTES = frozenset({
     "config_cls", "transfer", "core_options", "engine_option_fields",
-    "tower_sources", "tower_dtypes", "tower_config_fields",
+    "tower_sources", "tower_dtypes", "tower_config_fields", "checkpoint_loader", "sharding_plan",
     "frozen_streams", "active_streams", "spec_checks", "batch_checks",
     "metric_aliases", "zero_metrics",
     "split_sources", "split_transfer", "preserved_module_paths",

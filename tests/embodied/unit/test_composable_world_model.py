@@ -34,7 +34,7 @@ import pytest
 import torch
 
 from loongforge.models.embodied.composable.diffusion.loss import Bsmntw
-from loongforge.models.embodied.composable.diffusion.runtime import DiffusionDraw, DiffusionRuntime
+from loongforge.models.embodied.composable.diffusion.runtime import DiffusionDraw, DiffusionRuntime, JointNoisingResult
 from loongforge.models.embodied.composable.diffusion.spec import DiffusionSpec, StreamNoising
 from loongforge.models.embodied.composable.diffusion.timesteps import RngPolicy, TimestepSampler
 from loongforge.models.embodied.composable.factory.world_model import STEP_HOOK_EVENTS, WorldModel
@@ -1170,6 +1170,26 @@ def test_forward_and_direct_hooks_receive_the_same_encoded_batch():
     assert len(seen) == 6 and all(value is batch for value in seen)
 
 
+def test_joint_noising_forwards_clean_inputs_to_derived_targets():
+    class Joint:
+        def pack(self, spec, batch, draw):
+            clean = {"action": batch["action"] + 1}
+            runtime = DiffusionRuntime(timesteps={}, noised={}, noise={}, targets={})
+            return JointNoisingResult(runtime, batch, clean)
+
+    def target(batch, clean, spec):
+        return clean["action"] - batch["action"]
+
+    base = tiny_spec("fastwam_composable")
+    samplers = tuple((name, replace(sampler, rng=RngPolicy(order="t_first")))
+                     for name, sampler in base.diffusion.timesteps)
+    diffusion = replace(base.diffusion, timesteps=samplers, joint_noising=Joint())
+    spec = replace(base, diffusion=diffusion, losses=(LossSpec("action", head="action_flow", target_fn=target),))
+    batch = fake_batch(spec)
+    runtime = world(spec).add_noise(batch, DiffusionDraw(noise={}, sigma={}, model_timesteps={}))
+    torch.testing.assert_close(runtime.derived_targets["action"], torch.ones_like(batch["action"]))
+
+
 def test_noising_policy_owns_window_draw_and_schedule_application():
     spec = tiny_spec("fastwam_composable")
     raw = torch.arange(2 * 3 * 5 * 4 * 2, dtype=torch.float32).reshape(2, 3, 5, 4, 2)
@@ -1209,3 +1229,25 @@ def test_noising_policy_rejects_invalid_clean_prefix(shape, start, prefix):
     with pytest.raises(ValueError, match="clean_prefix"):
         policy.add_noise(raw, torch.zeros_like(raw), torch.tensor([0.5]), stream="sensor",
                          schedule=tiny_spec("fastwam_composable").diffusion.schedule, clean_prefix=prefix)
+
+
+@pytest.mark.parametrize("override", [
+    {"enabled": False}, {"weight": 0.0},
+    {"ramp": WeightRamp(start_step=0, end_step=10, start_value=0.0, end_value=1.0)},
+])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e30])
+def test_zero_weight_quarantines_nonfinite_head_without_losing_metrics(spec, override, value):
+    spec = with_losses(spec, LossSpec(name="video_flow", head="video_flow", **override),
+                       LossSpec(name="action_flow", head="action_flow"))
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    video = torch.full_like(runtime.targets["video"], value, requires_grad=True)
+    action = torch.ones_like(runtime.targets["action"], requires_grad=True)
+    loss, metrics = model.compute_losses(runtime, {"video_flow": video, "action_flow": action}, step=0, batch=batch)
+    assert metrics["video_flow/weight"] == 0
+    assert not torch.isfinite(metrics["loss_video_flow"]) and not metrics["loss_video_flow"].requires_grad
+    assert torch.isfinite(loss) and torch.equal(loss, metrics["loss_action_flow"])
+    loss.backward()
+    assert video.grad is not None and not video.grad.count_nonzero()
+    assert torch.isfinite(action.grad).all() and action.grad.count_nonzero()

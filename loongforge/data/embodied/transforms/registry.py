@@ -42,7 +42,8 @@ def register_transform_builder(model_type: str):
 
 def get_transform_builder(model_type: str) -> TransformBuilder:
     """Look up a registered transform builder by model type."""
-    discover_transform_builders()
+    if model_type not in _TRANSFORM_BUILDER_REGISTRY:
+        discover_transform_builders()
     if model_type not in _TRANSFORM_BUILDER_REGISTRY:
         raise ValueError(
             f"Unknown transform builder for model_type '{model_type}'. "

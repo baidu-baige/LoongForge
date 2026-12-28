@@ -9,8 +9,9 @@ turns it into a ``DiffusionRuntime`` that the engine, heads and losses read.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from torch import Tensor
 
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
     from ..geometry.layout import TokenLayout
     from ..visibility.mask import AttentionPlan
 
-__all__ = ["DiffusionDraw", "DiffusionRuntime"]
+__all__ = ["DiffusionDraw", "DiffusionRuntime", "JointNoisingResult"]
 
 
 @dataclass
@@ -57,6 +58,7 @@ class DiffusionRuntime:
         condition_latents: Stream name to its ``StreamNoising.condition_copy``
             input, fed after the noised copy along the batch dim.
         condition_timesteps: Stream name to the condition copy's model timesteps.
+        condition_extras: Per-step tensors supplied to the streams through the condition bus.
         layout: This step's layout from ``WorldModelSpec.step_layout``, or None.
         plans: This step's per-group attention plans, empty without ``step_layout``.
     """
@@ -75,6 +77,7 @@ class DiffusionRuntime:
     condition_timesteps: dict[str, Tensor] = field(default_factory=dict)
     layout: TokenLayout | None = None
     plans: tuple[AttentionPlan, ...] = ()
+    condition_extras: Mapping[str, Tensor] = field(default_factory=dict)
 
     def require(self, stream: str) -> tuple[Tensor, Tensor, Tensor]:
         """Return (x_t, target, timestep) for one stream.
@@ -90,6 +93,14 @@ class DiffusionRuntime:
                 f"DiffusionRuntime has no stream {stream!r}; present: "
                 f"{sorted(self.noised)}"
             ) from None
+
+
+class JointNoisingResult(NamedTuple):
+    """Packed runtime and the inputs for the shared mask and target builders."""
+
+    runtime: DiffusionRuntime
+    mask_batch: Mapping[str, Any]
+    clean_streams: Mapping[str, Tensor]
 
 
 @dataclass(frozen=True)

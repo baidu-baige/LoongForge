@@ -13,14 +13,15 @@ flags are unchanged (``test_composable_kernels.py`` compares the two kernels).
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 from torch import Tensor
 from torch.nn.attention.flex_attention import flex_attention
 
-__all__ = ["BWD_TILE", "FWD_TILE", "block64_flex"]
+__all__ = ["BWD_TILE", "FWD_TILE", "TILED64_KERNEL_OPTIONS", "block64_flex", "tiled_block64_flex"]
 
 FWD_TILE = (64, 64, 4, 1)
 """Forward ``(BLOCK_M, BLOCK_N, num_warps, num_stages)``."""
@@ -105,3 +106,34 @@ def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object) -> Tens
     _install_default_config_hook()
     with _tile_scope():
         return _COMPILED_FLEX(q, k, v, block_mask)
+
+
+TILED64_KERNEL_OPTIONS: dict[str, int] = {
+    "BLOCK_M": 64, "BLOCK_N": 64,
+    "BLOCK_M1": 32, "BLOCK_N1": 64,
+    "BLOCK_M2": 64, "BLOCK_N2": 32,
+    "num_stages": 1,
+}
+
+_COMPILED_TILED64_FLEX: Callable[..., Tensor] | None = None
+
+
+def _get_compiled_tiled64_flex() -> Callable[..., Tensor]:
+    """Lazily compile one reusable ``flex_attention`` kernel for tiled calls."""
+    global _COMPILED_TILED64_FLEX
+    if _COMPILED_TILED64_FLEX is None:
+        _COMPILED_TILED64_FLEX = torch.compile(flex_attention, dynamic=True, fullgraph=True)
+    return _COMPILED_TILED64_FLEX
+
+
+def tiled_block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object,
+                       score_mod: Callable | None = None) -> Tensor:
+    """A ``WorldModelSpec.flex_kernel``: compiled FlexAttention with 64-token tiles.
+
+    Unlike ``block64_flex``, this kernel does not require sequence lengths
+    divisible by 128 and forwards an optional per-forward ``score_mod``.
+    """
+    options: dict[str, Any] = {"kernel_options": TILED64_KERNEL_OPTIONS}
+    if score_mod is not None:
+        options["score_mod"] = score_mod
+    return _get_compiled_tiled64_flex()(q, k, v, block_mask=block_mask, **options)

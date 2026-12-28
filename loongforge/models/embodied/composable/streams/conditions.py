@@ -16,15 +16,17 @@ never meet.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
 import torch
 from torch import Tensor, nn
 
+from loongforge.models.embodied.input_masks import require_all
+
 from ..spec.core import Spec
-from .source_cache import CachedSourceRows
+from .source_cache import SourceCache
 from .sources import BatchSource
 
 __all__ = ["InjectionKind", "Condition", "ConditionBus", "ConditionSpec", "ConditionValueMask", "FeaturePadMask",
@@ -126,9 +128,20 @@ class ConditionBus:
 
     Attributes:
         conditions: Mapping from condition name to ``Condition``.
+        extras: Per-step auxiliary tensors for stream preparation, separate from injected conditions.
     """
 
     conditions: dict[str, Condition] = field(default_factory=dict)
+    extras: Mapping[str, Tensor] = field(default_factory=dict)
+
+    def with_extras(self, extras: Mapping[str, Tensor]) -> ConditionBus:
+        """Attach this step's tensors without changing the original bus or overwriting existing entries."""
+        if not extras:
+            return self
+        overlap = self.extras.keys() & extras.keys()
+        if overlap:
+            raise ValueError(f"Duplicate condition extras: {sorted(overlap)}")
+        return replace(self, extras={**self.extras, **extras})
 
     def add(self, condition: Condition) -> None:
         """Register one condition.
@@ -285,7 +298,7 @@ class ConditionSpec:
             ``value = encoder(source_encoder(raw))``.
         source_encoder_stream: Reuse this stream's frozen encoder for the
             condition's pixels. Mutually exclusive with ``source_encoder``.
-        source_cache: Row cache feeding ``source_key`` and ``mask_key``. The
+        source_cache: Cache feeding ``source_key`` and ``mask_key``. The
             shell validates it and fills the cache misses with this
             condition's rank-local ``source_encoder``, which may be None
             while every row is a hit.
@@ -304,7 +317,8 @@ class ConditionSpec:
             mask for cross-attention keys. Omitted when absent from the batch.
         enabled: [YAML] Set False to switch this condition off.
         dropout_prob: [YAML] Condition dropout probability used for CFG.
-        require_mask: Require the declared cross-attention key mask in each batch.
+        require_mask: Require the declared key mask in each batch.
+        token_capacity: Pad or trim masked token sequences to this length without dropping valid tokens.
         value_mask: Optional ``fn(sample, raw) -> bool mask | None`` for a
             batch-supplied raw input. The shell zeroes the elements where the
             mask is False before any step selection or encoder runs. None from
@@ -325,11 +339,16 @@ class ConditionSpec:
     dropout_prob: float = 0.0
     require_mask: bool = False
     source_encoder_stream: str | None = None
-    source_cache: CachedSourceRows | None = None
+    source_cache: SourceCache | None = None
+    token_capacity: int | None = None
     value_mask: ConditionValueMask | None = None
     source: BatchSource | None = None
 
     def __post_init__(self) -> None:
+        if self.token_capacity is not None and (
+                type(self.token_capacity) is not int or self.token_capacity <= 0
+                or not self.require_mask or self.width is None):
+            raise ValueError("A fixed token_capacity needs a positive length, width and require_mask=True")
         if self.source_cache is not None:
             if self.source_encoder_stream is not None:
                 raise ValueError(f"ConditionSpec({self.name!r}): a source cache cannot share a stream encoder")
@@ -514,5 +533,20 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
                     raise ValueError(f"{spec.mask_key} is required with {spec.source_key}")
             else:
                 mask = raw_mask.to(device=value.device, dtype=torch.bool)
+        if spec.token_capacity is not None:
+            if value.ndim != 3 or value.shape[-1] != spec.width:
+                raise ValueError(f"Expected {spec.source_key} [B, L, {spec.width}]")
+            if raw_mask.dtype != torch.bool or mask.shape != value.shape[:2]:
+                raise ValueError(f"{spec.mask_key} must be a matching boolean mask")
+            length = spec.token_capacity
+            require_all(mask.any(dim=1).all() & ~mask[:, length:].any(),
+                        f"Condition {spec.name!r} needs a valid token per sample and all valid tokens within "
+                        f"token_capacity={length}")
+            pad = length - value.shape[1]
+            if pad < 0:
+                value, mask = value[:, :length], mask[:, :length]
+            elif pad:
+                value = torch.nn.functional.pad(value, (0, 0, 0, pad))
+                mask = torch.nn.functional.pad(mask, (0, pad))
         bus.add(spec.materialize(value, key_valid=mask))
     return bus

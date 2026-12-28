@@ -54,7 +54,7 @@ if TYPE_CHECKING:          # typing only; not imported at runtime so that
     from ...spec.world import WorldModelSpec
 
 __all__ = ["ActionStream", "WanDiTStream", "WanVideoStream",
-           "build_context_projector", "pack_cross_kv"]
+           "build_context_projector", "build_time_layers", "pack_cross_kv"]
 
 
 def pack_cross_kv(state: StreamState) -> StreamState:
@@ -179,6 +179,16 @@ def _condition_width(world: WorldModelSpec, slot: str) -> int:
     return width
 
 
+def build_time_layers(spec: StreamSpec) -> tuple[nn.Sequential, nn.Sequential]:
+    """Build the time embedding and slot projection without adding a checkpoint prefix."""
+    if spec.timestep_embed_width is None:
+        raise ValueError(f"Stream {spec.name!r} requires timestep_embed_width to build time layers")
+    width = spec.residual_width
+    embedding = nn.Sequential(nn.Linear(spec.timestep_embed_width, width), nn.SiLU(), nn.Linear(width, width))
+    projection = nn.Sequential(nn.SiLU(), nn.Linear(width, width * spec.modulation_slots.width))
+    return embedding, projection
+
+
 class WanDiTStream(nn.Module):
     """All parameters of one WAN-family stream plus the four-stage protocol.
 
@@ -282,14 +292,7 @@ class WanDiTStream(nn.Module):
             if out_width != width:
                 kv_widths[slot] = out_width
         if spec.needs_timestep:
-            embed_width = spec.timestep_embed_width
-            assert embed_width is not None      # guaranteed by __post_init__
-            self.time_embedding = nn.Sequential(
-                nn.Linear(embed_width, width), nn.SiLU(),
-                nn.Linear(width, width))
-            self.time_projection = nn.Sequential(
-                nn.SiLU(),
-                nn.Linear(width, width * spec.modulation_slots.width))
+            self.time_embedding, self.time_projection = build_time_layers(spec)
         else:
             self.time_embedding = None
             self.time_projection = None

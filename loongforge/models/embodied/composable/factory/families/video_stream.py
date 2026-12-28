@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, ClassVar, Dict, Mapping, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -60,6 +60,7 @@ class VideoStreamFamilyConfig(ArchModelConfig):
 
     model_id: str = "Wan-AI/Wan2.1-I2V-14B-480P"
     compile_vae_encode: bool = False
+    compile_blocks: ClassVar[bool] = False
 
 
 def _readers(spec: WorldModelSpec, source: TowerSource) -> Optional[Tuple[BatchSource, ...]]:
@@ -118,9 +119,11 @@ class VideoStreamFamilyBase(ArchModelBase):
     def __init__(self, config: VideoStreamFamilyConfig, core: ArchCore | None = None,
                  **towers: nn.Module | None) -> None:
         super().__init__(config, core, **towers)
+        self._extra_inputs = frozenset(key for key, _ in self.spec.batch_inputs)
         self._cached_conditions = tuple(
-            cond for cond in self.spec.conditions if cond.enabled and cond.source_cache is not None)
-        for cond in self._cached_conditions:
+            (cond, cond.source_cache.bind(config))
+            for cond in self.spec.conditions if cond.enabled and cond.source_cache is not None)
+        for cond, _ in self._cached_conditions:
             # A source-cache encoder reports its output width as ``context_dim``.
             encoder = self.rank_local_tower(cond.name)
             if encoder is None:
@@ -128,9 +131,14 @@ class VideoStreamFamilyBase(ArchModelBase):
                     raise ValueError(
                         f"Condition {cond.name!r} declares a source encoder that was not built. "
                         f"Use from_pretrained(config) or pass {cond.name}=encoder")
-            elif encoder.context_dim != cond.width:
+                continue
+            try:
+                width = encoder.context_dim
+            except AttributeError as exc:
+                raise ValueError(f"Condition {cond.name!r} encoder must declare context_dim") from exc
+            if width != cond.width:
                 raise ValueError(
-                    f"Condition {cond.name!r} encoder context_dim {encoder.context_dim} "
+                    f"Condition {cond.name!r} encoder context_dim {width} "
                     f"does not match the condition width {cond.width}")
         # Bind tower names only. Registering a shared module twice would
         # duplicate its checkpoint keys.
@@ -159,6 +167,15 @@ class VideoStreamFamilyBase(ArchModelBase):
                 raise ValueError(
                     f"Condition {cond.name!r} declares a frozen tower, so its source must run one; "
                     f"got {cond.source!r}")
+        for key, tower in self._stream_towers.items():
+            if self.tower_sources[tower].required and self._modules.get(tower) is None:
+                raise ValueError(f"Missing required tower {tower!r} for stream {key!r}")
+        if config.compile_blocks:
+            if self.sharding_plan is None:
+                raise ValueError("Block compilation requires declared tensor boundaries")
+            # FSDP and optimizer hooks run outside the compiled tensor operations.
+            for module in self.sharding_plan.layer_modules(self.core):
+                module.forward = torch.compile(module.forward, dynamic=False, fullgraph=True)
         if config.compile_vae_encode:
             for name in dict.fromkeys(self._stream_towers.values()):
                 if self._modules.get(name) is not None:
@@ -168,6 +185,14 @@ class VideoStreamFamilyBase(ArchModelBase):
                        and self._modules.get(name) is None and source.declared_in(self.spec) is None)
         if unused:
             self.register_load_state_dict_pre_hook(partial(self._omit_unused_towers, unused))
+
+    def convert_to_fsdp(self, *, mesh, mp_policy, offload_policy=None, reshard_after_forward=True,
+                        use_dmuon=False) -> VideoStreamFamilyBase:
+        """Run the declared optimizer-aware plan before FSDP replaces the parameters."""
+        if not use_dmuon or self.sharding_plan is None:
+            raise ValueError("DMuon requires a declared sharding plan")
+        return self.sharding_plan.shard(self, mesh=mesh, mp_policy=mp_policy, offload_policy=offload_policy,
+                                        reshard_after_forward=reshard_after_forward)
 
     @staticmethod
     def _omit_unused_towers(prefixes: Tuple[str, ...], module: nn.Module, state_dict: dict, prefix: str,
@@ -235,11 +260,12 @@ class VideoStreamFamilyBase(ArchModelBase):
                 sample, key=stream.batch_key, label=f"stream {stream.name!r}", anchor=anchor,
                 tower=self._stream_towers.get(stream.name), declares_tower=stream.source_encoder is not None,
                 pixel_cache=pixel_cache)
-            encoded[stream.batch_key] = (stream.source or _STREAM_SOURCE)(ctx)
+            result = (stream.source or _STREAM_SOURCE)(ctx)
+            self._store_source(ctx, result, encoded)
             if anchor is None:
                 anchor = encoded[stream.batch_key]
-        for cond in self._cached_conditions:
-            sample = cond.source_cache.fill(
+        for cond, cache in self._cached_conditions:
+            sample = cache.fill(
                 sample, condition=cond, encoder=self.rank_local_tower(cond.name),
                 batch_size=anchor.shape[0], device=self._model_device(), dtype=self._dtype)
         for cond in spec.conditions:
@@ -250,10 +276,10 @@ class VideoStreamFamilyBase(ArchModelBase):
                 tower=self._condition_towers.get(cond.name),
                 declares_tower=cond.source_encoder is not None or cond.source_encoder_stream is not None,
                 pixel_cache=pixel_cache)
-            encoded[cond.source_key] = (cond.source or _CONDITION_SOURCE)(ctx)
+            self._store_source(ctx, (cond.source or _CONDITION_SOURCE)(ctx), encoded)
         device = anchor.device
         for key, target_dtype in spec.batch_inputs:
-            value = sample.get(key)
+            value = encoded.get(key, sample.get(key))
             if value is None:
                 continue
             if target_dtype is not None:
@@ -275,6 +301,19 @@ class VideoStreamFamilyBase(ArchModelBase):
                     encoded[key] = value.to(device=device, dtype=target_dtype)
         self._run_batch_checks(encoded)
         return encoded
+
+    def _store_source(self, ctx: SourceContext, result: Tensor | Mapping[str, Tensor],
+                      encoded: Dict[str, Any]) -> None:
+        """A source may emit declared auxiliary tensors, but may not overwrite another input."""
+        if isinstance(result, Tensor):
+            encoded[ctx.key] = result
+            return
+        if ctx.key not in result:
+            raise ValueError(f"{ctx.label} did not supply {ctx.key!r}")
+        for key in result:
+            if key != ctx.key and (key not in self._extra_inputs or key in encoded or ctx.sample.get(key) is not None):
+                raise ValueError(f"{ctx.label} cannot supply undeclared or duplicate input {key!r}")
+        encoded.update(result)
 
     def _model_device(self) -> torch.device:
         return next(self.core.parameters()).device
