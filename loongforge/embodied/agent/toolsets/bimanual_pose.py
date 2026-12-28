@@ -14,6 +14,7 @@ Aligns with RoboDojo's official direct-EEF agent surface (``GPT_6_Astra_Direct_E
 
 from __future__ import annotations
 
+from dataclasses import replace
 from numbers import Real
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
@@ -21,10 +22,15 @@ import numpy as np
 from pydantic import Field
 
 from loongforge.embodied.agent.core import perception
+from loongforge.embodied.agent.core.depth_estimator import (
+    DepthEstimatorClient,
+    DepthEstimatorUnavailable,
+    fov_x_from_intrinsic,
+)
 from loongforge.embodied.agent.core.embodiment import BimanualEmbodiment
 from loongforge.embodied.agent.core.segmenter import Instance, SegmenterClient, SegmenterUnavailable
 from loongforge.embodied.agent.core.tool import collect_tools, tool
-from loongforge.embodied.agent.core.types import ArmTarget, MoveResult, Obs, ToolResult
+from loongforge.embodied.agent.core.types import ArmTarget, CameraFrame, MoveResult, Obs, ToolResult
 from loongforge.embodied.agent.embodiments.robodojo import pose as rd_pose
 from loongforge.embodied.agent.embodiments.robodojo.recipes import load_task_recipe
 
@@ -139,6 +145,8 @@ class BimanualPoseToolset:
         enable_depth: bool = False,
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
+        depth_estimator: Optional[DepthEstimatorClient] = None,
+        align_monocular_depth: bool = True,
         max_consecutive_empty_locate: int = 0,
     ) -> None:
         self.embodiment = embodiment
@@ -146,7 +154,10 @@ class BimanualPoseToolset:
         self.enable_depth = bool(enable_depth)
         self.task_name = task_name or getattr(embodiment, "task_name", None)
         self.segmenter = segmenter
+        self.depth_estimator = depth_estimator
+        self.align_monocular_depth = bool(align_monocular_depth)
         self._segment_cache: Dict[Any, Any] = {}
+        self._depth_cache: Dict[Any, Any] = {}
         self._locate_obs_steps: Optional[int] = None
         self._empty_locate_streak_on_obs: int = 0
         self._max_consecutive_empty_locate: int = int(max_consecutive_empty_locate)
@@ -179,7 +190,15 @@ class BimanualPoseToolset:
                     " Single-camera `locate` uses metric depth when available; `pixel_to_world` is "
                     "also available for [row, col] surface pixels."
                 )
-        elif self.enable_depth:
+            elif self.depth_estimator is not None:
+                perception_note += (
+                    " Single-camera `locate` and `move_eef(ground_query=...)` use monocular metric "
+                    "depth from RGB to measure true 3D height and position; `pixel_to_world` is "
+                    "also available for [row, col] surface pixels. Prefer `camera=\"cam_head\"` for 3D "
+                    "queries (its tabletop view calibrates monocular depth scale; close-up wrist views "
+                    "may lack tabletop context)."
+                )
+        elif self.enable_depth or self.depth_estimator is not None:
             perception_note = (
                 "To locate a visible surface point in 3D, pick [row, col] pixels in any camera frame "
                 "and call `pixel_to_world`."
@@ -215,9 +234,10 @@ class BimanualPoseToolset:
 
     def tools(self):
         """Tools bound to this episode, with perception enabled only when configured."""
+        has_depth = self.enable_depth or self.depth_estimator is not None
         return [
             t for t in collect_tools(self)
-            if (t.name != "pixel_to_world" or self.enable_depth)
+            if (t.name != "pixel_to_world" or has_depth)
             and (t.name != "locate" or self.segmenter is not None)
         ]
 
@@ -236,6 +256,44 @@ class BimanualPoseToolset:
         if table_z is None:
             raise ValueError("the table height is unknown for this embodiment")
         return float(table_z)
+
+    def _frame_with_depth(
+        self, camera: str
+    ) -> Tuple[Optional[CameraFrame], str, Optional[float], Optional[str]]:
+        """Return ``(frame_with_depth, mode, scale, error)`` using native depth or monocular depth."""
+        frame = self.obs.cameras[camera]
+        if frame.depth is not None:
+            return frame, "depth", None, None
+        if self.depth_estimator is None:
+            return None, "table_plane_rgb", None, None
+        if self._depth_cache.get("obs") is not self.obs:
+            self._depth_cache = {"obs": self.obs}
+        if camera in self._depth_cache:
+            return self._depth_cache[camera]
+        try:
+            intrinsic, cam2world = self._camera_model(camera)
+        except ValueError as exc:
+            return None, "table_plane_rgb", None, str(exc)
+        fov_x = fov_x_from_intrinsic(intrinsic, int(frame.rgb.shape[1]))
+        try:
+            raw_depth = self.depth_estimator.estimate(frame.rgb, fov_x=fov_x)
+        except DepthEstimatorUnavailable as exc:
+            return None, "table_plane_rgb", None, f"monocular depth service unavailable: {exc}"
+        depth = raw_depth
+        scale: Optional[float] = None
+        if self.align_monocular_depth:
+            table_z = getattr(self.embodiment, "table_z", None)
+            if table_z is not None:
+                aligned, s, applied = perception.align_depth_to_table(
+                    raw_depth, intrinsic, cam2world, float(table_z)
+                )
+                if applied:
+                    depth = aligned
+                    scale = s
+        enriched = replace(frame, depth=depth, intrinsic=intrinsic, cam2world=cam2world)
+        entry = (enriched, "monocular_depth", scale, None)
+        self._depth_cache[camera] = entry
+        return entry
 
     def _segment_cached(self, query: str, camera: str, threshold: float) -> List[Instance] | Dict[str, str]:
         if self._segment_cache.get("obs") is not self.obs:
@@ -310,20 +368,16 @@ class BimanualPoseToolset:
                 ),
             })
 
-        frame = self.obs.cameras[camera]
-        try:
-            if second_camera is not None or frame.depth is None:
-                model_a = self._camera_model(camera)
-                table_z = self._table_z()
-            if second_camera is not None:
-                model_b = self._camera_model(second_camera)
-        except ValueError as exc:
-            return ToolResult({"error": str(exc)})
-
-        first = self._segment_cached(query, camera, float(threshold))
-        if isinstance(first, dict):
-            return ToolResult(first)
         if second_camera is not None:
+            try:
+                model_a = self._camera_model(camera)
+                model_b = self._camera_model(second_camera)
+                table_z = self._table_z()
+            except ValueError as exc:
+                return ToolResult({"error": str(exc)})
+            first = self._segment_cached(query, camera, float(threshold))
+            if isinstance(first, dict):
+                return ToolResult(first)
             second = self._segment_cached(query, second_camera, float(threshold))
             if isinstance(second, dict):
                 return ToolResult(second)
@@ -347,10 +401,26 @@ class BimanualPoseToolset:
                 "found": found_two,
             })
 
+        depth_frame, mode, depth_scale, depth_err = self._frame_with_depth(camera)
+        if depth_err is not None:
+            return ToolResult({"error": depth_err})
+        model_a = None
+        table_z = None
+        if depth_frame is None:
+            try:
+                model_a = self._camera_model(camera)
+                table_z = self._table_z()
+            except ValueError as exc:
+                return ToolResult({"error": str(exc)})
+
+        first = self._segment_cached(query, camera, float(threshold))
+        if isinstance(first, dict):
+            return ToolResult(first)
+
         found = []
         for inst in first:
-            if frame.depth is not None:
-                measured = perception.measure_mask(frame, inst.mask)
+            if depth_frame is not None:
+                measured = perception.measure_mask(depth_frame, inst.mask)
             else:
                 measured = perception.measure_mask_on_table(
                     inst.mask, *model_a, table_z,
@@ -364,12 +434,17 @@ class BimanualPoseToolset:
         self._empty_locate_streak_on_obs = (
             self._empty_locate_streak_on_obs + 1 if not found else 0
         )
-        return ToolResult({
+        payload: Dict[str, Any] = {
             "query": query,
-            "mode": "depth" if frame.depth is not None else "table_plane_rgb",
+            "mode": mode,
             "camera": camera,
             "found": found,
-        })
+        }
+        if depth_scale is not None:
+            payload["depth_scale"] = depth_scale
+        elif mode == "monocular_depth" and self.align_monocular_depth:
+            payload["depth_calibrated"] = False
+        return ToolResult(payload)
 
     def _after_motion(
         self, result: MoveResult, requested: Dict[str, Tuple[np.ndarray, np.ndarray]]
@@ -437,10 +512,12 @@ class BimanualPoseToolset:
             return None, {"outcome": "localization_failed", "executed_steps": 0, "message": "segmentation service is not configured"}
         if camera not in self.obs.cameras:
             return None, {"outcome": "localization_failed", "executed_steps": 0, "message": f"unknown camera {camera!r}"}
-        frame = self.obs.cameras[camera]
+        depth_frame, mode, depth_scale, depth_err = self._frame_with_depth(camera)
+        if depth_err is not None:
+            return None, {"outcome": "localization_failed", "executed_steps": 0, "error": depth_err}
         try:
-            model_a = self._camera_model(camera) if frame.depth is None else None
-            table_z = self._table_z() if frame.depth is None else None
+            model_a = self._camera_model(camera) if depth_frame is None else None
+            table_z = self._table_z() if depth_frame is None else None
         except ValueError as exc:
             return None, {"outcome": "localization_failed", "executed_steps": 0, "message": str(exc)}
         instances = self._segment_cached(query.strip(), camera, 0.3)
@@ -448,8 +525,8 @@ class BimanualPoseToolset:
             return None, {"outcome": "localization_failed", "executed_steps": 0, **instances}
         measured_list = []
         for inst in instances:
-            if frame.depth is not None:
-                m = perception.measure_mask(frame, inst.mask)
+            if depth_frame is not None:
+                m = perception.measure_mask(depth_frame, inst.mask)
             else:
                 m = perception.measure_mask_on_table(inst.mask, *model_a, table_z, None)
             if m is not None:
@@ -467,10 +544,14 @@ class BimanualPoseToolset:
         off = np.zeros(3, dtype=np.float64) if offset is None else np.asarray(offset, dtype=np.float64)
         if off.shape != (3,) or not np.all(np.isfinite(off)):
             return None, {"error": "ground_offset must be a 3-element finite [dx, dy, dz] list"}
-        meta = {
+        meta: Dict[str, Any] = {
             "matches": len(pool),
             "selected_center": [round(float(v), 4) for v in best["center"]],
         }
+        if mode == "monocular_depth":
+            meta["mode"] = mode
+            if depth_scale is not None:
+                meta["depth_scale"] = depth_scale
         if len(pool) > 1:
             meta["candidates"] = [
                 {"score": round(float(sc), 3), "center": [round(float(v), 4) for v in m["center"]]}
@@ -644,8 +725,19 @@ class BimanualPoseToolset:
             return ToolResult({"error": f"unknown camera {camera!r}", "cameras": list(self.obs.cameras)})
         if len(pixels) > 16:
             return ToolResult({"error": "at most 16 pixels per call"})
-        points = perception.pixel_to_world(self.obs.cameras[camera], pixels)
-        return ToolResult({"points": [{"pixel": p, "xyz": xyz} for p, xyz in zip(pixels, points)]})
+        depth_frame, mode, depth_scale, depth_err = self._frame_with_depth(camera)
+        if depth_err is not None:
+            return ToolResult({"error": depth_err})
+        target_frame = depth_frame if depth_frame is not None else self.obs.cameras[camera]
+        points = perception.pixel_to_world(target_frame, pixels)
+        payload: Dict[str, Any] = {"points": [{"pixel": p, "xyz": xyz} for p, xyz in zip(pixels, points)]}
+        if mode == "monocular_depth":
+            payload["mode"] = mode
+            if depth_scale is not None:
+                payload["depth_scale"] = depth_scale
+            elif self.align_monocular_depth:
+                payload["depth_calibrated"] = False
+        return ToolResult(payload)
 
     @tool
     def give_up(self, reason: str, hindsight: str = "") -> ToolResult:

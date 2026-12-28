@@ -32,6 +32,7 @@ from functools import partial
 from pathlib import Path
 from typing import List
 
+from loongforge.embodied.agent.core.depth_estimator import DepthEstimatorClient
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec
@@ -156,6 +157,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--sam3-endpoint", default=None,
         help="SAM3 HTTP segmentation endpoint (e.g. http://127.0.0.1:8791) to expose the read-only locate tool",
     )
+    parser.add_argument(
+        "--depth-endpoint", default=None,
+        help="Monocular metric depth HTTP endpoint (e.g. http://127.0.0.1:8798) for RGB-only 3D localization and pixel_to_world",
+    )
+    parser.add_argument(
+        "--no-depth-table-align", action="store_true",
+        help="Disable tabletop plane scale calibration on monocular depth maps",
+    )
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
     parser.add_argument(
@@ -246,6 +255,11 @@ def main(argv=None) -> None:
         segmenter = SegmenterClient(args.sam3_endpoint)
         if args.mode in ("pose", "hier") and not segmenter.healthy():
             raise SystemExit(f"error: SAM3 service unreachable at {segmenter.endpoint}")
+    depth_estimator = None
+    if args.depth_endpoint and args.mode in ("pose", "hier"):
+        depth_estimator = DepthEstimatorClient(args.depth_endpoint)
+        if not depth_estimator.healthy():
+            raise SystemExit(f"error: depth service unreachable at {depth_estimator.endpoint}")
     policy = None
     planner_options = {}
     if args.mode == "hier":
@@ -263,6 +277,9 @@ def main(argv=None) -> None:
         }
     if segmenter is not None and args.mode in ("pose", "hier"):
         planner_options["segmenter"] = segmenter
+    if depth_estimator is not None and args.mode in ("pose", "hier"):
+        planner_options["depth_estimator"] = depth_estimator
+        planner_options["align_monocular_depth"] = not args.no_depth_table_align
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

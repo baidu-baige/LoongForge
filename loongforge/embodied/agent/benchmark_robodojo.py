@@ -124,6 +124,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             argv.extend(["--vla-endpoint", args.vla_endpoint])
     if args.sam3_endpoint:
         argv.extend(["--sam3-endpoint", args.sam3_endpoint])
+    if args.depth_endpoint:
+        argv.extend(["--depth-endpoint", args.depth_endpoint])
+    if args.no_depth_table_align:
+        argv.append("--no-depth-table-align")
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -219,6 +223,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--sam3-endpoint", default=None,
         help="SAM3 HTTP segmentation endpoint (e.g. http://127.0.0.1:8791) to expose the read-only locate tool",
+    )
+    p_run.add_argument(
+        "--depth-endpoint", default=None,
+        help="Monocular metric depth HTTP endpoint (e.g. http://127.0.0.1:8798) for RGB-only 3D localization and pixel_to_world",
+    )
+    p_run.add_argument(
+        "--no-depth-table-align", action="store_true",
+        help="Disable tabletop plane scale calibration on monocular depth maps",
     )
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)

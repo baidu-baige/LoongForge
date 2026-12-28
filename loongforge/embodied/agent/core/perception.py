@@ -285,3 +285,132 @@ def measure_masks_two_views(
             }
         )
     return sorted(results, key=lambda item: item["gap_mm"])
+
+
+def align_depth_to_table(
+    depth: np.ndarray,
+    intrinsic: np.ndarray,
+    cam2world: np.ndarray,
+    table_z: float,
+    *,
+    border_frac: float = 0.10,
+    min_inliers: int = 250,
+    min_inlier_fraction: float = 0.15,
+    log_window_width: float = 0.05,
+    scale_bounds: Tuple[float, float] = (0.20, 5.0),
+    affine: bool = True,
+) -> Tuple[np.ndarray, float, bool]:
+    """Calibrate monocular camera-Z depth against a known horizontal plane ``z = table_z``.
+
+    Uses only the RGB camera's calibrated intrinsics/extrinsics and the known tabletop height
+    (100% RGB-only; no simulator depth). Tabletop pixels share a sharp mode in
+    ``ratio = Z_plane / depth_raw``, whereas objects standing on the table sit closer to the
+    camera (``ratio > scale``).
+
+    When ``affine=True`` and tabletop inliers span a sufficient depth range (>= 0.15 m), fits
+    a guarded 2-parameter depth-affine correction ``d' = a * d_raw + b`` on the tabletop
+    inliers to remove both global metric scale drift and residual Z-shift; otherwise applies
+    the 1-parameter multiplicative scale ``d' = scale * d_raw``. When the camera does not
+    clearly observe the tabletop (e.g. an upward/close-up view without plane support), returns
+    the original depth unchanged with ``(depth, 1.0, False)``.
+    """
+    arr = np.asarray(depth, dtype=np.float32)
+    if arr.ndim != 2 or arr.size == 0:
+        return arr.copy(), 1.0, False
+    H, W = arr.shape
+    stride = 4 if max(H, W) >= 640 else 2
+    r0, r1 = int(round(H * border_frac)), max(1, int(round(H * (1.0 - border_frac))))
+    c0, c1 = int(round(W * border_frac)), max(1, int(round(W * (1.0 - border_frac))))
+    sub = arr[r0:r1:stride, c0:c1:stride]
+    rows_grid, cols_grid = np.meshgrid(
+        np.arange(r0, r1, stride, dtype=np.float64),
+        np.arange(c0, c1, stride, dtype=np.float64),
+        indexing="ij",
+    )
+    valid = np.isfinite(sub) & (sub > 0.05) & (sub < 10.0)
+    if int(valid.sum()) < min_inliers:
+        return arr.copy(), 1.0, False
+
+    d_raw = sub[valid].astype(np.float64)
+    rows = rows_grid[valid]
+    cols = cols_grid[valid]
+    K = np.asarray(intrinsic, dtype=np.float64)
+    c2w = np.asarray(cam2world, dtype=np.float64)
+    rays_cam = np.stack([(cols - K[0, 2]) / K[0, 0], (rows - K[1, 2]) / K[1, 1], np.ones_like(rows)], axis=1)
+    rays_world_z = rays_cam @ c2w[2, :3]
+    origin_z = float(c2w[2, 3])
+
+    downward = rays_world_z < -0.15
+    if int(downward.sum()) < min_inliers:
+        return arr.copy(), 1.0, False
+    d_raw = d_raw[downward]
+    z_plane = (float(table_z) - origin_z) / rays_world_z[downward]
+    ok_plane = np.isfinite(z_plane) & (z_plane > 0.04) & (z_plane < 3.5)
+    if int(ok_plane.sum()) < min_inliers:
+        return arr.copy(), 1.0, False
+
+    d_raw = d_raw[ok_plane]
+    z_plane = z_plane[ok_plane]
+    ratio = z_plane / d_raw
+    lo_s, hi_s = float(scale_bounds[0]), float(scale_bounds[1])
+    ok_ratio = np.isfinite(ratio) & (ratio >= lo_s * 0.5) & (ratio <= hi_s * 2.0)
+    d_raw, z_plane, ratio = d_raw[ok_ratio], z_plane[ok_ratio], ratio[ok_ratio]
+    n_total = int(ratio.size)
+    req_inliers = max(int(min_inliers), int(round(n_total * float(min_inlier_fraction))))
+    if n_total < req_inliers:
+        return arr.copy(), 1.0, False
+
+    order = np.argsort(ratio)
+    r_sorted = ratio[order]
+    log_r = np.log(r_sorted)
+
+    # Two-pointer sliding window in log-ratio space to find dense horizontal plane clusters.
+    best_count = 0
+    best_span = (0, 0)
+    candidates: List[Tuple[int, int, int]] = []
+    right = 0
+    for left in range(n_total):
+        limit = log_r[left] + float(log_window_width)
+        while right < n_total and log_r[right] <= limit:
+            right += 1
+        cnt = right - left
+        if cnt > best_count:
+            best_count = cnt
+            best_span = (left, right)
+        if cnt >= req_inliers:
+            candidates.append((cnt, left, right))
+
+    if best_count < req_inliers:
+        return arr.copy(), 1.0, False
+
+    # Prefer the lowest-ratio strong plane (the tabletop sits below objects on top of it).
+    strong_thresh = max(req_inliers, int(0.75 * best_count))
+    chosen_l, chosen_r = best_span
+    for cnt, left, right in candidates:
+        if cnt >= strong_thresh:
+            chosen_l, chosen_r = left, right
+            break
+
+    scale = float(np.median(r_sorted[chosen_l:chosen_r]))
+    if not (lo_s <= scale <= hi_s):
+        return arr.copy(), 1.0, False
+
+    if affine:
+        inlier = np.abs(np.log(ratio / scale)) <= 0.03
+        x_in = d_raw[inlier]
+        y_in = z_plane[inlier]
+        if x_in.size >= 100 and float(np.percentile(x_in, 90) - np.percentile(x_in, 10)) >= 0.15:
+            design = np.stack([x_in, np.ones_like(x_in)], axis=1)
+            coef, _, _, _ = np.linalg.lstsq(design, y_in, rcond=None)
+            a_fit, b_fit = float(coef[0]), float(coef[1])
+            if (
+                np.isfinite(a_fit)
+                and np.isfinite(b_fit)
+                and 0.5 * scale <= a_fit <= 1.5 * scale
+                and abs(b_fit) <= 0.25
+            ):
+                aligned = np.where(np.isfinite(arr), a_fit * arr + b_fit, np.nan).astype(np.float32)
+                aligned = np.where(aligned > 0.02, aligned, np.nan).astype(np.float32)
+                return aligned, round(scale, 4), True
+
+    return (arr * np.float32(scale)).astype(np.float32), round(scale, 4), True

@@ -10,6 +10,7 @@ import time
 from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, TYPE_CHECKING
 
+from loongforge.embodied.agent.core.depth_estimator import DepthEstimatorClient
 from loongforge.embodied.agent.core.embodiment import Embodiment
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
@@ -92,12 +93,16 @@ class ToolCallPlanner:
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
         segmenter: Optional[SegmenterClient] = None,
+        depth_estimator: Optional[DepthEstimatorClient] = None,
+        align_monocular_depth: bool = True,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
         self.segmenter = segmenter
+        self.depth_estimator = depth_estimator
+        self.align_monocular_depth = bool(align_monocular_depth)
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -116,7 +121,12 @@ class ToolCallPlanner:
                 raise ValueError("Hier mode requires a bimanual embodiment")
             factory = partial(factory or HierBimanualToolset, vla_policies=self.vla_policies)
         if factory is not None or is_bimanual:
-            perception_options = {"segmenter": self.segmenter} if self.segmenter is not None else {}
+            perception_options: Dict[str, Any] = {}
+            if self.segmenter is not None:
+                perception_options["segmenter"] = self.segmenter
+            if self.depth_estimator is not None:
+                perception_options["depth_estimator"] = self.depth_estimator
+                perception_options["align_monocular_depth"] = self.align_monocular_depth
             toolset: Any = (factory or BimanualPoseToolset)(
                 embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
             )
