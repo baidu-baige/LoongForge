@@ -280,22 +280,6 @@ def initialize_loongforge_megatron(
 
     parse_args_from_config(args)
     model_config = get_model_config()
-    vision = getattr(model_config, "image_encoder", None)
-    if getattr(vision, "match_vision_tp2", False):
-        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-            _enable_te_native_workspace_starvation,
-        )
-
-        if (
-            vision.tensor_model_parallel_size not in (1, 2)
-            or vision.params_dtype != torch.bfloat16
-            or vision.normalization != "RMSNorm"
-            or vision.fp8 or vision.fp4 or vision.tp_comm_overlap
-            or not vision.gradient_accumulation_fusion
-        ):
-            raise ValueError("match_vision_tp2 requires TP1/2 BF16 RMSNorm, fused wgrad and no TP overlap")
-        # Pin TE before the first GEMM. Changing the local patch count otherwise changes split-K.
-        _enable_te_native_workspace_starvation()
     transformer_config = getattr(model_config, 'foundation', model_config)
     if not isinstance(transformer_config, TransformerConfig):
         transformer_config = core_transformer_config_from_args(args)
