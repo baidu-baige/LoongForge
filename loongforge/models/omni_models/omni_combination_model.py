@@ -262,19 +262,20 @@ class OmniCombinationModel(BaseMegatronModule):
             3. Offline foundation model: use preprocessed output_embeddings
             4. Decoder only: freeze encoder and foundation
         """
-        # Only the per-document loss accepts a list of independent source graphs.
+        # Only the per-document loss accepts independent source graphs.
         packed_sources = None
+        balance_vit = False
         if (
             batch_list is not None
             and inner_group_id is not None
             and batch_list[inner_group_id].get("step_document_count") is not None
-            # VLM DP balance uses collectives per image batch. Splitting an
-            # uneven packed batch into per-document graphs can make ranks
-            # execute a different number of collectives.
-            and not get_args().use_vit_dp_balance
+            and self.pre_process and self.post_process
         ):
+            # Balance the entire image batch before splitting the decoder.
+            # A single-image document cannot benefit from redistribution.
+            balance_vit = get_args().use_vit_dp_balance and self.add_encoder
             packed_sources = self._split_packed_sources(
-                image_inputs=image_inputs,
+                image_inputs=None if balance_vit else image_inputs,
                 video_inputs=video_inputs,
                 audio_inputs=audio_inputs,
                 input_ids=input_ids,
@@ -290,7 +291,7 @@ class OmniCombinationModel(BaseMegatronModule):
                 enable_full_hetero_dp=enable_full_hetero_dp,
                 extra_kwargs=kwargs,
             )
-        if packed_sources is not None:
+        if packed_sources is not None and not balance_vit:
             outputs = []
             for source in packed_sources:
                 output = self.forward(
@@ -599,6 +600,13 @@ class OmniCombinationModel(BaseMegatronModule):
                     )
                     deepstack_visual_embeds.append(embed)
 
+        if packed_sources is not None:
+            # All decoder slices share the same encoder graph. Return one loss
+            # tensor so the inverse all-to-all runs exactly once in backward.
+            return self._decode_balanced_sources(
+                packed_sources, combined_embeddings, visual_pos_masks, deepstack_visual_embeds
+            )
+
         extra_kwargs = {
             "visual_pos_masks": visual_pos_masks,
             "deepstack_visual_embeds": deepstack_visual_embeds,
@@ -618,6 +626,33 @@ class OmniCombinationModel(BaseMegatronModule):
         )
 
         return output
+
+    def _decode_balanced_sources(self, sources, embeddings, visual_mask, deepstack):
+        """Decode original documents after the balanced ViT has restored image order."""
+        lengths = [source["input_ids"].size(1) for source in sources]
+        if visual_mask is not None:
+            masks = visual_mask.split(lengths)
+            counts = torch.stack([mask.sum() for mask in masks]).tolist()
+            layers = [features.split(counts) for features in deepstack]
+        outputs = []
+        for index, (source, hidden) in enumerate(zip(sources, embeddings.split(lengths), strict=True)):
+            has_image = visual_mask is not None and counts[index] > 0
+            output = self.foundation_model(
+                input_ids=source["input_ids"],
+                position_ids=source["position_ids"],
+                attention_mask=source["attention_mask"],
+                decoder_input=hidden,
+                labels=source["labels"],
+                loss_mask=source["loss_mask"],
+                inference_params=None,
+                packed_seq_params=None,
+                extra_block_kwargs={
+                    "visual_pos_masks": masks[index] if has_image else None,
+                    "deepstack_visual_embeds": [layer[index] for layer in layers] if has_image else None,
+                },
+            )
+            outputs.append(output.loss if getattr(output, "loss", None) is not None else output)
+        return torch.cat(outputs, dim=1)
 
     def _split_packed_sources(
         self,
