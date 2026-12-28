@@ -968,6 +968,12 @@ def setup_model_and_optimizer(
     has_vision = getattr(model_config, "image_encoder", None) is not None
     if args.training_phase == TrainingPhase.SFT:
         config.legacy_scalar_grad_norm = True
+        # Changing vision TP also changes the distributed optimizer's DP shard
+        # boundaries. Round once after summing the global squared norm.
+        config.fp64_grad_norm = (
+            kind == "qwen2_5_vl" and args.deterministic_mode and args.bf16
+            and args.use_distributed_optimizer and mpu.get_data_parallel_world_size() > 1
+        )
     elif args.training_phase == TrainingPhase.PRETRAIN:
         config.legacy_scalar_grad_norm = kind not in ("omni", "mimo") and (has_vision or kind == "llava_ov_1_5")
     config.timers = timers

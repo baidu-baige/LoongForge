@@ -47,11 +47,13 @@ def prepare_encoder_hetero_dp(model_chunks, args, tp_group, *, image_encoder_rep
     with torch.no_grad():
         for chunk in model_chunks:
             for name, param in chunk.named_parameters():
-                if not (
-                    (image_encoder_replicated and "encoder_model.image_encoder." in name)
-                    or "encoder_model.image_projector." in name
-                ):
+                encoder_replica = image_encoder_replicated and "encoder_model.image_encoder." in name
+                if not (encoder_replica or "encoder_model.image_projector." in name):
                     continue
+                if encoder_replica:
+                    # TE marks singleton TP linears as sharded. Count their gradients
+                    # only once when clipping across the language TP group.
+                    param.tensor_model_parallel = False
                 torch.distributed.broadcast(param, src=source, group=tp_group)
                 if split_work and param.requires_grad:
                     param.average_gradients_across_tp_domain = False
