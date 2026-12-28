@@ -34,7 +34,9 @@ no externally visible shape (the exit width is already
 
 Video and action flow heads match the raw stream shapes. A normalized linear
 head can also project a token range into several output groups, ordered by
-group and then by token, for auxiliary targets.
+group and then by token, for auxiliary targets. A directly bound
+``AdaLNLinearHead`` keeps the token axis and consumes a matching time
+embedding at every position, independently of the four factory forms.
 """
 
 from __future__ import annotations
@@ -55,8 +57,44 @@ if TYPE_CHECKING:          # typing only; not imported at runtime, to avoid a
     from ..spec.world import WorldModelSpec
     from ..streams.conditions import Condition
 
-__all__ = ["IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
+__all__ = ["AdaLNLinearHead", "IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
            "build_flow_head", "flow_head_form"]
+
+
+class AdaLNLinearHead(nn.Module):
+    """Project [B, L, W] tokens with a matching per-token time embedding.
+
+    The provider selects a stream supplying embedded time on the same physical
+    positions as the hidden states. The output stays in token order.
+    """
+
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec) -> None:
+        super().__init__()
+        source = world.stream(spec.source_stream)
+        if not spec.needs_timestep_embedding or not source.needs_timestep or spec.conditions:
+            raise ValueError(f"head {spec.name!r} requires per-token time embeddings and no auxiliary conditions")
+        slots = spec.modulation_slots
+        if slots.names != ("shift_out", "scale_out"):
+            raise ValueError(f"head {spec.name!r} requires slots (shift_out, scale_out), got {slots.names}")
+        width = source.residual_width
+        self.slots = slots
+        self.output_width = spec.output_width
+        self.norm = nn.LayerNorm(width, eps=1e-6, elementwise_affine=False)
+        self.head = nn.Linear(width, self.output_width)
+        self.modulation = nn.Parameter(torch.randn(1, slots.width, width) / width**0.5)
+
+    def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
+                conditions: Mapping[str, Condition]) -> Tensor:
+        if conditions:
+            raise ValueError("AdaLNLinearHead does not consume conditions")
+        if hidden.ndim != 3 or timestep_embedding is None or timestep_embedding.shape != hidden.shape:
+            raise ValueError("Hidden states and time embeddings must share [B, L, D]")
+        if hidden.shape[-1] != self.head.in_features:
+            raise ValueError("Head input width differs from the stream width")
+        # Round the learned modulation before adding time, including with FP32 master parameters.
+        packed = self.modulation.to(hidden)[:, None] + timestep_embedding.unsqueeze(-2)
+        slots = self.slots.unpack(packed, slot_axis=-2)
+        return self.head(modulate(self.norm(hidden), shift=slots["shift_out"], scale=slots["scale_out"]))
 
 
 class _HeadBase(nn.Module):
