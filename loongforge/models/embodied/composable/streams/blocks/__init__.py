@@ -16,6 +16,7 @@ in one file would make them reference each other.
 
 from __future__ import annotations
 
+from .qwen_text_encoder import QwenTextEncoder
 from .qwen_vl_encoder import QwenVLEncoder, QwenVLEncoderConfig
 from .wan_dit import (
     FP32LayerNorm,
@@ -41,7 +42,7 @@ from .wan_streams import (
 )
 
 __all__ = [
-    "ActionStream", "FP32LayerNorm", "QwenVLEncoder", "QwenVLEncoderConfig",
+    "ActionStream", "FP32LayerNorm", "QwenTextEncoder", "QwenVLEncoder", "QwenVLEncoderConfig",
     "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention", "WanClipEncoderComponent",
     "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
     "WanVideoStream", "assemble_freqs_3d", "build_context_projector",

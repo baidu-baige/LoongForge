@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""WAN-family DiT primitives and one block (Lane B, L2).
+"""WAN-family DiT primitives and blocks (Lane B, L2).
 
 This module is a real algorithm implementation, not a forwarder to the
 existing ``wan_video_dit.py``. Submodule names deliberately match the
@@ -16,10 +16,11 @@ i2v and its convention that "the first 257 tokens are the image". A slot name
 is a condition name on ``ConditionBus`` (§4.4), which is where "the Nth
 condition input" stops being conflated with "the Nth output head".
 
-A layer is split into ``attention_io`` and ``post_attention``, with the one
+``WanDiTBlock`` splits a layer into ``attention_io`` and ``post_attention``, with one
 attention call in between performed across streams by ``StreamEngine``. That
 split is what lets two streams enter the same joint attention (the
-non-reorderable step in interfaces §7).
+non-reorderable step in interfaces §7). ``WanSplitDiTBlock`` exposes the two
+halves as separate modules for streams with independent prefix projections.
 """
 
 from __future__ import annotations
@@ -32,13 +33,14 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F  # noqa: N812
 
+from ..spec import StreamSpec
 from ..state import QKV
 
 __all__ = [
-    "FP32LayerNorm", "PackedRope3D", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
-    "WanDiTBlock", "assemble_freqs_3d", "diffusers_sinusoidal_embedding",
-    "modulate", "rope_apply", "rope_apply_pair", "rope_freqs_1d",
-    "rope_freqs_3d", "sinusoidal_embedding",
+    "FP32LayerNorm", "FP32RMSNorm", "PackedRope3D", "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention",
+    "WanDiTBlock", "WanSplitDiTBlock", "assemble_freqs_3d", "diffusers_sinusoidal_embedding",
+    "modulate", "rope_apply", "rope_apply_4d", "rope_apply_pair", "rope_freqs_1d",
+    "rope_freqs_3d", "rope_freqs_4d", "sinusoidal_embedding",
 ]
 
 
@@ -238,6 +240,38 @@ def assemble_freqs_3d(parts: Sequence[Tensor],
     ], dim=-1).reshape(t * h * w, 1, -1)
 
 
+def rope_freqs_4d(positions: Tensor, axes_dim: Sequence[int] = (8, 36, 42, 42),
+                  theta: float = 10000.0) -> tuple[Tensor, Tensor]:
+    """FP32 cosine and sine tables for signed [batch, tokens, 4] coordinates."""
+    if positions.ndim != 3 or positions.shape[-1] != 4:
+        raise ValueError("4D RoPE requires [B, L, 4] positions")
+    if len(axes_dim) != 4 or any(type(d) is not int or d <= 0 or d % 2 for d in axes_dim):
+        raise ValueError("4D RoPE needs four positive even axis widths")
+    if not math.isfinite(theta) or theta <= 0:
+        raise ValueError("RoPE theta must be positive and finite")
+    phases = []
+    for coord, width in zip(positions.float().unbind(-1), axes_dim):
+        channels = torch.arange(0, width, 2, device=positions.device, dtype=torch.float32)
+        phases.append(coord.unsqueeze(-1) * theta ** (-channels / width))
+    phase = torch.cat(phases, dim=-1)
+    return phase.cos(), phase.sin()
+
+
+def rope_apply_4d(q: Tensor, k: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
+    """Rotate adjacent pairs of [B, L, H, D] projections with precomputed per-token phases."""
+    if q.ndim != 4 or q.shape != k.shape or q.shape[-1] % 2:
+        raise ValueError("RoPE expects matching [B, L, H, D] projections with even D")
+    if cos.shape != (*q.shape[:2], q.shape[-1] // 2) or sin.shape != cos.shape:
+        raise ValueError("4D RoPE phase tables must match the tokens and head width")
+    c, s = cos.unsqueeze(-2).to(q.dtype), sin.unsqueeze(-2).to(q.dtype)
+
+    def rotate(x: Tensor) -> Tensor:
+        even, odd = x[..., ::2], x[..., 1::2]
+        return torch.stack((even * c - odd * s, odd * c + even * s), dim=-1).flatten(-2)
+
+    return rotate(q), rotate(k)
+
+
 @dataclass(frozen=True)
 class PackedRope3D:
     """Complex RoPE frequencies ``[L, 1, head_dim / 2]`` for a packed stream input (a ``rope_fn``).
@@ -366,6 +400,15 @@ class RMSNorm(nn.Module):
         return normed.to(dtype) * self.weight
 
 
+class FP32RMSNorm(RMSNorm):
+    """Apply both normalization and the learned scale in FP32 before rounding."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        values = x.float()
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.eps)
+        return (normalized * self.weight.float()).to(x.dtype)
+
+
 class FP32LayerNorm(nn.LayerNorm):
     """Apply the VPP2 LayerNorm precision policy.
 
@@ -400,7 +443,37 @@ class FP32LayerNorm(nn.LayerNorm):
                             self.eps).type_as(x)
 
 
-class SelfAttentionIO(nn.Module):
+class _QKVProjection(nn.Module):
+    """Full-width Q/K normalization and head splitting before positional encoding."""
+
+    def __init__(self, *, residual_width: int, num_heads: int, head_dim: int,
+                 eps: float = 1e-6, qk_norm: bool = True, qk_norm_cls: NormFactory | None = None) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim
+        attn_width = num_heads * head_dim
+        self._init_projections(residual_width, attn_width)
+        norm = RMSNorm if qk_norm_cls is None else qk_norm_cls
+        self.norm_q = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
+
+    def _init_projections(self, residual_width: int, attn_width: int) -> None:
+        self.q = nn.Linear(residual_width, attn_width)
+        self.k = nn.Linear(residual_width, attn_width)
+        self.v = nn.Linear(residual_width, attn_width)
+
+    def _heads(self, flat: Tensor) -> Tensor:
+        return flat.unflatten(-1, (self.num_heads, self.head_dim))
+
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Return the unrotated projections, retaining the norm output dtypes."""
+        q = self._heads(self.norm_q(self.q(x)))
+        k = self._heads(self.norm_k(self.k(x)))
+        v = self._heads(self.v(x))
+        return q, k, v
+
+
+class SelfAttentionIO(_QKVProjection):
     """The two halves of self-attention: QKV (``qkv``) and output projection.
 
     The attention call in between is deliberately absent; the engine does it
@@ -426,22 +499,14 @@ class SelfAttentionIO(nn.Module):
             eps: Epsilon for the q/k RMSNorms.
             qk_norm: When False, ``norm_q`` / ``norm_k`` are Identity.
         """
-        super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = head_dim
-        attn_width = num_heads * head_dim
-        self.q = nn.Linear(residual_width, attn_width)
-        self.k = nn.Linear(residual_width, attn_width)
-        self.v = nn.Linear(residual_width, attn_width)
-        self.o = nn.Linear(attn_width, residual_width)
-        norm = RMSNorm if qk_norm_cls is None else qk_norm_cls
-        self.norm_q = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
-        self.norm_k = norm(attn_width, eps=eps) if qk_norm else nn.Identity()
+        super().__init__(residual_width=residual_width, num_heads=num_heads, head_dim=head_dim,
+                         eps=eps, qk_norm=qk_norm, qk_norm_cls=qk_norm_cls)
         self.rope_apply_fn = rope_apply_pair if rope_apply_fn is None else rope_apply_fn
 
-    def _heads(self, flat: Tensor) -> Tensor:
-        """Split an ``attn_width`` axis into ``(num_heads, head_dim)``."""
-        return flat.unflatten(-1, (self.num_heads, self.head_dim))
+    def _init_projections(self, residual_width: int, attn_width: int) -> None:
+        # Preserve the original registration order q, k, v, o, norm_q, norm_k.
+        super()._init_projections(residual_width, attn_width)
+        self.o = nn.Linear(attn_width, residual_width)
 
     def qkv(self, x: Tensor, *, freqs: Tensor | None) -> QKV:
         """Project the residual into Q/K/V.
@@ -457,9 +522,7 @@ class SelfAttentionIO(nn.Module):
         Returns:
             A ``QKV`` triple, each ``[B, L, H, D]``.
         """
-        q = self._heads(self.norm_q(self.q(x)))
-        k = self._heads(self.norm_k(self.k(x)))
-        v = self._heads(self.v(x))
+        q, k, v = super().forward(x)
         if freqs is not None:
             q, k = self.rope_apply_fn(q, k, freqs)
         return QKV(q=q, k=k, v=v)
@@ -650,6 +713,10 @@ class SlottedCrossAttention(nn.Module):
             f"expected the context's [{batch}, {length}] or [{batch}, {queries}, {length}]")
 
 
+def _build_ffn(width: int, ffn_width: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(width, ffn_width), nn.GELU(approximate="tanh"), nn.Linear(ffn_width, width))
+
+
 class WanDiTBlock(nn.Module):
     """One WAN-family layer, split into ``attention_io`` and ``post_attention``.
 
@@ -694,11 +761,7 @@ class WanDiTBlock(nn.Module):
         else:
             self.cross_attn = None
             self.norm3 = None
-        self.ffn = nn.Sequential(
-            nn.Linear(residual_width, ffn_width),
-            nn.GELU(approximate="tanh"),
-            nn.Linear(ffn_width, residual_width),
-        )
+        self.ffn = _build_ffn(residual_width, ffn_width)
         self.modulation = nn.Parameter(
             torch.randn(1, num_modulation_slots, residual_width)
             / residual_width ** 0.5)
@@ -792,3 +855,68 @@ class WanDiTBlock(nn.Module):
                                     key_valid=context_key_valid)
         gated = self.ffn(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x + gate_mlp * gated
+
+
+class _PreAttention(nn.Module):
+    """The callable input boundary of one joint layer."""
+
+    def __init__(self, spec: StreamSpec, text_length: int, qk_norm_cls: NormFactory) -> None:
+        super().__init__()
+        self.text_length = text_length
+        self.norm = nn.LayerNorm(spec.residual_width, eps=1e-6, elementwise_affine=False)
+        options = dict(residual_width=spec.residual_width, num_heads=spec.num_heads, head_dim=spec.head_dim,
+                       qk_norm_cls=qk_norm_cls)
+        self.main = _QKVProjection(**options)
+        self.text = _QKVProjection(**options) if text_length else None
+
+    def forward(self, hidden: Tensor, slots: Tensor, rope: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor, Tensor]:
+        shift, scale = slots.unbind(-2)
+        x = modulate(self.norm(hidden), shift=shift, scale=scale)
+        if self.text is None:
+            q, k, v = self.main(x)
+        else:
+            # Match the independent BF16 GEMMs of the two reference branches.
+            text = self.text(x[:, :self.text_length].contiguous())
+            video = self.main(x[:, self.text_length:].contiguous())
+            q, k, v = (torch.cat(parts, dim=1) for parts in zip(text, video))
+        # The learned RMS scale can promote Q/K under autocast. Rotate in the projection dtype.
+        q, k = rope_apply_4d(q.to(v.dtype), k.to(v.dtype), *rope)
+        return q, k, v
+
+
+class _PostAttention(nn.Module):
+    """Separate output projections followed by a single shared FFN call."""
+
+    def __init__(self, spec: StreamSpec, text_length: int) -> None:
+        super().__init__()
+        self.text_length = text_length
+        size, width = spec.num_heads * spec.head_dim, spec.residual_width
+        self.main = nn.Linear(size, width)
+        self.text = nn.Linear(size, width) if text_length else None
+        self.norm = nn.LayerNorm(width, eps=1e-6, elementwise_affine=False)
+        self.ffn = _build_ffn(width, spec.mlp_width)
+
+    def forward(self, hidden: Tensor, attention: Tensor, slots: Tensor) -> Tensor:
+        gate, shift, scale, ffn_gate = slots.unbind(-2)
+        flat = attention.flatten(2)
+        if self.text is not None:
+            projected = torch.cat((self.text(flat[:, :self.text_length]), self.main(flat[:, self.text_length:])), dim=1)
+        else:
+            projected = self.main(flat)
+        hidden = hidden + gate * projected
+        return hidden + ffn_gate * self.ffn(modulate(self.norm(hidden), shift=shift, scale=scale))
+
+
+class WanSplitDiTBlock(nn.Module):
+    """Wan block with separately callable attention input and output halves.
+
+    A nonempty text prefix has independent QKV and output projections.
+    All tokens share one FFN. The engine performs the attention between the halves.
+    """
+
+    def __init__(self, spec: StreamSpec, text_length: int, qk_norm_cls: NormFactory) -> None:
+        super().__init__()
+        width = spec.residual_width
+        self.modulation = nn.Parameter(torch.randn(1, spec.modulation_slots.width, width) / width**0.5)
+        self.pre_attn_module = _PreAttention(spec, text_length, qk_norm_cls)
+        self.post_attn_module = _PostAttention(spec, text_length)
