@@ -876,6 +876,13 @@ def get_model(
 
     # CPU-initialized LF models still train on CUDA unless FSDP owns placement.
     fsdp = args.use_torch_fsdp2 or run_config.ddp.use_megatron_fsdp
+    if (
+        run_config.ddp.use_megatron_fsdp and config.use_cpu_initialization
+        and not config.init_model_with_meta_device
+    ):
+        # Megatron FSDP shards parameters but may leave precomputed buffers on CPU.
+        for module in model:
+            module.cuda(torch.cuda.current_device())
     model = prepare_existing_model_chunks_for_distributed_training(
         model,
         transformer_config=config,
@@ -957,14 +964,10 @@ def setup_model_and_optimizer(
 
     run_config = get_run_config()
     config = run_config.optimizer
-    # Choose once per optimizer. Validation and mixed offline packs must not
-    # change how a training step rounds its norm based on the last microbatch.
     kind = getattr(model_config, "model_type", None)
     has_vision = getattr(model_config, "image_encoder", None) is not None
     if args.training_phase == TrainingPhase.SFT:
-        config.legacy_scalar_grad_norm = not (
-            has_vision and (args.packing_sft_data or args.packing_pretrain_data)
-        )
+        config.legacy_scalar_grad_norm = True
     elif args.training_phase == TrainingPhase.PRETRAIN:
         config.legacy_scalar_grad_norm = kind not in ("omni", "mimo") and (has_vision or kind == "llava_ov_1_5")
     config.timers = timers
@@ -981,6 +984,9 @@ def setup_model_and_optimizer(
         config_overrides=config_overrides,
         use_gloo_process_groups=run_config.dist.use_gloo_process_groups,
     )
+    if args.training_phase == TrainingPhase.SFT and has_vision:
+        for chunk in model:
+            chunk.saw_packed_vlm = False
     opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
     # moe upcycling
@@ -1747,6 +1753,16 @@ def train_step(
     if args.vision_pretraining and args.vision_pretraining_type == "dino":
         unwrapped_model = unwrap_model(model[0])
         unwrapped_model.cancel_gradients_last_layer(train_state.iteration)
+
+    if hasattr(model[0], "saw_packed_vlm"):
+        # Offline packs have no CLI marker. Resolve once from the first full
+        # training step, including every microbatch and pipeline stage.
+        packed = any(chunk.saw_packed_vlm for chunk in model)
+        flag = torch.tensor(int(packed), device="cuda", dtype=torch.int32)
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+        get_run_config().optimizer.legacy_scalar_grad_norm = not flag.item()
+        for chunk in model:
+            del chunk.saw_packed_vlm
 
     # Update parameters.
     timers("optimizer", log_level=1).start(barrier=args.barrier_with_L1_time)

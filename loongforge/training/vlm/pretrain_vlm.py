@@ -379,6 +379,9 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
             )
         )
 
+        if packed_seq_params is not None and model.training and hasattr(model, "saw_packed_vlm"):
+            model.saw_packed_vlm = True
+
         dump_model_input_example_once(
             tokens, labels, attn_mask, cu_lengths, packed_seq_params,
         )
