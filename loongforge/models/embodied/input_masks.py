@@ -19,7 +19,16 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-__all__ = ["MaskInputs", "fold_causal_frame_padding", "mask_columns", "mask_scope"]
+__all__ = ["MaskInputs", "fold_causal_frame_padding", "mask_columns", "mask_scope", "require_all"]
+
+
+def require_all(condition: Tensor, message: str) -> None:
+    """Require every validity bit. CUDA failures surface asynchronously at a later sync."""
+    valid = condition.all() if condition.ndim else condition
+    if valid.is_cuda:
+        torch._assert_async(valid, message)
+    elif not valid:
+        raise ValueError(message)
 
 
 def mask_columns(mask: object, ref: Tensor, *, key: str, stream: str) -> Tensor:

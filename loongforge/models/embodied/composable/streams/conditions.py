@@ -16,7 +16,7 @@ never meet.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -126,9 +126,20 @@ class ConditionBus:
 
     Attributes:
         conditions: Mapping from condition name to ``Condition``.
+        extras: Per-step auxiliary tensors for stream preparation, separate from injected conditions.
     """
 
     conditions: dict[str, Condition] = field(default_factory=dict)
+    extras: Mapping[str, Tensor] = field(default_factory=dict)
+
+    def with_extras(self, extras: Mapping[str, Tensor]) -> ConditionBus:
+        """Attach this step's tensors without changing the original bus or overwriting existing entries."""
+        if not extras:
+            return self
+        overlap = self.extras.keys() & extras.keys()
+        if overlap:
+            raise ValueError(f"Duplicate condition extras: {sorted(overlap)}")
+        return replace(self, extras={**self.extras, **extras})
 
     def add(self, condition: Condition) -> None:
         """Register one condition.

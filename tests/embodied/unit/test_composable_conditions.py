@@ -34,7 +34,7 @@ from loongforge.models.embodied.composable.spec.core import Spec, build, get_pro
 from loongforge.models.embodied.composable.streams.blocks.wan_dit import (
     SlottedCrossAttention, WanDiTBlock)
 from loongforge.models.embodied.composable.streams.conditions import (
-    Condition, ConditionSpec, InjectionKind)
+    Condition, ConditionBus, ConditionSpec, InjectionKind)
 from loongforge.models.embodied.composable.streams.encoders import (
     TokenEncoder, TypedTokenEncoder, linear_token_encoder)
 
@@ -219,6 +219,17 @@ def test_rank_and_width_are_both_checked():
 
 CROSS = dict(name="text", kind=InjectionKind.CROSS_ATTENTION,
              targets=frozenset({"video"}))
+
+
+def test_condition_extras_compose_without_mutating_the_original_bus():
+    bus = ConditionBus(extras={"first": torch.ones(1)})
+    assert bus.with_extras({}) is bus
+    extended = bus.with_extras({"second": torch.zeros(1)})
+    assert set(extended.extras) == {"first", "second"}
+    assert set(bus.extras) == {"first"}
+    assert not extended.declared_names()
+    with pytest.raises(ValueError, match="Duplicate condition extras.*first"):
+        bus.with_extras({"first": torch.zeros(1)})
 
 
 def test_key_valid_is_checked_against_the_value_it_rides_on():
