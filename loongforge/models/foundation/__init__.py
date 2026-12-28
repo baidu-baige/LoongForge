@@ -38,12 +38,13 @@ def _register(module_name: str, config_name: str, model_name: str):
     return config_class, model_class
 
 
-def register_foundation_model(config: PretrainedConfig) -> None:
-    """Register a foundation model whose config was constructed by Hydra."""
+def register_foundation_model(config: PretrainedConfig) -> type | None:
+    """Register and return the foundation model for a Hydra-built configuration."""
     for module_name, config_name, model_name in _MODELS:
         if type(config).__name__ == config_name:
-            _register(module_name, config_name, model_name)
-            return
+            _, model_class = _register(module_name, config_name, model_name)
+            return model_class
+    return None
 
 
 def __getattr__(name):

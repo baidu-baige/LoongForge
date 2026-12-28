@@ -69,7 +69,12 @@ def llm_model_provider(
                 "--fp8-param-gather requires `fp8_model_init` from TransformerEngine,but not found.")
 
     with build_model_context(**build_model_context_args):
-        register_foundation_model(config)
+        model_class = register_foundation_model(config)
+        if getattr(config, "enable_chunkpipe", False):
+            if not getattr(model_class, "supports_chunkpipe", False):
+                raise ValueError(f"The configured decoder {type(config).__name__} does not support ChunkPipe.")
+            if config.chunkpipe_streaming_p2p and not getattr(model_class, "supports_streaming_chunkpipe", False):
+                raise ValueError(f"The configured decoder {type(config).__name__} does not support streaming ChunkPipe.")
         model: BaseMegatronLanguageModule = AutoModel.from_config(
             config=config,
             pre_process=pre_process,

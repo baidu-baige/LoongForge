@@ -95,6 +95,8 @@ class Qwen3Model(BaseGPTModel):
     """
 
     config_class = Qwen3Config
+    supports_chunkpipe = True
+    supports_streaming_chunkpipe = True
 
     def __init__(
         self,
@@ -110,6 +112,8 @@ class Qwen3Model(BaseGPTModel):
         **kwargs,
     ) -> None:
 
+        if config.enable_chunkpipe and (config.model_spec is not None or config.rotary_emb_func != "RotaryEmbedding"):
+            raise ValueError("Qwen3 ChunkPipe requires the standard layer spec and RotaryEmbedding.")
         if config.model_spec is None:
             model_spec = [
                 "loongforge.models.foundation.qwen3.qwen_layer_spec",
@@ -195,12 +199,19 @@ class Qwen3Model(BaseGPTModel):
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
         rotary_pos_emb: Tensor = None,
+        *,
+        inference_context=None,
     ):
         """Preprocesses inputs for the transformer decoder.
 
         Applies embeddings to input tokens, or uses `decoder_input` from a previous
         pipeline stage. Also sets up rotary positional embeddings.
         """
+        if self.config.enable_chunkpipe:
+            return super()._preprocess(
+                input_ids, position_ids, decoder_input, inference_context, packed_seq_params
+            )
+
         # If decoder_input is provided (not None), then input_ids and position_ids are ignored.
         # Otherwise, apply embedding layer on input_ids and position_ids to get decoder_input.
 
@@ -233,19 +244,8 @@ class Qwen3Model(BaseGPTModel):
                 packed_seq_params,
             )
 
-            chunk_offset = 0
-            if getattr(self.config, 'enable_chunkpipe', False):
-                if not hasattr(self.config, 'chunkpipe_chunk_idx_in_group'):
-                    raise RuntimeError(
-                        "chunkpipe_chunk_idx_in_group is not set. "
-                        "Please ensure the scheduler is properly configured for chunkpipe."
-                    )
-                # Start token index of this chunk = prefix-sum offset. Uniform mode:
-                # cu_chunks[idx] == idx * chunksize.
-                chunk_offset = self.config.cu_chunks[self.config.chunkpipe_chunk_idx_in_group]
             rotary_pos_emb = self.rotary_pos_emb(
                 rotary_seq_len,
-                offset=chunk_offset,
                 packed_seq=packed_seq_params is not None
                 and packed_seq_params.qkv_format == "thd",
             )
@@ -290,6 +290,24 @@ class Qwen3Model(BaseGPTModel):
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
         """
+
+        if self.config.enable_chunkpipe:
+            if rotary_pos_emb is not None:
+                raise ValueError("Qwen3 ChunkPipe builds rotary embeddings for the full source sequence.")
+            # The shared decoder prepares the full source before slicing its chunks.
+            return super().forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                decoder_input=decoder_input,
+                labels=labels,
+                inference_params=inference_params,
+                packed_seq_params=packed_seq_params,
+                extra_block_kwargs=extra_block_kwargs,
+                runtime_gather_output=runtime_gather_output,
+                loss_mask=loss_mask,
+                **kwargs,
+            )
 
         preproc_output = self._preprocess(
             input_ids=input_ids,

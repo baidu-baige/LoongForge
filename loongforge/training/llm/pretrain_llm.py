@@ -25,7 +25,6 @@ from pretrain_gpt import BATCH_KEYS, forward_step as core_forward_step, get_batc
 from loongforge.engines.megatron import get_args
 
 from loongforge.engines.megatron.runner import MegatronTrainer
-from loongforge.models.catalog import LanguageModelFamilies
 from loongforge.models.foundation.llm_model_provider import llm_model_provider
 
 from loongforge.engines.megatron.utils.global_vars import get_model_config
@@ -167,16 +166,15 @@ def get_embedding_ranks(pp_ranks: List[int]):
 def pretrain_llm_trainer(train_args):
     """build trainer"""
     if getattr(train_args, "enable_chunkpipe", False):
-        if train_args.model_family not in (LanguageModelFamilies.DEEPSEEK, LanguageModelFamilies.KIMI_K3_LLM):
-            raise ValueError("ChunkPipe pretraining requires dense Qwen3, DeepSeek, or Kimi K3.")
         if train_args.use_dsa_fused and (
             train_args.context_parallel_size != 1
             or train_args.micro_batch_size != 1
+            or getattr(train_args, "chunkpipe_streaming_p2p", False)
             or getattr(train_args, "reset_attention_mask", False)
             or getattr(train_args, "reset_position_ids", False)
             or getattr(train_args, "dataloader_inter_document_masking", False)
         ):
-            raise ValueError("Fused DSA ChunkPipe pretraining requires unpacked causal data with MBS1 and CP1.")
+            raise ValueError("Fused DSA ChunkPipe pretraining requires unpacked causal data, MBS1, CP1, and non-streaming P2P.")
     trainer = MegatronTrainer(
         train_args=train_args,
         train_valid_test_dataset_provider=train_valid_test_datasets_provider,
