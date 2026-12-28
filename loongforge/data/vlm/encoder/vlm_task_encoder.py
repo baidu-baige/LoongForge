@@ -4,23 +4,28 @@
 """VLMTaskEncoder class."""
 
 import torch
+from collections.abc import Iterator
 from typing import List, Optional, Union
 from typing_extensions import override
 from dataclasses import dataclass
 
 from megatron.energon import (
     CaptioningSample,
+    SavableDataset,
     VQASample,
+    WorkerConfig,
 )
 from importlib.metadata import version
-if version('megatron-energon') < "7.0.0":
+_ENERGON_VERSION = version("megatron-energon")
+if _ENERGON_VERSION < "7.0.0":
     from megatron.energon.flavors.webdataset import VideoData as AVData
     _ENERGON_NEEDS_SUBFLAVOR = True
 else:
     from megatron.energon.flavors.webdataset import AVData
     _ENERGON_NEEDS_SUBFLAVOR = False
 
-from megatron.energon.task_encoder.base import stateless
+from megatron.energon.task_encoder.base import get_stateless, stateless
+from megatron.energon.wrappers.packing_dataset import PackingDataset as EnergonPackingDataset
 from transformers import AutoProcessor
 from transformers.processing_utils import ProcessorMixin
 from loongforge.data import constants
@@ -122,6 +127,17 @@ class VLMTaskBatchPacked(BaseTaskBatchPacked):
         super().__init__(**init_args)
         self.image_grid_thw = image_grid_thw
         self.video_grid_thw = video_grid_thw
+
+
+# Energon stores the packer class name in sample restore keys.
+class PackingDataset(EnergonPackingDataset):
+    """Drain Energon 5.2 packs before packing the final partial window."""
+
+    def _fill_reading_buffer(self, source_iter: Iterator) -> bool:
+        ready = super()._fill_reading_buffer(source_iter)
+        # The 5.2 EOF branch assumes that the pre-packing buffer is empty
+        # before regrouping the tail. Let it finish the scheduled packs first.
+        return ready or (len(self._reading_buffer) > 0 and len(self._pre_packing_buffer) > 0)
 
 
 class VLMTaskEncoder(BaseTaskEncoder):
@@ -875,6 +891,34 @@ class VLMTaskEncoder(BaseTaskEncoder):
             video_grid_thw = None
 
         return image_grid_thw, video_grid_thw
+
+    def build_batch(
+        self,
+        dataset: SavableDataset,
+        *,
+        batch_size: int | None,
+        batch_drop_last: bool = False,
+        packing_buffer_size: int | None = None,
+        worker_config: WorkerConfig,
+    ) -> SavableDataset:
+        """Pack the encoded stream before collation, including finite worker tails."""
+        if _ENERGON_VERSION == "5.2.0" and packing_buffer_size is not None:
+            dataset = PackingDataset(
+                dataset,
+                buffer_size=packing_buffer_size,
+                pre_packer=self.select_samples_to_pack,
+                final_packer=self.pack_selected_samples,
+                final_packer_stateless=get_stateless(self.pack_selected_samples),
+                worker_config=worker_config,
+            )
+            packing_buffer_size = None
+        return super().build_batch(
+            dataset,
+            batch_size=batch_size,
+            batch_drop_last=batch_drop_last,
+            packing_buffer_size=packing_buffer_size,
+            worker_config=worker_config,
+        )
 
     @override
     @stateless

@@ -513,17 +513,11 @@ def train_valid_test_dataset_provider(train_val_test_num_samples, vp_stage=None)
             and not args.enable_full_hetero_dp
             and not args.enable_encoder_hetero_dp
             and getattr(get_model_config(), "loss_func", default_loss_func) is default_loss_func
+            and mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage)
         ):
-            # All stages consume the same packs. Only the loss stage counts documents.
-            is_loss_stage = mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage)
-            train_dataloader = PackedDocumentLossIterator(
-                train_dataloader,
-                mpu.get_data_parallel_group() if is_loss_stage else None,
-                num_workers=0 if args.use_vlm_dp_balance else args.num_workers,
-                packing_buffer_size=args.packing_buffer_size,
-                max_packed_tokens=task_encoder.max_packed_tokens,
-                num_images_expected=task_encoder.num_images_expected,
-            )
+            # Each stage consumes its Energon stream with the same DP coordinate.
+            # Only the loss stage looks ahead to count the step's documents.
+            train_dataloader = PackedDocumentLossIterator(train_dataloader, mpu.get_data_parallel_group())
         valid_dataloader = None
         if args.eval_interval and args.eval_iters > 0:
             valid_dataset = get_val_dataset(task_encoder)
