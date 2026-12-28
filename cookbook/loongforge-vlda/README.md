@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <b>🎉 The LoongForge-VLDA paper has been accepted to AAAI 2027!</b>
+  <b>🎉 The LoongForge-VLDA paper has been accepted to AAAI 2027 for an oral presentation!</b>
 </p>
 
 We introduce **LoongForge-VLDA** (Vision-Language-Delta-Action), a new model
