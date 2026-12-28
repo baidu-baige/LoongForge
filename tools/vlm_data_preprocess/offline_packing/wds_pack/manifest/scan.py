@@ -226,7 +226,7 @@ def infer_media_type_from_part(part: str) -> Optional[str]:
     return None
 
 
-def parse_member_name(name: str) -> Optional[Tuple[str, str]]:
+def parse_member_name(name: str, sample_keys: Optional[set[str]] = None) -> Optional[Tuple[str, str]]:
     """Split a WDS tar member name into base key and part key."""
     if "/" in name and Path(name).parts[0].startswith("__"):
         return None
@@ -234,10 +234,23 @@ def parse_member_name(name: str) -> Optional[Tuple[str, str]]:
     base, dot, part = filename.partition(".")
     if not dot or not base or not part:
         return None
+    # A legacy dotted key and a multipart media suffix are ambiguous without
+    # the JSON sidecar. Prefer the longest matching key in this shard.
+    if sample_keys:
+        candidate = name.rpartition(".")[0]
+        while candidate and candidate != directory + slash + base:
+            if candidate in sample_keys:
+                return candidate, name[len(candidate) + 1:]
+            candidate = candidate.rpartition(".")[0]
     return directory + slash + base, part
 
 
 def iter_tar_groups(tar: tarfile.TarFile) -> Iterable[RawSampleGroup]:
+    # Shards are seekable. Media may precede the JSON for the same sample.
+    sample_keys = {
+        member.name[:-5] for member in tar.getmembers()
+        if member.isfile() and member.name.endswith(".json")
+    }
     current_base = None
     current_members: Dict[str, TarMemberRef] = {}
     current_json = None
@@ -254,7 +267,7 @@ def iter_tar_groups(tar: tarfile.TarFile) -> Iterable[RawSampleGroup]:
     for member in tar:
         if not member.isfile() or member.name is None:
             continue
-        parsed = parse_member_name(member.name)
+        parsed = parse_member_name(member.name, sample_keys)
         if parsed is None:
             continue
         base, part = parsed
