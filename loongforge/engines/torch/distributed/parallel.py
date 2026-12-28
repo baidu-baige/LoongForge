@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -28,7 +30,7 @@ from .fsdp_utils import (
     resolve_wrap_runs,
 )
 from loongforge.engines.torch.fp8 import apply_fp8_linear_conversion
-from .utils import filter_kwargs, is_mixed_param_dtype
+from .utils import filter_kwargs, is_dmuon_model, is_mixed_param_dtype
 
 
 logger = logging.getLogger(__name__)
@@ -72,6 +74,24 @@ def wrap_model(model: nn.Module, training_args, ctx: DistributedContext) -> nn.M
     raise ValueError(
         f"unsupported distributed strategy {strategy!r}; expected ddp or fsdp"
     )
+
+
+@contextmanager
+def fsdp_no_sync(model: nn.Module) -> Iterator[None]:
+    """Defer gradient reduction across a forward/backward pair on an FSDP2 model."""
+    if is_dmuon_model(model):
+        # DMuon controls both its dedicated matrices and the remaining FSDP2 shards.
+        import dmuon
+
+        with dmuon.no_sync(model):
+            yield
+        return
+
+    model.set_requires_gradient_sync(False)
+    try:
+        yield
+    finally:
+        model.set_requires_gradient_sync(True)
 
 
 def _wrap_fsdp(
@@ -198,6 +218,8 @@ def _wrap_dmuon_fsdp(
             f"Model {model.__class__.__name__} has no convert_to_fsdp method "
             f"required by --optimizer=dmuon."
         )
+    if hasattr(model, "sharding_plan") and model.sharding_plan is None:
+        raise ValueError(f"{type(model).__name__} has no sharding plan for --optimizer=dmuon")
 
     from loongforge.engines.torch.utils.runtime import parse_dtype_from_str
 
