@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
 # Embodied regression centralized path configuration: the only file that needs to be modified per environment.
 # Sourced by config/prepare.sh / run.sh;
 # all variables are of the form ${VAR:-default}, and can be overridden via environment
@@ -37,6 +39,15 @@ export EMBODIED_BASELINE_ROOT=${EMBODIED_BASELINE_ROOT:-"${_EMBODIED_SUITE_ROOT}
 # differ by more than the 2% gate between otherwise identical runs, which the regression
 # cannot distinguish from a real regression.
 export EMBODIED_DREAMZERO_WAN21_14B_FULL_FSDP_DETERMINISTIC_MODE=${EMBODIED_DREAMZERO_WAN21_14B_FULL_FSDP_DETERMINISTIC_MODE:-true}
+
+# Exercise VAP end to end on deterministic synthetic windows without an external dataset.
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_DATA_BACKEND="${EMBODIED_WALL_WM_2_0_VAP_FSDP_DATA_BACKEND:-synthetic_wall_wm_2_0_vap}"
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_TRAIN_ITERS="${EMBODIED_WALL_WM_2_0_VAP_FSDP_TRAIN_ITERS:-5}"
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_PER_DEVICE_BATCH_SIZE="${EMBODIED_WALL_WM_2_0_VAP_FSDP_PER_DEVICE_BATCH_SIZE:-1}"
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_NUM_WORKERS="${EMBODIED_WALL_WM_2_0_VAP_FSDP_NUM_WORKERS:-0}"
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_COMPILE_BLOCKS="${EMBODIED_WALL_WM_2_0_VAP_FSDP_COMPILE_BLOCKS:-false}"
+export EMBODIED_WALL_WM_2_0_VAP_FSDP_PRETRAINED_CHECKPOINT=\
+"${EMBODIED_WALL_WM_2_0_VAP_FSDP_PRETRAINED_CHECKPOINT:-${LOCAL_VLA_ARTIFACTS_ROOT}/wall_wm_2_0_vap/models/vap}"
 
 # ── Artifact source and optional preparation tool ─────────────
 export BOS_VLA_ARTIFACTS_ROOT=${BOS_VLA_ARTIFACTS_ROOT:-"bos:/path/to/vla_artifacts/"}
