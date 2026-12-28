@@ -336,10 +336,11 @@ def get_mrope_index(batch_data) -> Tuple[torch.Tensor, torch.Tensor]:
             )
 
     # Offline WDS packs retain their original continuous mRoPE coordinates.
-    args = get_args()
-    reset_positions = args.packing_pretrain_data or args.packing_sft_data or args.reset_position_ids
-    cu_lengths = batch_data.get("cu_lengths") if reset_positions else None
+    cu_lengths = batch_data.get("cu_lengths")
     if cu_lengths is not None and cu_lengths.shape[-1] > 2:
+        args = get_args()
+        if not (args.packing_pretrain_data or args.packing_sft_data or args.reset_position_ids):
+            return position_ids, mrope_position_deltas
         position_ids = position_ids.clone()
         for row, boundaries in enumerate(cu_lengths.tolist()):
             for start, end in zip(boundaries[1:-1], boundaries[2:]):
