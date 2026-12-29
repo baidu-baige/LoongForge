@@ -41,9 +41,10 @@ support lives entirely in the framework; model source files need no FP8 code.
   ZeRO, and safetensors checkpoints. Stock Muon and DMuon are rejected because their
   builders bypass shared master handling, even when argument validation is
   skipped. No unsafe feature-control environment-variable bypass is provided.
-- `--fp8-format`, `--fp8-param-gather`, and `--fp8-wgrad` are command-parity
-  metadata/flags, not controls for embodied storage or gradient precision.
-  Use the existing backend-specific recipe controls for compute policy.
+- `--fp8-te-format` overrides the TransformerEngine recipe's FP8 format.
+  Omit it to keep the recipe default (E4M3 for blockwise).
+- `--fp8-param-gather` and `--fp8-wgrad` are compatibility flags. They do not
+  control embodied weight storage or gradient precision.
 
 ## Master precision and initialization
 
