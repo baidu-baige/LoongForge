@@ -136,6 +136,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--max-image-messages", str(args.max_image_messages)])
     if getattr(args, "image_evict_batch", None) is not None:
         argv.extend(["--image-evict-batch", str(args.image_evict_batch)])
+    if getattr(args, "pin_initial_images", None) is not None:
+        argv.extend(["--pin-initial-images", str(args.pin_initial_images)])
     if getattr(args, "reasoning_history", None) is not None:
         argv.extend(["--reasoning-history", str(args.reasoning_history)])
     if getattr(args, "image_jpeg_quality", None) is not None:
@@ -237,6 +239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-turns", type=int, default=100)
     p_run.add_argument("--max-image-messages", type=int, default=None)
     p_run.add_argument("--image-evict-batch", type=int, default=None)
+    p_run.add_argument("--pin-initial-images", choices=("none", "head", "all"), default=None)
     p_run.add_argument("--reasoning-history", choices=("all", "current_turn", "none"), default=None)
     p_run.add_argument("--image-jpeg-quality", type=int, default=None)
     p_run.add_argument("--temperature", type=float, default=None)
