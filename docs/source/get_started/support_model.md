@@ -2,8 +2,7 @@
 # Support Model
 Each model directory under `examples/` usually contains both training (pre-train / fine-tune) and checkpoint-conversion scripts—ready to use out-of-the-box.
 
-For DeepSeek-V4.1, set `MEGATRON_PATH` to a separate checkout of [Loong-Megatron with MCore 0.21.0](https://github.com/baidu-baige/Loong-Megatron/commit/6667847bbe9b4437e4da92e1aba15d6b0aababd5). The pinned submodule lacks the grouped output projection used by this model.
-In BF16 training, the compressor projections and language model head use BF16 weights. Compressor pooling and routing scores use FP32.
+For DeepSeek-V4.1 BF16 training, the compressor projections and language model head use BF16 weights. Compressor pooling and routing scores use FP32.
 
 |**Model Type**|**Model Category**|**Model**|**Pretrain**|**SFT**|**Config**|
 |-|-|-|-|-|-|

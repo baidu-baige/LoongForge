@@ -82,8 +82,8 @@ git checkout -b feature/your-feature-name
 
 # Loong-Megatron (only if modifying Megatron)
 cd third_party/Loong-Megatron
-git checkout loong-main/core_v0.15.0
-git pull origin loong-main/core_v0.15.0
+git checkout loong-main/core_v0.21.0
+git pull origin loong-main/core_v0.21.0
 git checkout -b feature/your-feature-name
 cd ../..
 ```
@@ -109,7 +109,7 @@ For Loong-Megatron changes, push to your Megatron fork instead:
 
 ```bash
 cd third_party/Loong-Megatron
-git pull --rebase origin loong-main/core_v0.15.0
+git pull --rebase origin loong-main/core_v0.21.0
 git push -u my-fork feature/your-feature-name
 ```
 
@@ -118,7 +118,7 @@ git push -u my-fork feature/your-feature-name
 Open a PR on GitHub from your feature branch to the target upstream branch:
 
 - **LoongForge changes**: `your-name/LoongForge:feature/xxx` → `baidu-baige/LoongForge:master`
-- **Megatron changes**: `your-name/Loong-Megatron:feature/xxx` → `baidu-baige/Loong-Megatron:loong-main/core_v0.15.0`
+- **Megatron changes**: `your-name/Loong-Megatron:feature/xxx` → `baidu-baige/Loong-Megatron:loong-main/core_v0.21.0`
 - **TE changes**: commit the patch file to LoongForge, then open a PR as in the LoongForge flow above
 
 ---
@@ -127,7 +127,7 @@ Open a PR on GitHub from your feature branch to the target upstream branch:
 
 Before submitting a pull request, please make sure that:
 
-1. You create your branch from the correct base branch (`master` for LoongForge, `loong-main/core_v0.15.0` for Loong-Megatron).
+1. You create your branch from the correct base branch (`master` for LoongForge, `loong-main/core_v0.21.0` for Loong-Megatron).
 2. You update relevant code comments or documentation if APIs are changed.
 3. You add the appropriate copyright and license notice to the top of any new source files when applicable, and preserve upstream notices for third-party derived files.
 4. For original source files, prefer using the SPDX-based Apache-2.0 header described in the project guidelines.
