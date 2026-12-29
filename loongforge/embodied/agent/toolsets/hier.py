@@ -30,8 +30,17 @@ class HierBimanualToolset(BimanualPoseToolset):
         enable_depth: bool = False,
         task_name: Optional[str] = None,
         segmenter: Optional[SegmenterClient] = None,
+        enable_hold: bool = False,
     ) -> None:
-        super().__init__(embodiment, obs, enable_depth=enable_depth, task_name=task_name, segmenter=segmenter, max_consecutive_empty_locate=2)
+        super().__init__(
+            embodiment,
+            obs,
+            enable_depth=enable_depth,
+            task_name=task_name,
+            segmenter=segmenter,
+            max_consecutive_empty_locate=2,
+            enable_hold=enable_hold,
+        )
         self._policies = (
             dict(vla_policies) if isinstance(vla_policies, Mapping)
             else {vla_policies.model_type: vla_policies}

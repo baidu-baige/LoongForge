@@ -91,3 +91,7 @@ class JointStepEmbodiment(BimanualEmbodiment, Protocol):
     def step_joints(self, command: Dict[str, list[float]]) -> Obs:
         """Execute one native joint/gripper command and return the updated RGB observation."""
         ...
+
+    def hold_joints(self, steps: int) -> MoveResult:
+        """Hold all arms stationary at their current joints and latched gripper goals for ``steps`` native steps."""
+        ...

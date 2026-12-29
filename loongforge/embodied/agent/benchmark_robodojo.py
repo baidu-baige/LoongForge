@@ -150,6 +150,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--robodojo-root", args.robodojo_root])
     if args.depth:
         argv.append("--depth")
+    if getattr(args, "enable_hold", False):
+        argv.append("--enable-hold")
     if args.no_random:
         argv.append("--no-random")
     if args.record_sys1:
@@ -243,6 +245,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--reasoning-effort", default=None)
     p_run.add_argument("--depth", action="store_true", help="enable metric depth + pixel_to_world")
+    p_run.add_argument(
+        "--enable-hold",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="expose hold(steps) stationary wait tool in bimanual pose/hier modes",
+    )
     p_run.add_argument("--no-random", action="store_true", help="exclude *_random Generalization variants")
     p_run.add_argument(
         "--record-sys1",

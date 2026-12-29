@@ -221,6 +221,57 @@ class RoboDojoTaskEnvAdapter:
             )
         return obs_after
 
+    def hold_joints(self, steps: int) -> MoveResult:
+        """Hold both arms at measured joint angles and latched gripper goals for ``steps`` native steps."""
+        obs = self.observe(depth=False)
+        if obs.success or obs.done or obs.remaining_steps <= 0:
+            return MoveResult("success" if obs.success else "budget", 0)
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            return MoveResult("refused", 0, message=f"hold steps must be a positive integer, got {steps!r}")
+        budget = min(steps, obs.remaining_steps)
+        command: Dict[str, list[float]] = {}
+        gripper_commands: Dict[str, float] = {}
+        for arm in self.arms:
+            state = obs.arms[arm]
+            if state.joint_pos is None:
+                return MoveResult("refused", 0, message=f"{arm} arm joint positions unavailable; cannot hold in place")
+            q = np.asarray(state.joint_pos, dtype=np.float64)
+            if q.size == 0 or not np.isfinite(q).all():
+                return MoveResult("refused", 0, message=f"{arm} arm joint positions invalid; cannot hold in place")
+            default_grip = state.gripper_open if state.gripper_open is not None else state.gripper_gap
+            grip = float(self._gripper_goals.get(arm, default_grip))
+            command[f"{arm}_arm_joint_state"] = q.tolist()
+            command[f"{arm}_ee_joint_state"] = [grip]
+            gripper_commands[arm] = grip
+        executed = 0
+        if self._step_callback is not None:
+            for _ in range(budget):
+                obs = self.step_joints(command)
+                executed += 1
+                if obs.success or obs.done or obs.remaining_steps <= 0:
+                    break
+        else:
+            step_lim = int(getattr(self._task_env, "step_lim", 0) or 0)
+            for _ in range(budget):
+                self._task_env.take_action(command)
+                executed += 1
+                if self._controller._episode_done(self._task_env, self._env_idx):
+                    break
+                steps_list = getattr(self._task_env, "take_action_cnt", None)
+                if (
+                    step_lim > 0
+                    and isinstance(steps_list, (list, tuple))
+                    and self._env_idx < len(steps_list)
+                    and int(steps_list[self._env_idx]) >= step_lim
+                ):
+                    break
+            if executed > 0:
+                self._gripper_goals.update(gripper_commands)
+                self._raw = self._task_env.get_obs()
+                obs = self._build_obs(self._raw, include_depth=False)
+        outcome = "success" if obs.success else ("budget" if (obs.done or obs.remaining_steps <= 0) else "held")
+        return MoveResult(outcome, executed, gripper_commands=gripper_commands)
+
     def move_arms(self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None) -> MoveResult:
         """Plan and execute a synchronized motion for one or both arms."""
         obs = self.observe(depth=False)
@@ -407,6 +458,12 @@ class RoboDojoEmbodiment:
         if self._adapter is None:
             raise RuntimeError("call reset() before step_joints()")
         return self._adapter.step_joints(command)
+
+    def hold_joints(self, steps: int) -> MoveResult:
+        """Hold both arms stationary for ``steps`` native steps without replanning."""
+        if self._adapter is None:
+            raise RuntimeError("call reset() before hold_joints()")
+        return self._adapter.hold_joints(steps)
 
     def move_arms(self, targets: Dict[str, ArmTarget], max_steps: Optional[int] = None) -> MoveResult:
         """Plan and execute a synchronized bimanual motion."""
