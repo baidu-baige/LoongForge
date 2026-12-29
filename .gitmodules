@@ -1,4 +1,4 @@
 [submodule "third_party/Loong-Megatron"]
 	path = third_party/Loong-Megatron
 	url = https://github.com/baidu-baige/Loong-Megatron.git
-	branch = loong-main/core_v0.15.0
+	branch = loong-main/core_v0.21.0

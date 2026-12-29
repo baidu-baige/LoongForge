@@ -271,7 +271,7 @@ The original module-prefixed format remains supported:
 
 `submodule-sync.yml` updates `third_party/Loong-Megatron` to the branch configured in `.gitmodules` and commits the submodule pointer when it changes.
 
-The workflow defaults to `master`. It can also receive `submodule_repository` from workflow inputs or `repository_dispatch` payloads to test against a forked Loong-Megatron without changing `.gitmodules`.
+When `target_branch` is omitted, the workflow defaults to the triggering branch (`github.ref_name`). It can also receive `submodule_repository` from workflow inputs or `repository_dispatch` payloads to test against a forked Loong-Megatron without changing `.gitmodules`.
 
 Required secrets:
 
