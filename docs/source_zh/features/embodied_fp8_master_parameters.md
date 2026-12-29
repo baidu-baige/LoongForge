@@ -34,11 +34,12 @@
   等价于 `tensorwise`。
 - TorchAO 仅支持 **tensorwise 在线 FP8**，不支持主权重存储。
 - TE 主权重存储当前要求 blockwise scaling、DDP 或 FSDP2、关闭 ZeRO，并使用
-  safetensors checkpoint。股票 Muon 与 DMuon 会被拒绝，因为它们的构建器绕过
+  safetensors checkpoint。原生 Muon 与 DMuon 会被拒绝，因为它们的构建器绕过
   共享 master 处理，即使跳过参数校验也不行。没有提供不安全的特性开关环境变量。
-- `--fp8-format`、`--fp8-param-gather`、`--fp8-wgrad` 是命令对齐用的
-  元数据/标志，不是具身存储或梯度精度的控制项。计算策略请使用后端各自的
-  recipe 控制项。
+- `--fp8-te-format` 用于指定 TransformerEngine 配方的 FP8 格式。
+  省略时沿用配方默认值（blockwise 默认为 E4M3）。
+- `--fp8-param-gather` 和 `--fp8-wgrad` 是兼容性开关，不控制具身模型的
+  权重存储方式或梯度精度。
 
 ## Master 精度与初始化
 
@@ -51,9 +52,9 @@
   构造时的随机初始化不是预训练源。
 - 优化器更新 master 后，再量化回实际 FP8 权重。用反量化后的 FP8 初始化 master
   会丢失源值细节，可能丢失小更新。
-- 优化器状态精度仍由后端负责。股票 Adam/AdamW 的矩随参数/master dtype 变化；
+- 优化器状态精度仍由后端负责。原生 Adam/AdamW 的矩随参数/master dtype 变化；
   TE FusedAdam 可能保留 FP32 矩。
-- FP16 native 的股票 Adam/AdamW 会拒绝低于最小 FP16 次正规数的 epsilon；请使用
+- 在 FP16 native 模式下，原生 Adam/AdamW 会拒绝低于最小 FP16 次正规数的 epsilon；请使用
   `--adam-eps 1e-7` 或 FP32 master。
 
 ## DDP 初始化契约
