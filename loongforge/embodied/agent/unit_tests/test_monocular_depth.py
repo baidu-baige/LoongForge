@@ -262,7 +262,22 @@ def test_bimanual_toolset_default_off_and_monocular_depth_integration() -> None:
     res_off = ts_off.locate("bowl").data
     assert res_off["mode"] == "table_plane_rgb"
 
-    # 2. Monocular depth ON under RGB-only (enable_depth=False)
+    # 2. Monocular depth ON alongside SAM3: pixel_to_world is hidden by default, opt-in via expose_pixel_to_world=True
+    emb_default = _FakeBimanualEmbodiment(K, c2w)
+    ts_default = BimanualPoseToolset(
+        emb_default,
+        emb_default.observe(depth=False),
+        enable_depth=False,
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=_FakeDepthClient(raw_depth),
+        align_monocular_depth=True,
+    )
+    assert "pixel_to_world" not in {t.name for t in ts_default.tools()}
+    assert "pixel_to_world" not in ts_default.system_prompt()
+    assert "monocular metric depth" in ts_default.system_prompt()
+    assert ts_default.locate("bowl").data["mode"] == "monocular_depth"
+
+    # 2b. Opt-in expose_pixel_to_world=True exposes pixel_to_world and shares per-obs depth cache
     emb = _FakeBimanualEmbodiment(K, c2w)
     depth_client = _FakeDepthClient(raw_depth)
     seg = _FakeSegmenter(bowl_mask)
@@ -273,10 +288,12 @@ def test_bimanual_toolset_default_off_and_monocular_depth_integration() -> None:
         segmenter=seg,
         depth_estimator=depth_client,
         align_monocular_depth=True,
+        expose_pixel_to_world=True,
     )
     tool_names = {t.name for t in ts.tools()}
     assert "pixel_to_world" in tool_names
     assert "locate" in tool_names
+    assert "pixel_to_world" in ts.system_prompt()
     assert "monocular metric depth" in ts.system_prompt()
 
     # locate measures true 3D top_z (~0.84 m) and center (0.05, 0.02, 0.84), NOT flat table_z (0.76)
@@ -351,7 +368,7 @@ def test_monocular_depth_unaligned_native_precedence_errors_and_hier() -> None:
     assert "error" in ts_err.locate("bowl").data
     assert "error" in ts_err.pixel_to_world("cam_head", [[60, 80]]).data
 
-    # HierBimanualToolset forwards depth_estimator cleanly
+    # HierBimanualToolset forwards depth_estimator cleanly (pixel_to_world hidden by default with SAM3)
     emb_h = _FakeBimanualEmbodiment(K, c2w)
     ts_h = HierBimanualToolset(
         emb_h,
@@ -360,26 +377,28 @@ def test_monocular_depth_unaligned_native_precedence_errors_and_hier() -> None:
         segmenter=_FakeSegmenter(bowl_mask),
         depth_estimator=_FakeDepthClient(raw_depth),
     )
-    assert "pixel_to_world" in {t.name for t in ts_h.tools()}
+    assert "pixel_to_world" not in {t.name for t in ts_h.tools()}
     assert ts_h.locate("bowl").data["mode"] == "monocular_depth"
 
-    # locate-only mode hides pixel_to_world while still upgrading locate to monocular_depth
-    emb_lo = _FakeBimanualEmbodiment(K, c2w)
-    ts_lo = BimanualPoseToolset(
-        emb_lo,
-        emb_lo.observe(depth=False),
-        segmenter=_FakeSegmenter(bowl_mask),
+    # Depth-only without SAM3 exposes pixel_to_world automatically
+    emb_no_sam = _FakeBimanualEmbodiment(K, c2w)
+    ts_no_sam = BimanualPoseToolset(
+        emb_no_sam,
+        emb_no_sam.observe(depth=False),
+        segmenter=None,
         depth_estimator=_FakeDepthClient(raw_depth),
-        expose_pixel_to_world=False,
     )
-    assert "pixel_to_world" not in {t.name for t in ts_lo.tools()}
-    assert "pixel_to_world" not in ts_lo.system_prompt()
-    assert ts_lo.locate("bowl").data["mode"] == "monocular_depth"
+    assert "pixel_to_world" in {t.name for t in ts_no_sam.tools()}
+    assert "pixel_to_world" in ts_no_sam.system_prompt()
 
-    # CLI flags parse cleanly
+    # CLI flags parse cleanly (default expose_pixel_to_world=False, opt-in via --expose-pixel-to-world)
+    args_def = agent_run.build_parser().parse_args(
+        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798"]
+    )
+    assert args_def.expose_pixel_to_world is False
     args = agent_run.build_parser().parse_args(
-        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798", "--no-depth-table-align", "--no-pixel-to-world"]
+        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798", "--no-depth-table-align", "--expose-pixel-to-world"]
     )
     assert args.depth_endpoint == "http://127.0.0.1:8798"
     assert args.no_depth_table_align is True
-    assert args.no_pixel_to_world is True
+    assert args.expose_pixel_to_world is True

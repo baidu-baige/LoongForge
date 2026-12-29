@@ -95,7 +95,7 @@ class ToolCallPlanner:
         segmenter: Optional[SegmenterClient] = None,
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
-        expose_pixel_to_world: bool = True,
+        expose_pixel_to_world: bool = False,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns

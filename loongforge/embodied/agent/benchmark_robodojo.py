@@ -128,8 +128,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--depth-endpoint", args.depth_endpoint])
     if args.no_depth_table_align:
         argv.append("--no-depth-table-align")
-    if args.no_pixel_to_world:
-        argv.append("--no-pixel-to-world")
+    if args.expose_pixel_to_world:
+        argv.append("--expose-pixel-to-world")
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -228,15 +228,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--depth-endpoint", default=None,
-        help="Monocular metric depth HTTP endpoint (e.g. http://127.0.0.1:8798) for RGB-only 3D localization and pixel_to_world",
+        help="Monocular metric depth HTTP endpoint (e.g. http://127.0.0.1:8798) to upgrade RGB-only locate/ground_query to 3D",
     )
     p_run.add_argument(
         "--no-depth-table-align", action="store_true",
         help="Disable tabletop plane scale calibration on monocular depth maps",
     )
     p_run.add_argument(
-        "--no-pixel-to-world", action="store_true",
-        help="Keep pixel_to_world hidden when using --depth-endpoint (only upgrade locate/ground_query to 3D)",
+        "--expose-pixel-to-world", action="store_true",
+        help="Also expose pixel_to_world when using --depth-endpoint alongside --sam3-endpoint (hidden by default)",
     )
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)

@@ -147,7 +147,7 @@ class BimanualPoseToolset:
         segmenter: Optional[SegmenterClient] = None,
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
-        expose_pixel_to_world: bool = True,
+        expose_pixel_to_world: bool = False,
         max_consecutive_empty_locate: int = 0,
     ) -> None:
         self.embodiment = embodiment
@@ -204,7 +204,7 @@ class BimanualPoseToolset:
                     "Prefer `camera=\"cam_head\"` for 3D queries (its tabletop view calibrates "
                     "monocular depth scale; close-up wrist views may lack tabletop context)."
                 )
-        elif self.enable_depth or (self.depth_estimator is not None and self.expose_pixel_to_world):
+        elif self.enable_depth or self.depth_estimator is not None:
             perception_note = (
                 "To locate a visible surface point in 3D, pick [row, col] pixels in any camera frame "
                 "and call `pixel_to_world`."
@@ -240,7 +240,9 @@ class BimanualPoseToolset:
 
     def tools(self):
         """Tools bound to this episode, with perception enabled only when configured."""
-        show_p2w = self.enable_depth or (self.depth_estimator is not None and self.expose_pixel_to_world)
+        show_p2w = self.enable_depth or (
+            self.depth_estimator is not None and (self.expose_pixel_to_world or self.segmenter is None)
+        )
         return [
             t for t in collect_tools(self)
             if (t.name != "pixel_to_world" or show_p2w)
