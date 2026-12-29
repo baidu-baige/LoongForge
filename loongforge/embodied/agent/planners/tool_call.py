@@ -95,6 +95,7 @@ class ToolCallPlanner:
         segmenter: Optional[SegmenterClient] = None,
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
+        expose_pixel_to_world: bool = True,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
@@ -103,6 +104,7 @@ class ToolCallPlanner:
         self.segmenter = segmenter
         self.depth_estimator = depth_estimator
         self.align_monocular_depth = bool(align_monocular_depth)
+        self.expose_pixel_to_world = bool(expose_pixel_to_world)
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -127,6 +129,7 @@ class ToolCallPlanner:
             if self.depth_estimator is not None:
                 perception_options["depth_estimator"] = self.depth_estimator
                 perception_options["align_monocular_depth"] = self.align_monocular_depth
+                perception_options["expose_pixel_to_world"] = self.expose_pixel_to_world
             toolset: Any = (factory or BimanualPoseToolset)(
                 embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
             )

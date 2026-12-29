@@ -363,9 +363,23 @@ def test_monocular_depth_unaligned_native_precedence_errors_and_hier() -> None:
     assert "pixel_to_world" in {t.name for t in ts_h.tools()}
     assert ts_h.locate("bowl").data["mode"] == "monocular_depth"
 
+    # locate-only mode hides pixel_to_world while still upgrading locate to monocular_depth
+    emb_lo = _FakeBimanualEmbodiment(K, c2w)
+    ts_lo = BimanualPoseToolset(
+        emb_lo,
+        emb_lo.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=_FakeDepthClient(raw_depth),
+        expose_pixel_to_world=False,
+    )
+    assert "pixel_to_world" not in {t.name for t in ts_lo.tools()}
+    assert "pixel_to_world" not in ts_lo.system_prompt()
+    assert ts_lo.locate("bowl").data["mode"] == "monocular_depth"
+
     # CLI flags parse cleanly
     args = agent_run.build_parser().parse_args(
-        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798", "--no-depth-table-align"]
+        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798", "--no-depth-table-align", "--no-pixel-to-world"]
     )
     assert args.depth_endpoint == "http://127.0.0.1:8798"
     assert args.no_depth_table_align is True
+    assert args.no_pixel_to_world is True

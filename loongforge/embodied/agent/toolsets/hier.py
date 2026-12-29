@@ -33,6 +33,7 @@ class HierBimanualToolset(BimanualPoseToolset):
         segmenter: Optional[SegmenterClient] = None,
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
+        expose_pixel_to_world: bool = True,
     ) -> None:
         super().__init__(
             embodiment,
@@ -42,6 +43,7 @@ class HierBimanualToolset(BimanualPoseToolset):
             segmenter=segmenter,
             depth_estimator=depth_estimator,
             align_monocular_depth=align_monocular_depth,
+            expose_pixel_to_world=expose_pixel_to_world,
             max_consecutive_empty_locate=2,
         )
         self._policies = (

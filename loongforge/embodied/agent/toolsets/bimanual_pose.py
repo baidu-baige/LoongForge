@@ -147,6 +147,7 @@ class BimanualPoseToolset:
         segmenter: Optional[SegmenterClient] = None,
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
+        expose_pixel_to_world: bool = True,
         max_consecutive_empty_locate: int = 0,
     ) -> None:
         self.embodiment = embodiment
@@ -156,6 +157,7 @@ class BimanualPoseToolset:
         self.segmenter = segmenter
         self.depth_estimator = depth_estimator
         self.align_monocular_depth = bool(align_monocular_depth)
+        self.expose_pixel_to_world = bool(expose_pixel_to_world)
         self._segment_cache: Dict[Any, Any] = {}
         self._depth_cache: Dict[Any, Any] = {}
         self._locate_obs_steps: Optional[int] = None
@@ -191,14 +193,18 @@ class BimanualPoseToolset:
                     "also available for [row, col] surface pixels."
                 )
             elif self.depth_estimator is not None:
+                p2w_clause = (
+                    "; `pixel_to_world` is also available for [row, col] surface pixels"
+                    if self.expose_pixel_to_world
+                    else ""
+                )
                 perception_note += (
                     " Single-camera `locate` and `move_eef(ground_query=...)` use monocular metric "
-                    "depth from RGB to measure true 3D height and position; `pixel_to_world` is "
-                    "also available for [row, col] surface pixels. Prefer `camera=\"cam_head\"` for 3D "
-                    "queries (its tabletop view calibrates monocular depth scale; close-up wrist views "
-                    "may lack tabletop context)."
+                    f"depth from RGB to measure true 3D height and position{p2w_clause}. "
+                    "Prefer `camera=\"cam_head\"` for 3D queries (its tabletop view calibrates "
+                    "monocular depth scale; close-up wrist views may lack tabletop context)."
                 )
-        elif self.enable_depth or self.depth_estimator is not None:
+        elif self.enable_depth or (self.depth_estimator is not None and self.expose_pixel_to_world):
             perception_note = (
                 "To locate a visible surface point in 3D, pick [row, col] pixels in any camera frame "
                 "and call `pixel_to_world`."
@@ -234,10 +240,10 @@ class BimanualPoseToolset:
 
     def tools(self):
         """Tools bound to this episode, with perception enabled only when configured."""
-        has_depth = self.enable_depth or self.depth_estimator is not None
+        show_p2w = self.enable_depth or (self.depth_estimator is not None and self.expose_pixel_to_world)
         return [
             t for t in collect_tools(self)
-            if (t.name != "pixel_to_world" or has_depth)
+            if (t.name != "pixel_to_world" or show_p2w)
             and (t.name != "locate" or self.segmenter is not None)
         ]
 

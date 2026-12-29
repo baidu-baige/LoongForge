@@ -165,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-depth-table-align", action="store_true",
         help="Disable tabletop plane scale calibration on monocular depth maps",
     )
+    parser.add_argument(
+        "--no-pixel-to-world", action="store_true",
+        help="Keep pixel_to_world hidden when using --depth-endpoint (only upgrade locate/ground_query to 3D)",
+    )
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
     parser.add_argument(
@@ -280,6 +284,7 @@ def main(argv=None) -> None:
     if depth_estimator is not None and args.mode in ("pose", "hier"):
         planner_options["depth_estimator"] = depth_estimator
         planner_options["align_monocular_depth"] = not args.no_depth_table_align
+        planner_options["expose_pixel_to_world"] = not args.no_pixel_to_world
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
