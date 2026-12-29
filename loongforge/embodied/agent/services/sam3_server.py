@@ -44,7 +44,14 @@ class Sam3Segmenter:
 
         self._torch = torch
         self._device = device
-        model = build_sam3_image_model(device=device, checkpoint_path=checkpoint, load_from_HF=False)
+        build_device = device
+        if device.startswith("cuda:"):
+            target_device = torch.device(device)
+            torch.cuda.set_device(target_device)
+            build_device = "cuda"
+        model = build_sam3_image_model(device=build_device, checkpoint_path=checkpoint, load_from_HF=False)
+        if device.startswith("cuda:") and hasattr(model, "to"):
+            model = model.to(target_device)
         self._processor = Sam3Processor(model, device=device, confidence_threshold=0.5)
         self._lock = threading.Lock()
         self._image_key = None

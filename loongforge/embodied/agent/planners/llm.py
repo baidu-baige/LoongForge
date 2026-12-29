@@ -372,7 +372,7 @@ class LLMConfig:
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     timeout_s: float = 600.0
-    max_retries: int = 3
+    max_retries: int = 8
     max_image_messages: int = 0
     image_evict_batch: int = 1
     reasoning_history: str = "all"
@@ -479,9 +479,13 @@ class LLMClient:
             except Exception as exc:  # network, 5xx, rate limits: retry with backoff
                 if image_limit_in(str(exc)) or is_payload_too_large(str(exc)):  # the same request would be refused again; chat() trims it
                     raise LLMError(str(exc)) from exc
+                status = getattr(exc, "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                    raise LLMError(str(exc)) from exc
                 last = exc
                 logger.warning("LLM call failed (attempt %d): %s", attempt + 1, exc)
-                time.sleep(min(30.0, 2.0 * 2**attempt))
+                if attempt < self.config.max_retries:
+                    time.sleep(min(30.0, 2.0 * 2**attempt))
                 attempt += 1
         raise LLMError(str(last)) from last
 
