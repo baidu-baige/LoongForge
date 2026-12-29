@@ -101,6 +101,7 @@ def resolve_llm_config(args: argparse.Namespace) -> LLMConfig:
         max_tokens=args.max_tokens,
         max_image_messages=max_image_messages,
         image_evict_batch=int(getattr(args, "image_evict_batch", 1) or 1),
+        pin_initial_images=str(getattr(args, "pin_initial_images", "none") or "none"),
         reasoning_history=str(getattr(args, "reasoning_history", "all") or "all"),
         image_jpeg_quality=int(getattr(args, "image_jpeg_quality", 95) or 95),
         extra_body=extra_body,
@@ -123,9 +124,12 @@ def resolve_specs(args: argparse.Namespace) -> List[EpisodeSpec]:
 
 
 def _already_done(episode_dir: Path) -> bool:
-    """Whether an episode has a usable result; one that ended in an infrastructure failure is cleared for a rerun."""
+    """Whether an episode has a usable result; incomplete or infra-failed runs are cleared for a rerun."""
     result_file = episode_dir / "result.json"
     if not result_file.exists():
+        if episode_dir.exists():
+            logger.info("rerun %s (incomplete previous run without result.json)", episode_dir)
+            shutil.rmtree(episode_dir)
         return False
     try:
         end_reason = json.loads(result_file.read_text()).get("end_reason")
@@ -192,6 +196,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="batch size for monotonic watermark image eviction (1: sliding window; >1 preserves KV prefix between batches)",
+    )
+    parser.add_argument(
+        "--pin-initial-images",
+        choices=("none", "head", "all"),
+        default="none",
+        help="pin initial observation images against window eviction (head: overview camera only; all: all initial cameras)",
     )
     parser.add_argument(
         "--reasoning-history",

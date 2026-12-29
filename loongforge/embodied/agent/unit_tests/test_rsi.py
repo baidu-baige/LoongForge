@@ -162,6 +162,10 @@ def test_rerun_only_infrastructure_failures(tmp_path) -> None:
         (directory / "result.json").write_text(json.dumps({"end_reason": reason}))
     assert agent_run._already_done(judged) and judged.exists()
     assert not agent_run._already_done(broken) and not broken.exists()
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    (incomplete / "transcript.jsonl").write_text("{}\n")
+    assert not agent_run._already_done(incomplete) and not incomplete.exists()
     assert not agent_run._already_done(tmp_path / "absent")
 
 

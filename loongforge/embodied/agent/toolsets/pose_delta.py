@@ -129,7 +129,7 @@ class PoseDeltaSession:
         parts = [text_part(json.dumps(self.state(obs)) + "\n\n" + REMINDER)]
         for camera, rgb in self.frames(obs).items():
             parts.append(text_part(f"[{camera}]"))
-            parts.append(image_part(rgb, (frame_names or {}).get(camera)))
+            parts.append(image_part(rgb, (frame_names or {}).get(camera), camera=camera))
         return parts
 
     @staticmethod

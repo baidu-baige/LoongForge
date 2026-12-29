@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""OpenAI-compatible LLM client (chat-completions and responses APIs) with an image history window."""
+"""OpenAI-compatible LLM client (chat-completions and responses APIs) backed by ContextPolicy."""
 
 from __future__ import annotations
 
@@ -17,9 +17,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-logger = logging.getLogger(__name__)
+from loongforge.embodied.agent.planners.context import (
+    OMITTED_IMAGE,
+    PIN_INITIAL_IMAGE_MODES,
+    ContextPolicy,
+    count_effective_images,
+    image_part,
+    select_image_positions,
+    should_keep_reasoning,
+    text_part,
+)
 
-OMITTED_IMAGE = "[earlier image omitted]"
+logger = logging.getLogger(__name__)
 
 # Recommended defaults for models compared on the RoboDojo Agent leaderboard.
 # All fields remain overridable from the CLI or environment. Pass
@@ -39,16 +48,6 @@ MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
         "max_image_messages": 0,
     },
 }
-
-
-def image_part(rgb: np.ndarray, frame: Optional[str] = None) -> Dict[str, Any]:
-    """An internal image content part; converted to a data URL only when sent."""
-    return {"type": "image", "image": rgb, "frame": frame}
-
-
-def text_part(text: str) -> Dict[str, Any]:
-    """A text content part."""
-    return {"type": "text", "text": text}
 
 
 def _image_data_url(rgb: np.ndarray, *, quality: int = 95) -> str:
@@ -98,7 +97,11 @@ def _extract_cached_tokens(usage: Any) -> int:
 
 def image_limit_in(error: str) -> int:
     """The per-request image limit an endpoint states when it refuses a request for carrying too many, else 0."""
-    found = re.search(r"maximum number of images \((\d+)\)|(?:maximum allowed|max data-uri per request):\s*(\d+)", error, re.I)
+    found = re.search(
+        r"maximum number of images \((\d+)\)|(?:maximum allowed|max data-uri per request):\s*(\d+)",
+        error,
+        re.I,
+    )
     if not found:
         return 0
     return int(found.group(1) or found.group(2))
@@ -106,57 +109,34 @@ def image_limit_in(error: str) -> int:
 
 def is_payload_too_large(error: str) -> bool:
     """Whether an error indicates the request body or image count exceeded gateway limits without a number."""
-    return bool(re.search(
-        r"\b413\b|request body exceeds|payload too large|request entity too large|amount of images you provided exceeds",
-        error,
-        re.I,
-    ))
-
-
-def _selected_image_positions(
-    messages: List[Dict[str, Any]],
-    max_image_messages: int = 0,
-    max_images: int = 0,
-    *,
-    image_evict_batch: int = 1,
-) -> Tuple[set[int], set[Tuple[int, int]]]:
-    """Return ``(kept_message_indices, kept_image_positions)`` after window eviction and cap."""
-    bearing = [
-        i
-        for i, m in enumerate(messages)
-        if isinstance(m.get("content"), list) and any(p.get("type") == "image" for p in m["content"])
-    ]
-    if max_image_messages > 0 and len(bearing) > max_image_messages:
-        batch = min(max(1, int(image_evict_batch)), max_image_messages)
-        evict = ((len(bearing) - max_image_messages + batch - 1) // batch) * batch
-        bearing = bearing[evict:]
-    keep = set(bearing)
-    image_positions = [
-        (i, j)
-        for i in bearing
-        for j, part in enumerate(messages[i]["content"])
-        if isinstance(part, dict) and part.get("type") == "image"
-    ]
-    if max_images > 0:
-        image_positions = image_positions[-max_images:]
-    return keep, set(image_positions)
-
-
-def _count_effective_images(
-    messages: List[Dict[str, Any]],
-    max_image_messages: int = 0,
-    max_images: int = 0,
-    *,
-    image_evict_batch: int = 1,
-) -> int:
-    """Count images actually sent in a request after window eviction and ``max_images`` cap."""
-    _, keep_images = _selected_image_positions(
-        messages,
-        max_image_messages,
-        max_images,
-        image_evict_batch=image_evict_batch,
+    return bool(
+        re.search(
+            r"\b413\b|request body exceeds|payload too large|request entity too large|amount of images you provided exceeds",
+            error,
+            re.I,
+        )
     )
-    return len(keep_images)
+
+
+def _resolve_policy(
+    policy: Optional[ContextPolicy],
+    max_image_messages: int,
+    image_evict_batch: int,
+    pin_initial_images: str,
+    max_pinned_images: int,
+    reasoning_history: str,
+    image_jpeg_quality: int,
+) -> ContextPolicy:
+    if policy is not None:
+        return policy
+    return ContextPolicy(
+        max_image_messages=max_image_messages,
+        image_evict_batch=image_evict_batch,
+        pin_initial_images=pin_initial_images,
+        max_pinned_images=max_pinned_images,
+        reasoning_history=reasoning_history,
+        image_jpeg_quality=image_jpeg_quality,
+    )
 
 
 def to_openai(
@@ -164,43 +144,34 @@ def to_openai(
     max_image_messages: int = 0,
     max_images: int = 0,
     *,
+    policy: Optional[ContextPolicy] = None,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
+    max_pinned_images: int = 0,
     reasoning_history: str = "all",
     image_jpeg_quality: int = 95,
 ) -> List[Dict[str, Any]]:
-    """Convert internal messages for the API.
+    """Convert internal messages for the Chat Completions API under a :class:`ContextPolicy`.
 
-    When ``max_image_messages > 0``, at most ``max_image_messages`` image-bearing
-    messages carry images and older ones become a short text placeholder.
-    ``image_evict_batch`` (> 1) evicts oldest image-bearing messages in monotonic
-    batches behind a chunk watermark (keeping ``[max - batch + 1, max]`` image
-    messages) so intermediate turns preserve an immutable KV-cache prefix instead
-    of mutating an earlier message on every step. ``max_images`` (0: no limit)
-    enforces a hard cap on total images in the request.
-
-    ``reasoning_history`` controls which assistant turns replay ``reasoning_content``:
-    - ``"all"`` (default): replay all non-empty ``reasoning_content`` fields (safe for long-horizon reasoning & KV-prefix caching).
-    - ``"current_turn"``: keep only assistant messages after the latest
-      ``user`` message (preserving interleaved tool-call thinking while stripping
-      stale CoT from earlier turns).
-    - ``"none"``: strip all ``reasoning_content`` fields.
+    Pass either a :class:`ContextPolicy` via ``policy`` or individual keyword overrides for
+    backward compatibility. ``max_images`` (0: no limit) enforces an additional hard cap on
+    total images sent in the request (used on 413 / image-limit fallback).
     """
-    keep, keep_images = _selected_image_positions(
-        messages,
+    active = _resolve_policy(
+        policy,
         max_image_messages,
-        max_images,
-        image_evict_batch=image_evict_batch,
+        image_evict_batch,
+        pin_initial_images,
+        max_pinned_images,
+        reasoning_history,
+        image_jpeg_quality,
     )
+    keep, keep_images = select_image_positions(messages, active, max_images)
     last_user_idx = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
     out = []
     for index, message in enumerate(messages):
-        if "reasoning_content" in message:
-            keep_rc = bool(message["reasoning_content"]) and (
-                reasoning_history == "all"
-                or (reasoning_history == "current_turn" and index > last_user_idx)
-            )
-            if not keep_rc:
-                message = {key: value for key, value in message.items() if key != "reasoning_content"}
+        if "reasoning_content" in message and not should_keep_reasoning(message, index, last_user_idx, active):
+            message = {key: value for key, value in message.items() if key != "reasoning_content"}
         content = message.get("content")
         if not isinstance(content, list):
             out.append(message)
@@ -210,7 +181,7 @@ def to_openai(
             if part.get("type") != "image":
                 parts.append(part)
             elif index in keep and (index, part_index) in keep_images:
-                url = _cached_image_data_url(part, quality=image_jpeg_quality)
+                url = _cached_image_data_url(part, quality=active.image_jpeg_quality)
                 parts.append({"type": "image_url", "image_url": {"url": url}})
             else:
                 parts.append(text_part(OMITTED_IMAGE))
@@ -223,19 +194,24 @@ def to_responses_input(
     max_image_messages: int = 0,
     max_images: int = 0,
     *,
+    policy: Optional[ContextPolicy] = None,
     image_evict_batch: int = 1,
+    pin_initial_images: str = "none",
+    max_pinned_images: int = 0,
     reasoning_history: str = "all",
     image_jpeg_quality: int = 95,
 ) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     """Convert internal messages to OpenAI Responses API ``(instructions, input)``."""
-    openai_messages = to_openai(
-        messages,
+    active = _resolve_policy(
+        policy,
         max_image_messages,
-        max_images,
-        image_evict_batch=image_evict_batch,
-        reasoning_history=reasoning_history,
-        image_jpeg_quality=image_jpeg_quality,
+        image_evict_batch,
+        pin_initial_images,
+        max_pinned_images,
+        reasoning_history,
+        image_jpeg_quality,
     )
+    openai_messages = to_openai(messages, max_images=max_images, policy=active)
     system_parts: List[str] = []
     items: List[Dict[str, Any]] = []
     for message in openai_messages:
@@ -340,12 +316,22 @@ def parse_responses_reply(response: Any) -> Tuple[Dict[str, Any], int, int]:
     return reply, in_tok, out_tok
 
 
+def _transcript_image_part(part: Dict[str, Any]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {"type": "image", "frame": part.get("frame")}
+    if part.get("camera") is not None:
+        entry["camera"] = part["camera"]
+    if part.get("pinned"):
+        entry["pinned"] = True
+    return entry
+
+
 def for_transcript(message: Dict[str, Any]) -> Dict[str, Any]:
-    """A JSON-safe copy of an internal message, images replaced by their frame names."""
+    """A JSON-safe copy of an internal message, images replaced by their frame metadata."""
     message = copy.copy(message)
     if isinstance(message.get("content"), list):
         message["content"] = [
-            {"type": "image", "frame": p.get("frame")} if p.get("type") == "image" else p for p in message["content"]
+            _transcript_image_part(p) if isinstance(p, dict) and p.get("type") == "image" else p
+            for p in message["content"]
         ]
     return message
 
@@ -362,7 +348,7 @@ class Usage:
 
 @dataclass
 class LLMConfig:
-    """Endpoint and sampling settings."""
+    """Endpoint, sampling, and context policy settings."""
 
     model: str
     base_url: Optional[str] = None
@@ -375,6 +361,8 @@ class LLMConfig:
     max_retries: int = 3
     max_image_messages: int = 0
     image_evict_batch: int = 1
+    pin_initial_images: str = "none"
+    max_pinned_images: int = 0
     reasoning_history: str = "all"
     image_jpeg_quality: int = 95
     extra_body: Dict[str, Any] = field(default_factory=dict)
@@ -388,6 +376,17 @@ class LLMConfig:
     # How long to keep waiting (re-asking every ``substitution_poll_s``) for the right model to come back.
     substitution_wait_s: float = 0.0
     substitution_poll_s: float = 120.0
+
+    def context_policy(self) -> ContextPolicy:
+        """Build the :class:`ContextPolicy` corresponding to this config."""
+        return ContextPolicy(
+            max_image_messages=self.max_image_messages,
+            image_evict_batch=self.image_evict_batch,
+            pin_initial_images=self.pin_initial_images,
+            max_pinned_images=self.max_pinned_images,
+            reasoning_history=self.reasoning_history,
+            image_jpeg_quality=self.image_jpeg_quality,
+        )
 
 
 class LLMError(RuntimeError):
@@ -408,6 +407,7 @@ class LLMClient:
 
         if config.api_style not in ("chat", "responses"):
             raise ValueError(f"unsupported api_style {config.api_style!r}; expected 'chat' or 'responses'")
+        config.context_policy()  # validate context settings eagerly
         self.config = config
         self.usage = Usage()
         self.served_model: Optional[str] = None  # the ``model`` field of the latest reply: who really answered
@@ -421,34 +421,29 @@ class LLMClient:
     def chat(self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """One completion; returns ``{"content", "reasoning", "tool_calls"}``."""
         send = self._chat_responses if self.config.api_style == "responses" else self._chat_completions
-        try:
-            return send(messages, tools)
-        except LLMError as exc:
-            # Some models/gateways refuse requests that carry too many images or exceed a body size cap.
-            # Trim older images to a placeholder and retry, keeping the cap for subsequent turns.
-            err_text = str(exc)
-            sent_images = _count_effective_images(
-                messages,
-                self.config.max_image_messages,
-                self.max_images,
-                image_evict_batch=self.config.image_evict_batch,
-            )
-            limit = image_limit_in(err_text)
-            if limit:
-                if sent_images > 0 and limit >= sent_images:
-                    limit = 0
-            elif is_payload_too_large(err_text):
-                if sent_images > 1:
-                    limit = max(1, sent_images // 2)
-            if not limit or limit == self.max_images:
-                raise
-            logger.warning(
-                "endpoint image/payload limit hit (sent=%d); capping to %d images per request",
-                sent_images,
-                limit,
-            )
-            self.max_images = limit
-            return send(messages, tools)
+        while True:
+            try:
+                return send(messages, tools)
+            except LLMError as exc:
+                # Some models/gateways refuse requests that carry too many images or exceed a body size cap.
+                # Trim older images to a placeholder and retry, keeping the cap for subsequent turns.
+                err_text = str(exc)
+                sent_images = count_effective_images(messages, self.config.context_policy(), self.max_images)
+                limit = image_limit_in(err_text)
+                if limit:
+                    if sent_images > 0 and limit >= sent_images:
+                        limit = 0
+                elif is_payload_too_large(err_text):
+                    if sent_images > 1:
+                        limit = max(1, sent_images // 2)
+                if not limit or (self.max_images > 0 and limit >= self.max_images):
+                    raise
+                logger.warning(
+                    "endpoint image/payload limit hit (sent=%d); capping to %d images per request",
+                    sent_images,
+                    limit,
+                )
+                self.max_images = limit
 
     def _check_served(self, served: Optional[str]) -> None:
         """Raise :class:`ModelSubstituted` when the reply names another model than the requested one."""
@@ -477,7 +472,7 @@ class LLMClient:
                 time.sleep(self.config.substitution_poll_s)
                 waited += self.config.substitution_poll_s
             except Exception as exc:  # network, 5xx, rate limits: retry with backoff
-                if image_limit_in(str(exc)) or is_payload_too_large(str(exc)):  # the same request would be refused again; chat() trims it
+                if image_limit_in(str(exc)) or is_payload_too_large(str(exc)):  # chat() trims images and retries
                     raise LLMError(str(exc)) from exc
                 last = exc
                 logger.warning("LLM call failed (attempt %d): %s", attempt + 1, exc)
@@ -490,14 +485,7 @@ class LLMClient:
     ) -> Dict[str, Any]:
         request: Dict[str, Any] = {
             "model": self.config.model,
-            "messages": to_openai(
-                messages,
-                self.config.max_image_messages,
-                self.max_images,
-                image_evict_batch=self.config.image_evict_batch,
-                reasoning_history=self.config.reasoning_history,
-                image_jpeg_quality=self.config.image_jpeg_quality,
-            ),
+            "messages": to_openai(messages, max_images=self.max_images, policy=self.config.context_policy()),
         }
         if tools:
             request["tools"] = tools
@@ -574,12 +562,7 @@ class LLMClient:
         self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         instructions, input_items = to_responses_input(
-            messages,
-            self.config.max_image_messages,
-            self.max_images,
-            image_evict_batch=self.config.image_evict_batch,
-            reasoning_history=self.config.reasoning_history,
-            image_jpeg_quality=self.config.image_jpeg_quality,
+            messages, max_images=self.max_images, policy=self.config.context_policy()
         )
         request: Dict[str, Any] = {"model": self.config.model, "input": input_items}
         if instructions:

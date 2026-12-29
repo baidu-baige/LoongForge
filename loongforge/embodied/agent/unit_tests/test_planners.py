@@ -12,13 +12,15 @@ import numpy as np
 import pytest
 
 from loongforge.embodied.agent.core.recorder import Recorder
-from loongforge.embodied.agent.core.types import EpisodeSpec
+from loongforge.embodied.agent.core.types import EpisodeSpec, MoveResult
 from loongforge.embodied.agent.planners.json_block import JsonBlockPlanner
 from loongforge.embodied.agent.planners.llm import (
     OMITTED_IMAGE,
     LLMClient,
+    ContextPolicy,
     LLMConfig,
     Usage,
+    for_transcript,
     image_part,
     text_part,
     to_openai,
@@ -389,3 +391,341 @@ def test_413_retry_shrinks_from_effective_sent_images(monkeypatch, api_style: st
     client.chat(msgs)
     assert sent_image_counts == [12, 6]
     assert client.max_images == 6
+
+
+def test_pin_initial_images_head_and_all_preserve_kv_prefix():
+    """Turn-0 pinning retains initial overview across monotonic batch evictions without breaking KV prefixes."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    def make_turn(t: int):
+        return {
+            "role": "user",
+            "content": [
+                text_part(f"turn {t}"),
+                image_part(rgb, frame=f"{t:04d}_cam_head.png", camera="cam_head"),
+                image_part(rgb, frame=f"{t:04d}_cam_left_wrist.png", camera="cam_left_wrist"),
+                image_part(rgb, frame=f"{t:04d}_cam_right_wrist.png", camera="cam_right_wrist"),
+            ],
+        }
+
+    messages = [{"role": "system", "content": "sys"}]
+    prev_head = None
+    prev_all = None
+    for turn in range(14):
+        messages.append(make_turn(turn))
+        sent_head = to_openai(
+            messages, max_image_messages=7, image_evict_batch=4, pin_initial_images="head"
+        )
+        sent_all = to_openai(
+            messages, max_image_messages=7, image_evict_batch=4, pin_initial_images="all"
+        )
+
+        # Turn 0 head image is ALWAYS kept as image_url; after turn 7, wrist images are evicted in "head" mode.
+        t0_types_head = [part["type"] for part in sent_head[1]["content"]]
+        t0_types_all = [part["type"] for part in sent_all[1]["content"]]
+        if turn < 7:
+            assert t0_types_head == ["text", "image_url", "image_url", "image_url"]
+        else:
+            assert t0_types_head == ["text", "image_url", "text", "text"]
+        assert t0_types_all == ["text", "image_url", "image_url", "image_url"]
+
+        # Between batch eviction boundaries (turns 8,9,10 and 12,13), entire prefix is byte-identical.
+        if turn in (8, 9, 10, 12, 13):
+            assert sent_head[: len(prev_head)] == prev_head
+            assert sent_all[: len(prev_all)] == prev_all
+        # Even across the 2nd eviction boundary (turn 11), [system + Turn 0..3] prefix stays immutable!
+        if turn == 11:
+            assert sent_head[:5] == prev_head[:5]
+            assert sent_all[:5] == prev_all[:5]
+
+        prev_head = sent_head
+        prev_all = sent_all
+        messages.append({"role": "assistant", "content": f"ok {turn}"})
+
+    # Verify unlabeled fallback: pins the first image of Turn 0 when no camera/head hint exists.
+    unlabeled = [
+        {"role": "user", "content": [text_part(f"u{i}"), image_part(rgb), image_part(rgb)]}
+        for i in range(4)
+    ]
+    sent_unlabeled = to_openai(unlabeled, max_image_messages=1, pin_initial_images="head")
+    assert [p["type"] for p in sent_unlabeled[0]["content"]] == ["text", "image_url", "text"]
+    assert [p["type"] for p in sent_unlabeled[3]["content"]] == ["text", "image_url", "image_url"]
+
+
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+def test_pin_initial_images_413_priority_and_strict_shrink(monkeypatch, api_style: str) -> None:
+    """Under repeated 413 halving, latest turn > pinned Turn-0 head > rolling turns, strictly shrinking to 1."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                text_part(f"turn {i}"),
+                image_part(rgb, frame=f"{i:04d}_cam_head.png", camera="cam_head"),
+                image_part(rgb, frame=f"{i:04d}_cam_left_wrist.png", camera="cam_left_wrist"),
+                image_part(rgb, frame=f"{i:04d}_cam_right_wrist.png", camera="cam_right_wrist"),
+            ],
+        }
+        for i in range(12)
+    ]
+
+    client = LLMClient(
+        LLMConfig(
+            model="test-model",
+            api_style=api_style,
+            max_image_messages=4,
+            image_evict_batch=1,
+            pin_initial_images="head",
+            api_key="test",
+        )
+    )
+
+    sent_counts: list[int] = []
+    t0_has_img: list[bool] = []
+    last_img_counts: list[int] = []
+
+    def _inspect(items, img_type: str):
+        total = sum(
+            1
+            for m in items
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") == img_type
+        )
+        t0_img = any(
+            isinstance(p, dict) and p.get("type") == img_type for p in items[0].get("content", [])
+        )
+        last_imgs = sum(
+            1 for p in items[-1].get("content", []) if isinstance(p, dict) and p.get("type") == img_type
+        )
+        sent_counts.append(total)
+        t0_has_img.append(t0_img)
+        last_img_counts.append(last_imgs)
+
+    if api_style == "chat":
+        def _fake_chat(**kw):
+            _inspect(kw["messages"], "image_url")
+            if len(sent_counts) < 2:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake_chat)
+    else:
+        def _fake_responses(**kw):
+            _inspect(kw["input"], "input_image")
+            if len(sent_counts) < 2:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                output=[],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.responses, "create", _fake_responses)
+
+    # First attempt sends 13 (1 pinned Turn-0 head + 4*3 rolling), 413 halves to 6 (latest 3 + pinned 1 + 2 rolling).
+    client.chat(msgs)
+    assert sent_counts == [13, 6]
+    assert t0_has_img == [True, True]
+    assert last_img_counts == [3, 3]
+    assert client.max_images == 6
+
+    # Further hard cap down to 3 and 1 yields pinned Turn-0 cleanly in favor of latest observation.
+    sent_3 = to_openai(msgs, max_image_messages=4, max_images=3, pin_initial_images="head")
+    assert not any(p["type"] == "image_url" for p in sent_3[0]["content"])
+    assert sum(1 for p in sent_3[-1]["content"] if p["type"] == "image_url") == 3
+    sent_1 = to_openai(msgs, max_image_messages=4, max_images=1, pin_initial_images="head")
+    assert sum(1 for p in sent_1[-1]["content"] if p["type"] == "image_url") == 1
+
+
+def test_pin_initial_images_validation_and_explicit_pin():
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="pin_initial_images"):
+        LLMClient(LLMConfig(model="m", pin_initial_images="bogus", api_key="k"))
+
+    msgs = [
+        {"role": "user", "content": [text_part("t0"), image_part(rgb, camera="cam_head")]},
+        {"role": "user", "content": [text_part("t1"), image_part(rgb, camera="cam_head", pinned=True)]},
+        {"role": "user", "content": [text_part("t2"), image_part(rgb, camera="cam_head")]},
+        {"role": "user", "content": [text_part("t3"), image_part(rgb, camera="cam_head")]},
+    ]
+    sent = to_openai(msgs, max_image_messages=1, pin_initial_images="head")
+    assert [any(p["type"] == "image_url" for p in m["content"]) for m in sent] == [True, True, False, True]
+
+
+def test_tight_max_images_preserves_overview_camera_over_wrists():
+    """When max_images <= 2, keep overview camera (cam_head / agentview) instead of trailing wrist cameras."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                text_part("turn 0"),
+                image_part(rgb, frame="0000_cam_head.png", camera="cam_head"),
+                image_part(rgb, frame="0001_cam_left_wrist.png", camera="cam_left_wrist"),
+                image_part(rgb, frame="0002_cam_right_wrist.png", camera="cam_right_wrist"),
+            ],
+        }
+    ]
+    sent_1 = to_openai(msgs, max_images=1, policy=ContextPolicy(pin_initial_images="head"))
+    assert [p["type"] for p in sent_1[0]["content"]] == ["text", "image_url", "text", "text"]
+
+    sent_2 = to_openai(msgs, max_images=2, policy=ContextPolicy(pin_initial_images="none"))
+    assert [p["type"] for p in sent_2[0]["content"]] == ["text", "image_url", "image_url", "text"]
+
+    # Cross-embodiment overview detection (LIBERO agentview placed after wrist camera).
+    libero_msgs = [
+        {
+            "role": "user",
+            "content": [
+                text_part("obs"),
+                image_part(rgb, frame="dir_head/0000_eye_in_hand.png", camera="eye_in_hand"),
+                image_part(rgb, frame="0001_agentview.png", camera="agentview"),
+            ],
+        }
+    ]
+    sent_lib = to_openai(libero_msgs, max_images=1, policy=ContextPolicy(pin_initial_images="head"))
+    assert [p["type"] for p in sent_lib[0]["content"]] == ["text", "text", "image_url"]
+
+
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+def test_multistep_413_retry_loop_shrinks_until_success(monkeypatch, api_style: str) -> None:
+    """Multiple consecutive 413 responses keep halving until under the gateway image cap."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {
+            "role": "user",
+            "content": [
+                text_part(f"turn {i}"),
+                image_part(rgb, camera="cam_head"),
+                image_part(rgb, camera="cam_left_wrist"),
+                image_part(rgb, camera="cam_right_wrist"),
+            ],
+        }
+        for i in range(10)
+    ]
+    client = LLMClient(
+        LLMConfig(
+            model="test-model",
+            api_style=api_style,
+            max_image_messages=7,
+            image_evict_batch=4,
+            pin_initial_images="head",
+            api_key="test",
+        )
+    )
+    sent_counts: list[int] = []
+
+    def _count(items, img_type: str) -> int:
+        return sum(
+            1
+            for m in items
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") == img_type
+        )
+
+    if api_style == "chat":
+        def _fake(**kw):
+            n = _count(kw["messages"], "image_url")
+            sent_counts.append(n)
+            if n > 8:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake)
+    else:
+        def _fake(**kw):
+            n = _count(kw["input"], "input_image")
+            sent_counts.append(n)
+            if n > 8:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                output=[],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.responses, "create", _fake)
+
+    client.chat(msgs)
+    # 10 msgs with M=7, B=4 keeps last 6 turns (18 imgs) + 1 pinned Turn-0 head = 19 -> 9 -> 4.
+    assert sent_counts == [19, 9, 4]
+    assert client.max_images == 4
+
+
+def test_context_policy_max_pinned_images_unlimited_and_prefix_stable():
+    """Default max_pinned_images=0 does not truncate multi-camera 'all'; positive cap keeps earliest pins."""
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    five_cam = [
+        {"role": "user", "content": [text_part("t0")] + [image_part(rgb, camera=f"cam_{k}") for k in range(5)]},
+        {"role": "user", "content": [text_part("t1"), image_part(rgb, camera="cam_0")]},
+        {"role": "user", "content": [text_part("t2"), image_part(rgb, camera="cam_0")]},
+    ]
+    sent_all = to_openai(five_cam, policy=ContextPolicy(max_image_messages=1, pin_initial_images="all"))
+    assert sum(1 for p in sent_all[0]["content"] if p["type"] == "image_url") == 5
+
+    # Prefix-stable cap on explicit pins: earlier pinned frames stay pinned when later pins exceed budget.
+    pin_msgs = [
+        {"role": "user", "content": [text_part("t0"), image_part(rgb, camera="cam_head")]},
+        {"role": "user", "content": [text_part("t1"), image_part(rgb, camera="cam_head", pinned=True)]},
+        {"role": "user", "content": [text_part("t2"), image_part(rgb, camera="cam_head", pinned=True)]},
+        {"role": "user", "content": [text_part("t3"), image_part(rgb, camera="cam_head")]},
+    ]
+    pol = ContextPolicy(max_image_messages=1, pin_initial_images="head", max_pinned_images=2)
+    sent = to_openai(pin_msgs, policy=pol)
+    assert [any(p["type"] == "image_url" for p in m["content"]) for m in sent] == [True, True, False, True]
+
+    # Responses API obeys the same ContextPolicy batch eviction & pinning.
+    _, resp_items = to_responses_input(pin_msgs, policy=pol)
+    assert [any(p["type"] == "input_image" for p in m["content"]) for m in resp_items] == [True, True, False, True]
+
+
+def test_for_transcript_preserves_optional_camera_and_pinned():
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msg = {
+        "role": "user",
+        "content": [
+            image_part(rgb, frame="a.png"),
+            image_part(rgb, frame="b.png", camera="cam_head", pinned=True),
+        ],
+    }
+    logged = for_transcript(msg)
+    assert logged["content"][0] == {"type": "image", "frame": "a.png"}
+    assert logged["content"][1] == {"type": "image", "frame": "b.png", "camera": "cam_head", "pinned": True}
+
+
+def test_tool_call_planner_distinguishes_env_done_from_budget(tmp_path):
+    """Early environment termination (obs.done=True with remaining budget) reports end_reason='env_done'."""
+    class EarlyDoneEmbodiment(FakeEmbodiment):
+        def move_to(self, pos, quat, gripper, budget, **kwargs):
+            res = super().move_to(pos, quat, gripper, budget, **kwargs)
+            return MoveResult("env_done", res.executed)
+
+        def observe(self, *, depth=True):
+            obs = super().observe(depth=depth)
+            if obs.steps > 0:
+                obs.done = True
+            return obs
+
+    llm = ScriptedLLM([
+        {
+            "content": "",
+            "tool_calls": [
+                call("move_to", xyz=[0.0, 0.3, 0.4]),
+            ],
+        }
+    ])
+    emb = EarlyDoneEmbodiment(step_limit=100, steps_per_move=10)
+    result = ToolCallPlanner(llm, max_turns=5).run(emb, SPEC, Recorder(tmp_path))
+    assert not result.success
+    assert result.end_reason == "env_done"
+    assert result.steps == 10

@@ -114,7 +114,7 @@ class EpisodeResult:
 
     spec: EpisodeSpec
     success: bool
-    end_reason: str  # success | finish | budget | max_turns | parse | llm_error | error
+    end_reason: str  # success | finish | budget | env_done | max_turns | parse | llm_error | error
     steps: int
     llm_turns: int
     prompt_tokens: int = 0

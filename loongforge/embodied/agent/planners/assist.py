@@ -189,5 +189,5 @@ class Assistant:
         for camera, frame in obs.cameras.items():
             height, width = frame.rgb.shape[:2]
             parts.append(text_part(f"[{camera}] {width}x{height}"))
-            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb)))
+            parts.append(image_part(frame.rgb, recorder.frame(camera, frame.rgb), camera=camera))
         return {"role": "user", "content": parts}
