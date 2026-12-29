@@ -7,14 +7,8 @@ TopoSharder module: Initialize parallel_state and provide rank topology
 This module initializes Megatron-Core parallel_state with ParallelConfig
 and provides a unified interface to query rank information.
 """
-import os
 from typing import List, Tuple, Optional
 import torch.distributed as dist
-
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-if project_root not in os.sys.path:
-    import sys
-    sys.path.insert(0, project_root)
 
 try:
     from megatron.core import parallel_state

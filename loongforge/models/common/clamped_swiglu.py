@@ -22,6 +22,7 @@ class ClampedSwiGLUSharedExpertMLP(SharedExpertMLP):
         submodules: MLPSubmodules,
         gate: bool,
         pg_collection: ProcessGroupCollection | None = None,
+        name: str | None = None,
     ):
         if (
             not config.bias_activation_fusion
@@ -32,7 +33,7 @@ class ClampedSwiGLUSharedExpertMLP(SharedExpertMLP):
             config = copy(config)
             config.use_te_activation_func = True
             submodules = replace(submodules, activation_func=_ClampedSwiGLU)
-        super().__init__(config=config, submodules=submodules, gate=gate, pg_collection=pg_collection)
+        super().__init__(config=config, submodules=submodules, gate=gate, pg_collection=pg_collection, name=name)
 
 
 class _ClampedSwiGLU(nn.Module):

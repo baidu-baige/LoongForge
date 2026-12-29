@@ -20,17 +20,27 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.fusions.fused_layer_norm import FusedLayerNorm
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_set_last_layer,
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    dsa_index_share_carrier_scope,
+    get_current_dsa_index_share_carrier,
 )
-from megatron.core.transformer.hyper_connection import HyperConnectionModule, HyperHead
+from megatron.core.transformer.hyper_connection import HyperConnectionModule, learned_output_contract
 from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
+    get_pg_rank,
     make_viewless_tensor,
 )
 from megatron.core.transformer.transformer_block import (
     TransformerBlock as MegatronTransformerBlock,
+)
+from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+from .deepstack_pp import (
+    check_deepstack_pp_config,
+    dense_deepstack_increment,
+    pack_deepstack_pp,
+    unpack_deepstack_pp,
 )
 
 try:
@@ -70,23 +80,45 @@ else:
 logger = logging.getLogger(__name__)
 
 
+class _LearnedContraction(torch.nn.Module):
+    """Keep LoongForge's checkpoint keys for Megatron's learned contraction."""
+
+    def __init__(self, config):
+        super().__init__()
+        self.streams = config.mhc_num_residual_streams
+        self.eps = config.layernorm_epsilon
+        self.hc_head_fn = torch.nn.Parameter(torch.randn(self.streams, self.streams * config.hidden_size))
+        self.hc_head_base = torch.nn.Parameter(torch.zeros(self.streams))
+        self.hc_head_scale = torch.nn.Parameter(torch.ones(1))
+        torch.nn.init.xavier_uniform_(self.hc_head_fn)
+        for parameter in self.parameters():
+            if config.sequence_parallel:
+                parameter.sequence_parallel = True
+            elif config.tensor_model_parallel_size > 1:
+                parameter.average_gradients_across_tp_domain = True
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        return learned_output_contract(
+            hidden_states, self.hc_head_fn, self.hc_head_base, self.hc_head_scale, self.streams, self.eps
+        )
+
+
 class TransformerBlock(MegatronTransformerBlock):
     """Language Transformer Class."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Replace parent's inline hc_head params with a HyperHead module.
-        # Remove duplicate parameters created by parent __init__ to avoid
-        # state_dict conflicts.
-        if self.config.enable_hyper_connections and self.has_final_layernorm_in_this_stage():
-            # Delete parent's inline parameters
-            if hasattr(self, 'hc_head_fn'):
-                del self.hc_head_fn
-            if hasattr(self, 'hc_head_base'):
-                del self.hc_head_base
-            if hasattr(self, 'hc_head_scale'):
-                del self.hc_head_scale
-            self.head_hyper_connection = HyperHead(self.config)
+        if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
+            self.head_hyper_connection = _LearnedContraction(self.config)
+        self._deepstack_feature_count = 0
+        if getattr(self.config, "pipeline_model_parallel_size", 1) > 1:
+            from loongforge.engines.megatron import get_model_config
+
+            model_config = get_model_config()
+            image_config = getattr(model_config, "image_encoder", None)
+            indexes = getattr(image_config, "deepstack_visual_indexes", None)
+            self._deepstack_feature_count = len(indexes) if indexes is not None else 0
+        self._deepstack_pp_enabled = self._deepstack_feature_count > 0
 
     def forward(
         self,
@@ -143,7 +175,31 @@ class TransformerBlock(MegatronTransformerBlock):
             [s, b, h], and optionally the updated context tensor if cross-attention is used.
         """
 
-        kwargs = self._prepare_index_share_kwargs(kwargs)
+        if (
+            (not getattr(self.config, 'enable_chunkpipe', False) or get_decoder_chunk() is not None)
+            and not self.config.enable_mhc_connections
+            and kwargs.keys() <= {'padding_mask'}
+            and not isinstance(packed_seq_params, list)
+            and not (self._deepstack_pp_enabled and not self.pre_process)
+        ):
+            return super().forward(
+                hidden_states,
+                attention_mask,
+                context=context,
+                context_mask=context_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+                dynamic_inference_decode_only=dynamic_inference_decode_only,
+                **kwargs,
+            )
+
         inference_context = deprecate_inference_params(inference_context, inference_params)
         # Remove 'dynamic_inference_decode_only' from kwargs if present
         # this is only used to uniquely identify decode and non-decode cuda graph
@@ -156,6 +212,17 @@ class TransformerBlock(MegatronTransformerBlock):
         if not self.pre_process:
             # See set_input_tensor()
             hidden_states = self.input_tensor
+
+        token_ids = kwargs.get("input_ids")
+        if (
+            self.config.moe_num_hash_layers > 0
+            and self.config.sequence_parallel
+            and token_ids is not None
+            and token_ids.shape[1] != hidden_states.shape[0]
+        ):
+            kwargs["input_ids"] = tensor_parallel.scatter_to_sequence_parallel_region(
+                token_ids.transpose(0, 1).contiguous(), group=self.pg_collection.tp
+            ).transpose(0, 1).contiguous()
 
         # Viewless tensor.
         # - We only need to create a viewless tensor in the case of micro batch
@@ -174,10 +241,46 @@ class TransformerBlock(MegatronTransformerBlock):
         #   is called here to be future-proof and corner-case-proof.
         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
 
+        deepstack_visual_embeds = kwargs.pop('deepstack_visual_embeds', None)
+        visual_pos_masks = kwargs.pop('visual_pos_masks', None)
+        deepstack_features = {}
+        if deepstack_visual_embeds is not None:
+            deepstack_features = {
+                index: feature
+                for index, feature in enumerate(deepstack_visual_embeds)
+                if feature is not None
+            }
+        deepstack_increments = {}
+        layer_offset = 0
+        if self._deepstack_pp_enabled or deepstack_features or visual_pos_masks is not None:
+            pp_group = self.pg_collection.pp if hasattr(self.pg_collection, "pp") else None
+            layer_offset = get_transformer_layer_offset(
+                self.config, self.vp_stage, get_pg_rank(pp_group)
+            )
+        valid_feature_count = (
+            min(self._deepstack_feature_count, self.config.num_layers)
+            if self._deepstack_pp_enabled
+            else 0
+        )
+        if self._deepstack_pp_enabled and not self.pre_process:
+            expected_indices = list(range(layer_offset, valid_feature_count))
+            if expected_indices:
+                hidden_states, increments = unpack_deepstack_pp(
+                    hidden_states, len(expected_indices)
+                )
+                deepstack_increments = dict(zip(expected_indices, increments))
+                for index in deepstack_increments:
+                    deepstack_features.pop(index, None)
+        if deepstack_features and visual_pos_masks is None:
+            raise ValueError(
+                "deepstack_visual_embeds and visual_pos_masks must be provided together."
+            )
+        has_deepstack = bool(deepstack_features or deepstack_increments)
+
         # Expand hidden states for hyper connections at the start of the block
-        if self.config.enable_hyper_connections and self.pre_process:
+        if self.config.enable_mhc_connections and self.pre_process:
             hidden_states = HyperConnectionModule.input_expand(
-                hidden_states, self.config.num_residual_streams
+                hidden_states, self.config.mhc_num_residual_streams
             )  # [s, b, C] -> [s, b, n*C]
 
         if self.config.sequence_parallel:
@@ -209,23 +312,7 @@ class TransformerBlock(MegatronTransformerBlock):
 
         with rng_context, outer_quantization_context:
             # Forward pass.
-            recompute_for_chunkpipe = False
-            native_recompute = False
-            if self.config.recompute_granularity == 'full':
-                native_recompute = True
-            if self.config.enable_chunkpipe:
-                if self.config.sft_chunkpipe_mode:
-                    # SFT: scheduler sets chunk index directly
-                    effective_group = self.config.chunkpipe_current_group_size
-                    chunk_num = self.config.chunkpipe_chunk_idx_in_group
-                else:
-                    # Pretrain: compute from global counter (all groups same size)
-                    effective_group = self.config.chunk_num_per_seq
-                    chunk_num = self.config.chunkpipe_forward_microbatch % self.config.chunk_num_per_seq
-                if chunk_num + self.config.keep_activations_chunks < effective_group:
-                    recompute_for_chunkpipe = True
-
-            if (native_recompute or recompute_for_chunkpipe) and self.training:
+            if self.config.recompute_granularity == 'full' and self.training:
                 hidden_states = self._checkpointed_forward(
                     hidden_states=hidden_states,
                     attention_mask=attention_mask,
@@ -235,14 +322,15 @@ class TransformerBlock(MegatronTransformerBlock):
                     attention_bias=attention_bias,
                     packed_seq_params=packed_seq_params,
                     use_inner_quantization_context=use_inner_quantization_context,
+                    deepstack_features=deepstack_features,
+                    deepstack_increments=deepstack_increments,
+                    visual_pos_masks=visual_pos_masks,
+                    layer_offset=layer_offset,
                     **kwargs,
                 )
             else:
-                deepstack_visual_embeds = kwargs.pop('deepstack_visual_embeds', None)
-                visual_pos_masks = kwargs.pop('visual_pos_masks', None)
-                has_deepstack = self._check_inputs_parameters(deepstack_visual_embeds, visual_pos_masks)
-                
                 for l_no, layer in enumerate(self.layers):
+                    global_layer_idx = layer_offset + l_no
                     # Get appropriate inner quantization context
                     if use_inner_quantization_context:
                         if self.config.fp8:
@@ -258,16 +346,9 @@ class TransformerBlock(MegatronTransformerBlock):
                     else:
                         inner_quantization_context = nullcontext()
 
-                    if self.config.fine_grained_activation_offloading:
-                        fine_grained_offloading_set_last_layer(
-                            l_no == self.num_layers_per_pipeline_rank - 1
-                        )
-
                     with self.offload_context, inner_quantization_context:
-                        if isinstance(packed_seq_params, list) and len(packed_seq_params) > 0:
-                            packed_seq_params_l_no = packed_seq_params[l_no]
                         hidden_states, context = layer(
-                            hidden_states=hidden_states,
+                            hidden_states,
                             attention_mask=attention_mask,
                             context=context,
                             context_mask=context_mask,
@@ -277,7 +358,7 @@ class TransformerBlock(MegatronTransformerBlock):
                             rotary_pos_cos_sin=rotary_pos_cos_sin,
                             attention_bias=attention_bias,
                             inference_context=inference_context,
-                            packed_seq_params=packed_seq_params,
+                            packed_seq_params=(packed_seq_params[l_no] if isinstance(packed_seq_params, list) else packed_seq_params),
                             sequence_len_offset=sequence_len_offset,
                             **kwargs,
                         )
@@ -285,13 +366,15 @@ class TransformerBlock(MegatronTransformerBlock):
                         # vision deepstack features process
                         if (
                             has_deepstack and
-                            l_no in range(len(deepstack_visual_embeds))
+                            global_layer_idx in deepstack_features
                         ):  
                             hidden_states = self._deepstack_process(
                                 hidden_states,
                                 visual_pos_masks,
-                                deepstack_visual_embeds[l_no],
+                                deepstack_features[global_layer_idx],
                             )
+                        if global_layer_idx in deepstack_increments:
+                            hidden_states = hidden_states + deepstack_increments[global_layer_idx]
 
                     if (
                         torch.is_grad_enabled()
@@ -302,7 +385,7 @@ class TransformerBlock(MegatronTransformerBlock):
 
         # Contract hyper connections at the end of the block using learned HyperHead
         mhc_multistream = None
-        if self.config.enable_hyper_connections and self.has_final_layernorm_in_this_stage():
+        if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
             # When MTP is enabled, save pre-contraction multi-stream for MTP input.
             if getattr(self.config, 'mtp_num_layers', None) and self.config.mtp_num_layers > 0:
                 mhc_multistream = hidden_states
@@ -322,6 +405,25 @@ class TransformerBlock(MegatronTransformerBlock):
         if not self.pre_process and len(self.layers) == 0 and not self.final_layernorm:
             hidden_states = hidden_states.clone()
 
+        if self._deepstack_pp_enabled:
+            local_end = layer_offset + len(self.layers)
+            downstream_indices = list(range(local_end, valid_feature_count))
+            if downstream_indices:
+                check_deepstack_pp_config(self.config)
+                increments = []
+                for index in downstream_indices:
+                    if index in deepstack_increments:
+                        increment = deepstack_increments[index]
+                    elif index in deepstack_features and visual_pos_masks is not None:
+                        increment = dense_deepstack_increment(
+                            hidden_states,
+                            visual_pos_masks,
+                            deepstack_features[index],
+                        )
+                    else:
+                        increment = hidden_states.new_zeros(hidden_states.shape)
+                    increments.append(increment)
+                hidden_states = pack_deepstack_pp(hidden_states, increments)
 
         # When mHC + MTP, return both contracted [s,b,h] and pre-contraction [s,b,n*h]
         if mhc_multistream is not None:
@@ -338,22 +440,32 @@ class TransformerBlock(MegatronTransformerBlock):
         attention_bias: Tensor,
         packed_seq_params: PackedSeqParams,
         use_inner_quantization_context: bool,
+        deepstack_features: Optional[dict[int, Tensor]] = None,
+        deepstack_increments: Optional[dict[int, Tensor]] = None,
+        visual_pos_masks: Optional[Tensor] = None,
+        layer_offset: int = 0,
         **kwargs,
     ):
         """Forward method with activation checkpointing."""
-        deepstack_visual_embeds = kwargs.pop('deepstack_visual_embeds', None)
-        visual_pos_masks = kwargs.pop('visual_pos_masks', None)
-        has_deepstack = self._check_inputs_parameters(deepstack_visual_embeds, visual_pos_masks)
-        if has_deepstack and (self.config.recompute_method == 'uniform'
-            and self.config.recompute_granularity == 'full'):
-            # If DeepStack is present and the uniform strategy is used, 
-            # the value of recompute_num_layers must be set to 1; otherwise, DeepStack may be skipped
-            assert self._recompute_num_layers == 1, \
-                "If has_deepstack is true and recompute_method is set to uniform, recompute_num_layers must be 1."
+        recompute_num_layers = self.config.get_recompute_num_layers(self.pg_collection.pp)
+        index_share_carrier = get_current_dsa_index_share_carrier()
+        deepstack_features = deepstack_features or {}
+        deepstack_increments = deepstack_increments or {}
 
-        def custom(start: int, end: int):
+        def run_layers(start: int, end: int, use_checkpoint: bool):
+            visual_inputs = []
+            visual_indices = {}
+            for index in range(start, end):
+                global_index = layer_offset + index
+                if global_index in deepstack_features:
+                    visual_indices[index] = (len(visual_inputs), False)
+                    visual_inputs.append(deepstack_features[global_index])
+                elif global_index in deepstack_increments:
+                    visual_indices[index] = (len(visual_inputs), True)
+                    visual_inputs.append(deepstack_increments[global_index])
+
             def custom_forward(
-                hidden_states, attention_mask, context, context_mask, rotary_pos_emb, **_ignored
+                hidden_states, attention_mask, context, context_mask, rotary_pos_emb, *visual, **_ignored
             ):
                 for index in range(start, end):
                     layer = self._get_layer(index)
@@ -374,113 +486,58 @@ class TransformerBlock(MegatronTransformerBlock):
                     else:
                         inner_quantization_context = nullcontext()
 
-                    with inner_quantization_context:
+                    with inner_quantization_context, dsa_index_share_carrier_scope(index_share_carrier):
                         hidden_states, context = layer(
-                            hidden_states=hidden_states,
+                            hidden_states,
                             attention_mask=attention_mask,
                             context=context,
                             context_mask=context_mask,
                             rotary_pos_emb=rotary_pos_emb,
                             attention_bias=attention_bias,
                             inference_context=None,
-                            packed_seq_params=packed_seq_params,
+                            packed_seq_params=(
+                                packed_seq_params[index] if isinstance(packed_seq_params, list) else packed_seq_params
+                            ),
                             **kwargs,
                         )
+                        if index in visual_indices:
+                            value_idx, is_dense = visual_indices[index]
+                            if is_dense:
+                                hidden_states = hidden_states + visual[value_idx]
+                            else:
+                                hidden_states = self._deepstack_process(
+                                    hidden_states, visual_pos_masks, visual[value_idx]
+                                )
                 return hidden_states, context
 
-            return custom_forward
-
-        def checkpoint_handler(forward_func):
-            """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
-            # TODO: check if fp4 is supported in this case
+            inputs = (hidden_states, attention_mask, context, context_mask, rotary_pos_emb, *visual_inputs)
+            if not use_checkpoint:
+                return custom_forward(*inputs)
             if self.config.fp8 or self.config.fp4:
                 return te_checkpoint(
-                    forward_func,
+                    custom_forward,
                     self.config.distribute_saved_activations,
                     tensor_parallel.random.get_cuda_rng_tracker,
                     self.pg_collection.tp,
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
+                    *inputs,
                     **kwargs,
                 )
-            else:
-                # FIX: Megatron tensor_parallel.checkpoint does not forward **kwargs
-                # to forward_func (unlike te_checkpoint). Bind kwargs via functools.partial
-                # so V4 hash routing (input_ids) works under recompute when FP8 is off.
-                import functools as _ft
-                _bound = _ft.partial(forward_func, **kwargs) if kwargs else forward_func
-                return tensor_parallel.checkpoint(
-                    _bound,
-                    self.config.distribute_saved_activations,
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
-                )
-
-        if self.config.enable_chunkpipe:
-            start_layer, end_layer = 0, self.num_layers_per_pipeline_rank
-            for layer_idx in range(start_layer, end_layer):
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + 1)
-                )
-            return hidden_states
+            return tensor_parallel.checkpoint(custom_forward, self.config.distribute_saved_activations, *inputs)
 
         if self.config.recompute_method == 'uniform':
-            # Uniformly divide the total number of Transformer layers and checkpoint
-            # the input activation of each divided chunk.
-            # A method to further reduce memory usage reducing checkpoints.
-            layer_idx = 0
-            while layer_idx < self.num_layers_per_pipeline_rank:
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + self._recompute_num_layers)
-                )
-                if (
-                    has_deepstack 
-                    and layer_idx in range(len(deepstack_visual_embeds))
-                ):  
-                    hidden_states = self._deepstack_process(
-                        hidden_states,
-                        visual_pos_masks,
-                        deepstack_visual_embeds[layer_idx],
-                    )
-
-                layer_idx += self._recompute_num_layers
-
+            for start in range(0, self.num_layers_per_pipeline_rank, recompute_num_layers):
+                end = min(start + recompute_num_layers, self.num_layers_per_pipeline_rank)
+                hidden_states, context = run_layers(start, end, True)
         elif self.config.recompute_method == 'block':
-            # Checkpoint the input activation of only a set number of individual
-            # Transformer layers and skip the rest.
-            # A method fully use the device memory removing redundant re-computation.
             recompute_skip_num_layers = 0
             for layer_idx in range(self.num_layers_per_pipeline_rank):
-                # Skip recomputation when input grad computation is not needed.
-                # Need to have at least one input tensor with gradient computation
-                # for re-enterant autograd engine.
-                # TODO: check if fp4 is supported in this case
+                # Reentrant checkpointing needs an input that requires gradients.
                 if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
                     recompute_skip_num_layers += 1
-                if (
-                    layer_idx >= recompute_skip_num_layers
-                    and layer_idx < self._recompute_num_layers + recompute_skip_num_layers
-                ):
-                    hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
-                else:
-                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
-                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb, **kwargs
-                    )
-                if (
-                    has_deepstack
-                    and layer_idx in range(len(deepstack_visual_embeds))
-                ):  
-                    hidden_states = self._deepstack_process(
-                        hidden_states,
-                        visual_pos_masks,
-                        deepstack_visual_embeds[layer_idx],
-                    )
+                use_checkpoint = (
+                    recompute_skip_num_layers <= layer_idx < recompute_skip_num_layers + recompute_num_layers
+                )
+                hidden_states, context = run_layers(layer_idx, layer_idx + 1, use_checkpoint)
         else:
             raise ValueError("Invalid activation recompute method.")
 
@@ -493,27 +550,9 @@ class TransformerBlock(MegatronTransformerBlock):
         visual_embeds = visual_embeds.to(hidden_states.device, hidden_states.dtype)
         if self.config.sequence_parallel:
             hidden_states = tensor_parallel.gather_from_sequence_parallel_region(hidden_states)
-        local_this = hidden_states[visual_pos_masks, :].clone() + visual_embeds
-        hidden_states[visual_pos_masks, :] = local_this
+        output = hidden_states.clone()
+        output[visual_pos_masks, :] = hidden_states[visual_pos_masks, :] + visual_embeds
+        hidden_states = output
         if self.config.sequence_parallel:
             hidden_states = tensor_parallel.scatter_to_sequence_parallel_region(hidden_states)  
         return hidden_states
-
-    def _check_inputs_parameters(
-        self,
-        deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
-        visual_pos_masks: Optional[torch.Tensor] = None,
-    ):
-        """
-        Check whether deepstack been used and set has_deepstack to True or False.
-        """
-        has_deepstack = False
-        if deepstack_visual_embeds is not None and visual_pos_masks is not None:
-            has_deepstack = True
-        elif deepstack_visual_embeds is None and visual_pos_masks is None:
-            has_deepstack = False
-        else:
-            raise ValueError(
-                "deepstack_visual_embeds and visual_pos_masks must be provided together."
-            )
-        return has_deepstack

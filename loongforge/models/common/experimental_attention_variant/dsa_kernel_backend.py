@@ -115,7 +115,7 @@ def _requested_backend(args=None) -> str:
             args = get_args()
         except Exception:  # noqa: BLE001 - args not initialised outside training
             args = None
-    value = getattr(args, "dsa_kernel_backend", None) if args is not None else None
+    value = getattr(args, "lf_dsa_kernel_backend", None) if args is not None else None
     if not value:
         value = os.environ.get("LOONGFORGE_DSA_KERNEL_BACKEND")
     if not value:

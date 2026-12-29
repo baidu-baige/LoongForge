@@ -6,10 +6,10 @@
 from typing import TYPE_CHECKING, Optional
 from transformers import PretrainedConfig
 
-from megatron.core.datasets.megatron_tokenizer import MegatronLegacyTokenizer
-
-from megatron.training.tokenizer.tokenizer import _vocab_size_with_padding
-from megatron.training.tokenizer import build_tokenizer as build_megatron_tokenizer
+from megatron.core.tokenizers import MegatronTokenizerBase
+from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer as build_megatron_tokenizer
+from megatron.training.argument_utils import tokenizer_config_from_args
+from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 from loongforge.training import TrainingPhase
 from loongforge.models import catalog
@@ -81,7 +81,7 @@ def _update_tokenizer_with_template(
 
 def build_tokenizer(
     args, chat_template: Optional["ChatTemplate"] = None
-) -> Optional[MegatronLegacyTokenizer]:
+) -> MegatronTokenizerBase:
     """Build tokenizer and chat template if needed."""
     if args.tokenizer_type == "HFTokenizer":
         print_rank_0(f"> Loongforge building {args.tokenizer_type} tokenizer ...", args.rank)
@@ -90,8 +90,9 @@ def build_tokenizer(
             args.hf_tokenizer_path is not None
         ), "HFTokenizer requires a tokenizer name or path."
 
+        model_family = getattr(args, "model_family", None)
         tokenizer_kwargs = {}
-        if args.model_family == catalog.LanguageModelFamilies.ERNIE5_5:
+        if model_family == catalog.LanguageModelFamilies.ERNIE5_5:
             # The fast tokenizer is self-contained; Transformers lacks the ERNIE HF model config.
             tokenizer_kwargs["config"] = PretrainedConfig()
         tokenizer = AutoTokenizerFromHF(
@@ -116,7 +117,7 @@ def build_tokenizer(
 
         if args.training_phase == TrainingPhase.PRETRAIN:
             if tokenizer.eos is None:
-                if args.model_family == catalog.LanguageModelFamilies.QWEN:
+                if model_family == catalog.LanguageModelFamilies.QWEN:
                     tokenizer.eos = tokenizer.tokenizer.eod_id
 
         elif chat_template is not None:
@@ -124,15 +125,15 @@ def build_tokenizer(
             _update_tokenizer_with_template(args, tokenizer, chat_template)
 
     else:
-        # megatron tokenizer already handles padding.
-        tokenizer = build_megatron_tokenizer(args)
-        return tokenizer
+        tokenizer = build_megatron_tokenizer(tokenizer_config_from_args(args))
 
     # Add vocab size (if not already set from a checkpoint).
     if getattr(args, "padded_vocab_size", None) is None:
         ori_vocab_size = tokenizer.vocab_size
         if getattr(args, "vocab_size_in_config_file", None) is not None:
             ori_vocab_size = getattr(args, "vocab_size_in_config_file", None)
-        args.padded_vocab_size = _vocab_size_with_padding(ori_vocab_size, args)
+        args.padded_vocab_size = calculate_padded_vocab_size(
+            ori_vocab_size, args.make_vocab_size_divisible_by, args.tensor_model_parallel_size
+        )
 
     return tokenizer

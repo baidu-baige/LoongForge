@@ -60,10 +60,13 @@ class Ernie55HyperConnection(HyperConnectionModule):
         for parameter in self.parameters():
             parameter.keep_in_fp32 = True
 
-    def forward(self, value, mhc_recompute_manager=None):
+    def forward(self, value, *, checkpoint_fn=None):
         mapping_input, aggregate_input, residual = Ernie55ResidualSplit.apply(value)
         pre, post, matrix = self.compute_mappings(mapping_input)
-        return self.aggregate(aggregate_input, pre), (matrix, residual), post
+        aggregate = self.aggregate(aggregate_input, pre) if checkpoint_fn is None else checkpoint_fn(
+            self.aggregate, aggregate_input, pre
+        )
+        return aggregate, (matrix, residual), post
 
     def fused_h_res_h_post_bda(
         self,
@@ -74,13 +77,15 @@ class Ernie55HyperConnection(HyperConnectionModule):
         dropout_prob,
         training,
         fused,
-        manager=None,
+        checkpoint_fn=None,
     ):
         # Carry the residual alias through the three-result TransformerLayer API.
         matrix, residual = residual_state
         shape = residual.shape
         residual = residual.view(*shape[:2], self.n, self.hidden_size)
-        return ernie55_h_post_bda(matrix, residual, post, *layer_output_with_bias).view(shape)
+        args = (matrix, residual, post, *layer_output_with_bias)
+        output = ernie55_h_post_bda(*args) if checkpoint_fn is None else checkpoint_fn(ernie55_h_post_bda, *args)
+        return output.view(shape)
 
     def compute_mappings(self, value):
         seq, batch, width = value.shape

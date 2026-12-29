@@ -8,6 +8,7 @@ cross-DP data reordering logic, without forking the entire DataLoader.
 """
 
 from functools import wraps
+from megatron.training.global_vars import get_train_state
 from megatron.core import mpu
 from megatron.training import get_args
 
@@ -138,7 +139,7 @@ def resort_dataset_fn(idx, data):
             data = reorder_data_across_dp(data)
         else:
             args = get_args()
-            if args.curr_iteration > state["warmup_end"]:
+            if get_train_state().iteration > state["warmup_end"]:
                 state["warmup_done"] = True
                 data = reorder_data_across_dp(data)
     return idx, data

@@ -73,10 +73,9 @@ class PatchEmbed(torch.nn.Module):
             self.patch_size,
             self.patch_size,
         )
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(
-            -1, self.embed_dim
-        )
-        return hidden_states
+        hidden_states = hidden_states.to(dtype=target_dtype)
+        output = self.proj(hidden_states)
+        return output.view(-1, self.embed_dim)
 
 
 class VisionRotaryEmbedding(torch.nn.Module):

@@ -22,6 +22,12 @@ def _require_ext():
     return _C
 
 
+def _sink_logits(attn_sink, q):
+    if attn_sink.numel() != q.size(1) or attn_sink.device != q.device:
+        raise ValueError("attn_sink must have one logit per query head on the query device")
+    return attn_sink.float().reshape(1, q.size(1))
+
+
 def flash_mla_sparse_fwd_sm80(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -52,23 +58,27 @@ def flash_mla_sparse_fwd_sm80(
         for query tokens that have no valid key.  Note the SM100 docstring claims
         base-2; that kernel also returns natural log (``logf(li) + mi * ln2``).
 
-    Not implemented (unused by the GLM-5 fused-DSA path, which hardcodes
-    ``attn_sink=None``, ``window_size=0`` and never passes ``topk_length``):
-    ``topk_length``, ``attn_sink``, ``window_size``.
+    The optional per-head sink has zero value. Only the output is gated;
+    LSE, max_logits and p_out describe the original keys, as in the DSA reference.
+    Pass the same sink to backward. topk_length and window_size are unsupported.
     """
     if topk_length is not None:
         raise NotImplementedError("sm80 sparse MLA does not support topk_length")
-    if attn_sink is not None:
-        raise NotImplementedError("sm80 sparse MLA does not support attn_sink")
     if window_size:
         raise NotImplementedError("sm80 sparse MLA does not support window_size")
     if sm_scale is None:
         sm_scale = q.shape[-1] ** -0.5
-    return tuple(
+    result = tuple(
         _require_ext().sparse_prefill_fwd_sm80(
             q, kv, indices, float(sm_scale), int(d_v), int(q_start_index_s), bool(write_p_out)
         )
     )
+    if attn_sink is None:
+        return result
+    out, _, lse = result[:3]
+    # Empty rows already have zero output and the kernel's +inf sentinel.
+    gate = torch.sigmoid(lse - _sink_logits(attn_sink, q))
+    return ((out * gate.unsqueeze(-1)).to(out.dtype), *result[1:])
 
 
 def flash_mla_sparse_bwd_sm80(
@@ -95,10 +105,12 @@ def flash_mla_sparse_bwd_sm80(
     """
     if topk_length is not None:
         raise NotImplementedError("sm80 sparse MLA does not support topk_length")
-    if attn_sink is not None:
-        raise NotImplementedError("sm80 sparse MLA does not support attn_sink")
     if sm_scale is None:
         sm_scale = q.shape[-1] ** -0.5
+    if attn_sink is not None:
+        # The kernel recomputes P from LSE and uses dot(dO, out) for the softmax
+        # correction. The supplied output already includes the zero-valued sink.
+        lse = torch.logaddexp(lse, _sink_logits(attn_sink, q))
     grad_q, grad_kv = _require_ext().sparse_prefill_bwd_sm80(
         q, kv, out, grad_out, indices, lse, float(sm_scale), int(q_start_index_s)
     )

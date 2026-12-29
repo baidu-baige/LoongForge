@@ -4,6 +4,7 @@
 """ERNIE 5.5 model for the native LoongForge training path."""
 
 import torch
+from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 from loongforge.models.foundation.base import BaseGPTModel
@@ -18,7 +19,8 @@ def _multimax_output(module, inputs, output):
 
 def _drop_mtp_aliases(module, state, prefix, metadata):
     for alias in module.mtp_aliases:
-        state.pop(prefix + alias, None)
+        exported = alias.replace(".mtp_model_layer.", ".transformer_layer.", 1)
+        state.pop(prefix + exported, None)
 
 
 def _prepare_state_dict(module, state, prefix, metadata, strict, missing, unexpected, errors):
@@ -32,9 +34,16 @@ def _prepare_state_dict(module, state, prefix, metadata, strict, missing, unexpe
             state.setdefault(prefix + name, value)
     for alias, source in module.mtp_aliases.items():
         if prefix + source in state:
-            if prefix + alias in state and not torch.equal(state[prefix + alias], state[prefix + source]):
-                errors.append(f"Shared MTP values differ: {alias} and {source}.")
-            state[prefix + alias] = state[prefix + source]
+            exported = alias.replace(".mtp_model_layer.", ".transformer_layer.", 1)
+            source_value = state[prefix + source]
+            legacy_value = state.get(prefix + exported)
+            runtime_value = state.pop(prefix + alias, None)
+            if any(
+                value is not None and not torch.equal(value, source_value)
+                for value in (legacy_value, runtime_value)
+            ):
+                errors.append(f"Shared MTP values differ: {exported} and {source}.")
+            state[prefix + exported] = source_value
 
 
 class Ernie55Model(BaseGPTModel):
@@ -58,6 +67,8 @@ class Ernie55Model(BaseGPTModel):
                 spec.submodules.enorm = Ernie55Norm
                 spec.submodules.hnorm = Ernie55Norm
                 spec.submodules.layer_norm = Ernie55Norm
+                spec.submodules.e_proj = TEColumnParallelLinear
+                spec.submodules.h_proj = TEColumnParallelLinear
         super().__init__(
             config=config,
             transformer_layer_spec=layer_spec,
@@ -104,7 +115,7 @@ class Ernie55Model(BaseGPTModel):
             for index, layer in enumerate(self.mtp.layers):
                 for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
                     getattr(layer, name).keep_in_fp32 = True
-                body = layer.transformer_layer
+                body = layer.mtp_model_layer
                 target_params = dict(body.named_parameters())
                 if source_params.keys() != target_params.keys():
                     raise ValueError("The MTP body must have the last decoder layer's parameters.")
@@ -113,7 +124,7 @@ class Ernie55Model(BaseGPTModel):
                         raise ValueError(f"MTP parameter shape differs: {name}.")
                     owner, _, leaf = name.rpartition(".")
                     body.get_submodule(owner)._parameters[leaf] = parameter
-                    self.mtp_aliases[f"mtp.layers.{index}.transformer_layer.{name}"] = source_prefix + name
+                    self.mtp_aliases[f"mtp.layers.{index}.mtp_model_layer.{name}"] = source_prefix + name
             self.register_state_dict_post_hook(_drop_mtp_aliases)
         self.register_load_state_dict_pre_hook(_prepare_state_dict)
 

@@ -10,7 +10,16 @@ from packaging.version import Version as PkgVersion
 from loongforge.engines.megatron import print_rank_0
 from loongforge.engines.megatron.utils.runtime import get_transformers_version
 from loongforge.models import catalog as constants
-from loongforge.models.factory import get_support_model_archs
+from loongforge.training import TrainingPhase
+
+
+def _language_model_type(value: str) -> str:
+    from loongforge.models.factory import get_support_model_archs
+
+    choices = get_support_model_archs(constants.LanguageModelFamilies.names())
+    if value not in choices:
+        raise argparse.ArgumentTypeError(f"expected one of {choices}, got {value!r}")
+    return value
 
 
 def add_vlm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -281,9 +290,8 @@ def add_vlm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
     group.add_argument(
         "--language-model-type",
-        type=str,
+        type=_language_model_type,
         default=None,
-        choices=get_support_model_archs(constants.LanguageModelFamilies.names()),
         help="Language model backbone architecture for multimodal models. "
              "Must be from supported language model families. Default: None"
     )
@@ -296,7 +304,8 @@ def add_vlm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--encoder-tensor-model-parallel-size",
         type=int,
         default=None,
-        help="Encoder Tensor Model Parallel Size for Heterogeneous TP Training.",
+        help="Image encoder TP size. Defaults to the model component or inherited training TP. "
+             "An explicit model.image_encoder.tensor_model_parallel_size must agree.",
     )
 
     # Encoder heterogeneous data parallelism
@@ -410,7 +419,8 @@ def _validate_extra_multimodal_args(args):
     if args.model_family not in constants.VisionLanguageModelFamilies.names():
         return
 
-    args.variable_seq_lengths = True
+    if args.training_phase != TrainingPhase.SFT:
+        args.variable_seq_lengths = True
 
     if not (args.packing_pretrain_data or args.packing_sft_data):
         args.packing_buffer_size = None

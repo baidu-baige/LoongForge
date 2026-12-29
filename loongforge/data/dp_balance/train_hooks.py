@@ -7,17 +7,11 @@ from functools import wraps
 from more_itertools import peekable
 import torch
 
+from megatron.training.global_vars import get_train_state
 from megatron.core import mpu
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training import get_args, get_timers
 
-from loongforge.data.dp_balance.rebalance.warmup import (
-    set_warmup_c1,
-    set_warmup_groups,
-    solve_computation_coef,
-    get_seq_coefs,
-    set_seq_coefs,
-)
 from loongforge.data.dp_balance.rerun_iterator import RerunDataIterator
 
 def train_log_decorator(training_log):
@@ -43,22 +37,23 @@ def train_log_decorator(training_log):
     def wrapper(*args, **kwargs):
         nonlocal training_log
         args_train = get_args()
+        if not args_train.use_vlm_dp_balance:
+            return training_log(*args, **kwargs)
+
+        from loongforge.data.dp_balance.rebalance.warmup import set_warmup_c1
+
         timers = get_timers()
-        iteration = args_train.curr_iteration
+        iteration = get_train_state().iteration
         dp_group = mpu.get_data_parallel_group_gloo(
             with_context_parallel=False,
             partial_data_parallel=False,
         )
         rank = torch.distributed.get_rank(dp_group)
         active_btime, active_etime = None, None
-        if (rank == 0 and
-            args_train.use_vlm_dp_balance and
-            iteration in args_train.vlm_dp_balance_warmup_iters):
+        if rank == 0 and iteration in args_train.vlm_dp_balance_warmup_iters:
             active_btime = timers('interval-time').active_time()
         ret = training_log(*args, **kwargs)
-        if (rank == 0 and
-            args_train.use_vlm_dp_balance and
-            iteration in args_train.vlm_dp_balance_warmup_iters):
+        if rank == 0 and iteration in args_train.vlm_dp_balance_warmup_iters:
             active_etime = timers('interval-time').active_time()
             c1 = (active_etime - active_btime) * 1000
             set_warmup_c1(c1)
@@ -124,29 +119,31 @@ def train_step_decorator(train_step):
     @wraps(train_step)
     def wrapper(*args, **kwargs):
         nonlocal train_step
-        args_list = list(args)
-        data_iterator = args_list[1]
-        timers = get_timers()
         args_train = get_args()
+        if not args_train.use_vlm_dp_balance:
+            return train_step(*args, **kwargs)
+
+        from loongforge.data.dp_balance.rebalance.warmup import (
+            set_warmup_groups, solve_computation_coef, get_seq_coefs, set_seq_coefs,
+        )
+
+        data_iterator = args[1]
 
         dp_group = mpu.get_data_parallel_group_gloo(
             with_context_parallel=False,
             partial_data_parallel=False,
         )
         rank = torch.distributed.get_rank(dp_group)
-        iteration = args_train.curr_iteration
-        if args_train.use_vlm_dp_balance:
-            num_microbatches = get_num_microbatches()
-            all_data, new_itertor = safe_peek(data_iterator, n=num_microbatches)
-            if all_data:
-                set_warmup_groups(all_data)
-
-            args = (*args[:1], new_itertor, *args[2:])
+        iteration = get_train_state().iteration
+        num_microbatches = get_num_microbatches()
+        all_data, new_iterator = safe_peek(data_iterator, n=num_microbatches)
+        if all_data:
+            set_warmup_groups(all_data)
+        args = (*args[:1], new_iterator, *args[2:])
         ret = train_step(*args, **kwargs)
-        end_flag = solve_computation_coef()
+        solve_computation_coef()
         seq2_coef, seq_coef, seq_num_coef = get_seq_coefs()
-        if (args_train.use_vlm_dp_balance and
-                iteration == args_train.vlm_dp_balance_warmup_iters[-1] + 1):
+        if iteration == args_train.vlm_dp_balance_warmup_iters[-1] + 1:
             if rank == 0:
                 comp_coefs = torch.tensor([float(seq2_coef),
                                            float(seq_coef), float(seq_num_coef)],

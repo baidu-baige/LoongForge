@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Loong-Megatron layer specification for GLM-5.3-Flash."""
 
-from copy import copy
+from functools import partial
 
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -20,18 +20,20 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAttentionSubmodules,
 )
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection_transformer_layer import HyperConnectionTransformerLayer
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttention,
     MLASelfAttentionSubmodules,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.torch_norm import WrappedTorchNorm
 from megatron.core.transformer.transformer_block import (
     TransformerBlockSubmodules,
     get_num_layers_to_build,
 )
 from megatron.core.transformer.transformer_layer import (
+    MlpBuilder,
     TransformerLayer,
     TransformerLayerSubmodules,
     get_transformer_layer_offset,
@@ -43,21 +45,20 @@ try:
         Glm5NextTextLinearAttention,
         KPoolDSAIndexer,
         KPoolDSAttention,
+        _native_rmsnorm,
     )
 except ImportError:
     from glm5_next_attention import (
         Glm5NextTextLinearAttention,
         KPoolDSAIndexer,
         KPoolDSAttention,
+        _native_rmsnorm,
     )
 
 
 class NativeRMSNormFactory:
     def __new__(cls, config, hidden_size, eps=1e-5, **kwargs):
-        norm_config = copy(config)
-        norm_config.sequence_parallel = False
-        norm_config.persist_layer_norm = False
-        return WrappedTorchNorm(config=norm_config, hidden_size=hidden_size, eps=eps)
+        return _native_rmsnorm(config, hidden_size, eps)
 
 
 def _spec_provider(config) -> BackendSpecProvider:
@@ -66,9 +67,9 @@ def _spec_provider(config) -> BackendSpecProvider:
     return LocalSpecProvider()
 
 
-def _dense_mlp_spec(backend: BackendSpecProvider) -> ModuleSpec:
-    return ModuleSpec(
-        module=MLP,
+def _dense_mlp_spec(backend: BackendSpecProvider) -> MlpBuilder:
+    return partial(
+        MLP.as_mlp_submodule,
         submodules=MLPSubmodules(
             linear_fc1=backend.column_parallel_linear(),
             linear_fc2=backend.row_parallel_linear(),
@@ -77,17 +78,16 @@ def _dense_mlp_spec(backend: BackendSpecProvider) -> ModuleSpec:
     )
 
 
-def _moe_spec(config, backend: BackendSpecProvider) -> ModuleSpec:
+def _moe_spec(config, backend: BackendSpecProvider) -> MlpBuilder:
     return get_moe_module_spec_for_backend(
         backend=backend,
         num_experts=config.num_moe_experts,
         moe_grouped_gemm=config.moe_grouped_gemm,
-        moe_use_legacy_grouped_gemm=config.moe_use_legacy_grouped_gemm,
         use_te_activation_func=False,
     )
 
 
-def _layer_spec(config, layer_index: int, backend: BackendSpecProvider) -> ModuleSpec:
+def _layer_spec(config, layer_index: int, backend: BackendSpecProvider, *, mtp: bool = False) -> ModuleSpec:
     block_type = config.layer_types[layer_index]
     if block_type == "linear_attention":
         attention = ModuleSpec(module=Glm5NextTextLinearAttention)
@@ -103,7 +103,7 @@ def _layer_spec(config, layer_index: int, backend: BackendSpecProvider) -> Modul
                 linear_kv_up_proj=TEColumnParallelLinear,
                 core_attention=ModuleSpec(
                     module=KPoolDSAttention,
-                    params={"use_indexer": config.indexer_types[layer_index] == "full"},
+                    params={"use_indexer": mtp or config.indexer_types[layer_index] == "full"},
                     submodules=DSAttentionSubmodules(
                         indexer=ModuleSpec(
                             module=KPoolDSAIndexer,
@@ -129,15 +129,17 @@ def _layer_spec(config, layer_index: int, backend: BackendSpecProvider) -> Modul
         if config.mlp_layer_types[layer_index] == "sparse"
         else _dense_mlp_spec(backend)
     )
+    use_mhc = config.enable_mhc_connections and not mtp
+    hc_module = HyperConnectionModule if use_mhc else IdentityOp
     return ModuleSpec(
-        module=TransformerLayer,
+        module=HyperConnectionTransformerLayer if use_mhc else TransformerLayer,
         submodules=TransformerLayerSubmodules(
             input_layernorm=NativeRMSNormFactory,
-            self_attention_hyper_connection=HyperConnectionModule,
+            self_attention_hyper_connection=hc_module,
             self_attention=attention,
             self_attn_bda=get_bias_dropout_add,
             pre_mlp_layernorm=NativeRMSNormFactory,
-            mlp_hyper_connection=HyperConnectionModule,
+            mlp_hyper_connection=hc_module,
             mlp=mlp,
             mlp_bda=get_bias_dropout_add,
         ),
@@ -152,6 +154,11 @@ def get_glm5_next_decoder_block_spec(config, pg_collection=None, vp_stage=None):
     pp_rank = config.pipeline_rank if config.pipeline_rank is not None else get_pg_rank(pp_group)
     offset = get_transformer_layer_offset(config, vp_stage=vp_stage, pp_rank=pp_rank)
     count = get_num_layers_to_build(config, vp_stage=vp_stage, pp_rank=pp_rank)
+    for index in range(offset, offset + count):
+        if config.layer_types[index] == "deepseek_sparse_attention":
+            if config.indexer_types[index] == "shared":
+                raise ValueError("The first GLM-5.3 sparse attention layer in each pipeline stage must compute its indices.")
+            break
     return TransformerBlockSubmodules(
         layer_specs=layer_specs[offset : offset + count],
         layer_norm=NativeRMSNormFactory,

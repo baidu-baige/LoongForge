@@ -6,12 +6,13 @@
 """MCore layer specification for Kimi K3."""
 
 import copy
+from dataclasses import replace
+from functools import partial
 
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
-from megatron.core.transformer.mlp import MLPSubmodules
-from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
-from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.moe.moe_layer import MoESubmodules
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from omegaconf import ListConfig
 
 from .kimi_k3_attention import KimiK3Attention
@@ -20,20 +21,22 @@ from .kimi_k3_ops import SiTUAndMul
 from .kimi_k3_transformer_layer import KimiK3TransformerLayer
 
 
-def _with_situ_activation(builder):
+def _with_situ_activation(builder, *, dense_layer=False):
     """Replace every MLP/MoE activation with SiTU."""
-    if isinstance(builder, ModuleSpec):
-        submodules = builder.submodules
-        if isinstance(submodules, MLPSubmodules):
-            submodules.activation_func = SiTUAndMul
-        elif isinstance(submodules, MoESubmodules):
-            submodules.experts = _with_situ_activation(submodules.experts)
-            if submodules.shared_experts is not None:
-                submodules.shared_experts = _with_situ_activation(submodules.shared_experts)
-            if builder.module is MoELayer:
-                builder.module = KimiK3MoELayer
-        return builder
-    return builder
+    submodules = get_submodules(builder)
+    if isinstance(submodules, MoESubmodules):
+        return partial(
+            KimiK3MoELayer,
+            **dict(builder.keywords, submodules=replace(
+                submodules,
+                experts=_with_situ_activation(submodules.experts),
+                shared_experts=_with_situ_activation(submodules.shared_experts) if submodules.shared_experts is not None else None,
+            )),
+        )
+    # The enclosing layer owns the dense pre-MLP norm, so fc1 must be bare.
+    updates = {"linear_fc1": TEColumnParallelLinear} if dense_layer else {}
+    submodules = replace(submodules, activation_func=SiTUAndMul, **updates)
+    return partial(builder.func, *builder.args, **dict(builder.keywords, submodules=submodules))
 
 
 def build_kimi_k3_spec(config, vp_stage=None):
@@ -55,13 +58,7 @@ def build_kimi_k3_spec(config, vp_stage=None):
         layer_spec.submodules.self_attention = ModuleSpec(module=KimiK3Attention)
         layer_spec.submodules.input_layernorm = TENorm
         layer_spec.submodules.pre_mlp_layernorm = TENorm
-        layer_spec.submodules.mlp = _with_situ_activation(layer_spec.submodules.mlp)
-
-        # We replace the fused layernorm-linear fc1 with a bare TENorm above, so
-        # a dense layer's fc1 must drop its fused layernorm too.
-        mlp_spec = layer_spec.submodules.mlp
-        if isinstance(mlp_spec, ModuleSpec) and isinstance(mlp_spec.submodules, MLPSubmodules):
-            mlp_spec.submodules.linear_fc1 = TEColumnParallelLinear
+        layer_spec.submodules.mlp = _with_situ_activation(layer_spec.submodules.mlp, dense_layer=True)
 
         layer_specs.append(layer_spec)
 

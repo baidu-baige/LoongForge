@@ -195,9 +195,9 @@ def get_batch(data_iterator):
     if use_packing:
         should_load_data = data_iterator is not None
     else:
-        should_broadcast_batch = data_iterator is not None and mpu.get_context_parallel_world_size() > 1
-        cp_src_rank = mpu.get_context_parallel_src_rank()
-        should_load_data = data_iterator is not None and torch.distributed.get_rank() == cp_src_rank
+        cp_group = mpu.get_context_parallel_group()
+        should_broadcast_batch = data_iterator is not None and cp_group.size() > 1
+        should_load_data = data_iterator is not None and cp_group.rank() == 0
         if data_iterator is not None and not should_load_data:
             data_iterator = None
 

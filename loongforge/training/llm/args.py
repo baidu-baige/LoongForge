@@ -33,8 +33,9 @@ def add_llm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     group.add_argument(
         "--dsa-kernel-backend",
+        dest="lf_dsa_kernel_backend",
         type=str,
-        default="auto",
+        default=None,
         choices=["auto", "sm100", "sm80", "torch_ref", "tilelang"],
         help="Kernel backend for the fused DSA path. 'auto' picks by compute "
              "capability: sm100 (FP8 indexer + FlashMLA) on SM90/SM100, sm80 "

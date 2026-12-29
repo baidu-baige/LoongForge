@@ -6,16 +6,16 @@
 import argparse
 
 from mcore_bridge.config.parallel_config import ParallelConfig
-from tools.mcore_checkpoint_convert.huggingface.huggingface_checkpoint import HuggingFaceCheckpoint
-from tools.mcore_checkpoint_convert.mcore.mcore_checkpoint import McoreCheckpoint
-from tools.mcore_checkpoint_convert.common.common_config import CommonConfig
-from tools.mcore_checkpoint_convert.utils.utils import(
+from mcore_checkpoint_convert.huggingface.huggingface_checkpoint import HuggingFaceCheckpoint
+from mcore_checkpoint_convert.mcore.mcore_checkpoint import McoreCheckpoint
+from mcore_checkpoint_convert.common.common_config import CommonConfig
+from mcore_checkpoint_convert.utils.utils import(
     _flatten_expert_ids,
     get_ep_map,
     get_layer_ids
 )
 
-from tools.mcore_checkpoint_convert.module_convertor.model import Model
+from mcore_checkpoint_convert.module_convertor.model import Model
 
 class HfCheckpointConverter:
     """Converter for Huggingface checkpoint."""

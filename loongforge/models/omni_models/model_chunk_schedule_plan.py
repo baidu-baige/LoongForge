@@ -14,14 +14,21 @@ from torch import Tensor
 
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-    fine_grained_offloading_set_last_layer,
-)
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
     NoopScheduleNode,
+    ScheduleNode,
     get_comm_stream,
     get_comp_stream,
+)
+from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
+from megatron.core.utils import get_pg_rank
+
+from loongforge.engines.megatron import get_model_config
+from loongforge.models.foundation.deepstack_pp import (
+    check_deepstack_pp_config,
+    dense_deepstack_increment,
+    pack_deepstack_pp,
 )
 
 
@@ -114,7 +121,7 @@ class TransformerLayerSchedulePlan:
         # get flags for latter use
         is_mtp = isinstance(self.layer, MultiTokenPredictionLayer)
         is_moe = (
-            isinstance(self.layer.transformer_layer.mlp, MoELayer)
+            isinstance(self.layer.mtp_model_layer.mlp, MoELayer)
             if is_mtp
             else isinstance(self.layer.mlp, MoELayer)
         )
@@ -135,6 +142,8 @@ class TransformerLayerSchedulePlan:
 
         # wrapper to help create TransformerLayerNode
         def create_node(stream, module, name):
+            if module is None:
+                return NoopScheduleNode()
             bwd_dw_callables = bwd_dw_callable_map.get(name, None)
             return TransformerLayerNode(
                 stream,
@@ -144,7 +153,11 @@ class TransformerLayerSchedulePlan:
                 module,
                 name=name,
                 bwd_dw_callables=bwd_dw_callables,
-                extra_args=extra_args,
+                extra_args=(
+                    dict(extra_args, is_last_layer=False)
+                    if name == "moe_combine" and deepstack_handler is not None
+                    else extra_args
+                ),
             )
 
         (
@@ -382,6 +395,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         self._model_chunk_state.input_ids = input_ids
         self._model_chunk_state.position_ids = position_ids
         self._model_chunk_state.attention_mask = attention_mask
+        self._model_chunk_state.padding_mask = None
         self._model_chunk_state.decoder_input = decoder_input
         self._model_chunk_state.labels = labels
         self._model_chunk_state.mtp_hidden_states = None
@@ -389,7 +403,6 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         self._model_chunk_state.packed_seq_params = packed_seq_params
         self._model_chunk_state.extra_block_kwargs = extra_block_kwargs
         self._model_chunk_state.runtime_gather_output = runtime_gather_output
-        self._model_chunk_state.model = model
         self._model_chunk_state.context = None
         self._model_chunk_state.context_mask = None
         self._model_chunk_state.attention_bias = None
@@ -404,15 +417,30 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             enable_full_hetero_dp=enable_full_hetero_dp,
         )
 
-        # check if encoder model has deepstack
-        self._deepstack_indexes = None
-        if getattr(model, "encoder_model", None) is not None:
-            self._deepstack_indexes = getattr(model.encoder_model.image_encoder, "deepstack_visual_indexes", None)
+        image_config = getattr(get_model_config(), "image_encoder", None)
+        indexes = getattr(image_config, "deepstack_visual_indexes", None) or ()
 
         # if has foundation, use foundation as model
         if hasattr(model, "foundation_model"):
             model = model.foundation_model
-
+        self._model_chunk_state.model = model
+        self._layer_offset = get_transformer_layer_offset(
+            model.config, self.vp_stage, get_pg_rank(model.decoder.pg_collection.pp)
+        )
+        self._deepstack_count = min(len(indexes), model.config.num_layers)
+        self.state.deepstack_input_indices = (
+            range(self._layer_offset, self._deepstack_count) if not model.pre_process else ()
+        )
+        self._deepstack_output_indices = range(
+            self._layer_offset + len(model.decoder.layers), self._deepstack_count
+        )
+        self.pack_deepstack = None
+        if self.state.deepstack_input_indices or self._deepstack_output_indices:
+            check_deepstack_pp_config(model.config)
+        if self._deepstack_output_indices:
+            self.pack_deepstack = ScheduleNode(
+                self._pack_deepstack, comp_stream, self.event, name="deepstack_pack",
+            )
 
         # build layer schedule plan for each layer.
         # The methods to obtain layers are different for MTP so we need the other build plan for
@@ -431,11 +459,18 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             return
         num_layers = len(module.layers)
         for layer_idx in range(num_layers):
+            deepstack_index = self._layer_offset + layer_idx
+            deepstack_handler = (
+                model.decoder._deepstack_process
+                if module is model.decoder and deepstack_index < self._deepstack_count
+                else None
+            )
             extra_args = {
                 "layer_idx": layer_idx,
+                "deepstack_index": deepstack_index,
                 "is_first_layer": layer_idx == 0,
                 "is_last_layer": layer_idx == num_layers - 1,
-                "deepstack_handler": self._get_deepstack_handler(model, layer_idx),
+                "deepstack_handler": deepstack_handler,
             }
             layer_plan = TransformerLayerSchedulePlan(
                 module.layers[layer_idx],
@@ -447,19 +482,20 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             )
             self._transformer_layers.append(layer_plan)
 
-    def _get_deepstack_handler(self, model, layer_idx):
-        """ return deepstack process function if transformer layer has deepstack connection """
-        if (
-            self._deepstack_indexes is not None 
-            and len(self._deepstack_indexes) > 0
-            and self.vp_stage == 0
-            and layer_idx in range(len(self._deepstack_indexes))
-        ):
-            deepstack_handler = getattr(model.decoder, "_deepstack_process", None)
-            assert deepstack_handler is not None
-            return deepstack_handler
-        return None
-
+    def _pack_deepstack(self, hidden_states):
+        state = self.state
+        increments = []
+        for index in self._deepstack_output_indices:
+            value = state.deepstack_increments.get(index)
+            if value is None:
+                if state.deepstack_visual_embeds is None or index >= len(state.deepstack_visual_embeds):
+                    value = hidden_states.new_zeros(hidden_states.shape)
+                else:
+                    value = dense_deepstack_increment(
+                        hidden_states, state.visual_pos_masks, state.deepstack_visual_embeds[index],
+                    )
+            increments.append(value)
+        return pack_deepstack_pp(hidden_states, increments)
 
     @property
     def event(self):
@@ -494,6 +530,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         """Release reference, this helps avoid memory leak."""
         self._model_chunk_state.model = None
         self.pre_process.model_chunk_state = None
+        self.pack_deepstack = None
         self.pre_process = None
 
         if self.post_process is not None:
@@ -554,6 +591,8 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
 
             if b_schedule_plan.post_process is not None:
                 b_grad = b_schedule_plan.post_process.backward(b_grad)
+            if b_schedule_plan.pack_deepstack is not None:
+                b_grad = b_schedule_plan.pack_deepstack.backward(b_grad)
 
         f_num_layers = f_schedule_plan.num_layers() if f_schedule_plan is not None else 0
         b_num_layers = b_schedule_plan.num_layers() if b_schedule_plan is not None else 0
@@ -565,8 +604,6 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             f_layer = f_schedule_plan.get_layer(i)
             b_layer = b_schedule_plan.get_layer(b_num_layers - 1 - i)
             torch.cuda.nvtx.range_push(f"layer_{i}f-layer_{b_num_layers - 1 - i}b")
-            if f_layer.layer.config.fine_grained_activation_offloading:
-                fine_grained_offloading_set_last_layer(i == f_num_layers - 1)
             f_input, b_grad = TransformerLayerSchedulePlan.run(
                 f_layer,
                 b_layer,
@@ -594,8 +631,6 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         for i in range(overlapped_layers, f_num_layers):
             f_layer = f_schedule_plan.get_layer(i)
             torch.cuda.nvtx.range_push(f"layer_{i}f")
-            if f_layer.layer.config.fine_grained_activation_offloading:
-                fine_grained_offloading_set_last_layer(i == f_num_layers - 1)
             f_input, _ = TransformerLayerSchedulePlan.run(
                 f_layer,
                 None,
@@ -603,6 +638,9 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 early_comm_launch=early_comm_launch,
             )
             torch.cuda.nvtx.range_pop()
+
+        if f_schedule_plan is not None and f_schedule_plan.pack_deepstack is not None:
+            f_input = f_schedule_plan.pack_deepstack.forward(f_input)
 
         if f_schedule_plan is not None and post_forward is not None:
             # post_forward()/send_forward_recv_forward() is running in the communication stream,
@@ -620,6 +658,9 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         # post_backward()/send_backward_recv_backward() is running in the computation stream,
         # so the p2p comm could be overlapped with the wgrad of attn backward
         if b_schedule_plan is not None and post_backward is not None:
+            if b_schedule_plan.state.deepstack_input_indices:
+                b_schedule_plan.pre_process.backward(b_grad)
+                b_grad = b_schedule_plan.state.deepstack_pipeline_input.grad
             b_schedule_plan.wait_current_stream()
             post_backward(b_grad, b_schedule_plan.vp_stage)
 
@@ -632,7 +673,9 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         if f_schedule_plan is not None and f_schedule_plan.post_process is not None:
             f_input = f_schedule_plan.post_process.forward(f_input)
         # pre process backward
-        if b_schedule_plan is not None:
+        if b_schedule_plan is not None and not (
+            post_backward is not None and b_schedule_plan.state.deepstack_input_indices
+        ):
             b_schedule_plan.pre_process.backward(b_grad)
 
         if f_schedule_plan:

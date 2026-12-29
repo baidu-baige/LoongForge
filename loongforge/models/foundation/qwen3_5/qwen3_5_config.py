@@ -69,3 +69,8 @@ class Qwen35Config(BaseModelConfig):
     mrope_interleaved: bool = True
 
     model_type = VisionLanguageModelFamilies.QWEN3_5
+
+    def __post_init__(self, **kwargs):
+        if self.moe_shared_expert_intermediate_size is not None:
+            self.moe_shared_expert_gate = True
+        super().__post_init__(**kwargs)

@@ -9,11 +9,8 @@ from hydra import compose, initialize_config_dir
 from hydra.core.global_hydra import GlobalHydra
 import torch
 
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-sys.path.insert(0, project_root)
-sys.path.insert(0, os.path.join(project_root, 'tools'))
-
 from mcore_bridge.config.parallel_config import ParallelConfig
+from loongforge.config_paths import CONFIGS_DIR
 from loongforge.models.catalog import get_config_from_model_name
 
 
@@ -47,6 +44,7 @@ class Parser:
             raise ValueError('Either --model-name or --config-file must be provided.')
 
         # Step 2: Load model config YAML to get convert_file
+        os.environ.setdefault("LOONGFORGE_PATH", str(CONFIGS_DIR.parent))
         model_cfg = load_config(model_config_file)
 
         self.config_file = model_config_file 
@@ -160,8 +158,23 @@ class Parser:
 
 
 
-    def get_parallel_config(self):
-        """Build ParallelConfig from param_dict."""
+    @staticmethod
+    def _model_encoder_tp_size(model) -> int | None:
+        from megatron.core.utils import unwrap_model
+
+        modules = unwrap_model(model)
+        for module in modules if isinstance(modules, list) else [modules]:
+            groups = getattr(module, "module_process_groups", None)
+            if groups is not None and "image_encoder" in groups.module_pgs:
+                return groups.get_module_collection("image_encoder").tp.size()
+            encoder = getattr(module, "encoder_model", None)
+            config = getattr(getattr(encoder, "config", None), "image_encoder", None)
+            if config is not None:
+                return config.tensor_model_parallel_size
+        return None
+
+    def get_parallel_config(self, model=None) -> ParallelConfig:
+        """Build the sharding configuration, using the built model for online encoder TP."""
         parallel_params = {}
 
         parallel_fields = [
@@ -183,6 +196,11 @@ class Parser:
             etp_size = self.param_dict['etp_size'] if 'etp_size' in self.param_dict else self.param_dict['tp_size']
             if etp_size == 1:
                 parallel_params['hf_checkpoint_device'] = "cpu"
+
+        if model is not None and self.type == "vlm":
+            encoder_tp = self._model_encoder_tp_size(model)
+            if encoder_tp is not None:
+                parallel_params["encoder_tp_size"] = encoder_tp
 
         return ParallelConfig(**parallel_params)
 

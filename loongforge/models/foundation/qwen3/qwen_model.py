@@ -14,45 +14,12 @@ from megatron.core import InferenceParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 
+from loongforge.engines.megatron.utils.runtime import ignore_qwen3_te_extra_state
 from loongforge.models.foundation.base import BaseGPTModel
+from loongforge.models.foundation.base.dynamic_rotary_embedding import DynamicRotaryEmbedding
 from loongforge.models.utils import import_module
-from loongforge.models.foundation.qwen2.qwen_model import (
-    Qwen2VLRotaryEmbedding,
-    DynamicRotaryEmbedding,
-)
+from loongforge.models.foundation.qwen2.qwen_model import Qwen2VLRotaryEmbedding
 from .qwen_config import Qwen3Config
-
-
-def _load_state_dict_hook_ignore_extra_state(module, incompatible_keys):
-    """Hook to ignore Transformer Engine _extra_state used for FP8.
-
-    This is for backwards-compatibility. Newer TE versions add _extra_state keys to the state dict,
-    while older models might not have those keys. Those keys can be ignored when not using FP8.
-
-    Args:
-        module (torch.nn.Module): The torch module this hook applies to. Required by the torch API.
-        incompatible_keys (namedtuple): Namedtuple with fields missing_keys and unexpected_keys,
-            which collect the missing and unexpected keys, respectively.
-    """
-    keys_to_remove = [
-        key
-        for key in incompatible_keys.missing_keys
-        if "input_layernorm._extra_state" in key
-        or "pre_mlp_layernorm._extra_state" in key
-        or "enorm._extra_state" in key
-        or "hnorm._extra_state" in key
-        or "eh_proj._extra_state" in key
-        or "output_layernorm._extra_state" in key
-        or "self_attention.q_layernorm._extra_state" in key
-        or "self_attention.k_layernorm._extra_state" in key
-        or "linear_fc1._extra_state" in key
-        or "linear_fc2._extra_state" in key
-        or "final_layernorm._extra_state" in key
-    ]
-
-    for key in keys_to_remove:
-        if key in incompatible_keys.missing_keys:
-            incompatible_keys.missing_keys.remove(key)
 
 
 class Qwen3VLRotaryEmbedding(Qwen2VLRotaryEmbedding):
@@ -128,6 +95,8 @@ class Qwen3Model(BaseGPTModel):
     """
 
     config_class = Qwen3Config
+    supports_chunkpipe = True
+    supports_streaming_chunkpipe = True
 
     def __init__(
         self,
@@ -143,6 +112,8 @@ class Qwen3Model(BaseGPTModel):
         **kwargs,
     ) -> None:
 
+        if config.enable_chunkpipe and (config.model_spec is not None or config.rotary_emb_func != "RotaryEmbedding"):
+            raise ValueError("Qwen3 ChunkPipe requires the standard layer spec and RotaryEmbedding.")
         if config.model_spec is None:
             model_spec = [
                 "loongforge.models.foundation.qwen3.qwen_layer_spec",
@@ -172,7 +143,6 @@ class Qwen3Model(BaseGPTModel):
                 rotary_interleaved=config.rotary_interleaved,
                 seq_len_interpolation_factor=config.rotary_seq_len_interpolation_factor,
                 rotary_base=config.rotary_base,
-                dtype=rotary_dtype,
                 rope_scaling=config.use_rope_scaling,
                 rope_scaling_factor=config.rope_scaling_factor,
                 use_cpu_initialization=config.use_cpu_initialization,
@@ -216,7 +186,7 @@ class Qwen3Model(BaseGPTModel):
         )
 
         self.register_load_state_dict_post_hook(
-            _load_state_dict_hook_ignore_extra_state
+            ignore_qwen3_te_extra_state
         )
         if hasattr(config, 'freeze') and config.freeze:
             self.freeze()
@@ -229,12 +199,19 @@ class Qwen3Model(BaseGPTModel):
         inference_params: InferenceParams = None,
         packed_seq_params: PackedSeqParams = None,
         rotary_pos_emb: Tensor = None,
+        *,
+        inference_context=None,
     ):
         """Preprocesses inputs for the transformer decoder.
 
         Applies embeddings to input tokens, or uses `decoder_input` from a previous
         pipeline stage. Also sets up rotary positional embeddings.
         """
+        if self.config.enable_chunkpipe:
+            return super()._preprocess(
+                input_ids, position_ids, decoder_input, inference_context, packed_seq_params
+            )
+
         # If decoder_input is provided (not None), then input_ids and position_ids are ignored.
         # Otherwise, apply embedding layer on input_ids and position_ids to get decoder_input.
 
@@ -267,19 +244,8 @@ class Qwen3Model(BaseGPTModel):
                 packed_seq_params,
             )
 
-            chunk_offset = 0
-            if getattr(self.config, 'enable_chunkpipe', False):
-                if not hasattr(self.config, 'chunkpipe_chunk_idx_in_group'):
-                    raise RuntimeError(
-                        "chunkpipe_chunk_idx_in_group is not set. "
-                        "Please ensure the scheduler is properly configured for chunkpipe."
-                    )
-                # Start token index of this chunk = prefix-sum offset. Uniform mode:
-                # cu_chunks[idx] == idx * chunksize.
-                chunk_offset = self.config.cu_chunks[self.config.chunkpipe_chunk_idx_in_group]
             rotary_pos_emb = self.rotary_pos_emb(
                 rotary_seq_len,
-                offset=chunk_offset,
                 packed_seq=packed_seq_params is not None
                 and packed_seq_params.qkv_format == "thd",
             )
@@ -324,6 +290,24 @@ class Qwen3Model(BaseGPTModel):
             runtime_gather_output (bool): Gather output at runtime. Default None means
                 `parallel_output` arg in the constructor will be used.
         """
+
+        if self.config.enable_chunkpipe:
+            if rotary_pos_emb is not None:
+                raise ValueError("Qwen3 ChunkPipe builds rotary embeddings for the full source sequence.")
+            # The shared decoder prepares the full source before slicing its chunks.
+            return super().forward(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                decoder_input=decoder_input,
+                labels=labels,
+                inference_params=inference_params,
+                packed_seq_params=packed_seq_params,
+                extra_block_kwargs=extra_block_kwargs,
+                runtime_gather_output=runtime_gather_output,
+                loss_mask=loss_mask,
+                **kwargs,
+            )
 
         preproc_output = self._preprocess(
             input_ids=input_ids,

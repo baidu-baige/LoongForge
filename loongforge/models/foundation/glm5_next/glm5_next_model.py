@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,10 +15,20 @@ from torch import nn
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
+from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexShareCarrier
-from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexShareCarrier,
+    dsa_index_share_carrier_scope,
+)
 from megatron.core.transformer.spec_utils import build_module
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.multi_token_prediction import (
+    get_mtp_loss_scale,
+    process_mtp_loss,
+    roll_tensor,
+    tie_word_embeddings_state_dict,
+)
 
 if __package__:
     from loongforge.models.foundation.language_transformer_block import TransformerBlock
@@ -33,27 +42,21 @@ try:
     from .glm5_next_attention import (
         Glm5NextTextLinearAttention,
         KPoolDSAIndexer,
+        _packed_document_ranges,
         initialize_kda,
     )
     from .glm5_next_config import Glm5NextConfig
-    from .glm5_next_layer_spec import (
-        _layer_spec,
-        _spec_provider,
-        get_glm5_next_decoder_block_spec,
-    )
+    from .glm5_next_layer_spec import _layer_spec, _spec_provider, get_glm5_next_decoder_block_spec
     from .glm5_next_vision import Glm5NextVisionModel, Glm5NextVisionOutput
 except ImportError:
     from glm5_next_attention import (
         Glm5NextTextLinearAttention,
         KPoolDSAIndexer,
+        _packed_document_ranges,
         initialize_kda,
     )
     from glm5_next_config import Glm5NextConfig
-    from glm5_next_layer_spec import (
-        _layer_spec,
-        _spec_provider,
-        get_glm5_next_decoder_block_spec,
-    )
+    from glm5_next_layer_spec import _layer_spec, _spec_provider, get_glm5_next_decoder_block_spec
     from glm5_next_vision import Glm5NextVisionModel, Glm5NextVisionOutput
 
 
@@ -105,15 +108,19 @@ class Glm5NextMTPLayer(nn.Module):
         hidden_states: torch.Tensor,
         next_embeds: torch.Tensor,
         attention_mask: torch.Tensor,
+        packed_seq_params=None,
+        padding_mask=None,
     ) -> torch.Tensor:
         # hidden_states / next_embeds: [s, b, h]
         combined = torch.cat((self.hnorm(hidden_states), self.enorm(next_embeds)), dim=-1)
         projected = self.eh_proj(combined)
-        output, _ = self.transformer_layer(
-            hidden_states=projected,
-            attention_mask=attention_mask.bool(),
-            index_share_carrier=DSAIndexShareCarrier(),
-        )
+        with dsa_index_share_carrier_scope(DSAIndexShareCarrier()):
+            output, _ = self.transformer_layer(
+                projected,
+                attention_mask=attention_mask.bool(),
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+            )
         return self.final_layernorm(output)
 
 
@@ -126,9 +133,7 @@ class Glm5NextMTPBlock(nn.Module):
         # The MTP layer mirrors the last decoder layer (KPool-DSA + MoE),
         # without hyper connections: the released nextn layer carries no mHC.
         backend = _spec_provider(config)
-        layer_spec = copy(_layer_spec(config, config.num_layers - 1, backend))
-        layer_spec.submodules.self_attention_hyper_connection = IdentityOp
-        layer_spec.submodules.mlp_hyper_connection = IdentityOp
+        layer_spec = _layer_spec(config, config.num_layers - 1, backend, mtp=True)
         self.layers = nn.ModuleList(
             Glm5NextMTPLayer(config, layer_spec, pg_collection, vp_stage=vp_stage)
             for _ in range(config.mtp_num_layers)
@@ -137,14 +142,38 @@ class Glm5NextMTPBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        embeds: torch.Tensor,
+        input_ids: torch.Tensor | None,
         attention_mask: torch.Tensor,
+        embedding: LanguageModelEmbedding,
+        cp_group,
+        packed_seq_params=None,
+        inputs_embeds: torch.Tensor | None = None,
+        padding_mask=None,
     ) -> list[torch.Tensor]:
         outputs = []
-        current = hidden_states
-        for depth, layer in enumerate(self.layers):
-            shifted = torch.roll(embeds, shifts=-(depth + 1), dims=0)
-            current = layer(current, shifted, attention_mask)
+        detach_heads = self.config.mtp_detach_heads
+        source_hidden = hidden_states.detach() if detach_heads else hidden_states
+        current = source_hidden
+        for layer in self.layers:
+            if input_ids is None:
+                inputs_embeds, _ = roll_tensor(
+                    inputs_embeds, dims=0, cp_group=cp_group, packed_seq_params=packed_seq_params,
+                    cp_layout=self.config.attention_cp_layout, return_sum=False,
+                )
+                embeds = inputs_embeds
+            else:
+                input_ids, _ = roll_tensor(
+                    input_ids,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    cp_layout=self.config.attention_cp_layout,
+                    return_sum=False,
+                )
+                embeds = embedding(input_ids=input_ids, position_ids=None)
+            if detach_heads:
+                embeds = embeds.detach()
+            source = source_hidden if self.config.mtp_connection_type == "parallel" else current
+            current = layer(source, embeds, attention_mask, packed_seq_params, padding_mask)
             outputs.append(current)
         return outputs
 
@@ -182,7 +211,7 @@ def _scatter_context_parallel(value: torch.Tensor, cp_group) -> torch.Tensor:
     return torch.cat((chunks[rank], chunks[2 * cp_group.size() - rank - 1]), dim=0)
 
 
-class LanguageModel(nn.Module):
+class LanguageModel(MegatronModule):
     def __init__(
         self,
         config: Glm5NextConfig,
@@ -191,12 +220,13 @@ class LanguageModel(nn.Module):
         pg_collection,
         vp_stage=None,
     ) -> None:
-        super().__init__()
-        self.config = config
+        super().__init__(config=config)
+        self.tp_group = pg_collection.tp
         self.pre_process = pre_process
         self.post_process = post_process
         self.model_type = ModelType.encoder_or_decoder
-        if pre_process:
+        self.mtp_process = post_process and bool(config.mtp_num_layers)
+        if pre_process or self.mtp_process:
             self.embedding = LanguageModelEmbedding(
                 config=config,
                 vocab_size=config.vocab_size,
@@ -224,7 +254,7 @@ class LanguageModel(nn.Module):
             )
         self.mtp = (
             Glm5NextMTPBlock(config, pg_collection, vp_stage=vp_stage)
-            if post_process and (getattr(config, "mtp_num_layers", 0) or 0) > 0
+            if self.mtp_process
             else None
         )
 
@@ -248,6 +278,8 @@ class LanguageModel(nn.Module):
         input_ids: torch.Tensor | None,
         attention_mask: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        packed_seq_params=None,
+        padding_mask=None,
     ) -> torch.Tensor:
         if inputs_embeds is None and self.pre_process:
             if input_ids is None:
@@ -262,23 +294,26 @@ class LanguageModel(nn.Module):
                 self.decoder.set_input_tensor(hidden_states)
         else:
             hidden_states = None
-        return self.decoder(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask.bool(),
-            index_share_carrier=DSAIndexShareCarrier(),
-        )
+        with dsa_index_share_carrier_scope(DSAIndexShareCarrier()):
+            return self.decoder(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask.bool(),
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+            )
 
 
-class MultimodalContainer(nn.Module):
+class MultimodalContainer(MegatronModule):
     def __init__(self, config, pre_process, post_process, pg_collection, vp_stage=None) -> None:
-        super().__init__()
+        super().__init__(config=config)
+        self.tp_group = pg_collection.tp
         self.visual = Glm5NextVisionModel(config.vision_config) if pre_process else None
         self.language_model = LanguageModel(
             config, pre_process, post_process, pg_collection, vp_stage=vp_stage
         )
 
 
-class Glm5NextModel(nn.Module):
+class Glm5NextModel(LanguageModule):
     config_class = Glm5NextConfig
 
     def __init__(
@@ -291,16 +326,21 @@ class Glm5NextModel(nn.Module):
         vp_stage=None,
         **kwargs,
     ) -> None:
-        super().__init__()
-        self.config = config
+        if not parallel_state.is_initialized():
+            raise RuntimeError("initialize Loong-Megatron model parallel before building Glm5NextModel")
+        mtp_process = post_process and bool(config.mtp_num_layers)
+        super().__init__(
+            config,
+            pg_collection=pg_collection or ProcessGroupCollection.use_mpu_process_groups(),
+            require_embedding_group=config.pipeline_model_parallel_size > 1 and mtp_process,
+        )
         self.model_type = ModelType.encoder_or_decoder
         self.pre_process = pre_process
         self.post_process = post_process
         self.parallel_output = parallel_output
-        if not parallel_state.is_initialized():
-            raise RuntimeError("initialize Loong-Megatron model parallel before building Glm5NextModel")
-        self.pg_collection = pg_collection or ProcessGroupCollection.use_mpu_process_groups()
+        self.mtp_process = mtp_process
         self.vp_stage = vp_stage
+        self.share_embeddings_and_output_weights = False
         self.model = MultimodalContainer(
             config,
             pre_process=pre_process,
@@ -312,6 +352,25 @@ class Glm5NextModel(nn.Module):
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._input_tensor = None
         self._initialize_glm_modules()
+        if self.pre_process or self.post_process:
+            self.setup_embeddings_and_output_layer()
+
+    @property
+    def embedding(self):
+        return self.model.language_model.embedding
+
+    @property
+    def output_layer(self):
+        return self.lm_head
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if self.mtp_process and not self.pre_process:
+            key = f"{prefix}model.language_model.embedding.word_embeddings.weight"
+            tie_word_embeddings_state_dict(
+                state_dict, self.embedding.word_embeddings.weight, key, self.tp_group, self.pg_collection.dp_cp
+            )
+        return state_dict
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.language_model.embed_tokens
@@ -368,6 +427,8 @@ class Glm5NextModel(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
+        packed_seq_params=None,
         **kwargs,
     ) -> Glm5NextOutput:
         # Preserve the original adapter call model(input_ids, attention_mask).
@@ -411,24 +472,42 @@ class Glm5NextModel(nn.Module):
         if attention_mask is None:
             if input_ids is not None:
                 mask_shape = input_ids.shape
-            elif sequence_first:
-                mask_shape = (inputs_embeds.shape[1], inputs_embeds.shape[0])
             else:
-                mask_shape = inputs_embeds.shape[:2]
-            mask_device = input_ids.device if input_ids is not None else inputs_embeds.device
-            attention_mask = torch.ones(mask_shape, dtype=torch.long, device=mask_device)
+                value = inputs_embeds if inputs_embeds is not None else self._input_tensor
+                sequence, batch = value.shape[:2] if sequence_first else reversed(value.shape[:2])
+                if self.config.sequence_parallel and sequence_first:
+                    sequence *= self.tp_group.size()
+                mask_shape = (batch, sequence)
+            device = input_ids.device if input_ids is not None else value.device
+            attention_mask = torch.ones(mask_shape, dtype=torch.bool, device=device)
         elif attention_mask.ndim > 2:
             sequence_length = attention_mask.shape[-1]
             attention_mask = attention_mask.reshape(-1, sequence_length, sequence_length)[:, -1]
             if attention_mask.dtype == torch.bool:
                 attention_mask = ~attention_mask
-            batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[1]
+            if input_ids is not None:
+                batch_size = input_ids.shape[0]
+            else:
+                value = inputs_embeds if inputs_embeds is not None else self._input_tensor
+                batch_size = value.shape[1 if sequence_first else 0]
             if attention_mask.shape[0] == 1 and batch_size > 1:
                 attention_mask = attention_mask.expand(batch_size, -1)
+        if packed_seq_params is not None:
+            if self.cp_group.size() != 1 or attention_mask.shape[0] != 1:
+                raise ValueError("GLM-5.3 packed training requires CP1 and a single packed row.")
+            valid = torch.zeros_like(attention_mask, dtype=torch.bool)
+            for start, end in _packed_document_ranges(packed_seq_params):
+                valid[:, start:end] = True
+            attention_mask = attention_mask.bool() & valid
+        padding_mask = ~attention_mask.bool()
+        if self.config.sequence_parallel and self.tp_group.size() > 1:
+            padding_mask = padding_mask.chunk(self.tp_group.size(), dim=1)[self.tp_group.rank()]
         hidden_states = self.model.language_model(
             input_ids=input_ids if inputs_embeds is None else None,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
         )
         # The block returns (hidden_states, mhc_multistream) once mtp_num_layers
         # > 0; GLM-5.3's MTP consumes the contracted single-stream hidden.
@@ -436,57 +515,65 @@ class Glm5NextModel(nn.Module):
             hidden_states = hidden_states[0]
         if not self.post_process:
             return hidden_states
-        logits = self.lm_head(hidden_states.transpose(0, 1).contiguous())
+        mtp = self.model.language_model.mtp
+        mtp_outputs = None
+        if labels is not None and mtp is not None:
+            if input_ids is None and (loss_mask is not None or inputs_embeds is None):
+                raise ValueError("GLM-5.3 MTP requires input IDs on the output stage.")
+            mtp_embeds = inputs_embeds
+            if input_ids is None and not sequence_first:
+                mtp_embeds = mtp_embeds.transpose(0, 1)
+            mtp_outputs = mtp(
+                hidden_states, input_ids, attention_mask, self.embedding, self.cp_group, packed_seq_params,
+                inputs_embeds=mtp_embeds,
+                padding_mask=padding_mask,
+            )
+        if mtp_outputs is not None and loss_mask is not None:
+            hidden_states = process_mtp_loss(
+                hidden_states=torch.cat((hidden_states, *mtp_outputs), dim=0),
+                labels=labels,
+                loss_mask=loss_mask,
+                output_layer=self._project_for_mtp,
+                output_weight=self.lm_head.weight,
+                is_training=self.training,
+                compute_language_model_loss=self._full_vocab_loss,
+                config=self.config,
+                cp_group=self.cp_group,
+                tp_group=self.tp_group,
+                packed_seq_params=packed_seq_params,
+                metric_avg_group=self.pg_collection.dp_cp,
+            )
+        logits = self._project_logits(hidden_states).transpose(0, 1).contiguous()
         loss = None
         if labels is not None:
-            loss = F.cross_entropy(
-                logits[:, :-1].float().reshape(-1, self.config.vocab_size),
-                labels[:, 1:].reshape(-1),
-                ignore_index=-100,
-            )
-            mtp = self.model.language_model.mtp
-            if mtp is not None:
-                loss = loss + self._mtp_loss(
-                    mtp, hidden_states, input_ids, inputs_embeds, attention_mask, labels
+            if loss_mask is not None:
+                loss = self._full_vocab_loss(labels, logits.transpose(0, 1))
+            else:
+                # The standalone HF-style caller supplies unshifted labels and expects a scalar.
+                loss = F.cross_entropy(
+                    logits[:, :-1].float().flatten(0, 1), labels[:, 1:].reshape(-1),
                 )
+                for depth, mtp_hidden in enumerate(mtp_outputs or ()):
+                    shift = depth + 2
+                    mtp_logits = self._project_logits(mtp_hidden).transpose(0, 1)
+                    head_loss = F.cross_entropy(
+                        mtp_logits[:, :-shift].float().flatten(0, 1), labels[:, shift:].reshape(-1),
+                    )
+                    loss = loss + get_mtp_loss_scale(self.config, depth) * head_loss
         return Glm5NextOutput(logits=logits, loss=loss)
 
-    def _mtp_loss(
-        self,
-        mtp: "Glm5NextMTPBlock",
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None,
-        inputs_embeds: torch.Tensor | None,
-        attention_mask: torch.Tensor,
-        labels: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute the scaled MTP auxiliary loss (GLM-5.2-style, DeepSeek-V3 MTP)."""
-        if input_ids is not None:
-            position_ids = torch.zeros_like(input_ids)
-            embeds = self.model.language_model.embedding(input_ids, position_ids)
-        elif inputs_embeds is not None:
-            # inputs_embeds is [s, b, h] in the pipeline path; roll along the
-            # sequence dimension to fetch the next-token embeddings.
-            embeds = inputs_embeds
-        else:
-            return torch.zeros((), device=hidden_states.device, dtype=torch.float32)
-        mtp_outputs = mtp(hidden_states, embeds, attention_mask)
-        mtp_loss = None
-        for depth, mtp_hidden in enumerate(mtp_outputs):
-            mtp_logits = self.lm_head(mtp_hidden.transpose(0, 1).contiguous())
-            shift = depth + 2
-            depth_loss = F.cross_entropy(
-                mtp_logits[:, :-shift].float().reshape(-1, self.config.vocab_size),
-                labels[:, shift:].reshape(-1),
-                ignore_index=-100,
-            )
-            mtp_loss = depth_loss if mtp_loss is None else mtp_loss + depth_loss
-        scale = (
-            self.config.mtp_loss_scaling_factor
-            if self.config.mtp_loss_scaling_factor is not None
-            else 0.1
-        ) / len(mtp_outputs)
-        return scale * mtp_loss
+    def _project_logits(self, hidden_states, weight=None):
+        if self.config.sequence_parallel:
+            hidden_states = _gather_sequence_parallel(hidden_states, self.tp_group)
+        return self.lm_head(hidden_states) if weight is None else F.linear(hidden_states, weight)
+
+    def _project_for_mtp(self, hidden_states, *, weight=None, runtime_gather_output=None):
+        return self._project_logits(hidden_states, weight), None
+
+    @staticmethod
+    def _full_vocab_loss(labels, logits, return_argmax=False):
+        loss = F.cross_entropy(logits.float().permute(1, 2, 0), labels, reduction="none")
+        return (loss, logits.argmax(dim=-1)) if return_argmax else loss
 
     def get_image_features(
         self,

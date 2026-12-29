@@ -199,6 +199,10 @@ def bwd(
     NS = tilelang.cdiv(topk, block_size)
 
     split_store = 2
+    # TileLang cannot allocate empty shared/fragment tiles. DSV4 has no
+    # Q/K-only tail; the nonzero placeholder is unused in that specialization.
+    tail_storage_dim = max(D_tail, 1)
+    dkv_wait = -1 if D_tail else 0
 
     @T.prim_func
     def sparse_mla_bwd_kernel(
@@ -216,9 +220,9 @@ def bwd(
     ):
         with T.Kernel(S, kv_group, threads=threads) as (b_s_i, bz):
             Q_shared = T.alloc_shared([padded_H, D], dtype)
-            Q_tail_shared = T.alloc_shared([padded_H, D_tail], dtype)
+            Q_tail_shared = T.alloc_shared([padded_H, tail_storage_dim], dtype)
             KV_shared = T.alloc_shared([BS, D], dtype)
-            KV_tail_shared = T.alloc_shared([BS, D_tail], dtype)
+            KV_tail_shared = T.alloc_shared([BS, tail_storage_dim], dtype)
 
             dO_shared = T.alloc_shared([padded_H, D], dtype)
             mask = T.alloc_fragment([BS], "bool")
@@ -229,12 +233,12 @@ def bwd(
             acc_p = T.alloc_fragment([padded_H, BS], accum_dtype)
             acc_dp = T.alloc_fragment([padded_H, BS], accum_dtype)
             acc_dq = T.alloc_fragment([padded_H, D], accum_dtype)
-            acc_dq_tail = T.alloc_fragment([padded_H, D_tail], accum_dtype)
+            acc_dq_tail = T.alloc_fragment([padded_H, tail_storage_dim], accum_dtype)
             acc_dkv = T.alloc_fragment([BS, D], accum_dtype)
-            acc_dkv_tail = T.alloc_fragment([BS, D_tail], accum_dtype)
+            acc_dkv_tail = T.alloc_fragment([BS, tail_storage_dim], accum_dtype)
 
             acc_dkv_shared = T.alloc_shared([BS // split_store, D], accum_dtype)
-            acc_dkv_tail_shared = T.alloc_shared([BS // split_store, D_tail], accum_dtype)
+            acc_dkv_tail_shared = T.alloc_shared([BS // split_store, tail_storage_dim], accum_dtype)
 
             b_i, s_i = TokenIndices[b_s_i, 0], TokenIndices[b_s_i, 1]
             bos, eos = Offsets[b_i], Offsets[b_i + 1]
@@ -242,18 +246,21 @@ def bwd(
             max_kv_i = q_start_index_s[0] + s_i
 
             T.copy(Q[b_s_i, bz * padded_H : (bz + 1) * padded_H, :D], Q_shared)
-            T.copy(Q[b_s_i, bz * padded_H : (bz + 1) * padded_H, D:], Q_tail_shared)
+            if D_tail > 0:
+                T.copy(Q[b_s_i, bz * padded_H : (bz + 1) * padded_H, D:], Q_tail_shared)
             T.copy(dO[b_s_i, bz * padded_H : (bz + 1) * padded_H, :D], dO_shared)
 
             T.clear(acc_dq)
-            T.clear(acc_dq_tail)
+            if D_tail > 0:
+                T.clear(acc_dq_tail)
 
             for i_i in T.Pipelined(NS, num_stages=num_stages):
                 # validity mask
                 for bi_i in T.Parallel(BS):
                     mask[bi_i] = (
                         (Indices[b_s_i, bz, i_i * BS + bi_i] <= max_kv_i)
-                        & (Indices[b_s_i, bz, i_i * BS + bi_i] != -1)
+                        & (Indices[b_s_i, bz, i_i * BS + bi_i] >= 0)
+                        & (bos + Indices[b_s_i, bz, i_i * BS + bi_i] < S_kv)
                     )
 
                 # init attn scores
@@ -264,13 +271,14 @@ def bwd(
 
                 # load KV block
                 for bi_i, d_i in T.Parallel(BS, D):
-                    KV_shared[bi_i, d_i] = KV[
-                        bos + Indices[b_s_i, bz, i_i * BS + bi_i], bz, d_i
-                    ]
-                for bi_i, d_i in T.Parallel(BS, D_tail):
-                    KV_tail_shared[bi_i, d_i] = KV[
-                        bos + Indices[b_s_i, bz, i_i * BS + bi_i], bz, D + d_i
-                    ]
+                    key_row = T.if_then_else(mask[bi_i], bos + Indices[b_s_i, bz, i_i * BS + bi_i], 0)
+                    KV_shared[bi_i, d_i] = KV[key_row, bz, d_i]
+                if D_tail > 0:
+                    for bi_i, d_i in T.Parallel(BS, D_tail):
+                        key_row = T.if_then_else(
+                            mask[bi_i], bos + Indices[b_s_i, bz, i_i * BS + bi_i], 0
+                        )
+                        KV_tail_shared[bi_i, d_i] = KV[key_row, bz, D + d_i]
 
                 T.gemm(
                     Q_shared[:, 0:256],
@@ -281,13 +289,22 @@ def bwd(
                     wg_wait=0,
                 )
                 T.gemm(
-                    Q_tail_shared,
-                    KV_tail_shared,
+                    Q_shared[:, 256:D],
+                    KV_shared[:, 256:D],
                     acc_p,
                     transpose_B=True,
                     policy=T.GemmWarpPolicy.FullCol,
                     wg_wait=0,
                 )
+                if D_tail > 0:
+                    T.gemm(
+                        Q_tail_shared,
+                        KV_tail_shared,
+                        acc_p,
+                        transpose_B=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        wg_wait=0,
+                    )
 
                 # softmax prob (sparse)
                 for h_i, bi_i in T.Parallel(padded_H, BS):
@@ -317,13 +334,14 @@ def bwd(
 
                 # dQ
                 T.gemm(dP_shared_cast, KV_shared, acc_dq, policy=T.GemmWarpPolicy.FullCol, wg_wait=-1)
-                T.gemm(
-                    dP_shared_cast,
-                    KV_tail_shared,
-                    acc_dq_tail,
-                    policy=T.GemmWarpPolicy.FullCol,
-                    wg_wait=-1,
-                )
+                if D_tail > 0:
+                    T.gemm(
+                        dP_shared_cast,
+                        KV_tail_shared,
+                        acc_dq_tail,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        wg_wait=-1,
+                    )
 
                 # dKV = dP^T Q + P^T dO
                 T.gemm(
@@ -341,19 +359,20 @@ def bwd(
                     acc_dkv,
                     transpose_A=True,
                     policy=T.GemmWarpPolicy.FullCol,
-                    wg_wait=-1,
+                    wg_wait=dkv_wait,
                 )
 
                 # dKV_tail = dP^T Q_tail
-                T.clear(acc_dkv_tail)
-                T.gemm(
-                    dP_shared_cast,
-                    Q_tail_shared,
-                    acc_dkv_tail,
-                    transpose_A=True,
-                    policy=T.GemmWarpPolicy.FullCol,
-                    wg_wait=0,
-                )
+                if D_tail > 0:
+                    T.clear(acc_dkv_tail)
+                    T.gemm(
+                        dP_shared_cast,
+                        Q_tail_shared,
+                        acc_dkv_tail,
+                        transpose_A=True,
+                        policy=T.GemmWarpPolicy.FullCol,
+                        wg_wait=0,
+                    )
 
                 # atomic accumulate into global dKV
                 for s in range(split_store):
@@ -361,43 +380,36 @@ def bwd(
                         acc_dkv_shared[bi_i, d_i] = acc_dkv[
                             bi_i + s * (BS // split_store), d_i
                         ]
-                    for bi_i, d_i in T.Parallel(BS // split_store, D_tail):
-                        acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
-                            bi_i + s * (BS // split_store), d_i
-                        ]
-
                     for bi_i, d_i in T.Parallel(BS // split_store, D // 4):
-                        T.atomic_addx4(
-                            dKV[
-                                bos
-                                + Indices[
-                                    b_s_i, bz, i_i * BS + bi_i + s * (BS // split_store)
-                                ],
-                                bz,
-                                d_i * 4,
-                            ],
-                            acc_dkv_shared[bi_i, d_i * 4],
-                        )
-
-                    for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
-                        T.atomic_addx4(
-                            dKV[
-                                bos
-                                + Indices[
-                                    b_s_i, bz, i_i * BS + bi_i + s * (BS // split_store)
-                                ],
-                                bz,
-                                D + d_i * 4,
-                            ],
-                            acc_dkv_tail_shared[bi_i, d_i * 4],
-                        )
+                        block_row = bi_i + s * (BS // split_store)
+                        if mask[block_row]:
+                            T.atomic_addx4(
+                                dKV[bos + Indices[b_s_i, bz, i_i * BS + block_row], bz, d_i * 4],
+                                acc_dkv_shared[bi_i, d_i * 4],
+                            )
+                    if D_tail > 0:
+                        for bi_i, d_i in T.Parallel(BS // split_store, D_tail):
+                            acc_dkv_tail_shared[bi_i, d_i] = acc_dkv_tail[
+                                bi_i + s * (BS // split_store), d_i
+                            ]
+                        for bi_i, d_i in T.Parallel(BS // split_store, D_tail // 4):
+                            block_row = bi_i + s * (BS // split_store)
+                            if mask[block_row]:
+                                T.atomic_addx4(
+                                    dKV[
+                                        bos + Indices[b_s_i, bz, i_i * BS + block_row],
+                                        bz,
+                                        D + d_i * 4,
+                                    ],
+                                    acc_dkv_tail_shared[bi_i, d_i * 4],
+                                )
 
             # store dQ
             T.copy(acc_dq, Q_shared)
-            T.copy(acc_dq_tail, Q_tail_shared)
-
             T.copy(Q_shared, dQ[b_s_i, bz * padded_H : (bz + 1) * padded_H, :D])
-            T.copy(Q_tail_shared, dQ[b_s_i, bz * padded_H : (bz + 1) * padded_H, D:])
+            if D_tail > 0:
+                T.copy(acc_dq_tail, Q_tail_shared)
+                T.copy(Q_tail_shared, dQ[b_s_i, bz * padded_H : (bz + 1) * padded_H, D:])
 
     return sparse_mla_bwd_kernel
 

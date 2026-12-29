@@ -15,6 +15,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.utils import get_te_version, is_te_min_version
+from megatron.core.transformer.chunkpipe import get_decoder_chunk
 from megatron.core.fusions.fused_mla_yarn_rope_apply import _get_thd_token_idx
 
 # The five DSA kernels (indexer fwd/bwd, top-k, sparse MLA fwd/bwd) are resolved
@@ -35,10 +36,24 @@ try:
 except ImportError as exc:
     raise ImportError(_DSA_FUSED_DEPS_HINT) from exc
 
-try:
-    import transformer_engine_torch as tex
-except ImportError as exc:
-    raise ImportError(_DSA_FUSED_DEPS_HINT) from exc
+def _unscale_indexer_grad(grad, scale_inv):
+    """Dequantize an indexer grad by its per-row FP8 scale (grad / scale_inv).
+
+    Rows with amax 0 sit on the quantizer's epsilon floor (scale_inv = 2^-48
+    vs ~1.56e-2 for real rows); dividing amplifies kernel residue by ~2.8e14
+    into finite-but-huge values that overflow the fp32 grad-norm sum of
+    squares. Zero rows are routine (k %128 padding, empty packed segments,
+    padded q positions) and their true gradient is 0 — emit that.
+    """
+    epsilon_scale_floor = 2.0 ** -48 * 1.5  # 1.5x margin over the 2^-48 floor
+    scale_inv = scale_inv.unsqueeze(-1)
+    usable = (
+        torch.isfinite(scale_inv)
+        & (scale_inv > epsilon_scale_floor)
+    )
+    safe_scale_inv = torch.where(usable, scale_inv, torch.ones_like(scale_inv))
+    return (grad / safe_scale_inv).masked_fill(~usable.expand_as(grad), 0.0)
+
 
 
 def _get_fp8_block_quantizer():
@@ -47,6 +62,7 @@ def _get_fp8_block_quantizer():
     Only the FP8 indexer path needs it, and it requires compute capability 8.9+;
     A100/A800 are 8.0 and run the BF16 indexer instead.
     """
+    import transformer_engine_torch as tex
     from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 
     return Float8BlockQuantizer(
@@ -2351,9 +2367,15 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
             k_scale = None
             weight_scaled = (weights * softmax_scale).float().contiguous()
 
-        if packed_seq_params is None:
-            k_start = torch.zeros(seq_q, dtype=torch.int, device=device)
-        else:
+        query_rows = torch.arange(seq_q, dtype=torch.int, device=device) + chunk_offset
+        k_end = query_rows + 1
+        chunk = get_decoder_chunk()
+        if chunk is not None and chunk.rotary_positions is not None:
+            # Invalid rows have rotary position zero and can only select themselves.
+            positions = chunk.rotary_positions[chunk_offset:chunk_offset + seq_q]
+            k_start = query_rows - positions.to(torch.int32)
+            max_seqlen_k = chunk.rotary_length
+        elif packed_seq_params is not None:
             if packed_seq_params.cu_seqlens_kv_padded is not None:
                 cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
             else:
@@ -2362,33 +2384,44 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
             full_seq_ids = torch.repeat_interleave(torch.arange(len(seqlens), device=device, dtype=torch.int), seqlens)
             local_seq_ids = full_seq_ids[chunk_offset:chunk_offset + seq_q]
             k_start = cu_seqlens_kv[local_seq_ids]
+            max_seqlen_k = packed_seq_params.max_seqlen_kv
+        else:
+            k_start = torch.zeros_like(query_rows)
+            max_seqlen_k = None
 
-        k_end = torch.arange(seq_q, dtype=torch.int, device=device) + chunk_offset + 1
-
-        if packed_seq_params is None:
+        local_columns = max_seqlen_k is not None and backend.indexer_is_fp8
+        if max_seqlen_k is None:
             # index_score [sq, sk]
             index_score = backend.mqa_logits(q_in, k_in, weight_scaled, k_start, k_end,
                                              k_scale=k_scale)
         else:
-            # index_score [sq, max_seqlen_k]
-            max_seqlen_k = packed_seq_params.max_seqlen_kv
+            # FP8 packed kernels return segment-local columns. BF16 backends
+            # return absolute key columns; do not truncate the latter to the
+            # first segment's max_seqlen_k.
             index_score = backend.mqa_logits(
                 q_in, k_in, weight_scaled, k_start, k_end,
                 k_scale=k_scale,
-                clean_logits=False,
-                max_seqlen_k=max_seqlen_k,
+                clean_logits=not local_columns,
+                max_seqlen_k=max_seqlen_k if local_columns else 0,
             )
 
-            # Post-process to clean logits, apply causal mask, k_start is all zeros so omit here
-            mask = torch.arange(max_seqlen_k, device='cuda')[None, :] < (k_end - k_start)[:, None]
+            if local_columns:
+                mask = torch.arange(max_seqlen_k, device=device)[None, :] < (
+                    k_end - k_start
+                )[:, None]
+            else:
+                columns = torch.arange(seq_k, device=device)[None, :]
+                mask = (columns >= k_start[:, None]) & (columns < k_end[:, None])
             index_score = index_score.masked_fill(~mask, float('-inf'))
 
         index_score_topk, topk_indices = padded_flashinfer_topk(index_score.contiguous(), index_topk, seq_k)
+        topk_valid = torch.isfinite(index_score_topk)
 
-        # In sft packing case, index_score is of shape [sq, max_seqlen_kv],
-        # the topk_indices is relative indices within its sequence, convert to global indices by adding k_start
-        if packed_seq_params is not None:
-            topk_indices = topk_indices + k_start.unsqueeze(1)  # index may exceed sk, sparse_attn will handle that
+        # FP8 packed kernels return segment-local indices; BF16 backends
+        # already return absolute indices. Normalize invalid slots to -1.
+        if local_columns:
+            topk_indices = topk_indices + k_start.unsqueeze(1)
+        topk_indices = topk_indices.masked_fill(~topk_valid, -1)
 
         ctx.softmax_scale = softmax_scale
         ctx.index_topk = index_topk
@@ -2438,12 +2471,6 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
 
         if ctx.indexer_is_fp8:
             d_weights = d_weights * q_scale * ctx.softmax_scale
-            # Same kernel + same blockwise FP8 dequant as the CSA indexer, hence
-            # the same eps-floor hazard; reuse its unscale helper.
-            from loongforge.models.foundation.deepseek_v4.deepseek_v4_csa import (
-                _unscale_indexer_grad,
-            )
-
             d_q = _unscale_indexer_grad(d_q, q_scale)
             d_k = _unscale_indexer_grad(d_k, k_scale)
         else:

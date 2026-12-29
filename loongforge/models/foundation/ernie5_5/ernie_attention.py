@@ -15,22 +15,22 @@ import torch.nn.functional as F
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
-from megatron.core.transformer.experimental_attention_variant.dsa import (
-    DSAIndexerLossAutoScaler,
-    DSAIndexerLossLoggingHelper,
-    _compute_index_scores,
-)
-from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.spec_utils import build_module
-
-from loongforge.models.foundation.deepseek_v4.deepseek_v4_attention import DSv4HybridSelfAttention
-from loongforge.models.foundation.deepseek_v4.deepseek_v4_csa import (
+from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttention,
     get_compress_topk_idxs,
     get_window_topk_idxs,
 )
-from loongforge.models.foundation.deepseek_v4.deepseek_v4_rope import apply_dsv4_rotary_pos_emb
+from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+    DSv4HybridSelfAttention,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossAutoScaler,
+    DSAIndexerLossLoggingHelper,
+    _compute_index_scores,
+    rotate_activation,
+)
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.spec_utils import build_module
 
 from .ernie_ops import Ernie55Norm, vha_postmix
 
@@ -163,6 +163,18 @@ class Ernie55HAttention(DSv4HybridSelfAttention):
         h_config = copy(config)
         h_config.rope_type = config.hca_rope_type
         super().__init__(h_config, *args, **kwargs)
+        # Native compressed attention selects YaRN by ratio. ERNIE also allows plain RoPE.
+        if h_config.rope_type == "rope":
+            self._dsv4_uses_yarn_rope = False
+            self.rotary_pos_emb = RotaryEmbedding(
+                config.qk_pos_emb_head_dim,
+                rotary_percent=config.rotary_percent,
+                rotary_base=config.csa_compress_rotary_base,
+                cp_group=self.pg_collection.cp,
+            )
+            self.core_attention.compressor.rotary_pos_emb = self.rotary_pos_emb
+        elif h_config.rope_type != "yarn":
+            raise ValueError(f"Unsupported HCA RoPE type: {h_config.rope_type}")
         self.linear_output_gate = TELinear(
             config.q_lora_rank,
             config.o_groups * config.o_lora_rank,
@@ -185,22 +197,19 @@ class Ernie55HAttention(DSv4HybridSelfAttention):
             parameter.keep_in_fp32 = True
 
     def forward(self, hidden_states, attention_mask, packed_seq_params=None, **kwargs):
-        boundary_hidden = None
-        query, key, value, qr, kv, boundary_kv = self.get_query_key_value_tensors(
+        # ERNIE requires CP1, so MCore returns no boundary projections.
+        query, key, value, qr, _ = self.get_query_key_value_tensors(
             hidden_states,
             packed_seq_params=packed_seq_params,
-            boundary_hidden=boundary_hidden,
         )
         output = self.core_attention(
             query.contiguous(),
             key.contiguous(),
             value.contiguous(),
             attention_mask,
-            x=kv,
+            x=hidden_states,
             qr=qr,
             packed_seq_params=packed_seq_params,
-            boundary_hidden=boundary_hidden,
-            boundary_kv=boundary_kv,
         )
         output = output.view(*hidden_states.shape[:2], self.config.num_attention_heads, self.config.v_head_dim)
         packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
@@ -218,41 +227,33 @@ class Ernie55HAttention(DSv4HybridSelfAttention):
         else:
             cu_seqlens = None
             rope_seqlen = hidden_states.shape[0]
-        if self._dsv4_effective_rope_type == "rope":
-            rotary = self.rotary_pos_emb(rope_seqlen, packed_seq=packed)
-        else:
-            rotary, _ = self.rotary_pos_emb(rope_seqlen, packed_seq=packed)
+        rotary = self.rotary_pos_emb(rope_seqlen, packed_seq=packed)
+        if self._dsv4_uses_yarn_rope:
+            rotary, _ = rotary
         content, position = output.split(
             (self.config.v_head_dim - self.config.qk_pos_emb_head_dim, self.config.qk_pos_emb_head_dim),
             dim=-1,
         )
+        position = apply_rotary_pos_emb(
+            position.squeeze(1) if packed else position,
+            rotary,
+            self.config,
+            cu_seqlens=cu_seqlens,
+            cp_group=self.pg_collection.cp,
+            inverse=True,
+            mla_rotary_interleaved=True,
+            mla_output_remove_interleaving=True,
+            max_seqlen=rope_seqlen if packed else None,
+        )
         if packed:
-            position = position.squeeze(1)
-            position = apply_dsv4_rotary_pos_emb(
-                position,
-                rotary,
-                self.config,
-                cu_seqlens=cu_seqlens,
-                cp_group=self.pg_collection.cp,
-                inverse=True,
-            )
             position = position.unsqueeze(1)
-        else:
-            position = apply_dsv4_rotary_pos_emb(
-                position,
-                rotary,
-                self.config,
-                cp_group=self.pg_collection.cp,
-                inverse=True,
-            )
         output = vha_postmix(
             torch.cat((content, position), dim=-1),
             self.core_attention.vha_postmix_u,
             self.core_attention.vha_postmix_v,
         )
-        output = output.reshape(*hidden_states.shape[:2], self.o_local_groups, -1)
-        weight = self.linear_o_group_proj.view(self.o_local_groups, self.config.o_lora_rank, -1)
-        output = torch.einsum("...gd,grd->...gr", output, weight).flatten(-2)
+        output = output.reshape(*hidden_states.shape[:2], self.output_projection_local_groups, -1)
+        output = self._apply_linear_o_group_proj(output).flatten(-2)
         gate, _ = self.linear_output_gate(qr)
         if gate.ndim == output.ndim - 1:
             gate = gate.unsqueeze(1)

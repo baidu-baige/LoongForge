@@ -24,6 +24,17 @@ from loongforge.engines.megatron.initialize import change_parallel_state
 from loongforge.engines.megatron import get_args
 
 
+def all_ranks_have_vit_inputs(reference, has_images):
+    """Choose the collective ViT path only when every participant has images."""
+    group = get_dp_group_by_device(reference)
+    if get_args().enable_encoder_hetero_dp:
+        # The CUDA group lookup can switch to the image encoder state.
+        change_parallel_state("text_decoder")
+    available = reference.new_tensor(int(has_images), dtype=torch.int32)
+    torch.distributed.all_reduce(available, op=torch.distributed.ReduceOp.MIN, group=group)
+    return bool(available.item())
+
+
 def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
     """
     Balance ViT encoder workload across DP ranks.
@@ -64,6 +75,8 @@ def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
             torch.tensor(vit_input_lengths, dtype=torch.int, device=pixel_values.device)
         )
     )
+    if tensor_src_dp_rank.unique().numel() < dp_size or (global_vit_lengths <= 0).any():
+        return vit_module(pixel_values, image_grid_thw)
 
     vit_dp_reorder_plan, _ = solve_sample_dp_reorder_plan(
         global_vit_lengths,
@@ -76,7 +89,7 @@ def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
     )
 
     # No reorder needed, directly forward
-    if vit_dp_reorder_plan is None:
+    if vit_dp_reorder_plan is None or not all(vit_dp_reorder_plan):
         return vit_module(pixel_values, image_grid_thw)
 
     # reorder vit input
@@ -107,8 +120,6 @@ def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
     pixel_embeds_hidden_size = pixel_embeds.shape[-1]
 
     # reorder vit output
-    if pixel_embeds.numel() == 0:
-        return pixel_embeds, window_index, deepstack_pixel_embeds
     pixel_embeds_lengths = (
         reordered_image_grid_thw[:, 0]
         * reordered_image_grid_thw[:, 1]
@@ -120,6 +131,7 @@ def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
         split_pixel_embeds,
         reverse_reorder_plan,
         reconstruct_func=lambda t: t.reshape(-1, pixel_embeds_hidden_size),
+        preserve_plan_order=True,
     )
     pixel_embeds = torch.cat(split_pixel_embeds, dim=0)
 
@@ -144,12 +156,15 @@ def dp_balance_vit_encoder(vit_module, pixel_values, image_grid_thw):
                 deepstack_feature_split,
                 reverse_reorder_plan,
                 reconstruct_func=lambda t: t.reshape(-1, deepstack_feature.shape[-1]),
+                preserve_plan_order=True,
             )
             deepstack_pixel_embeds[i] = torch.cat(deepstack_feature_split, dim=0)
 
     # regenerate window_index
     if window_index is not None:
         window_index = vit_module.get_window_index(image_grid_thw)
+        if isinstance(window_index, tuple):
+            window_index = window_index[0]
     if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
         change_parallel_state("text_decoder")
     return pixel_embeds, window_index, deepstack_pixel_embeds

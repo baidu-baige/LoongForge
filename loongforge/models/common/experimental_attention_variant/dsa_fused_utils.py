@@ -3,96 +3,27 @@
 
 """Utility functions for Deepseek Sparse Attention."""
 
-from typing import Tuple
 import torch
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.mappings import all_to_all
 
 
-def shard_packed_cu_seqlens_for_sp_rank(
-    global_cu_seqlens: torch.Tensor,
-    *,
-    sp_rank: int,
-    sp_world_size: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Build per-rank packed metadata for sequence-parallel (SP) execution.
-
-    Input `global_cu_seqlens` describes the packed token stream of total length T.
-    SP rank `sp_rank` owns a contiguous slice [rank_token_start, rank_token_end)
-    of length T / sp_world_size.
-
-    This returns ONLY the sequences that overlap this rank.
-
-    Returns:
-        local_cu_seqlens:
-            1D int32 tensor [K+1], cumulative offsets over local tokens on this rank,
-            with a single leading 0. local_cu_seqlens[-1] == local_token_count.
-        local_seq_start_offsets:
-            1D int32 tensor [K], within-sequence starting offsets for each overlapped
-            sequence fragment on this rank. Aligned with local_cu_seqlens[1:].
-    """
-    if global_cu_seqlens.dim() != 1 or global_cu_seqlens.numel() < 2:
-        raise ValueError(
-            f"global_cu_seqlens must be 1D with length >= 2, got {tuple(global_cu_seqlens.shape)}"
+def select_packed_sp_rotary_rows(frequencies, cu_seqlens, local_tokens, tp_group, cp_group):
+    """Select document positions for this SP rank's packed query tokens."""
+    positions = torch.arange(local_tokens, device=frequencies.device) + local_tokens * tp_group.rank()
+    cp_size = cp_group.size()
+    local_cu = (cu_seqlens // cp_size).long()
+    docs = torch.bucketize(positions, local_cu[1:], right=True)
+    positions = positions - local_cu[docs]
+    if cp_size > 1:
+        width = (local_cu[docs + 1] - local_cu[docs]) // 2
+        cp_rank = cp_group.rank()
+        positions = torch.where(
+            positions < width,
+            positions + cp_rank * width,
+            positions + (2 * cp_size - cp_rank - 2) * width,
         )
-    if not (0 <= sp_rank < sp_world_size):
-        raise ValueError(f"sp_rank must be in [0, {sp_world_size}), got {sp_rank}")
-
-    total_packed_tokens = int(global_cu_seqlens[-1].item())
-    if total_packed_tokens % sp_world_size != 0:
-        raise ValueError(
-            f"total_packed_tokens ({total_packed_tokens}) must be divisible by "
-            f"sp_world_size ({sp_world_size})"
-        )
-
-    local_token_count = total_packed_tokens // sp_world_size
-    rank_token_start = sp_rank * local_token_count
-    rank_token_end = rank_token_start + local_token_count
-
-    num_seqs = global_cu_seqlens.numel() - 1
-    device = global_cu_seqlens.device
-
-    local_lengths: list[int] = []
-    local_offsets: list[int] = []
-
-    for seq_id in range(num_seqs):
-        global_start = int(global_cu_seqlens[seq_id].item())
-        global_end = int(global_cu_seqlens[seq_id + 1].item())
-
-        overlap_start = max(global_start, rank_token_start)
-        overlap_end = min(global_end, rank_token_end)
-
-        overlap_len = overlap_end - overlap_start
-        if overlap_len <= 0:
-            continue
-
-        within_seq_offset = overlap_start - global_start
-        local_lengths.append(overlap_len)
-        local_offsets.append(within_seq_offset)
-
-    if not local_lengths:
-        return (
-            torch.zeros((1,), device=device, dtype=torch.int32),  # [0]
-            torch.empty((0,), device=device, dtype=torch.int32),
-        )
-
-    local_lengths_t = torch.tensor(local_lengths, device=device, dtype=torch.int32)
-    local_seq_start_offsets = torch.tensor(local_offsets, device=device, dtype=torch.int32)
-
-    local_cu_seqlens = torch.empty((local_lengths_t.numel() + 1,), device=device, dtype=torch.int32)
-    local_cu_seqlens[0] = 0
-    local_cu_seqlens[1:] = torch.cumsum(local_lengths_t, dim=0)
-
-    if int(local_cu_seqlens[-1].item()) != local_token_count:
-        raise RuntimeError(
-            "Local cu_seqlens is inconsistent with SP slice. "
-            f"local_cu_seqlens[-1]={int(local_cu_seqlens[-1].item())}, "
-            f"expected={local_token_count} (total={total_packed_tokens}, "
-            f"sp_world_size={sp_world_size}, sp_rank={sp_rank})."
-        )
-
-    return local_cu_seqlens, local_seq_start_offsets
+    return frequencies.index_select(0, positions)
 
 
 def all_to_all_hp2sp_with_padding(input_):

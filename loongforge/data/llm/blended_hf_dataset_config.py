@@ -35,7 +35,10 @@ class BlendedHuggingFaceDatasetConfig(BlendedMegatronDatasetConfig):
     """The number of workers to preprocess the dataset"""
 
     def __post_init__(self) -> None:
-        super().__post_init__()
+        self.validate()
+
+    def validate(self) -> None:
+        super().validate()
         assert self.tokenizer is not None
 
         assert (

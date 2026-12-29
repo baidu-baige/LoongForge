@@ -60,10 +60,10 @@ class Qwen3VisionModel(BaseVisionModel):
         self.num_grid_per_side = int(config.num_position_embeddings**0.5)
         
         # DeepStack configuration for Qwen3-VL
-        if hasattr(config, 'deepstack_visual_indexes'):
-            self.deepstack_visual_indexes = config.deepstack_visual_indexes
-        else:
-            self.deepstack_visual_indexes = [8, 16, 24]  # Default Qwen3-VL layers
+        indexes = getattr(config, 'deepstack_visual_indexes', None)
+        self.deepstack_visual_indexes = (
+            list(indexes) if indexes is not None else [8, 16, 24]
+        )
         
         # Create deepstack_merger_list in vision_model
         model_config = get_model_config()
@@ -78,6 +78,14 @@ class Qwen3VisionModel(BaseVisionModel):
                 for _ in range(len(self.deepstack_visual_indexes))
             ]
         )
+
+        # Keep checkpoint structure; mergers beyond the decoder depth are never consumed.
+        language_num_layers = getattr(model_config.foundation, "num_layers", None)
+        if isinstance(language_num_layers, int):
+            for merger_index, merger in enumerate(self.deepstack_merger_list):
+                if merger_index >= language_num_layers:
+                    for parameter in merger.parameters():
+                        parameter.requires_grad = False
 
         if hasattr(config, 'freeze') and config.freeze:
             self.freeze()

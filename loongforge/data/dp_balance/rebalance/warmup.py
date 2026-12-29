@@ -11,6 +11,7 @@ from scipy.optimize import minimize
 
 from typing import Dict, List, Union
 
+from megatron.training.global_vars import get_train_state
 from megatron.training import get_args
 from megatron.core import mpu
 from loongforge.models import catalog as constants
@@ -73,7 +74,7 @@ def solve_computation_coef(init=(0, 0, 0)):
     S_c = 1e1  # scale for seq_num term
 
     args_train = get_args()
-    iteration = args_train.curr_iteration
+    iteration = get_train_state().iteration
 
     dp_group = mpu.get_data_parallel_group_gloo(
         with_context_parallel=False,
@@ -148,7 +149,7 @@ def set_warmup_c1(c1):
     """
     global WARM_FORWARD_TIME
     args_train = get_args()
-    iteration = args_train.curr_iteration
+    iteration = get_train_state().iteration
     if (
         not args_train.use_vlm_dp_balance
         or iteration not in args_train.vlm_dp_balance_warmup_iters
@@ -177,7 +178,7 @@ def set_warmup_groups(data: Union[List[Dict[str, torch.Tensor]], Dict[str, torch
     """
     global WARMUP_VAR_GROUPS
     args_train = get_args()
-    iteration = args_train.curr_iteration
+    iteration = get_train_state().iteration
 
     if (
         not args_train.use_vlm_dp_balance

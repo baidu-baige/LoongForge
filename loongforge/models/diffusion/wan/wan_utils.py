@@ -177,16 +177,18 @@ def receive_batch(broadcast):
 
 def broadcast_on_cp_group(batch):
     """broadcast_on_cp_group,"""
+    cp_group = mpu.get_context_parallel_group()
+    cp_src_rank = torch.distributed.get_global_rank(cp_group, 0)
 
     def _broadcast(item):
         if item is not None:
             torch.distributed.broadcast(
                 item,
-                mpu.get_context_parallel_src_rank(),
-                group=mpu.get_context_parallel_group(),
+                cp_src_rank,
+                group=cp_group,
             )
 
-    if mpu.get_context_parallel_rank() == 0:
+    if cp_group.rank() == 0:
         return send_batch(batch, _broadcast)
     else:
         return receive_batch(_broadcast)

@@ -8,7 +8,7 @@
 
 import torch
 
-from megatron.core.utils import divide
+from megatron.core.utils import deprecate_inference_params, divide
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -145,7 +145,10 @@ class InternSelfAttention(Attention):
         layer_number: int,
         attn_mask_type=AttnMaskType.padding,
         cp_comm_type: str = None,
-        pg_collection: ProcessGroupCollection = None,
+        pg_collection: ProcessGroupCollection | None = None,
+        pp_layer_offset: int | None = None,
+        is_mtp_layer: bool = False,
+        name: str | None = None,
     ):
         super().__init__(
             config=config,
@@ -155,6 +158,9 @@ class InternSelfAttention(Attention):
             attention_type="self",
             cp_comm_type=cp_comm_type,
             pg_collection=pg_collection,
+            pp_layer_offset=pp_layer_offset,
+            is_mtp_layer=is_mtp_layer,
+            name=name,
         )
         self.config = config
         self.linear_qkv = build_module(
@@ -168,6 +174,9 @@ class InternSelfAttention(Attention):
             skip_bias_add=False,
             is_expert=False,
             tp_comm_buffer_name='qkv',
+            tp_group=self.tp_group,
+            pg_collection=self.pg_collection,
+            name=f"{name}.linear_qkv" if name is not None else None,
         )
 
         qk_layernorm_hidden_size = (
@@ -255,17 +264,21 @@ class InternSelfAttention(Attention):
         hidden_states,
         attention_mask,
         key_value_states=None,
-        inference_params=None,
+        inference_context=None,
         rotary_pos_emb=None,
         rotary_pos_cos=None,
         rotary_pos_sin=None,
         attention_bias=None,
         packed_seq_params=None,
         sequence_len_offset=None,
+        *,
+        rotary_pos_cos_sin=None,
+        inference_params=None,
     ):
         """
         Perform a forward pass through the attention module.
         """
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         # hidden_states: [sq, b, h]
         if self.config.flash_decode:
             rotary_pos_emb = None
@@ -292,12 +305,12 @@ class InternSelfAttention(Attention):
         # projection. This conditional is not used in the prefill phase or non-flash-decoding cases.
         if (
             self.config.flash_decode
-            and inference_params is not None
-            and inference_params.decode_mode
+            and inference_context is not None
+            and inference_context.is_decode_only()
         ):
-            assert self.layer_number in inference_params.key_value_memory_dict
-            assert inference_params.sequence_len_offset is not None
-            inference_key_memory, inference_value_memory = inference_params.key_value_memory_dict[
+            assert self.layer_number in inference_context.key_value_memory_dict
+            assert inference_context.sequence_len_offset is not None
+            inference_key_memory, inference_value_memory = inference_context.key_value_memory_dict[
                 self.layer_number
             ]
             output = self.flash_decoding(
@@ -316,14 +329,15 @@ class InternSelfAttention(Attention):
             return output, bias
 
         query, key, value, rotary_pos_emb, attn_mask_type, _ = self._adjust_key_value_for_inference(
-            inference_params,
+            inference_context,
             query,
             key,
             value,
             rotary_pos_emb,
             rotary_pos_cos,
             rotary_pos_sin,
-            sequence_len_offset,
+            rotary_pos_cos_sin=rotary_pos_cos_sin,
+            sequence_len_offset=sequence_len_offset,
         )
 
         if packed_seq_params is not None:

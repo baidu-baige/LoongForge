@@ -197,7 +197,7 @@ class Qwen35Model(BaseGPTModel):
 
         if getattr(self, 'mtp', None) is not None:
             for layer in self.mtp.layers:
-                attention = layer.transformer_layer.self_attention
+                attention = layer.mtp_model_layer.self_attention
                 attention.config = deepcopy(attention.config)
                 attention.config.apply_rope_fusion = False
 

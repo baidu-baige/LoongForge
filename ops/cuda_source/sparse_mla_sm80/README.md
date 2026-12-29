@@ -37,8 +37,9 @@ grad_q, grad_kv = flash_mla_sparse_bwd_sm80(
 )
 ```
 
-Not implemented, because the GLM-5 fused path hardcodes them away: `topk_length`,
-`attn_sink`, `window_size`.
+For a zero-valued attention sink, pass the same per-head `attn_sink` logits to
+forward and backward. The returned LSE describes the keys alone. Backward
+returns gradients for Q and KV only. `topk_length` and `window_size` remain unsupported.
 
 Two contracts worth restating:
 

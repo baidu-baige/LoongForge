@@ -149,6 +149,8 @@ class Packer:
         if len(samples) == 0:
             return knapsacks
 
+        original_positions = {id(sample): index for index, sample in enumerate(samples)}
+
         # Sort sample lengths and samples together.
         sorted_lengths, sorted_samples, sorted_img_nums = zip(
             *sorted(zip(lengths, samples, img_nums), key=lambda x: x[0])
@@ -194,6 +196,7 @@ class Packer:
                 sample = sorted_samples.pop(idx)
                 current_knapsack.append(sample)
 
+            current_knapsack.sort(key=lambda sample: original_positions[id(sample)])
             knapsacks.append(current_knapsack)
 
         return knapsacks

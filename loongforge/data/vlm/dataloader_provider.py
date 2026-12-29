@@ -15,6 +15,7 @@ import yaml
 from transformers.utils import PaddingStrategy
 
 from megatron import energon
+from megatron.training.global_vars import get_train_state
 from megatron.core import parallel_state
 from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.models.multimodal import context_parallel
@@ -471,7 +472,7 @@ def get_train_loader(train_ds, collator=None, restore_state=True):
             dp_rank = parallel_state.get_data_parallel_rank()
             data_save_name = get_checkpoint_name(
                 args.dataloader_save,
-                args.iteration,
+                get_train_state().iteration,
                 pipeline_rank=0,  # Only the first pipeline parallel rank stores the dataloader checkpoint.
                 basename=f"train_dataloader_dprank{dp_rank:03d}.pt",
             )

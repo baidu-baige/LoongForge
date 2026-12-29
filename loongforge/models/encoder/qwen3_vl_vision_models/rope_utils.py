@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -21,6 +22,12 @@ if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 logger = logging.getLogger(__name__)
+
+_te_rope_parameters = inspect.signature(te_apply_rotary_pos_emb).parameters.values()
+TE_ROPE_SUPPORTS_MSCALE = any(
+    parameter.name == "mscale" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+    for parameter in _te_rope_parameters
+)
 
 
 def _rotate_half(x: Tensor, rotary_interleaved: bool) -> Tensor:
@@ -97,14 +104,17 @@ def apply_rotary_pos_emb(
     freqs of each token have been computed.
     """
 
-    if config.apply_rope_fusion:
+    if config.apply_rope_fusion and (mscale == 1.0 or TE_ROPE_SUPPORTS_MSCALE):
+        te_kwargs = {}
+        if TE_ROPE_SUPPORTS_MSCALE:
+            te_kwargs["mscale"] = mscale
         return te_apply_rotary_pos_emb(
             t.unsqueeze(1),
             freqs,
             tensor_format="sbhd",
             interleaved=rotary_interleaved,
             fused=True,
-            mscale=mscale,
+            **te_kwargs,
         ).squeeze(1)
 
     return _apply_rotary_pos_emb_bshd(

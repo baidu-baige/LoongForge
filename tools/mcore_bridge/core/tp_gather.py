@@ -7,18 +7,11 @@ TPGather module: Gather state_dicts from all TP ranks to TP rank 0
 This module collects state_dicts from all tensor parallel ranks within
 the same pipeline stage and returns them as a list to TP rank 0.
 """
-import os
 from typing import Dict, List, Optional
 
-from tools.mcore_checkpoint_convert.common.common_checkpoint import EXTRA_DATA, LAYER_PREFIX, MOE_EXPERT, MOE_GROUPED_GEMM_EXPERT, MTP_LAYER_PREFIX, MTP_NAME_PREFIX_FOR_LAYER
+from mcore_checkpoint_convert.common.common_checkpoint import EXTRA_DATA, LAYER_PREFIX, MOE_EXPERT, MOE_GROUPED_GEMM_EXPERT, MTP_LAYER_PREFIX, MTP_NAME_PREFIX_FOR_LAYER
 import torch
 import torch.distributed as dist
-
-# Add project root to path
-project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-if project_root not in os.sys.path:
-    import sys
-    sys.path.insert(0, project_root)
 
 try:
     from megatron.core import parallel_state

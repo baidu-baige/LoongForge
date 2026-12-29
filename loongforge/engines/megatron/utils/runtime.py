@@ -7,7 +7,9 @@
 """utils"""
 
 import os
+import sys
 import torch
+from pathlib import Path
 from typing import Optional
 from importlib.metadata import version
 from packaging.version import Version as PkgVersion
@@ -125,6 +127,61 @@ def get_config_from_file(config_file: str):
     config_name = os.path.splitext(file_name)[0]
 
     return config_dir, config_name
+
+
+def is_hf_checkpoint(load_path: str | None) -> bool:
+    """Check if a checkpoint directory contains Hugging Face model weights."""
+    return load_path is not None and any(
+        os.path.exists(os.path.join(load_path, filename))
+        for filename in (
+            "model.safetensors.index.json",
+            "model.safetensors",
+            "pytorch_model.bin.index.json",
+            "pytorch_model.bin",
+        )
+    )
+
+
+def add_checkpoint_tools_to_path() -> None:
+    """Make LoongForge's source-tree checkpoint tools importable."""
+    tools_dir = Path(__file__).resolve().parents[4] / "tools"
+    if (tools_dir / "mcore_bridge" / "__init__.py").is_file():
+        path = str(tools_dir)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+
+
+def ignore_qwen3_te_extra_state(_module: torch.nn.Module, incompatible_keys) -> None:
+    """Allow missing Transformer Engine metadata from older Qwen3 checkpoints."""
+    te_metadata = (
+        "input_layernorm._extra_state",
+        "pre_mlp_layernorm._extra_state",
+        "enorm._extra_state",
+        "hnorm._extra_state",
+        "eh_proj._extra_state",
+        "output_layernorm._extra_state",
+        "self_attention.q_layernorm._extra_state",
+        "self_attention.k_layernorm._extra_state",
+        "linear_fc1._extra_state",
+        "linear_fc2._extra_state",
+        "final_layernorm._extra_state",
+    )
+    incompatible_keys.missing_keys[:] = [
+        key for key in incompatible_keys.missing_keys if not any(key.endswith(suffix) for suffix in te_metadata)
+    ]
+
+
+def format_memory_stats() -> str:
+    """Report the mean current and peak allocator usage across all ranks."""
+    stats = torch.cuda.memory_stats()
+    allocated_bytes = torch.tensor(
+        [stats["allocated_bytes.all.current"], stats["allocated_bytes.all.peak"]],
+        dtype=torch.float,
+        device="cuda",
+    )
+    torch.distributed.all_reduce(allocated_bytes)
+    current, peak = (allocated_bytes / (torch.distributed.get_world_size() * 1024**2)).tolist()
+    return f" mem-allocated-bytes-avg(MB): {current:.2f} | mem-max-allocated-bytes-avg(MB): {peak:.2f} |"
 
 
 def get_device_arch_version():

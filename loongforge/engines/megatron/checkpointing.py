@@ -30,19 +30,20 @@ from megatron.core.dist_checkpointing.strategies.fully_parallel import (
     FullyParallelLoadStrategyWrapper,
     FullyParallelSaveStrategyWrapper,
 )
-from megatron.core.msc_utils import MultiStorageClientFeature, open_file
+from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.utils import get_torch_version, is_torch_min_version
+from megatron.core.utils import get_torch_version, is_torch_min_version, unwrap_model
 from megatron.core.dist_checkpointing.serialization import get_default_save_sharded_strategy
-from megatron.training import ft_integration, wandb_utils
+from megatron.training import ft_integration
 from megatron.training.async_utils import is_empty_async_queue, schedule_async_save
-from megatron.training.global_vars import get_args
+from megatron.training.global_vars import get_args, get_train_state
 from megatron.training.one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_success
-from megatron.training.utils import append_to_progress_log, is_last_rank, print_rank_0, unwrap_model
+from megatron.training.utils import append_to_progress_log, is_last_rank, print_rank_0
 
 import loongforge.models.factory  # noqa: F401
+from loongforge.engines.megatron import wandb_checkpoint
 from loongforge.models.common.peft.utils import apply_peft_adapter_filter_to_state_dict
 try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
@@ -319,7 +320,7 @@ def read_metadata(tracker_filename):
     iteration = 0
     release = False
 
-    with open_file(tracker_filename, 'r') as f:
+    with maybe_msc.open(tracker_filename, 'r') as f:
         metastring = f.read().strip()
         try:
             iteration = int(metastring)
@@ -375,7 +376,7 @@ def read_tracker_iteration(checkpoints_path: str) -> Optional[tuple]:
         return None
 
     try:
-        with open_file(tracker_filename, 'r') as f:
+        with maybe_msc.open(tracker_filename, 'r') as f:
             metastring = f.read().strip()
     except OSError:
         return None
@@ -906,6 +907,7 @@ def save_checkpoint(
                 )
                 if args.log_progress and args.async_save:
                     append_to_progress_log(
+                        save_dir,
                         f'Saved async local checkpoint\tIteration: {iteration}', barrier=False
                     )
 
@@ -920,9 +922,9 @@ def save_checkpoint(
                     if os.path.exists(
                         tracker_filename
                     ):  # TODO: Make this work with MSC remote paths?
-                        with open_file(tracker_filename, 'r') as f:
+                        with maybe_msc.open(tracker_filename, 'r') as f:
                             prev_iteration = int(f.read().strip())
-                with open_file(tracker_filename, 'w') as f:
+                with maybe_msc.open(tracker_filename, 'w') as f:
                     f.write("release" if release else str(iteration))
                 tensor_rank_to_print = (
                     tensor_rank if tensor_rank is not None else mpu.get_tensor_model_parallel_rank()
@@ -939,6 +941,7 @@ def save_checkpoint(
                 )
                 if args.log_progress and args.async_save:
                     append_to_progress_log(
+                        save_dir,
                         f'Saved async checkpoint\tIteration: {iteration}', barrier=False
                     )
 
@@ -956,6 +959,7 @@ def save_checkpoint(
                         )
                         if args.log_progress:
                             append_to_progress_log(
+                                save_dir,
                                 f'Deleted checkpoint\tIteration: {iteration_to_delete}',
                                 barrier=False,
                             )
@@ -1012,7 +1016,7 @@ def save_checkpoint(
     if not torch.distributed.is_initialized() or is_last_rank():
 
         def wandb_finalize_fn():
-            wandb_utils.on_save_checkpoint_success(
+            wandb_checkpoint.on_save_checkpoint_success(
                 checkpoint_name, get_checkpoint_tracker_filename(save_dir), save_dir, iteration
             )
 
@@ -1139,7 +1143,13 @@ def generate_state_dict(
 
     # Arguments, iteration, and model.
     state_dict = {}
-    state_dict['args'] = args
+    checkpoint_args = Namespace(**vars(args))
+    train_state = get_train_state()
+    if train_state is not None:
+        checkpoint_args.consumed_train_samples = train_state.consumed_train_samples
+        checkpoint_args.skipped_train_samples = train_state.skipped_train_samples
+        checkpoint_args.consumed_valid_samples = train_state.consumed_valid_samples
+    state_dict['args'] = checkpoint_args
     state_dict['checkpoint_version'] = 3.0
     if iteration is not None:
         state_dict['iteration'] = iteration
@@ -1737,6 +1747,7 @@ def load_checkpoint(
         load_arg,
         strict,
         checkpointing_context,
+        skip_load_to_model_and_opt=skip_load_to_model_and_opt,
         peft_class=peft_class,
     )
 
@@ -2034,10 +2045,11 @@ def _load_checkpoint_from_path(
         if 'args' in state_dict and not args.finetune:
             checkpoint_args = state_dict['args']
             check_checkpoint_args(checkpoint_args)
-            args.consumed_train_samples = getattr(checkpoint_args, 'consumed_train_samples', 0)
-            args.skipped_train_samples = getattr(checkpoint_args, 'skipped_train_samples', 0)
-            update_num_microbatches(consumed_samples=args.consumed_train_samples, verbose=True)
-            args.consumed_valid_samples = getattr(checkpoint_args, 'consumed_valid_samples', 0)
+            train_state = get_train_state()
+            train_state.consumed_train_samples = getattr(checkpoint_args, 'consumed_train_samples', 0)
+            train_state.skipped_train_samples = getattr(checkpoint_args, 'skipped_train_samples', 0)
+            update_num_microbatches(consumed_samples=train_state.consumed_train_samples, verbose=True)
+            train_state.consumed_valid_samples = getattr(checkpoint_args, 'consumed_valid_samples', 0)
         else:
             print_rank_0('could not find arguments in the checkpoint ...')
 
@@ -2183,7 +2195,7 @@ def _load_checkpoint_from_path(
 
     # Additional callback for wandb (last rank)
     if not torch.distributed.is_initialized() or is_last_rank():
-        wandb_utils.on_load_checkpoint_success(checkpoint_name, load_dir)
+        wandb_checkpoint.on_load_checkpoint_success(checkpoint_name, load_dir)
 
     torch.cuda.empty_cache()
 
@@ -2225,7 +2237,7 @@ def load_biencoder_checkpoint(
 
     tracker_filename = get_checkpoint_tracker_filename(load_path)
 
-    with open_file(tracker_filename, 'r') as f:
+    with maybe_msc.open(tracker_filename, 'r') as f:
         iteration = int(f.read().strip())
 
     checkpoint_name = get_checkpoint_name(

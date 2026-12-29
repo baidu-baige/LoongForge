@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # This script is used for pre-training DeepSeek-V4 in FP8 mixed precision.
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+# FP8 recipes use the community cuDNN/FlashMLA CSA path by default.
+export USE_MCORE_FUSED=${USE_MCORE_FUSED:-1}
 
 MEGATRON_PATH=${MEGATRON_PATH:-"/workspace/Loong-Megatron"}
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"/workspace/LoongForge"}

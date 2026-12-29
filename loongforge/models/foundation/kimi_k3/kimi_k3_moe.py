@@ -5,8 +5,9 @@
 
 """Kimi K3 latent-MoE extension."""
 
+from copy import copy
+
 import torch
-from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.transformer.moe.moe_layer import MoELayer
 
 from .kimi_k3_ops import RMSNorm, sum_grads_across_tp
@@ -15,70 +16,23 @@ from .kimi_k3_ops import RMSNorm, sum_grads_across_tp
 class KimiK3MoELayer(MoELayer):
     """MCore MoE layer with K3's latent projections and post-combine RMSNorm."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        latent_size = self.config.moe_latent_size
+    def __init__(self, config, *args, **kwargs) -> None:
+        latent_size = config.moe_latent_size
         if not latent_size:
             raise ValueError("Kimi K3 MoE layers require a non-zero moe_latent_size")
-
-        self.fc1_latent_proj = self._latent_linear(
-            self.config.hidden_size, latent_size, self.config.init_method
-        )
-        self.fc2_latent_proj = self._latent_linear(
-            latent_size, self.config.hidden_size, self.config.output_layer_init_method
-        )
+        config = copy(config)
+        config.moe_use_norm_before_up_proj = False
+        super().__init__(config, *args, **kwargs)
+        config.moe_use_norm_before_up_proj = True
         self.routed_expert_norm = RMSNorm(latent_size, self.config.layernorm_epsilon).to(
             device=torch.cuda.current_device(), dtype=self.config.params_dtype
         )
         sum_grads_across_tp(self.routed_expert_norm)
 
-    def _latent_linear(self, input_size: int, output_size: int, init_method) -> TELinear:
-        return TELinear(
-            input_size,
-            output_size,
-            parallel_mode="duplicated",
-            config=self.config,
-            init_method=init_method,
-            bias=self.config.add_bias_linear,
-            skip_bias_add=False,
-            skip_weight_param_allocation=False,
-            is_expert=False,
-        )
-
-    def router_and_preprocess(self, hidden_states: torch.Tensor, input_ids=None):
-        """Route on the residual stream, then project into the latent space.
-
-        Routing has to see the full-width hidden state (the router weight is
-        hidden_size wide), so the projection goes after the router and before
-        dispatch, which also keeps the dispatched payload at latent width.
-        """
-        residual = hidden_states
-        probs, routing_map = self.router(hidden_states, input_ids=input_ids)
-        metadata = self.token_dispatcher.preprocess(routing_map)
-
-        hidden_states, _ = self.fc1_latent_proj(hidden_states)
-        hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
-            hidden_states, probs, metadata
-        )
-        return hidden_states, probs, metadata, residual
-
-    def post_combine(
-        self,
-        output: torch.Tensor,
-        metadata,
-        shared_expert_output: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Normalize the combined routed output before projecting back to hidden size.
-
-        The normalization is applied to the combined result, not per expert, so it
-        cannot be folded into the expert modules.
-        """
-        output = self.token_dispatcher.combine_postprocess(output, metadata)
-        output = self.routed_expert_norm(output)
-        output, _ = self.fc2_latent_proj(output)
-        if shared_expert_output is not None:
-            output = output + shared_expert_output
-        return output
+    @property
+    def fc2_norm(self):
+        """Expose the checkpoint's routed-expert norm at the MCore post-combine site."""
+        return self.routed_expert_norm
 
 
 __all__ = ["KimiK3MoELayer"]

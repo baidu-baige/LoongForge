@@ -16,25 +16,20 @@ from megatron.core.extensions.transformer_engine_spec_provider import TESpecProv
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.models.backends import LocalSpecProvider
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.hyper_connection import native_sinkhorn
 from megatron.core.transformer.moe.experts import SequentialMLP
-from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
 from megatron.core.transformer.moe.router import TopKRouter
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 from megatron.core.utils import get_pg_rank, make_viewless_tensor
 from torch import nn
 
-from .deepseek_v41_attention import DeepseekV41Attention, DeepseekV41AttentionState
+from .deepseek_v41_attention import DeepseekV41Attention, DeepseekV41AttentionState, DeepseekV41RMSNorm
 from .deepseek_v41_engram import DeepseekV41Engram, DeepseekV41NgramHash
-
-
-def _rms_norm(value: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    value_fp32 = value.float()
-    normalized = value_fp32 * torch.rsqrt(value_fp32.square().mean(-1, keepdim=True) + eps)
-    return (normalized * weight.float()).to(value.dtype)
 
 
 class DeepseekV41SwiGLU(nn.Module):
@@ -51,24 +46,12 @@ class DeepseekV41SwiGLU(nn.Module):
 class DeepseekV41SequentialMLP(SequentialMLP):
     """Keep the V4.1 clamp in MCore's sequential expert path."""
 
-    def __init__(self, num_local_experts, config, submodules, pg_collection=None):
+    def __init__(self, num_local_experts, config, submodules, pg_collection=None, name=None):
         # MCore's sequential weighted activation does not pass the clamp value.
         expert_config = copy(config)
         expert_config.use_te_activation_func = True
         submodules.activation_func = DeepseekV41SwiGLU
-        super().__init__(num_local_experts, expert_config, submodules, pg_collection)
-
-
-class DeepseekV41RMSNorm(nn.Module):
-    """FP32 RMS normalization used by the released V4.1 reference."""
-
-    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype = torch.bfloat16):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
-        self.eps = eps
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return _rms_norm(hidden_states, self.weight, self.eps)
+        super().__init__(num_local_experts, expert_config, submodules, pg_collection, name=name)
 
 
 @dataclass(frozen=True)
@@ -93,7 +76,7 @@ class DeepseekV41HyperConnection(nn.Module):
         self.base = nn.Parameter(torch.zeros(width, dtype=torch.float32))
         self.scale = nn.Parameter(torch.ones(3, dtype=torch.float32))
         for parameter in (self.fn, self.base, self.scale):
-            parameter._keep_in_float32 = True
+            mark_keep_in_fp32(parameter)
         config.init_method(self.fn)
 
     def forward(self, hidden_states: torch.Tensor) -> DeepseekV41Mix:
@@ -148,7 +131,7 @@ class DeepseekV41Router(TopKRouter):
             ),
             requires_grad=False,
         )
-        self.bias_vl._keep_in_float32 = True
+        mark_keep_in_fp32(self.bias_vl)
         self._vision_mask = None
 
     def _set_bias_vl(self) -> None:
@@ -159,65 +142,40 @@ class DeepseekV41Router(TopKRouter):
     def set_vision_mask(self, vision_mask: torch.Tensor | None) -> None:
         self._vision_mask = vision_mask
 
-    def routing(self, logits: torch.Tensor, input_ids: torch.Tensor | None = None):
-        del input_ids
-        self._set_bias_vl()
-        sequence_length, batch_size = logits.shape[:2]
-        flat_logits = self.apply_z_loss(logits).reshape(-1, self.config.num_moe_experts)
+    def routing(self, logits, padding_mask=None, input_ids=None, packed_seq_params=None):
         if self.score_function != "sqrtsoftplus":
             raise ValueError(f"DeepSeek-V4.1 requires sqrtsoftplus routing, got {self.score_function!r}")
-        # Keep the released FP32 score and top-k weight path through dispatch.
-        # Casting the weights back to BF16 changes the routed expert sum even
-        # when the selected expert IDs are unchanged.
-        scores = torch.nn.functional.softplus(flat_logits.float()).sqrt()
-        text_bias = (
-            self.expert_bias
-            if self.expert_bias is not None
-            else torch.zeros(self.num_experts, dtype=torch.float32, device=scores.device)
-        )
         vision_mask = self._vision_mask
         self._vision_mask = None
-        if vision_mask is None:
-            selection_bias = text_bias
-        else:
-            if vision_mask.shape != (batch_size, sequence_length):
+        normalize = self.config.norm_topk_prob or self.topk == 1
+        # Use the same dropless top-k for text and mixed batches. Only the
+        # selection bias depends on the modality, in sequence-major order.
+        bias = self.expert_bias
+        if vision_mask is not None:
+            if vision_mask.shape != (logits.size(1), logits.size(0)):
                 raise ValueError("DeepSeek-V4.1 vision routing mask must have shape [batch, sequence]")
-            flat_vision = vision_mask.transpose(0, 1).reshape(-1).bool()
-            selection_bias = torch.where(
-                flat_vision.unsqueeze(-1),
-                self.bias_vl.to(device=scores.device),
-                text_bias.to(device=scores.device),
-            )
-        _, top_indices = torch.topk(scores + selection_bias, k=self.topk, dim=-1)
-        weights = scores.gather(1, top_indices)
-        if self.topk > 1 and self.config.norm_topk_prob:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        if self.config.moe_router_topk_scaling_factor:
-            weights = weights * self.config.moe_router_topk_scaling_factor
-        routing_probs = torch.zeros_like(scores).scatter(1, top_indices, weights)
-        routing_map = torch.zeros_like(scores, dtype=torch.bool).scatter(1, top_indices, True)
-        if self.enable_expert_bias and torch.is_grad_enabled():
-            with torch.no_grad():
-                self.local_tokens_per_expert += routing_map.sum(dim=0)
-        return routing_probs, routing_map
+            self._set_bias_vl()
+            visual = vision_mask.transpose(0, 1).reshape(-1, 1).bool()
+            bias = torch.where(visual, self.bias_vl, bias if bias is not None else 0.0)
 
-
-class DeepseekV41MoELayer(MoELayer):
-    """Existing MCore MoE dispatcher with V4.1 modality-aware routing."""
-
-    def __init__(self, *args, **kwargs):
-        pg_collection = kwargs.get("pg_collection")
-        super().__init__(*args, **kwargs)
-        self.pg_collection = pg_collection
-        self.router = DeepseekV41Router(
-            config=self.config,
-            pg_collection=pg_collection,
-            layer_number=self.layer_number,
-            is_mtp_layer=self.is_mtp_layer,
+        flat_logits = self.apply_z_loss(
+            logits.reshape(-1, self.num_experts),
+            padding_mask=padding_mask.reshape(-1) if padding_mask is not None else None,
+        ).float()
+        scale = self.config.moe_router_topk_scaling_factor
+        probs, routing_map = topk_routing_with_score_function(
+            flat_logits,
+            self.topk,
+            score_function=self.score_function,
+            expert_bias=bias,
+            scaling_factor=scale,
+            training=self.training,
         )
-
-    def set_v41_vision_mask(self, vision_mask: torch.Tensor | None) -> None:
-        self.router.set_vision_mask(vision_mask)
+        if not normalize:
+            # Core always normalizes multiple selected scores.
+            probs = F.softplus(flat_logits).sqrt().masked_fill(~routing_map, 0) * (scale or 1.0)
+        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+        return probs, routing_map
 
 
 class DeepseekV41Block(nn.Module):
@@ -241,8 +199,7 @@ class DeepseekV41Block(nn.Module):
         self.ffn_hc = DeepseekV41HyperConnection(config)
         from .deepseek_v41_layer_spec import get_deepseek_v41_moe_spec
 
-        self.mlp = build_module(
-            get_deepseek_v41_moe_spec(config, backend),
+        self.mlp = get_deepseek_v41_moe_spec(config, backend)(
             config=config,
             layer_number=layer_idx + 1,
             pg_collection=pg_collection,
@@ -255,6 +212,7 @@ class DeepseekV41Block(nn.Module):
             DeepseekV41Engram(
                 config,
                 layer_idx,
+                backend,
                 process_group=engram_owner_group,
             )
             if config.engram_enabled and layer_idx in config.engram_layer_ids
@@ -310,7 +268,7 @@ class DeepseekV41Block(nn.Module):
                 local_length = mlp_input.shape[0]
                 start = get_pg_rank(self.pg_collection.tp) * local_length
                 image_mask = image_mask[:, start : start + local_length]
-        self.mlp.set_v41_vision_mask(image_mask)
+        self.mlp.router.set_vision_mask(image_mask)
         mlp_output, mlp_bias = self.mlp(
             mlp_input,
             input_ids=None,
@@ -733,7 +691,7 @@ class DeepseekV41DecoderBlock(nn.Module):
             hidden_states = self.layers[-1].attn_hc.collapse(hidden_states, pre_mix)
             if self.final_layernorm is not None:
                 hidden_states = self.final_layernorm(hidden_states)
-            output = hidden_states.transpose(0, 1).float().contiguous()
+            output = hidden_states.transpose(0, 1).contiguous()
         if sequence_parallel:
             output = tensor_parallel.scatter_to_sequence_parallel_region(
                 output,

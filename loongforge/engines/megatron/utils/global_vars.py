@@ -17,13 +17,13 @@ from loongforge.training import TrainingPhase
 
 
 if TYPE_CHECKING:
-    from megatron.core.datasets.megatron_tokenizer import MegatronLegacyTokenizer
+    from megatron.core.tokenizers import MegatronTokenizerBase
 
     from loongforge.data.chat_templates.template import ChatTemplate
 
 
 _GLOBAL_CHAT_TEMPLATE: Optional["ChatTemplate"] = None
-_GLOBAL_LOONGFORGE_TOKENIZER: Optional["MegatronLegacyTokenizer"] = None
+_GLOBAL_LOONGFORGE_TOKENIZER: Optional["MegatronTokenizerBase"] = None
 _GLOBAL_MODEL_CONFIG = None
 _GLOBAL_HYDRA_CONFIG = None
 _GLOBAL_DATA_CONFIG = None
@@ -88,6 +88,9 @@ def set_loongforge_extra_global_vars(args, build_tokenizer=True) -> None:
 
 def _build_chat_template(args) -> Optional["ChatTemplate"]:
     """Build the chat template."""
+    if args.training_phase != TrainingPhase.SFT or args.chat_template is None:
+        return None
+
     # Lazy import to avoid a circular import with the chat template registry.
     from loongforge.data.chat_templates.template import (
         ChatTemplate,
@@ -95,28 +98,19 @@ def _build_chat_template(args) -> Optional["ChatTemplate"]:
         load_chat_template_kwargs,
     )
 
-    if args.training_phase == TrainingPhase.SFT and args.chat_template is not None:
-        global _GLOBAL_CHAT_TEMPLATE
-        _ensure_var_is_not_initialized(_GLOBAL_CHAT_TEMPLATE, "loongforge-chat-template")
-        _GLOBAL_CHAT_TEMPLATE = ChatTemplate.from_name(args.chat_template)
-        assert (
-            _GLOBAL_CHAT_TEMPLATE is not None
-        ), f"chat_template {args.chat_template} not supported."
-        raw_kwargs = getattr(args, "chat_template_kwargs", None)
-        if raw_kwargs is not None:
-            if not isinstance(_GLOBAL_CHAT_TEMPLATE, HFChatTemplate):
-                raise ValueError(
-                    "--chat-template-kwargs is only supported with HF chat templates"
-                )
-            _GLOBAL_CHAT_TEMPLATE.chat_template_kwargs = load_chat_template_kwargs(
-                raw_kwargs
-            )
-        return _GLOBAL_CHAT_TEMPLATE
-
-    return None
+    global _GLOBAL_CHAT_TEMPLATE
+    _ensure_var_is_not_initialized(_GLOBAL_CHAT_TEMPLATE, "loongforge-chat-template")
+    _GLOBAL_CHAT_TEMPLATE = ChatTemplate.from_name(args.chat_template)
+    assert _GLOBAL_CHAT_TEMPLATE is not None, f"chat_template {args.chat_template} not supported."
+    raw_kwargs = args.chat_template_kwargs
+    if raw_kwargs is not None:
+        if not isinstance(_GLOBAL_CHAT_TEMPLATE, HFChatTemplate):
+            raise ValueError("--chat-template-kwargs is only supported with HF chat templates")
+        _GLOBAL_CHAT_TEMPLATE.chat_template_kwargs = load_chat_template_kwargs(raw_kwargs)
+    return _GLOBAL_CHAT_TEMPLATE
 
 
-def _build_tokenizer(args) -> Optional["MegatronLegacyTokenizer"]:
+def _build_tokenizer(args) -> "MegatronTokenizerBase":
     """Initialize tokenizer."""
     global _GLOBAL_LOONGFORGE_TOKENIZER
     _ensure_var_is_not_initialized(_GLOBAL_LOONGFORGE_TOKENIZER, "loongforge-tokenizer")
@@ -124,7 +118,7 @@ def _build_tokenizer(args) -> Optional["MegatronLegacyTokenizer"]:
     return _GLOBAL_LOONGFORGE_TOKENIZER
 
 
-def get_tokenizer() -> Optional["MegatronLegacyTokenizer"]:
+def get_tokenizer() -> "MegatronTokenizerBase":
     """Return tokenizer."""
     _ensure_var_is_initialized(_GLOBAL_LOONGFORGE_TOKENIZER, "loongforge-tokenizer")
     return _GLOBAL_LOONGFORGE_TOKENIZER

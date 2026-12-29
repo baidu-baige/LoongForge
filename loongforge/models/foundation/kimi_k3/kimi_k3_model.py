@@ -32,6 +32,7 @@ class KimiK3Model(BaseGPTModel):
     """K3 model wrapper using the standard LoongForge GPT training entrypoint."""
 
     config_class = KimiK3Config
+    supports_chunkpipe = True
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Propagate K3's process groups through the generic checkpoint walk."""

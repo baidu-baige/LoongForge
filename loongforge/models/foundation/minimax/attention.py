@@ -67,6 +67,9 @@ class MinimaxSelfAttention(Attention):
         attn_mask_type=AttnMaskType.padding,
         cp_comm_type: str=None,
         pg_collection: ProcessGroupCollection=None,
+        pp_layer_offset: int | None = None,
+        is_mtp_layer: bool = False,
+        name: str | None = None,
     ):
         super().__init__(
             config=config,
@@ -76,6 +79,9 @@ class MinimaxSelfAttention(Attention):
             attention_type="self",
             cp_comm_type=cp_comm_type,
             pg_collection=pg_collection,
+            pp_layer_offset=pp_layer_offset,
+            is_mtp_layer=is_mtp_layer,
+            name=name,
         )
         self.linear_qkv = build_module(
             submodules.linear_qkv,
@@ -182,10 +188,12 @@ class MinimaxSelfAttention(Attention):
                 "TP",
             )
 
-    def get_query_key_value_tensors(self, hidden_states, key_value_states=None, split_qkv=True):
+    def get_query_key_value_tensors(self, hidden_states, key_value_states=None, split_qkv=True, output_gate=False):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
         """
+        if output_gate:
+            raise ValueError("MiniMax uses a QKV projection without an output gate.")
         # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
         mixed_qkv, _ = self.linear_qkv(hidden_states)
 

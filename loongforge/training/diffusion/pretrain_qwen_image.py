@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 
 from loongforge.data.diffusion.latent_dataset import TensorDataset
 from loongforge.models.factory import get_model_provider
+from loongforge.models.diffusion import qwen_image  # noqa: F401 - registers the provider
 from loongforge.engines.megatron.runner import MegatronTrainer
 from loongforge.training import TrainingPhase
 from loongforge.training.trainer_builder import register_model_trainer

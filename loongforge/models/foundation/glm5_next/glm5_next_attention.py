@@ -77,6 +77,21 @@ def _sp_select_local(value: torch.Tensor, sp_context):
     return value.chunk(tp_size, dim=0)[tp_rank].contiguous()
 
 
+def _packed_document_ranges(packed_seq_params):
+    ranges = getattr(packed_seq_params, "_glm_document_ranges", None)
+    if ranges is None:
+        logical = packed_seq_params.cu_seqlens_q.tolist()
+        padded = packed_seq_params.cu_seqlens_q_padded
+        starts = logical if padded is None else padded.tolist()
+        ranges = tuple(
+            (start, start + end - begin)
+            for start, begin, end in zip(starts[:-1], logical[:-1], logical[1:], strict=True)
+            if end > begin
+        )
+        packed_seq_params._glm_document_ranges = ranges
+    return ranges
+
+
 def l2norm(tensor: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     return tensor / torch.sqrt((tensor * tensor).sum(dim=dim, keepdim=True) + eps)
 
@@ -214,6 +229,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        packed_seq_params=None,
         **kwargs,
     ) -> tuple[torch.Tensor, None]:
         hidden_states, sp_context = _sp_reconstruct(hidden_states, self.tp_group)
@@ -223,6 +239,16 @@ class Glm5NextTextLinearAttention(nn.Module):
             attention_mask, _ = _cp_reconstruct(attention_mask, self.cp_group, 1)
         if attention_mask is not None:
             hidden_states = hidden_states * attention_mask[:, :, None].to(hidden_states.dtype)
+        if packed_seq_params is None:
+            output = self._forward_sequence(hidden_states)
+        else:
+            output = torch.zeros_like(hidden_states)
+            for start, end in _packed_document_ranges(packed_seq_params):
+                output[:, start:end] = self._forward_sequence(hidden_states[:, start:end])
+        output = _cp_select_local(output, cp_context, 1).transpose(0, 1).contiguous()
+        return _sp_select_local(output, sp_context), None
+
+    def _forward_sequence(self, hidden_states):
         batch_size, sequence_length = hidden_states.shape[:2]
         hidden_shape = (batch_size, sequence_length, self.num_heads, self.head_dim)
         query = self._conv(self.q_proj, self.q_conv1d, hidden_states).view(hidden_shape)
@@ -241,10 +267,7 @@ class Glm5NextTextLinearAttention(nn.Module):
         output = chunk_kimi_delta_attention(query, key, value, decay, beta)
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(hidden_shape)
         output = self.o_norm(output, gate).reshape(batch_size, sequence_length, -1)
-        output = self.o_proj(output)
-        output = _cp_select_local(output, cp_context, 1).transpose(0, 1).contiguous()
-        output = _sp_select_local(output, sp_context)
-        return output, None
+        return self.o_proj(output)
 
 
 class KPoolDSAIndexer(DSAIndexer):
@@ -256,8 +279,7 @@ class KPoolDSAIndexer(DSAIndexer):
         self.always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
-        # forward() runs under @torch.no_grad() and outputs discrete indices, so
-        # indexer parameters never receive gradients under DDP grad-reduce overlap.
+        # The no-grad forward emits discrete indices, so DDP must skip these parameters.
         self.requires_grad_(False)
 
     def _pooled_states(self, packed_states: torch.Tensor):
@@ -296,9 +318,9 @@ class KPoolDSAIndexer(DSAIndexer):
         attention_mask: torch.Tensor,
         packed_seq_params=None,
     ) -> torch.Tensor:
-        if packed_seq_params is not None:
-            raise NotImplementedError("GLM-5.3 K-pool indexer does not support packed sequences")
-        query, key, weights = self.forward_before_topk(x, qr, packed_seq_params)
+        if qr.ndim == 2:
+            qr = qr.unsqueeze(1)
+        query, key, weights = self.forward_before_topk(x, qr)
         hidden_states = x
         if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
             hidden_states = gather_from_sequence_parallel_region(
@@ -314,6 +336,20 @@ class KPoolDSAIndexer(DSAIndexer):
         hidden_states = hidden_states.transpose(0, 1).contiguous()
         if attention_mask.shape[1] != hidden_states.shape[1]:
             attention_mask, _ = _cp_reconstruct(attention_mask, self.pg_collection.cp, 1)
+        if packed_seq_params is None:
+            return self._score_sequence(query, key, weights, hidden_states, attention_mask)
+
+        width = self.index_topk + (self.index_kpool - 1 if self.always_select_tail else 0)
+        indices = torch.full((*attention_mask.shape, width), -1, device=x.device, dtype=torch.long)
+        for start, end in _packed_document_ranges(packed_seq_params):
+            selected = self._score_sequence(
+                query[:, start:end], key[:, start:end], weights[:, start:end],
+                hidden_states[:, start:end], attention_mask[:, start:end],
+            )
+            indices[:, start:end] = torch.where(selected >= 0, selected + start, -1)
+        return indices
+
+    def _score_sequence(self, query, key, weights, hidden_states, attention_mask):
         batch_size, sequence_length = hidden_states.shape[:2]
         gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
         packed = torch.cat([key, gate_scores, attention_mask.to(key.dtype)[..., None]], dim=-1)
@@ -394,14 +430,13 @@ class KPoolDSAttention(DSAttention):
         )
         self.pg_collection = pg_collection
         self.skip_topk = not use_indexer
-        self.index_share = any(kind == "shared" for kind in config.indexer_types)
+        self.index_share = not is_mtp_layer and "shared" in config.indexer_types
         if self.skip_topk:
             self.indexer = None
             layer_index = self.layer_number - 1
             source_index = max(
-                index
-                for index, kind in enumerate(config.indexer_types[:layer_index])
-                if kind == "full"
+                index for index in range(layer_index)
+                if config.layer_types[index] == "deepseek_sparse_attention" and config.indexer_types[index] == "full"
             )
             self.source_layer = source_index + 1
 
@@ -436,6 +471,9 @@ class KPoolDSAttention(DSAttention):
     ) -> torch.Tensor:
         if attention_bias is not None:
             raise ValueError("GLM-5.3 sparse attention does not accept attention bias")
+        thd_layout = query.ndim == 3
+        if thd_layout:
+            query, key, value = (tensor.unsqueeze(1) for tensor in (query, key, value))
         query, cp_context = _cp_reconstruct(query, self.pg_collection.cp, 0)
         key, _ = _cp_reconstruct(key, self.pg_collection.cp, 0)
         value, _ = _cp_reconstruct(value, self.pg_collection.cp, 0)
@@ -455,11 +493,14 @@ class KPoolDSAttention(DSAttention):
             topk = holder[self.source_layer]
         else:
             topk = self.indexer(x, qr, attention_mask, packed_seq_params)
-            if holder is not None:
+            if self.index_share and holder is not None:
                 holder[self.layer_number] = topk
         safe_topk = self._replace_invalid_indices(topk, sequence_length)
         output = unfused_dsa_fn(query, key, value, safe_topk, self.softmax_scale)
-        return _cp_select_local(output, cp_context, 0)
+        output = _cp_select_local(output, cp_context, 0)
+        if thd_layout:
+            output = output.squeeze(1)
+        return output
 
 def initialize_kda(module: Glm5NextTextLinearAttention) -> None:
     nn.init.zeros_(module.A_log)

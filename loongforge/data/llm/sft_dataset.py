@@ -238,7 +238,9 @@ class SFTDatasetConfig(BlendedHuggingFaceDatasetConfig):
 
     def __post_init__(self) -> None:
         self._setup_default_dataset()
+        super().__post_init__()
 
+    def validate(self) -> None:
         assert (
             self.dataset_config_file is not None
         ), "dataset_config_file must be provided"
@@ -248,7 +250,7 @@ class SFTDatasetConfig(BlendedHuggingFaceDatasetConfig):
         if self.train_on_prompt and self.chat_template.efficient_eos:
             raise ValueError("Current template does not support `train_on_prompt`.")
 
-        super().__post_init__()
+        super().validate()
 
 
 class SFTDataset(HuggingFaceDataset):
