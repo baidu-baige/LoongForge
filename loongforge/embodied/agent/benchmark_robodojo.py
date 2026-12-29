@@ -146,6 +146,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--max-tokens", str(args.max_tokens)])
     if args.reasoning_effort is not None:
         argv.extend(["--reasoning-effort", args.reasoning_effort])
+    if getattr(args, "free_routing", False):
+        argv.append("--free-routing")
+    if getattr(args, "episode_triage", False):
+        argv.append("--episode-triage")
+        if getattr(args, "triage_effort", None) is not None:
+            argv.extend(["--triage-effort", str(args.triage_effort)])
+        if getattr(args, "triage_low_effort", None) is not None:
+            argv.extend(["--triage-low-effort", str(args.triage_low_effort)])
+        if getattr(args, "triage_medium_effort", None) is not None:
+            argv.extend(["--triage-medium-effort", str(args.triage_medium_effort)])
+        if getattr(args, "triage_high_effort", None) is not None:
+            argv.extend(["--triage-high-effort", str(args.triage_high_effort)])
+        if getattr(args, "no_triage_escalate", False):
+            argv.append("--no-triage-escalate")
     if args.robodojo_root:
         argv.extend(["--robodojo-root", args.robodojo_root])
     if args.depth:
@@ -242,6 +256,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--temperature", type=float, default=None)
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--reasoning-effort", default=None)
+    p_run.add_argument("--free-routing", action="store_true")
+    p_run.add_argument("--episode-triage", action="store_true")
+    p_run.add_argument("--triage-effort", default="low")
+    p_run.add_argument("--triage-low-effort", default="low")
+    p_run.add_argument("--triage-medium-effort", default="medium")
+    p_run.add_argument("--triage-high-effort", default="")
+    p_run.add_argument("--no-triage-escalate", action="store_true")
     p_run.add_argument("--depth", action="store_true", help="enable metric depth + pixel_to_world")
     p_run.add_argument("--no-random", action="store_true", help="exclude *_random Generalization variants")
     p_run.add_argument(

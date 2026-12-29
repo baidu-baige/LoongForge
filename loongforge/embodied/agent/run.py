@@ -209,6 +209,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--reasoning-effort", default=None, help="sent as reasoning.effort or extra_body.reasoning_effort")
     parser.add_argument(
+        "--free-routing",
+        action="store_true",
+        help="replace hardcoded task-type VLA skip rules with capability-profile autonomous routing",
+    )
+    parser.add_argument(
+        "--episode-triage",
+        action="store_true",
+        help="run isolated 1-shot pre-episode triage to lock reasoning_effort tier and start_mode per episode",
+    )
+    parser.add_argument(
+        "--triage-effort",
+        default="low",
+        help="reasoning_effort used for the 1-shot episode triage call itself (default: low)",
+    )
+    parser.add_argument(
+        "--triage-low-effort",
+        default="low",
+        help="concrete API reasoning_effort mapped to the low difficulty tier (default: low; e.g. none or low)",
+    )
+    parser.add_argument(
+        "--triage-medium-effort",
+        default="medium",
+        help="concrete API reasoning_effort mapped to the medium difficulty tier (default: medium)",
+    )
+    parser.add_argument(
+        "--triage-high-effort",
+        default="",
+        help="concrete API reasoning_effort mapped to the high difficulty tier (default: '' = omit for native unrestricted thinking)",
+    )
+    parser.add_argument(
+        "--no-triage-escalate",
+        action="store_true",
+        help="disable one-way anomaly escalation to high effort during episode triage",
+    )
+    parser.add_argument(
         "--stream", action="store_true", help="stream chat completions (for gateways that drop slow idle requests)"
     )
     parser.add_argument(
@@ -263,6 +298,19 @@ def main(argv=None) -> None:
         }
     if segmenter is not None and args.mode in ("pose", "hier"):
         planner_options["segmenter"] = segmenter
+    if args.mode in ("pose", "hier"):
+        if args.free_routing:
+            planner_options["free_routing"] = True
+        if args.episode_triage:
+            from loongforge.embodied.agent.planners.triage import EpisodeTriagePolicy
+
+            planner_options["episode_triage"] = EpisodeTriagePolicy(
+                triage_effort=args.triage_effort,
+                low_effort=args.triage_low_effort,
+                medium_effort=args.triage_medium_effort,
+                high_effort=args.triage_high_effort,
+                escalate_on_anomaly=not args.no_triage_escalate,
+            )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

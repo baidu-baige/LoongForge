@@ -20,6 +20,7 @@ from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
 if TYPE_CHECKING:
+    from loongforge.embodied.agent.planners.triage import EpisodeTriagePolicy
     from loongforge.embodied.agent.vla import VLAPolicyClient
 
 
@@ -92,12 +93,16 @@ class ToolCallPlanner:
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
         segmenter: Optional[SegmenterClient] = None,
+        episode_triage: Optional[EpisodeTriagePolicy] = None,
+        free_routing: bool = False,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
         self.segmenter = segmenter
+        self.episode_triage = episode_triage
+        self.free_routing = bool(free_routing or episode_triage is not None)
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -114,7 +119,10 @@ class ToolCallPlanner:
 
             if not is_bimanual:
                 raise ValueError("Hier mode requires a bimanual embodiment")
-            factory = partial(factory or HierBimanualToolset, vla_policies=self.vla_policies)
+            hier_kwargs: Dict[str, Any] = {"vla_policies": self.vla_policies}
+            if self.free_routing and factory is None:
+                hier_kwargs["free_routing"] = True
+            factory = partial(factory or HierBimanualToolset, **hier_kwargs)
         if factory is not None or is_bimanual:
             perception_options = {"segmenter": self.segmenter} if self.segmenter is not None else {}
             toolset: Any = (factory or BimanualPoseToolset)(
@@ -124,20 +132,44 @@ class ToolCallPlanner:
             toolset = PoseToolset(embodiment, initial_obs)
         toolkit = Toolkit(toolset.tools(), recorder)
         advancing = {item.name for item in toolkit.list_tools() if item.advances}
-        recorder.meta(
-            {
-                "suite": spec.suite,
-                "task": spec.task,
-                "init_idx": spec.init_idx,
-                "step_limit": initial_obs.step_limit,
-                "instruction": initial_obs.instruction,
-                "mode": self.mode,
-                "model": self.llm.config.model,
-                "record_sys1": recorder.record_sys1,
-                "tools": toolkit.openai_tools(),
-            }
-        )
-        init_msg = self._frames_message(toolset, toolset.obs, recorder, "Initial observation.")
+        triage_decision = None
+        active_tier: Optional[str] = None
+        active_effort: Optional[str] = None
+        if self.episode_triage is not None:
+            policies_map = getattr(toolset, "vla_policies", None) or getattr(toolset, "_policies", None)
+            triage_decision = self.episode_triage.run_triage(
+                self.llm,
+                toolset.obs,
+                policies=policies_map,
+            )
+            active_tier = triage_decision.tier
+            active_effort = triage_decision.reasoning_effort
+
+        meta_payload: Dict[str, Any] = {
+            "suite": spec.suite,
+            "task": spec.task,
+            "init_idx": spec.init_idx,
+            "step_limit": initial_obs.step_limit,
+            "instruction": initial_obs.instruction,
+            "mode": self.mode,
+            "model": self.llm.config.model,
+            "record_sys1": recorder.record_sys1,
+            "tools": toolkit.openai_tools(),
+        }
+        if triage_decision is not None:
+            meta_payload["triage"] = triage_decision.to_dict()
+        recorder.meta(meta_payload)
+        init_header = "Initial observation."
+        if triage_decision is not None and self.episode_triage is not None:
+            tool_names = {item.name for item in toolkit.list_tools()}
+            guidance = self.episode_triage.format_initial_guidance(
+                triage_decision,
+                has_vla=bool(policies_map),
+                has_locate=("locate" in tool_names),
+            )
+            if guidance:
+                init_header = f"Initial observation.\n{guidance}"
+        init_msg = self._frames_message(toolset, toolset.obs, recorder, init_header)
         latest_frames = self._extract_frame_paths(init_msg)
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": toolset.system_prompt()},
@@ -167,17 +199,23 @@ class ToolCallPlanner:
                 )
                 llm_started = time.perf_counter()
                 try:
-                    reply = self.llm.chat(messages, toolkit.openai_tools())
+                    if active_effort is not None:
+                        reply = self.llm.chat(messages, toolkit.openai_tools(), reasoning_effort=active_effort)
+                    else:
+                        reply = self.llm.chat(messages, toolkit.openai_tools())
                 except LLMError as exc:
                     end_reason, error = "llm_error", str(exc)
                     break
                 llm_elapsed = round(time.perf_counter() - llm_started, 3)
-                turn_llm_usage = {
+                turn_llm_usage: Dict[str, Any] = {
                     "prompt_tokens": int(getattr(self.llm.usage, "prompt_tokens", 0)) - usage_before[0],
                     "completion_tokens": int(getattr(self.llm.usage, "completion_tokens", 0)) - usage_before[1],
                     "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)) - usage_before[2],
                     "llm_seconds": llm_elapsed,
                 }
+                if active_effort is not None:
+                    turn_llm_usage["reasoning_effort"] = active_effort
+                    turn_llm_usage["effort_tier"] = active_tier
                 raw_calls = _merge_parallel_move_eef(reply["tool_calls"]) if reply["tool_calls"] else []
                 assistant: Dict[str, Any] = {"role": "assistant", "content": reply["content"] or None}
                 if reply.get("reasoning_content"):
@@ -259,6 +297,32 @@ class ToolCallPlanner:
                             "seconds": round(time.perf_counter() - call_started, 3),
                         }
                     )
+                    if (
+                        self.episode_triage is not None
+                        and triage_decision is not None
+                        and active_tier is not None
+                    ):
+                        trigger = self.episode_triage.should_escalate(
+                            active_tier,
+                            triage_decision.start_mode,
+                            call["name"],
+                            result_data,
+                        )
+                        if trigger is not None:
+                            prev_tier, prev_effort = active_tier, active_effort
+                            active_tier = "high"
+                            active_effort = self.episode_triage.effort_for_tier("high")
+                            triage_decision.escalations.append(
+                                {
+                                    "turn_idx": tool_turn_idx,
+                                    "tool": call["name"],
+                                    "trigger": trigger,
+                                    "from_tier": prev_tier,
+                                    "from_effort": prev_effort,
+                                    "to_tier": active_tier,
+                                    "to_effort": active_effort,
+                                }
+                            )
                     tool_turn_idx += 1
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result_data)})
                     recorder.transcript(messages[-1])
@@ -335,6 +399,7 @@ class ToolCallPlanner:
                 )
                 if self.llm.usage.prompt_tokens > 0
                 else 0.0,
+                **({"triage": triage_decision.to_dict()} if triage_decision is not None else {}),
             },
         )
 
