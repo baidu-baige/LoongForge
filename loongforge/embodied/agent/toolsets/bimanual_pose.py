@@ -282,6 +282,11 @@ class BimanualPoseToolset:
             intrinsic, cam2world = self._camera_model(camera)
         except ValueError as exc:
             return None, "table_plane_rgb", None, str(exc)
+        table_z = getattr(self.embodiment, "table_z", None) if self.align_monocular_depth else None
+        if self.align_monocular_depth and table_z is None:
+            entry = (None, "table_plane_rgb", None, None)
+            self._depth_cache[camera] = entry
+            return entry
         fov_x = fov_x_from_intrinsic(intrinsic, int(frame.rgb.shape[1]))
         try:
             raw_depth = self.depth_estimator.estimate(frame.rgb, fov_x=fov_x)
@@ -290,14 +295,15 @@ class BimanualPoseToolset:
         depth = raw_depth
         scale: Optional[float] = None
         if self.align_monocular_depth:
-            table_z = getattr(self.embodiment, "table_z", None)
-            if table_z is not None:
-                aligned, s, applied = perception.align_depth_to_table(
-                    raw_depth, intrinsic, cam2world, float(table_z)
-                )
-                if applied:
-                    depth = aligned
-                    scale = s
+            aligned, s, applied = perception.align_depth_to_table(
+                raw_depth, intrinsic, cam2world, float(table_z)
+            )
+            if not applied:
+                entry = (None, "table_plane_rgb", None, None)
+                self._depth_cache[camera] = entry
+                return entry
+            depth = aligned
+            scale = s
         enriched = replace(frame, depth=depth, intrinsic=intrinsic, cam2world=cam2world)
         entry = (enriched, "monocular_depth", scale, None)
         self._depth_cache[camera] = entry
@@ -450,7 +456,7 @@ class BimanualPoseToolset:
         }
         if depth_scale is not None:
             payload["depth_scale"] = depth_scale
-        elif mode == "monocular_depth" and self.align_monocular_depth:
+        elif mode == "table_plane_rgb" and self.depth_estimator is not None and self.align_monocular_depth:
             payload["depth_calibrated"] = False
         return ToolResult(payload)
 
@@ -560,6 +566,8 @@ class BimanualPoseToolset:
             meta["mode"] = mode
             if depth_scale is not None:
                 meta["depth_scale"] = depth_scale
+        elif self.depth_estimator is not None and self.align_monocular_depth:
+            meta["depth_calibrated"] = False
         if len(pool) > 1:
             meta["candidates"] = [
                 {"score": round(float(sc), 3), "center": [round(float(v), 4) for v in m["center"]]}
@@ -737,14 +745,22 @@ class BimanualPoseToolset:
         if depth_err is not None:
             return ToolResult({"error": depth_err})
         target_frame = depth_frame if depth_frame is not None else self.obs.cameras[camera]
+        if target_frame.depth is None:
+            return ToolResult(
+                {
+                    "error": (
+                        "monocular depth unavailable on this view: tabletop not visible for calibration; "
+                        "retry with camera='cam_head'"
+                    ),
+                    "depth_calibrated": False,
+                }
+            )
         points = perception.pixel_to_world(target_frame, pixels)
         payload: Dict[str, Any] = {"points": [{"pixel": p, "xyz": xyz} for p, xyz in zip(pixels, points)]}
         if mode == "monocular_depth":
             payload["mode"] = mode
             if depth_scale is not None:
                 payload["depth_scale"] = depth_scale
-            elif self.align_monocular_depth:
-                payload["depth_calibrated"] = False
         return ToolResult(payload)
 
     @tool

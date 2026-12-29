@@ -402,3 +402,68 @@ def test_monocular_depth_unaligned_native_precedence_errors_and_hier() -> None:
     assert args.depth_endpoint == "http://127.0.0.1:8798"
     assert args.no_depth_table_align is True
     assert args.expose_pixel_to_world is True
+
+
+def test_monocular_depth_rejects_uncalibrated_view() -> None:
+    K, c2w, gt_depth, bowl_mask = _make_camera_setup()
+    # Replace depth with constant so log-ratio tabletop calibration fails (applied=False),
+    # while the camera still sees the tabletop for table_plane_rgb fallback.
+    bad_depth = np.full_like(gt_depth, 0.01, dtype=np.float32)
+
+    emb = _FakeBimanualEmbodiment(K, c2w)
+    depth_client = _FakeDepthClient(bad_depth)
+    ts = BimanualPoseToolset(
+        emb,
+        emb.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=depth_client,
+        align_monocular_depth=True,
+        expose_pixel_to_world=True,
+    )
+
+    # locate refuses uncalibrated monocular depth and falls back to table_plane_rgb
+    loc = ts.locate("bowl").data
+    assert loc["mode"] == "table_plane_rgb"
+    assert loc["depth_calibrated"] is False
+    assert len(depth_client.calls) == 1
+
+    # pixel_to_world returns explicit error instead of uncalibrated 3D coordinates (and reuses cache)
+    p2w = ts.pixel_to_world("cam_head", [[60, 80]]).data
+    assert "error" in p2w
+    assert p2w["depth_calibrated"] is False
+    assert len(depth_client.calls) == 1
+
+    # move_eef(ground_query) also falls back cleanly instead of moving to uncalibrated raw depth
+    mv = ts.move_eef(ground_arm="left", ground_query="bowl", ground_offset=[0.0, 0.0, 0.05]).data
+    assert mv["grounded"].get("mode") != "monocular_depth"
+    assert mv["grounded"]["depth_calibrated"] is False
+
+    # Embodiment without table_z skips depth HTTP call when alignment is required
+    emb_no_tbl = _FakeBimanualEmbodiment(K, c2w)
+    emb_no_tbl.table_z = None  # type: ignore[assignment]
+    depth_skip = _FakeDepthClient(gt_depth)
+    ts_no_tbl = BimanualPoseToolset(
+        emb_no_tbl,
+        emb_no_tbl.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=depth_skip,
+        align_monocular_depth=True,
+        expose_pixel_to_world=True,
+    )
+    assert "error" in ts_no_tbl.locate("bowl").data
+    p2w_no_tbl = ts_no_tbl.pixel_to_world("cam_head", [[60, 80]]).data
+    assert "error" in p2w_no_tbl and p2w_no_tbl["depth_calibrated"] is False
+    assert depth_skip.calls == []
+
+    # Explicit --no-depth-table-align still allows raw monocular depth
+    emb_raw = _FakeBimanualEmbodiment(K, c2w)
+    ts_raw = BimanualPoseToolset(
+        emb_raw,
+        emb_raw.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=_FakeDepthClient(gt_depth),
+        align_monocular_depth=False,
+        expose_pixel_to_world=True,
+    )
+    assert ts_raw.locate("bowl").data["mode"] == "monocular_depth"
+    assert ts_raw.pixel_to_world("cam_head", [[60, 80]]).data["mode"] == "monocular_depth"
