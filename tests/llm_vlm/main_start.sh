@@ -11,17 +11,12 @@ export WORLD_SIZE=${WORLD_SIZE:-1}
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 
 # Resume settings (optional)
+: "${PFS_PATH:?PFS_PATH is required}"
+: "${TRAINING_LOG_PATH:?TRAINING_LOG_PATH is required}"
+: "${LOONGFORGE_PATH:?LOONGFORGE_PATH is required}"
+: "${MEGATRON_PATH:?MEGATRON_PATH is required}"
+
 if [ -z "${RESUME_STATE_FILE}" ]; then
-    COMMON_YAML="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configs/common.yaml"
-    TRAINING_LOG_PATH=""
-    PFS_PATH=""
-    if [ -f "${COMMON_YAML}" ]; then
-        PFS_PATH=$(awk -F': *' '$1=="pfs_path" {print $2}' "${COMMON_YAML}")
-        TRAINING_LOG_PATH=$(awk -F': *' '$1=="training_log_path" {print $2}' "${COMMON_YAML}")
-    fi
-    if [ -n "${PFS_PATH}" ] && [[ "${TRAINING_LOG_PATH}" == *"$pfs_path"* ]]; then
-        TRAINING_LOG_PATH=${TRAINING_LOG_PATH//\$pfs_path/${PFS_PATH}}
-    fi
     export RESUME_STATE_FILE="${TRAINING_LOG_PATH}/e2e_resume_state.json"
 fi
 
@@ -30,32 +25,32 @@ export RESUME_POLICY=${RESUME_POLICY:-skip_completed}
 node_nums=1
 gpu_nums=8
 
-# Mode 1: Run one/multiple/all models under tests/configs (space-separated; all models: model_names="")
+# Mode 1: Run one/multiple/all models under tests/llm_vlm/configs (space-separated; all models: model_names="")
 # model_names="qwen3_14b" 
 # model_names="deepseek_v2_lite llama3_8b qwen3_14b"  
 model_names=""                                                   
 optional_subdir=""
 include_optional=false
 
-# Mode 2: Run one/multiple/all models under tests/optional/ (space-separated; all models: model_names="NONE")
+# Mode 2: Run one/multiple/all models under tests/llm_vlm/optional_configs/ (space-separated; all models: model_names="NONE")
 # model_names="deepseek_v2/deepseek_v2_lite"
 # model_names="llama2/llama2_7b internvl2.5/internvl2.5_8b"
 # model_names="NONE"                                               
 # optional_subdir=""
 # include_optional=true   
 
-# Mode 3: Mixed run of multiple models from tests/configs and tests/optional/ (space-separated)
+# Mode 3: Mixed run of multiple models from tests/llm_vlm/configs and tests/llm_vlm/optional_configs/ (space-separated)
 # model_names="qwen3_14b"
 # extra_models="internvl2.5/internvl2.5_8b"                              
 # optional_subdir=""
 # include_optional=true 
 
-# Mode 4: Run all models in a series under tests/optional/ (e.g., internvl2.5 series)
+# Mode 4: Run all models in a series under tests/llm_vlm/optional_configs/ (e.g., internvl2.5 series)
 # model_names="NONE"  
 # optional_subdir="internvl2.5"
 # include_optional=true
 
-# Mode 5: Run all models under tests/configs and optional_configs
+# Mode 5: Run all models under tests/llm_vlm/configs and optional_configs
 # model_names=""                                                   
 # optional_subdir=""
 # include_optional=true

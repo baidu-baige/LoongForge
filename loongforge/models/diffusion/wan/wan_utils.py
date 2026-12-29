@@ -5,14 +5,14 @@
 
 import torch
 from megatron.core import mpu
-from loongforge.utils import get_args
+from loongforge.engines.megatron import get_args
 from einops import rearrange
 from megatron.core.parallel_state import get_context_parallel_group
 from .communications import (
     split_forward_gather_backward,
     gather_forward_split_backward,
 )
-from loongforge.utils import print_rank_0
+from loongforge.engines.megatron import print_rank_0
 
 
 # ---------------------------------------------------------------------------
@@ -21,10 +21,10 @@ from loongforge.utils import print_rank_0
 try:
     from .custom_ops import apply_rotary_interleaved
     _TRITON_ROPE_AVAILABLE = True
-    print_rank_0(f"triton available")
+    print_rank_0("triton available")
 except Exception as _e:
     _TRITON_ROPE_AVAILABLE = False
-    print_rank_0(f"triton not available")
+    print_rank_0("triton not available")
 
 
 def wan_rope_apply(

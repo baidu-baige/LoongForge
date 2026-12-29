@@ -33,7 +33,7 @@ def _load_functions(relative_path, names, namespace=None):
 class VlmDatasetInputTest(unittest.TestCase):
     def test_raw_json_is_rejected_before_energon(self):
         namespace = _load_functions(
-            "loongforge/data/multimodal/dataloader_provider.py",
+            "loongforge/data/vlm/dataloader_provider.py",
             {"_validate_energon_data_paths"},
         )
 
@@ -102,7 +102,7 @@ class VlmDatasetInputTest(unittest.TestCase):
     @staticmethod
     def _load_converter_functions():
         return _load_functions(
-            "tools/data_preprocess/vlm/convert_to_webdataset.py",
+            "tools/vlm_data_preprocess/convert_to_webdataset.py",
             {"_read_media", "_build_content", "construct_sample"},
             {
                 "base64": base64,

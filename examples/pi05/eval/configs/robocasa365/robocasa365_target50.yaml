@@ -1,0 +1,97 @@
+# Copyright 2026 The LoongForge Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# pi0.5 x RoboCasa365 full target50 multitask protocol (parallel accelerated):
+# 50 tasks (18 atomic_seen + 16 composite_seen + 16 composite_unseen) x 50 episodes = 2,500 episodes.
+# Official leaderboard reference (robocasa/robocasa365_checkpoints,
+# pi05_pretrain_human300/multitask_learning/75000):
+# Overall 16.9% (Atomic-Seen 39.6% / Composite-Seen 7.1% / Composite-Unseen 1.2%).
+#
+# Generate scene RNG snapshots once before running:
+#   python -m loongforge.evaluation.embodied.orchestrator.runners.robocasa365.scene_snapshots \
+#     --tasks target50 --split pretrain --seed 7 \
+#     --episodes 50 --jobs 48 --gpus 0,1,2,3,4,5,6,7 --out /path/to/robocasa365_snapshots/seed7
+#
+# Replace every /path/to/... placeholder before use.
+
+benchmark:
+  name: robocasa365
+  tasks: target50
+  split: pretrain
+  episodes_per_task: 50
+  env_seed_mode: per_task
+  scene_snapshot_dir: /path/to/robocasa365_snapshots/seed7
+  episodes_per_chunk: 5
+  plan_order: lpt_long            # dispatch all shards of long-horizon tasks first
+  long_task_steps: 2400
+  long_task_episodes_per_chunk: 2 # keep 4,350-step shards short to eliminate tail stragglers
+  num_envs: 1
+  max_steps: 0                    # 0 = official robocasa v1.0.1 per-task horizon
+  terminate_on_success: true      # matches official openpi examples/robocasa/main.py
+  return_action_chunk: true
+  skip_intra_chunk_obs: true      # skip unread camera renders inside client-owned chunks
+  sim_cpu_threads: 1              # prevent CPU thread oversubscription across concurrent sims
+
+model:
+  backend: loongforge
+  model_type: pi05
+  name: pi05-robocasa365
+  action_dim: 12
+  state_dim: 16
+  action_horizon: 50
+  max_action_dim: 32
+  max_state_dim: 32
+  view_layout: robocasa365        # [left, wrist, right]
+  state_encoding: robocasa365_16d # [eef_pos(3), eef_rot(4), base_pos(3), base_rot(4), gripper(2)]
+  action_encoding: panda_omron_12d
+  openpi_image_size: 224
+  empty_cameras: 0
+  eval_image_normalize_mode: siglip
+  eval_normalization_mode: mean_std
+
+servers:
+  - gpus: [0, 1, 2, 3, 4, 5, 6, 7]
+
+pools:
+  gpu_sim:
+    n_sims_per_server: 12         # tune with orchestrator/calibration/calibrate.py for your host
+    placement: co_locate
+
+coordinator:
+  probe_ping_timeout_sec: 60
+
+server:
+  host: 127.0.0.1
+  port: 61300
+  health_port: 61301
+  start_timeout_sec: 1200
+  python: /path/to/envs/loongforge/bin/python
+  random_init: false
+  ckpt_path: /path/to/pi05_robocasa365_pytorch
+  tokenizer_path: /path/to/paligemma-3b-pt-224
+  dataset_statistics_path: /path/to/pi05_robocasa365_pytorch/dataset_statistics.json
+  chunk_execute_steps: 5          # official openpi replan_steps=5
+  use_bf16: false
+  batching:
+    enabled: true
+    max_batch_size: 16
+    max_wait_ms: 5
+  loongforge_root: /path/to/LoongForge
+  log: /path/to/output/robocasa365_pi05/policy_server.log
+
+env:
+  eval_root: /path/to/LoongForge/loongforge/evaluation/embodied
+  loongforge_root: /path/to/LoongForge
+
+run:
+  seed: 7                         # official openpi default seed=7
+  output_dir: /path/to/output/robocasa365_pi05
+  timestamped_output: false
+  max_retries: 2
+  repair_episodes_per_chunk: 1
+  unit_timeout_sec: 7200
+
+timeouts:
+  policy_call_ms: 180000
+  per_step_sec: 300
+  per_episode_sec: 1800

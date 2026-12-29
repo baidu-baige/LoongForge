@@ -1,0 +1,114 @@
+schema_version: panpipe-boundary-input/v1
+
+# DeepSeek-V4-Flash (43 layers) with the TP8/PP4/EP8 launch settings.
+# Sparse, CSA / HCA + SWA: per-layer types come from csa_compress_ratios
+# (0 -> swa, 4 -> csa, 128 -> hca); 2 swa, 21 csa and 20 hca decoder layers,
+# and the MTP block takes the clamped last ratio (0 -> swa).
+model:
+  loader: loongforge
+  config_path: ../../../configs/models/deepseek4/deepseek_v4_flash_base.yaml
+  expected:
+    family: deepseek_v4
+    num_decoder_layers: 43
+    hidden_size: 4096
+  runtime_overrides:
+    # Not in the model YAML; taken from the launch script.
+    moe_router_topk: 6
+    # Every layer is MoE (the first 3 use hash routing, same GEMM cost).
+    moe_layer_freq: 1
+    first_k_dense_replace: 0
+    padded_vocab:
+      make_vocab_size_divisible_by: 128
+    tensor_parallel_for_vocab: 8
+
+architecture:
+  # One attention spec per label. Each layer's compress_ratio must match
+  # csa_compress_ratios; the builder checks it.
+  layer_types:
+    swa:
+      projection: shared_kv_mqa
+      core: swa
+      indexer: none
+    csa:
+      projection: shared_kv_mqa
+      core: csa
+      indexer: csa_indexer
+      compress_ratio: 4
+    hca:
+      projection: shared_kv_mqa
+      core: hca
+      indexer: none
+      compress_ratio: 128
+
+training:
+  phase: pretrain
+  sequence_length: 1048576
+  micro_batch_size: 1
+  precision: bf16
+  keep_activations_chunks: 0
+
+parallel:
+  tensor_parallel: 8
+  pipeline_parallel: 4
+  virtual_pipeline_parallel: 1
+  expert_parallel: 8
+  expert_tensor_parallel: 1
+  context_parallel: 1
+  data_parallel: 1
+  sequence_parallel: true
+  pipeline_partition:
+    mode: explicit
+    decoder_layer_boundaries: [0, 11, 22, 33, 43]
+
+execution_semantics:
+  attention:
+    backend: analytic
+  dsa:
+    topk_alignment: 128
+
+workload_model:
+  objective_unit: flops
+  objective: forward_backward_minimax
+  accounting:
+    coefficient_source: static_graph
+    per_chunk_fixed_cost:
+      mode: zero
+    include_output_logits: true
+    include_mtp: true
+  moe_routing:
+    systematic_skew:
+      mode: uniform
+    sampling_fluctuation:
+      mode: disabled
+  analytic_efficiency_priors:
+    gemm: 1.0
+    indexer: 1.0
+    sparse_attention: 1.0
+
+chunking:
+  chunk_count:
+    mode: fixed
+    value: 8
+  constraints:
+    # Compressed blocks need chunk boundaries on lcm(4, 128) = 128.
+    alignment: 128
+    min_chunk_tokens:
+      mode: derive_grouped_gemm
+      tile_size: 128
+      fallback: 1024
+    max_chunk_tokens:
+      mode: disabled
+
+solver:
+  algorithm: auto
+  integer:
+    relative_load_tolerance: 1.0e-13
+    absolute_load_tolerance: 1.0
+    max_iterations: 200
+  fallback:
+    max_grid_states: 200000
+
+artifacts:
+  output_path: ../outputs/deepseek_v4_flash_tp8pp4_n8_1m_boundaries.yaml
+  coefficient_snapshot_path: ../outputs/deepseek_v4_flash_tp8pp4_n8_1m_coefficients.yaml
+  include_solver_certificate: true

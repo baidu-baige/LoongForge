@@ -16,7 +16,6 @@ from torch import nn
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
-from megatron.core.models.backends import LocalSpecProvider
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexShareCarrier
 from megatron.core.transformer.identity_op import IdentityOp
@@ -37,7 +36,11 @@ try:
         initialize_kda,
     )
     from .glm5_next_config import Glm5NextConfig
-    from .glm5_next_layer_spec import _layer_spec, get_glm5_next_decoder_block_spec
+    from .glm5_next_layer_spec import (
+        _layer_spec,
+        _spec_provider,
+        get_glm5_next_decoder_block_spec,
+    )
     from .glm5_next_vision import Glm5NextVisionModel, Glm5NextVisionOutput
 except ImportError:
     from glm5_next_attention import (
@@ -46,7 +49,11 @@ except ImportError:
         initialize_kda,
     )
     from glm5_next_config import Glm5NextConfig
-    from glm5_next_layer_spec import _layer_spec, get_glm5_next_decoder_block_spec
+    from glm5_next_layer_spec import (
+        _layer_spec,
+        _spec_provider,
+        get_glm5_next_decoder_block_spec,
+    )
     from glm5_next_vision import Glm5NextVisionModel, Glm5NextVisionOutput
 
 
@@ -118,7 +125,7 @@ class Glm5NextMTPBlock(nn.Module):
         self.config = config
         # The MTP layer mirrors the last decoder layer (KPool-DSA + MoE),
         # without hyper connections: the released nextn layer carries no mHC.
-        backend = LocalSpecProvider()
+        backend = _spec_provider(config)
         layer_spec = copy(_layer_spec(config, config.num_layers - 1, backend))
         layer_spec.submodules.self_attention_hyper_connection = IdentityOp
         layer_spec.submodules.mlp_hyper_connection = IdentityOp

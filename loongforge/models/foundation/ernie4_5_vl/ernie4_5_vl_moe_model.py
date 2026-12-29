@@ -152,6 +152,7 @@ class ErnieMoeModel(BaseGPTModel):
         attn_mask_type: Optional[AttnMaskType] = None,
         decoder_input: torch.Tensor = None,
         labels: torch.Tensor = None,
+        loss_mask: Optional[torch.Tensor] = None,
         visual_pos_masks: torch.Tensor = None,
         # reserved_params
         input_ids: torch.Tensor = None,
@@ -187,7 +188,7 @@ class ErnieMoeModel(BaseGPTModel):
             position_ids=position_ids,
             labels=labels,
             rotary_pos_emb=rotary_pos_emb,
-            loss_mask=None,
+            loss_mask=loss_mask,
             decoder_input=decoder_input,
             attention_mask=attention_mask,
             inference_params=None,

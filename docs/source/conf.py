@@ -1,4 +1,5 @@
-import os, sys
+import os
+import sys
 sys.path.insert(0, os.path.abspath('../..')) 
 
 
@@ -44,6 +45,7 @@ myst_enable_extensions = [
     "tasklist",
     "colon_fence",
 ]
+myst_heading_anchors = 3
 
 html_theme = 'sphinx_book_theme'
 html_title = 'LoongForge'

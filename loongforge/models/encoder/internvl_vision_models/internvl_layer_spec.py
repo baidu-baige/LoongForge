@@ -19,10 +19,8 @@ from .intern_vision_transformer_layer import (
     TransformerLayerIntern,
     TransformerLayerInternVisionSubmodules,
 )
-from .internvl_config import InternVisionConfig
 from loongforge.models.dispatch import multiacc_modules
-from loongforge.utils import is_te_min_version
-from loongforge.models.common.local_layers.local_norm import LocalNorm
+from loongforge.engines.megatron import is_te_min_version
 from dataclasses import dataclass
 
 

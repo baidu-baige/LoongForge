@@ -24,7 +24,6 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     reduce_from_tensor_model_parallel_region,
-    scatter_to_sequence_parallel_region,
 )
 
 from megatron.core.transformer.enums import AttnMaskType
@@ -42,7 +41,6 @@ from megatron.core.transformer.experimental_attention_variant.dsa_kernels import
     build_flat_topk_idxs,
     dsa_sparse_attn,
     fused_indexer_sparse_attn,
-    indexer_topk,
 )
 
 from megatron.core.transformer.module import MegatronModule
@@ -52,7 +50,6 @@ from megatron.core.utils import divide, get_pg_size, nvtx_range_pop, nvtx_range_
 
 import deep_gemm
 import flashinfer
-import lightning_indexer_bwd
 import transformer_engine_torch as tex
 
 
@@ -1488,6 +1485,8 @@ class CSAIndexerKernelFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_score, grad_topk):
         """FP8 fused indexer backward using lightning_indexer_bwd."""
+        import lightning_indexer_bwd
+
         q_fp8, k_fp8, q_scale, k_scale, weight_scaled, topk_indices, ks, ke = ctx.saved_tensors
 
         # Padding slots are forward constants: zero their upstream grad (often NaN).

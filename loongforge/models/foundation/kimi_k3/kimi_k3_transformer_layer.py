@@ -41,6 +41,12 @@ class KimiK3TransformerLayer(TransformerLayer):
             self.output_attn_res_norm, self.output_attn_res_proj = self._score_pair()
 
         layer_idx = self.layer_number - 1
+        if layer_idx == 0:
+            # Layer 0 has no prior residual bank, so self_attention_res_{norm,proj}
+            # never participate in forward; freeze them so DDP grad-reduce overlap
+            # does not wait indefinitely on missing gradients.
+            self.self_attention_res_norm.requires_grad_(False)
+            self.self_attention_res_proj.requires_grad_(False)
         stage_start = get_transformer_layer_offset(self.config)
         stage_end = stage_start + get_num_layers_to_build(self.config)
         self.is_stage_entry = layer_idx == stage_start and layer_idx > 0

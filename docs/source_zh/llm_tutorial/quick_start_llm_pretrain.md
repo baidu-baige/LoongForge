@@ -74,7 +74,7 @@ input_data=/path/to/your/json
 output_prefix=/path/to/your/output_prefix
 
 PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
-  python ${LOONGFORGE_PATH}/tools/data_preprocess/llm/preprocess_pretrain_data.py \
+  python ${LOONGFORGE_PATH}/tools/llm_data_preprocess/preprocess_pretrain_data.py \
       --input ${input_data} \
       --output-prefix ${output_prefix} \
       --tokenizer-type HFTokenizer \
@@ -98,14 +98,14 @@ PYTHONPATH=$MEGATRON_PATH:$LOONGFORGE_PATH:$PYTHONPATH \
 https://huggingface.co/deepseek-ai/DeepSeek-V3.1
 
 ### 2.2 转换权重格式
-LoongForge 提供了统一的转换工具 `tools/convert_checkpoint`。
+LoongForge 提供了统一的转换工具 `tools/mcore_checkpoint_convert`。
 以下将原始 FP8 HuggingFace 权重转换为 MCore FP8 格式：
 
 ```bash
 #!/bin/bash
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"/workspace/LoongForge"}
 MEGATRON_PATH=${MEGATRON_PATH:-"/workspace/Loong-Megatron"}
-CONVERT_CHECKPOINT_PATH="$LOONGFORGE_PATH/tools/convert_checkpoint"
+CONVERT_CHECKPOINT_PATH="$LOONGFORGE_PATH/tools/mcore_checkpoint_convert"
 
 LOAD=/path/to/hf_checkpoint          # FP8 HuggingFace 权重
 SAVE=/path/to/your/save              # 转换后的 MCore FP8 权重
@@ -146,7 +146,7 @@ PYTHONPATH=$MEGATRON_PATH:$PYTHONPATH \
 ## 3. 启动预训练
 
 ### 3.1 LoongForge 提供的额外参数
-除原生 Megatron 参数外，框架还添加了便捷选项（定义在 `loongforge/train/arguments.py` 中）：
+除原生 Megatron 参数外，框架还添加了便捷选项（定义在 `loongforge/training/megatron_args.py` 和 `loongforge/training/llm/args.py` 中）：
 
 * `--config-file` -- 包含所有模型超参数的 YAML 文件路径，例如 `configs/models/deepseek3/deepseek_v3.yaml`。
 * `--model-name` -- 模型简短名称，如 `deepseek-v3`；系统会自动查找对应的 YAML 文件。

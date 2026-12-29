@@ -1,7 +1,7 @@
 # Embodied Regression Test Framework
 
-Manual regression tests for the `loongforge/embodied` subframework: **serially execute the training scripts under
-`examples/embodied` directly** -> parse metrics -> compare against the baseline within tolerance -> write `results.json`.
+Manual regression tests for embodied models: **serially execute the training scripts under
+`examples/<model>/finetuning/` directly** -> parse metrics -> compare against the baseline within tolerance -> write `results.json`.
 
 This suite lives under [tests/embodied/](.) and is fully self-contained (own config, executor, and
 `baseline/`). The sibling LLM/VLM E2E suite is at [tests/llm_vlm/](../llm_vlm/); see
@@ -76,13 +76,13 @@ The following need to be prepared under `${EMBODIED_CI_ROOT}`:
 
 ## Regression Targets
 
-The regression targets are defined by the `config/scripts.yaml` manifest, a YAML mapping of `<name>: <script path relative to examples/embodied>`.
+The regression targets are defined by the `config/scripts.yaml` manifest, a YAML mapping of `<name>: <script path relative to examples>`.
 Scripts are **executed verbatim** (`bash <script>`) without injecting training parameters; at runtime, only the environment variables
 `OUTPUT_DIR` / `TENSORBOARD_DIR` are pointed to this run's log directory (the examples scripts all support overriding via
 `${OUTPUT_DIR:-...}`), so that the `metrics.jsonl` flushed by the trainer can be read;
 when missing, it falls back to parsing the stdout training log.
 
-To add a regression model: add an executable training script under `examples/embodied/`, then add a line in
+To add a regression model: add an executable training script under `examples/<model>/finetuning/`, then add a line in
 `config/scripts.yaml`; on the data side, you only need to upload it to the
 corresponding family directory under `${BOS_VLA_ARTIFACTS_ROOT}`, and `config/prepare.sh` will sync it as a whole.
 Also collect the baseline for the new name once with `auto_collect_baseline=true`.
@@ -95,7 +95,7 @@ tests/embodied/
 ├── cli.py                      # regression executor: parameter parsing + serial execution per manifest
 ├── config/                     # centralized configuration (the only directory that needs per-environment changes)
 │   ├── env.sh                  #   centralized path configuration (data/logs/baseline/tools)
-│   ├── scripts.yaml            #   regression script manifest: name → script under examples/embodied
+│   ├── scripts.yaml            #   regression script manifest: name → script under examples
 │   └── prepare.sh              #   regression environment preparation: bcecmd bos sync vla_artifacts
 ├── execution/                  # execution layer: load manifest → execute scripts → parse metrics
 │   ├── manifest.py             #   config/scripts.yaml manifest loading
@@ -125,8 +125,8 @@ chip=a model_names="pi05_ddp" bash tests/embodied/run.sh
 bash tests/embodied/run.sh --chip a --models pi05_ddp
 
 # Run multiple scripts
-chip=a model_names="pi05_ddp groot_n1_6_ddp" bash tests/embodied/run.sh
-bash tests/embodied/run.sh --chip a --models pi05_ddp groot_n1_6_ddp
+chip=a model_names="pi05_ddp gr00t_n1_6_ddp" bash tests/embodied/run.sh
+bash tests/embodied/run.sh --chip a --models pi05_ddp gr00t_n1_6_ddp
 
 # First-time baseline collection (no comparison, write the current result into tests/embodied/baseline/<chip>/)
 chip=a auto_collect_baseline=true bash tests/embodied/run.sh
@@ -160,7 +160,7 @@ Every option supports two forms, with **CLI flags taking precedence over environ
 
 | Environment variable | CLI flag | Default | Description |
 |---|---|---|---|
-| `model_names` | `--models MODEL ...` | empty (=all) | Names to regress (must be in `config/scripts.yaml`); env-var form is a space-separated string, e.g. `model_names="pi05_ddp groot_n1_6_ddp"` |
+| `model_names` | `--models MODEL ...` | empty (=all) | Names to regress (must be in `config/scripts.yaml`); env-var form is a space-separated string, e.g. `model_names="pi05_ddp gr00t_n1_6_ddp"` |
 | `chip` | `--chip` | **required** | Chip model, `a` / `p`; determines the baseline subdirectory `tests/embodied/baseline/<chip>/` |
 | `TIMEOUT` | `--timeout` | `3600` | Per-script timeout (seconds); on timeout, SIGTERM→SIGKILL the process group |
 | `accuracy_relative_tolerance` | `--accuracy_relative_tolerance` | `0.02` | Per-iteration relative-error threshold for loss-type metrics (hard check) |

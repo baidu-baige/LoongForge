@@ -18,14 +18,13 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 
 
-from loongforge.utils import is_te_min_version
+from loongforge.engines.megatron import is_te_min_version
 from loongforge.models.dispatch import multiacc_modules
 from megatron.core.extensions.transformer_engine import (
     TELayerNormColumnParallelLinear,
     TEDotProductAttention,
     TERowParallelLinear,
 )
-from loongforge.models.common.local_layers.local_norm import LocalNorm
 import torch
 from megatron.core import parallel_state
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add

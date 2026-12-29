@@ -24,6 +24,7 @@ from megatron.core.transformer.torch_norm import WrappedTorchNorm
 def _native_rmsnorm(config, hidden_size: int, eps: float):
     norm_config = copy(config)
     norm_config.sequence_parallel = False
+    norm_config.persist_layer_norm = False
     return WrappedTorchNorm(norm_config, hidden_size=hidden_size, eps=eps)
 
 
@@ -255,6 +256,9 @@ class KPoolDSAIndexer(DSAIndexer):
         self.always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
+        # forward() runs under @torch.no_grad() and outputs discrete indices, so
+        # indexer parameters never receive gradients under DDP grad-reduce overlap.
+        self.requires_grad_(False)
 
     def _pooled_states(self, packed_states: torch.Tensor):
         keys, gate_scores, valid_keys = torch.split(

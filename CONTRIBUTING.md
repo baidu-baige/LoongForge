@@ -37,7 +37,7 @@ LoongForge manages its dependencies using two strategies:
 |---|---|---|
 | **LoongForge** (this repo) | fork → PR | `baidu-baige/LoongForge` |
 | **Loong-Megatron** | fork → PR | `baidu-baige/Loong-Megatron` |
-| **TransformerEngine** | patch files | `patches/TransformerEngine_<tag>/` in LoongForge |
+| **TransformerEngine** | patch files | `third_party/patches/TransformerEngine_<tag>/` in LoongForge |
 
 ### Step 0 — Fork the repositories
 
@@ -145,7 +145,7 @@ Every PR runs the following checks through the `Static Checks` GitHub Actions wo
 | PR Title Check | Title matches `[<modules>] <type>: <description>` | n/a — edit the PR title |
 | License Header | Newly added `.py/.sh/.cu/.cpp/.h` files have the SPDX Apache-2.0 header | `pre-commit run spdx-check --files <path>` |
 | Secret Scan | gitleaks finds no leaked secrets in staged files locally and new commits in CI | `pre-commit run gitleaks` (staged files); CI scans the PR commit range |
-| Ruff | New or modified Python files pass Ruff (`E4,E7,E9,E501,F,S506`) | `ruff check <changed-python-files>` |
+| Ruff | New or modified Python files pass Ruff (`E4,E7,E9,F,S506`; `E402`/`E501`/`E731`/`F841` ignored) | `ruff check <changed-python-files>` |
 | Build | `python -m build` and wheel import smoke succeed on Python 3.12 | `python -m build --sdist --wheel --outdir dist/` |
 | Sensitive Scan | No blocking internal-only information is present in changed files | `pre-commit run sensitive-scan --all-files` |
 | Workflow Lint | GitHub Actions files pass `actionlint`, YAML parsing, and CI helper contract tests | `actionlint && node --test tests/test_ci_helpers.js` |

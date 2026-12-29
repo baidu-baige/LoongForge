@@ -1140,11 +1140,16 @@ def _output_tensor_headers(export_path: Path) -> dict[str, tuple[str, tuple[int,
     return headers
 
 
-def verify_output_tensor_metadata(export_path: Path, excludes: list[str]) -> None:
+def verify_output_tensor_metadata(
+    export_path: Path,
+    excludes: list[str],
+    kv_cache_qformat: str | None = None,
+) -> None:
     """Verify that all routed expert input_scale entries exist and excluded modules are unquantized."""
     headers = _output_tensor_headers(export_path)
     missing_input_scales: list[str] = []
     excluded_quantized: list[tuple[str, str, tuple[int, ...]]] = []
+    allow_kv_cache_scales = kv_cache_qformat is not None and kv_cache_qformat.lower() != "none"
 
     for key, (dtype, shape) in headers.items():
         if ".mlp.experts." in key and key.endswith(".weight") and dtype == "U8":
@@ -1152,12 +1157,15 @@ def verify_output_tensor_metadata(export_path: Path, excludes: list[str]) -> Non
             if input_scale_key not in headers:
                 missing_input_scales.append(input_scale_key)
 
+        is_kv_cache_scale = key.endswith((".k_scale", ".v_scale"))
+        if is_kv_cache_scale and allow_kv_cache_scales and ".self_attn." in key:
+            continue
+
         if (
             key.endswith(".weight_scale")
             or key.endswith(".weight_scale_2")
             or key.endswith(".input_scale")
-            or key.endswith(".k_scale")
-            or key.endswith(".v_scale")
+            or is_kv_cache_scale
         ):
             for exclude in excludes:
                 if fnmatch.fnmatch(key, exclude):
@@ -1299,7 +1307,11 @@ def main() -> None:
     hf_ptq.main(hf_args)
     normalize_output_metadata(Path(args.export_path), recipe, excludes)
     verify_output_metadata(Path(args.export_path), recipe, excludes)
-    verify_output_tensor_metadata(Path(args.export_path), excludes)
+    verify_output_tensor_metadata(
+        Path(args.export_path),
+        excludes,
+        kv_cache_qformat=hf_args.kv_cache_qformat,
+    )
     record_stage("main:done")
 
 

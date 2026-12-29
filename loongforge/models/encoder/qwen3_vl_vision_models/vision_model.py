@@ -28,14 +28,9 @@ import torch.nn.functional as F
 from typing import Optional
 
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.models.common.vision_module.vision_module import VisionModule
-from megatron.core.transformer.enums import ModelType, AttnMaskType
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.spec_utils import ModuleSpec
 
-from loongforge.models.common import BaseMegatronVisionModule
-from loongforge.models.utils import import_module
-from loongforge.utils import get_model_config
+from loongforge.engines.megatron import get_model_config
 
 from loongforge.models.encoder.base_vision_models.base_vision_model import (
     BaseVisionModel,

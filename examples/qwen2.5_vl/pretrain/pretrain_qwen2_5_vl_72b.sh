@@ -79,7 +79,7 @@ MODEL_PARALLEL_ARGS=(
     --pipeline-model-parallel-size 4
     --tensor-model-parallel-size 4
     --custom-pipeline-layers 13,17,22,28
-    --disable-turn-off-bucketing
+    --force-turn-on-bucketing
     --use-precision-aware-optimizer
     --optimizer-cpu-offload
     --optimizer-offload-fraction 1.0
