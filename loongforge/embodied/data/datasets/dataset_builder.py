@@ -105,6 +105,12 @@ def _giga_brain07_strategy_builder() -> Callable:
     return build_giga_brain07_dataset
 
 
+def _robodojo_replay_strategy_builder() -> Callable:
+    from loongforge.embodied.data.datasets.robodojo_replay import build_robodojo_replay
+
+    return build_robodojo_replay
+
+
 # name -> lazy loader (imports deferred so lerobot / motus deps only load when used)
 _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
     "default": _default_strategy_builder,
@@ -112,6 +118,7 @@ _DATASET_STRATEGY_LOADERS: dict[str, Callable[[], Callable]] = {
     "fastwam": _fastwam_strategy_builder,
     "vpp2": _vpp2_strategy_builder,
     "vpp2_robodojo": _vpp2_robodojo_strategy_builder,
+    "robodojo_replay": _robodojo_replay_strategy_builder,
     "lingbot_va": _lingbot_va_strategy_builder,
     "gr00t_n1_7": _groot_n1_7_strategy_builder,
     "cosmos3_droid": _cosmos3_droid_strategy_builder,
