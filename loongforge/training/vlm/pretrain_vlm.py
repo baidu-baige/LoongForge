@@ -174,10 +174,11 @@ def get_batch(data_iterator):
     """Generate a batch"""
 
     batch = get_batch_on_this_tp_rank(data_iterator)
-
-    batch = get_batch_on_this_cp_rank(batch)
-
-    return batch
+    # CP shards labels but keeps the full token sequence used for the role dump.
+    dump_model_input_example_once(
+        batch["tokens"], batch["labels"], batch["attn_mask"], batch["cu_lengths"], batch["packed_seq_params"],
+    )
+    return get_batch_on_this_cp_rank(batch)
 
 
 def _create_mock_batch(reference_batch):
@@ -360,10 +361,6 @@ def forward_step(data_iterator, model, return_schedule_plan: bool = False):
             loss_mask,
             packed_seq_params,
         ) = batch_list[inner_group_id].values()
-
-        dump_model_input_example_once(
-            tokens, labels, attn_mask, cu_lengths, packed_seq_params,
-        )
 
         loss_func = getattr(model_config, "loss_func", default_loss_func)
 
