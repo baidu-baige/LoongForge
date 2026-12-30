@@ -141,6 +141,21 @@ class Loop:
         self.knowledge_min_rate = getattr(args, "knowledge_min_rate", 0.6)
         if not 0 < self.knowledge_min_rate <= 1:
             raise SystemExit("--knowledge-min-rate must be in (0, 1]")
+        self.knowledge_transfer_rounds = getattr(args, "knowledge_transfer_rounds", 5)
+        self.knowledge_transfer_rate = getattr(args, "knowledge_transfer_rate", 0.6)
+        self.knowledge_reextract_from = getattr(args, "knowledge_reextract_from", None)
+        self.knowledge_reverify_from = getattr(args, "knowledge_reverify_from", None)
+        self.knowledge_verify_rounds = getattr(args, "knowledge_verify_rounds", 5)
+        self.knowledge_verify_rate = getattr(args, "knowledge_verify_rate", 0.8)
+        if self.knowledge_verify_rounds < 1 or not 0 < self.knowledge_verify_rate <= 1:
+            raise SystemExit("--knowledge-verify-rounds must be >= 1 and --knowledge-verify-rate in (0, 1]")
+        self.knowledge_history = None
+        self.knowledge_prior_feedback = []
+        if self.knowledge_transfer_rounds < 1 or not 0 < self.knowledge_transfer_rate <= 1:
+            raise SystemExit("--knowledge-transfer-rounds must be >= 1 and --knowledge-transfer-rate in (0, 1]")
+        self.knowledge_control = None  # learning curve of the knowledge-free target arm, shared by candidates
+        if self.knowledge_verify and not self.knowledge_target:
+            logger.warning("without --knowledge-transfer-task no knowledge can be published")
         if self.knowledge_target or self.knowledge_target_layouts:
             if (not self.knowledge_verify or not self.knowledge_target or self.knowledge_target == args.task
                     or len(self.knowledge_target_layouts) != 10):
@@ -497,6 +512,34 @@ class Loop:
         (directory / "reply.txt").write_text(proposal.reply_text)
         return proposal
 
+    def _knowledge_arm(self, out: Path, knowledge: Optional[List[Dict[str, Any]]] = None) -> tuple:
+        """Develop the transfer target from scratch like a normal RSI run, optionally shown ``knowledge``.
+
+        Both arms use the same target layouts, round budget and accept/rollback gate, with no runtime model
+        help, no memory and no seed program. Returns the arm and its summary.
+        """
+        if out.exists():
+            raise ValueError(f"target arm directory already exists: {out}")
+        args = argparse.Namespace(**vars(self.args))
+        vars(args).update(
+            task=self.knowledge_target, out=str(out), dev=format_layouts(self.knowledge_target_layouts), holdout="",
+            rounds=self.knowledge_transfer_rounds, stop_rate=None, stop_score=None, seed_program=None, demos=None, max_help=0, max_asks=0,
+            holdout_first=False, until_knowledge=False, experience_dir=None, skill_library=None, skill_verify="",
+            knowledge_library=None, knowledge_verify="", knowledge_transfer_task=None, knowledge_transfer_layouts="",
+            knowledge_reextract_from=None, knowledge_reverify_from=None,
+        )
+        arm = Loop(args)
+        arm.knowledge = [dict(entry, exposure={}) for entry in knowledge or []]
+        try:
+            summary = arm.run()
+        except SystemExit as exc:
+            raise ValueError(f"target development stopped: {exc}") from None
+        finally:
+            for key in self.knowledge_usage:
+                self.knowledge_usage[key] += arm.tokens[key] + arm.knowledge_usage[key]
+            self.served.update(arm.served)
+        return arm, summary
+
     def _blind_eval(self, directory, task, layouts, source):
         directory.mkdir(parents=True, exist_ok=True)
         program = directory / "verify.py"
@@ -647,12 +690,186 @@ class Loop:
                 log.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return results
 
+    def _reached_stop(self, report) -> bool:
+        """Whether every dev layout was judged without the model and --stop-rate or --stop-score is met."""
+        rate, score = getattr(self.args, "stop_rate", None), getattr(self.args, "stop_score", None)
+        if (rate is None and score is None) or len(report.valid) != len(self.split.dev) or report.max_help:
+            return False
+        return bool((rate is not None and report.successes / len(self.split.dev) >= rate)
+                    or (score is not None and report.mean_score >= score))
+
     # ---- driver ----
+
+    def _load_completed_source(self, source_arg: str):
+        """Validate and load the best program and evidence of a completed source run."""
+        source_out = Path(source_arg).expanduser().resolve()
+        try:
+            prior_summary = json.loads((source_out / "summary.json").read_text(encoding="utf-8"))
+            source_history = (source_out / "lineage.jsonl").read_text(encoding="utf-8")
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"cannot load completed source run: {exc}") from None
+        if prior_summary.get("task") != self.args.task or prior_summary.get("dev_layouts") != self.split.dev:
+            raise SystemExit("completed source run task and development layouts must match the current arguments")
+        version = prior_summary.get("best_version")
+        if not isinstance(version, int) or version < 1:
+            raise SystemExit("completed source run has no valid best_version")
+        source_program = source_out / "programs" / f"v{version:03d}.py"
+        if not source_program.is_file():
+            raise SystemExit(f"best program is missing: {source_program}")
+        for line in source_history.splitlines():
+            try:
+                json.loads(line)
+            except json.JSONDecodeError:
+                raise SystemExit("completed source lineage contains a corrupt record") from None
+        lineage_entry = next(
+            (json.loads(line) for line in reversed(source_history.splitlines())
+             if json.loads(line).get("version") == version),
+            None,
+        )
+        if not lineage_entry or not lineage_entry.get("accepted"):
+            raise SystemExit("best version is not accepted in source lineage")
+
+        from loongforge.embodied.agent.rsi.knowledge import report_problem
+
+        report = collect(source_out / "runs" / f"v{version:03d}", self.args.suite, self.args.task, self.split.dev, version)
+        problem = report_problem(report, self.split.dev)
+        if problem:
+            raise SystemExit(f"best source evidence is incomplete: {problem}")
+        source_text = source_program.read_text(encoding="utf-8")
+        if any(
+            episode.record.get("program_sha") != sha256(source_text.encode()).hexdigest()[:12]
+            or not episode.directory
+            or not (episode.directory / "program.py").is_file()
+            or (episode.directory / "program.py").read_text(encoding="utf-8") != source_text
+            for episode in report.valid
+        ):
+            raise SystemExit("best source evidence does not match its program")
+
+        shutil.copyfile(source_program, self.program_path(version))
+        (self.out / "best.py").write_text(source_text, encoding="utf-8")
+        (self.out / "lineage.jsonl").write_text(source_history, encoding="utf-8")
+        return source_out, version, source_text, report
+
+    def _run_knowledge_reextract(self) -> Dict[str, Any]:
+        source_out, version, source_text, report = self._load_completed_source(self.knowledge_reextract_from)
+        prior_root = source_out / "knowledge_verification"
+        self.knowledge_prior_feedback = []
+        for report_path in sorted(prior_root.glob("candidate_*/verification_report.json")):
+            try:
+                item = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            attempts = []
+            for attempt in item.get("attempts", []):
+                evidence = attempt.get("report", {})
+                attempts.append({
+                    "grade": (attempt.get("feedback") or {}).get("grade"),
+                    "reason": (attempt.get("feedback") or {}).get("reason", "")[:800],
+                    "successes": evidence.get("successes"),
+                    "judged": evidence.get("judged"),
+                    "mean_score": evidence.get("mean_score"),
+                })
+            self.knowledge_prior_feedback.append({
+                "candidate": report_path.parent.name,
+                "status": item.get("status"),
+                "reason": (item.get("reason") or "")[:800],
+                "attempts": attempts,
+            })
+
+        discovery = self._discover_knowledge(version, report)
+        summary = {
+            **feedback_metadata(self.adapter, self.args.task, self.split),
+            "model": self.llm_config.model,
+            "api_style": self.llm_config.api_style,
+            "dev_layouts": self.split.dev,
+            "best_version": version,
+            "best_dev": report.to_dict(),
+            "source_run": str(source_out),
+            "knowledge": {
+                "discovery": discovery,
+                "prior_candidate_feedback": self.knowledge_prior_feedback,
+                "usage": self.knowledge_usage,
+            },
+            "llm": self.tokens,
+            "served_models": sorted(self.served),
+        }
+        (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.info("knowledge re-extraction done from %s v%03d", source_out, version)
+        return summary
+
+    def _run_knowledge_reverify(self) -> Dict[str, Any]:
+        """Re-run candidate verification for a completed source run without repeating development or extraction."""
+        from loongforge.embodied.agent.rsi import knowledge as knowledge_mod
+
+        source_out, version, source_text, report = self._load_completed_source(self.knowledge_reverify_from)
+        root = self.out / "knowledge_verification"
+        root.mkdir(parents=True, exist_ok=True)
+        prior_root = source_out / "knowledge_verification"
+        prior_gate = prior_root / "extraction_gate.json"
+        if prior_gate.is_file():
+            shutil.copyfile(prior_gate, root / "extraction_gate.json")
+        results = []
+        for candidate_path in sorted(prior_root.glob("candidate_*/candidate.json")):
+            try:
+                item = json.loads(candidate_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("skip unreadable candidate %s: %s", candidate_path, exc)
+                continue
+            folder = root / candidate_path.parent.name
+            folder.mkdir(parents=True, exist_ok=True)
+            knowledge_mod._save(folder / "candidate.md", knowledge_mod.body(item))
+            knowledge_mod._save(folder / "candidate.json", knowledge_mod._json(item))
+            result = {"status": "void", "attempts": [], "id": item["id"]}
+            results.append(result)
+            mode = "process_score" if knowledge_mod.is_subskill(item) else "whole_task"
+            knowledge_mod.verify_candidate(
+                self,
+                item,
+                folder,
+                result,
+                task=self.args.task,
+                layouts=self.knowledge_verify,
+                source=source_text,
+                version=version,
+                report=report,
+                mode=mode,
+                milestone_score=item.get("milestone_score") if mode == "process_score" else None,
+                index=len(results),
+            )
+            logger.info("re-verified %s: %s", candidate_path.parent.name, result.get("status"))
+            if self.until_knowledge and result.get("status") == "published":
+                break
+        summary = {
+            **feedback_metadata(self.adapter, self.args.task, self.split),
+            "model": self.llm_config.model,
+            "api_style": self.llm_config.api_style,
+            "dev_layouts": self.split.dev,
+            "best_version": version,
+            "best_dev": report.to_dict(),
+            "source_run": str(source_out),
+            "knowledge": {
+                "discovery": results,
+                "usage": self.knowledge_usage,
+            },
+            "llm": self.tokens,
+            "served_models": sorted(self.served),
+        }
+        (self.out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        logger.info("knowledge re-verification done from %s v%03d", source_out, version)
+        return summary
 
     def run(self) -> Dict[str, Any]:
         args = self.args
         if not SegmenterClient().healthy():
             raise SystemExit("error: the SAM3 service is not reachable; start services/sam3_server.py first")
+        if self.knowledge_reextract_from:
+            if not self.knowledge_verify or self.knowledge_library is None or self.knowledge_target is None:
+                raise SystemExit("knowledge re-extraction requires --knowledge-verify, --knowledge-library, and --knowledge-transfer-task")
+            return self._run_knowledge_reextract()
+        if self.knowledge_reverify_from:
+            if not self.knowledge_verify or self.knowledge_library is None or self.knowledge_target is None:
+                raise SystemExit("knowledge re-verification requires --knowledge-verify, --knowledge-library, and --knowledge-transfer-task")
+            return self._run_knowledge_reverify()
         started = time.time()
 
         version = 1
@@ -699,6 +916,10 @@ class Loop:
                             [item["status"] for item in discovery])
             elif best_report.valid and best_report.successes == len(self.split.dev) and best_report.max_help == 0:
                 logger.info("every dev layout succeeds without the model; stopping before round %d", round_index)
+                break
+            elif self._reached_stop(best_report):
+                logger.info("v%03d reached the stop target (%s); stopping before round %d",
+                            best_version, best_report.headline(), round_index)
                 break
             version += 1
             if self.help_mode:
@@ -824,6 +1045,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dev", default="0-2", help="layouts the loop learns from, e.g. 0-4")
     parser.add_argument("--holdout", default="", help="layouts that only score the final program, e.g. 5-9")
     parser.add_argument("--rounds", type=int, default=2, help="improvement rounds after the first version")
+    parser.add_argument("--stop-rate", type=float, default=None,
+                        help="stop before --rounds once the best version succeeds on this fraction of dev layouts")
+    parser.add_argument("--stop-score", type=float, default=None,
+                        help="stop before --rounds once the best version reaches this mean dev score")
     parser.add_argument(
         "--holdout-first", action="store_true", help="also score version 1 on the holdout layouts, for comparison"
     )
@@ -837,9 +1062,20 @@ def build_parser() -> argparse.ArgumentParser:
                         help="override --rounds and continue development until a knowledge card is published")
     parser.add_argument("--knowledge-min-rate", type=float, default=0.6,
                         help="minimum success fraction over at least ten distinct development layouts")
+    parser.add_argument("--knowledge-reextract-from", help="re-extract knowledge from a completed source run without repeating program development")
     parser.add_argument("--knowledge-transfer-task", help="related target task for paired knowledge evaluation")
     parser.add_argument("--knowledge-transfer-layouts", default="", help="ten fresh target layouts shared by both arms")
+    parser.add_argument("--knowledge-transfer-rounds", type=int, default=5,
+                        help="improvement rounds of each iterative target arm for whole-task knowledge")
+    parser.add_argument("--knowledge-transfer-rate", type=float, default=0.6,
+                        help="target success rate whole-task knowledge must help reach in fewer rounds")
     parser.add_argument("--knowledge-verify", default="", help="five independent source layouts for knowledge reproduction")
+    parser.add_argument("--knowledge-verify-rounds", type=int, default=5,
+                        help="iterative verification rounds allowed per knowledge candidate on the verify layouts")
+    parser.add_argument("--knowledge-verify-rate", type=float, default=0.8,
+                        help="success rate on the verify layouts a candidate must reach within those rounds")
+    parser.add_argument("--knowledge-reverify-from",
+                        help="re-verify the candidates of a completed source run with the current verification logic")
     parser.add_argument(
         "--skill-verifier-device-id", type=int, default=None,
         help="GPU/device for the independent verifier, separate from task evaluation when available",

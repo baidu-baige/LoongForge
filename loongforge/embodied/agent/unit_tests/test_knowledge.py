@@ -1,6 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 import json
+import re
 
 import pytest
 
@@ -21,6 +22,7 @@ PATTERN = dict(
     start=3,
     end=3,
 )
+STAGE = dict(stage="first block stacked on second", remaining="third block not yet stacked")
 
 
 @pytest.mark.parametrize("changes", [{"topic": "../escape"}, {"start": 0}, {"end": 40}, {"name": "```"}])
@@ -36,79 +38,85 @@ def test_feedback_is_scoped_to_visible_entries():
     assert knowledge.render_prompt([knowledge.candidate(PATTERN, SOURCE)], 10) == ("", [])
 
 
-@pytest.mark.parametrize("gap,height,help_calls", [(0.5, 0.9, 0), (0.3, 0.82, 0), (0.3, 0.9, 1)])
-def test_unreliable_lift_is_not_evidence(tmp_path, gap, height, help_calls):
-    from types import SimpleNamespace
-
-    episode = SimpleNamespace(directory=tmp_path, valid=True, help_calls=help_calls, steps=2, layout=1)
-    moves = [
-        dict(
-            api="move",
-            result={"executed_steps": 1},
-            targets={"left_gripper": 0},
-            before={"left_gripper": before},
-            measured={"left_gripper": opening, "left_z": z},
-            steps=step,
-        )
-        for step, before, opening, z in [(1, 1, 0.3, 0.8), (2, 0.3, gap, height)]
-    ]
-    (tmp_path / "trace.jsonl").write_text("\n".join(map(json.dumps, moves)))
-    assert knowledge.measured_lift(episode) is None
+def test_candidate_accepts_decimal_string_source_lines():
+    assert knowledge.candidate({**PATTERN, "start": "3", "end": "3"}, SOURCE)["code"] == 'api.move(left_z=0.9)'
 
 
-@pytest.mark.parametrize("transfer,partial", [(False, False), (True, False), (False, True)])
-def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer, partial):
+def test_subskill_candidate_requires_stage_fields():
+    task_card = knowledge.candidate(PATTERN, SOURCE)
+    assert task_card["id"] == knowledge.source_digest(
+        knowledge._json({k: task_card[k] for k in (*knowledge.FIELDS, "code")})
+    ), "whole-task identity must stay compatible with existing libraries"
+    with pytest.raises(ValueError, match="stage"):
+        knowledge.candidate(PATTERN, SOURCE, 0.15)
+    with pytest.raises(ValueError, match="milestone"):
+        knowledge.candidate({**PATTERN, **STAGE}, SOURCE, 1.0)
+    sub = knowledge.candidate({**PATTERN, **STAGE}, SOURCE, 0.15)
+    assert sub["kind"] == "subskill" and sub["milestone_score"] == 0.15 and sub["stage"] == STAGE["stage"]
+    assert sub["id"] != task_card["id"]
+    assert knowledge.candidate({**PATTERN, **STAGE}, SOURCE, 0.3)["id"] != sub["id"]
+    assert "## Stage (sub-skill, process score >= 0.15)" in knowledge.body(sub)
+    assert "stage" not in task_card and "## Stage" not in knowledge.body(task_card)
+
+
+class RoutedLLM:
+    """Answers by prompt type so nested target runs need no fixed reply order."""
+
+    def __init__(self, proposals):
+        self.proposals = proposals
+        self.usage = ScriptedLLM([]).usage
+        self.config = ScriptedLLM([]).config
+        self.programs = 0
+
+    def chat(self, messages, tools=None):
+        self.usage.calls += 1
+        system = messages[0]["content"] if messages[0]["role"] == "system" else ""
+        if system.startswith("Extract up to three"):
+            return {"content": json.dumps(self.proposals), "reasoning": None, "tool_calls": []}
+        if system.startswith("Review executed robot code"):
+            payload = json.loads(messages[1]["content"][0]["text"])
+            ids = re.findall(r'"id": "([0-9a-f]{64})"', payload["patterns"])
+            text = "\n".join(f"KNOWLEDGE: {k} useful pattern adopted and observed in layout 0" for k in ids)
+            return {"content": text, "reasoning": None, "tool_calls": []}
+        self.programs += 1
+        program = "PLAN: apply pattern\n```python\ndef run(api):\n    api.move(left_z=0.9)\n```"
+        return {"content": program, "reasoning": None, "tool_calls": []}
+
+
+# Successes per version of the target arms (10 layouts, rate 0.6): control reaches 6/10 in round 3,
+# candidate 1 in round 1, candidate 2 follows the control curve.
+CONTROL_HITS = [2, 3, 4, 6, 6, 6]
+FASTER_HITS = [4, 7, 8, 8, 8, 8]
+
+
+@pytest.mark.parametrize("mode", ["no_transfer", "transfer", "until"])
+def test_whole_task_knowledge_needs_faster_iterative_target(tmp_path, monkeypatch, mode):
     seed = tmp_path / "seed.py"
     seed.write_text(SOURCE)
     library = tmp_path / "lib"
     raw = [PATTERN, {**PATTERN, "topic": "recovery", "name": "Retry"}]
     first, second = [knowledge.candidate(x, SOURCE)["id"] for x in raw]
-
-    def answer(k):
-        return {
-            "content": f"PLAN: apply pattern\nKNOWLEDGE: {k} wrong premature\n```python\ndef run(api):\n    api.move(left_z=0.9)\n```"
-        }
-
-    def reviewed(k):
-        return {"content": f"KNOWLEDGE: {k} useful lift observed in first layout"}
-
-    replies = [{"content": json.dumps(raw)}, answer(first), reviewed(first)]
-    if not partial:
-        replies += [answer(second), reviewed(second)] * 2
-    llm = ScriptedLLM(replies + [answer(first), reviewed(first)])
+    llm = RoutedLLM(raw)
     monkeypatch.setattr(loop, "LLMClient", lambda config: llm)
     monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
 
-    def episodes(self, program, layouts, directory, attempt, *args, **kwargs):
+    def episodes(self, program, layouts, directory, attempt, cap=0, **kwargs):
         text = program.read_text()
-        hits = 3 if "candidate_2" in str(directory) else 4
-        if "knowledge_verification" not in directory.parts:
-            hits = 5 if transfer and directory.name == "v001" else 6
-            if partial:
-                hits = 0
-        if "transfer" in directory.parts:
-            assert kwargs["task"] == "stack_blocks_random"
-            assert layouts == list(range(10))
-            hits = 6 if directory.name == "control" else 8
-        if "knowledge_verification" in str(directory):
+        path = str(directory)
+        if "knowledge_transfer_control" in path or "transfer/knowledge" in path:
+            assert self.args.task == "stack_blocks_random" and layouts == list(range(10)) and cap == 0
+            assert self.args.max_asks == 0 and not self.help_mode
+            curve = FASTER_HITS if "candidate_1" in path else CONTROL_HITS
+            hits = curve[int(directory.name.removeprefix("v")) - 1]
+        elif "knowledge_verification" in path:
             assert kwargs["no_help"]
+            hits = 4
+        else:
+            hits = 6
         for i, layout in enumerate(layouts):
             out = directory / self.args.suite / kwargs.get("task", self.args.task) / f"init{layout}"
             out.mkdir(parents=True)
             (out / "program.py").write_text(text)
-            if partial and (i < 3 or "knowledge_verification" in directory.parts):
-                moves = [
-                    dict(
-                        api="move",
-                        result={"executed_steps": 1},
-                        targets={"left_gripper": 0},
-                        before={"left_gripper": gap},
-                        measured={"left_gripper": 0.3, "left_z": z},
-                        steps=step,
-                    )
-                    for step, gap, z in [(1, 1, 0.8), (2, 0.3, 0.9)]
-                ]
-                (out / "trace.jsonl").write_text("\n".join(map(json.dumps, moves)))
             (out / "result.json").write_text(
                 json.dumps(
                     {
@@ -126,25 +134,8 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer, parti
     def build(task, *args):
         return loop.Loop(
             loop.build_parser().parse_args(
-                [
-                    "--task",
-                    task,
-                    "--model",
-                    "fake",
-                    "--rounds",
-                    "0",
-                    "--dev",
-                    "0-9",
-                    "--holdout",
-                    "19",
-                    "--out",
-                    str(tmp_path / task),
-                    "--knowledge-library",
-                    str(library),
-                    "--max-asks",
-                    "0",
-                    *args,
-                ]
+                ["--task", task, "--model", "fake", "--rounds", "0", "--dev", "0-9", "--holdout", "19",
+                 "--out", str(tmp_path / task), "--knowledge-library", str(library), "--max-asks", "0", *args]
             )
         )
 
@@ -153,106 +144,242 @@ def test_independent_knowledge_round_trip(tmp_path, monkeypatch, transfer, parti
     args = ["--seed-program", str(seed), "--knowledge-verify", "10-14"]
     with pytest.raises(SystemExit, match="ten distinct"):
         build("short", *args, "--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-8,8")
-    if transfer:
-        args.extend(["--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-9"])
-    if transfer:
+    with pytest.raises(SystemExit, match="knowledge-transfer-rounds"):
+        build("rounds", *args, "--knowledge-transfer-rounds", "0")
+    if mode != "no_transfer":
+        args += ["--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-9"]
+    if mode == "until":
         args.append("--until-knowledge")
-        program = {"content": f"```python\n{SOURCE}```"}
-        llm = ScriptedLLM(
-            [
-                program,
-                {"content": "[]"},
-                program,
-                {"content": json.dumps(raw)},
-                answer(first),
-                reviewed(first),
-                program,
-                answer(first),
-                reviewed(first),
-                answer(first),
-                reviewed(first),
-            ]
-        )
     source = build("stack_blocks", *args)
     summary = source.run()
     root = source.out / "knowledge_verification"
-    if transfer:
+    if mode == "until":
         cycles = [json.loads(line) for line in (source.out / "knowledge_cycles.jsonl").read_text().splitlines()]
-        assert len(cycles) == 3 and cycles[0]["results"][0]["status"] == "skipped"
-        assert cycles[1]["results"] == [] and cycles[2]["results"][0]["status"] == "published"
-        assert summary["rounds_done"] == 2
-        root = root / "cycle_0003"
+        assert len(cycles) == 1 and cycles[0]["results"][0]["status"] == "published"
+        root = root / "cycle_0001"
     gate = json.loads((root / "extraction_gate.json").read_text())
-    assert gate["passed"] and gate["rate"] == (0 if partial else 0.6)
+    assert gate["passed"] and gate["rate"] == 0.6 and gate["mode"] == "whole_task"
     results = summary["knowledge"]["discovery"]
-    assert results[0]["status"] == "published"
     assert "results" in (root / "candidate_1/attempt1/review_prompt.json").read_text()
-    if transfer:
-        pair = results[0]["transfer"]
-        assert pair["control"]["judged"] == pair["knowledge"]["judged"] == 10
-        assert pair["gained"] == [6, 7] and pair["lost"] == [] and pair["delta_pp"] == 20
-        assert not source.knowledge_library.retrieve("block", "stack_blocks_random", [9], 3)
-    elif partial:
-        assert len(gate["measured_lifts"]) == 3 and gate["mode"] == "grasp_lift"
-        assert len(results[0]["attempts"][0]["measured_lifts"]) == 4
-        assert results[1]["status"] == "void"
-    else:
-        assert results[1]["status"] == "refuted"
-        assert len(results[1]["attempts"]) == 2
-    assert "private source" not in (root / "candidate_1/attempt1/prompt.txt").read_text()
+    # Verification starts from the source best program and applies the pattern to it.
+    first_prompt = (root / "candidate_1/attempt1/prompt.txt").read_text()
+    assert "private source" in first_prompt
+    assert "Apply the proposed pattern to the current best program" in first_prompt
+
+    if mode == "no_transfer":
+        # Same-task reproduction alone no longer publishes whole-task knowledge.
+        assert [r["status"] for r in results] == ["needs_transfer", "needs_transfer"]
+        assert not list(library.rglob("*.md"))
+        return
+
+    pair = results[0]["transfer"]
+    assert results[0]["status"] == "published" and pair["metric"] == "iterative" and pair["passed"]
+    assert pair["rounds"] == 5 and pair["rate"] == 0.6 and pair["rate_metric"] == "whole_task"
+    assert [p["successes"] for p in pair["control"]["curve"]] == [2, 3, 4, 6, 6, 6]
+    assert [p["successes"] for p in pair["knowledge"]["curve"]] == [4, 7, 8, 8, 8, 8]
+    assert pair["knowledge"]["rounds_to_rate"] == 1 and pair["control"]["rounds_to_rate"] == 3
+    assert pair["faster"] and pair["higher_score"] and pair["final_not_worse"]
+    assert pair["knowledge"]["score_area"] == 4.3 and pair["control"]["score_area"] == 2.7
+    assert (root / "candidate_1" / "transfer" / "control_curve.json").is_file()
+    if mode == "transfer":
+        # Candidate 2 also reproduces on the source task but only matches the shared control curve.
+        assert results[1]["status"] == "transfer_failed"
+        other = results[1]["transfer"]
+        assert other["control"] == pair["control"] and not other["faster"] and not other["higher_score"]
+        programs = [p for p in source.out.rglob("programs/v*.py") if "transfer" in str(p.relative_to(source.out))]
+        assert len(programs) == 18, "one control arm shared by both candidates, six versions per arm"
     (path,) = library.rglob("*.md")
-    assert "api.move(left_z=0.9)" in path.read_text()
+    assert path.parent == library / "grasp"
+    doc = path.read_text()
+    assert json.loads(doc.splitlines()[1])["kind"] == "task"
+    assert "success rate >= 0.6: knowledge round 1 vs control round 3" in doc
+    assert "api.move(left_z=0.9)" in doc
     assert not source.knowledge_library.retrieve("block", "stack_blocks", [14], 3)
+    assert not source.knowledge_library.retrieve("block", "stack_blocks_random", [9], 3)
     assert not knowledge.KnowledgeLibrary(library, {}).retrieve("block", "other", [], 3)
     target = build("stack_bowls")
     result = target.run()
     assert result["knowledge"]["retrieved"][0]["origin"]["task"] == "stack_blocks"
     assert result["knowledge"]["reported_by_version"]["1"]["grades"][first]["grade"] == "useful"
     assert "track_skill" not in target.program_path(1).read_text()
-    path.write_text(path.read_text() + "tampered")
+    path.write_text(doc + "tampered")
     assert not source.knowledge_library.retrieve("block", "other", [], 3)
 
 
-def test_process_score_milestone_round_trip(tmp_path, monkeypatch):
-    """Zero whole-task successes with repeatable 0.15 process score publishes & transfers sub-skill."""
+def test_knowledge_reextract_uses_completed_best_and_prior_refutations(tmp_path, monkeypatch):
+    source_out = tmp_path / "source"
+    source = source_out / "programs" / "v005.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(SOURCE)
+    entry = {"version": 5, "round": 4, "accepted": True, "reason": "best", "dev": {}}
+    (source_out / "lineage.jsonl").write_text("\n".join(json.dumps(x) for x in [
+        {"version": 1, "round": 0, "accepted": True}, entry,
+    ]) + "\n")
+    (source_out / "summary.json").write_text(json.dumps({
+        "task": "stack_blocks", "dev_layouts": list(range(10)), "best_version": 5,
+    }))
+    run = source_out / "runs" / "v005" / "robodojo" / "stack_blocks"
+    for layout in range(10):
+        out = run / f"init{layout}"
+        out.mkdir(parents=True)
+        (out / "program.py").write_text(SOURCE)
+        (out / "result.json").write_text(json.dumps({
+            "success": layout < 9, "steps": 3, "score": 1.0 if layout < 9 else 0.0,
+            "end_reason": "success" if layout < 9 else "finish", "program_sha": source_digest(SOURCE)[:12],
+        }))
+    prior = source_out / "knowledge_verification" / "candidate_1"
+    prior.mkdir(parents=True)
+    (prior / "verification_report.json").write_text(json.dumps({
+        "status": "refuted", "attempts": [{
+            "feedback": {"grade": "not-useful", "reason": "assumed a clear tabletop"},
+            "report": {"successes": 0, "judged": 5, "mean_score": 0.0},
+        }],
+    }))
+    monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
+    monkeypatch.setattr(loop, "LLMClient", lambda config: RoutedLLM([]))
+    args = loop.build_parser().parse_args([
+        "--task", "stack_blocks", "--dev", "0-9", "--holdout", "15-19", "--rounds", "0",
+        "--model", "fake", "--out", str(tmp_path / "reextract"),
+        "--knowledge-library", str(tmp_path / "library"), "--knowledge-verify", "10-14",
+        "--knowledge-transfer-task", "stack_bowls", "--knowledge-transfer-layouts", "0-9",
+        "--knowledge-reextract-from", str(source_out), "--max-asks", "0",
+    ])
+    current = loop.Loop(args)
+    summary = current.run()
+    assert summary["best_version"] == 5 and summary["best_dev"]["successes"] == 9
+    assert current.program_path(5).read_text() == SOURCE
+    assert (current.out / "lineage.jsonl").read_text() == (source_out / "lineage.jsonl").read_text()
+    payload = json.loads((current.out / "knowledge_verification" / "prompt.json").read_text())[1]["content"][0]["text"]
+    assert "prior_refutations" in payload and "assumed a clear tabletop" in payload
+    assert summary["knowledge"]["discovery"] == []
+    # Target arms develop from scratch and must not inherit the extraction-only mode.
+    monkeypatch.setattr(loop.Loop, "run", lambda self: {"reextract": self.knowledge_reextract_from})
+    _, arm_summary = current._knowledge_arm(tmp_path / "arm")
+    assert arm_summary["reextract"] is None
+
+
+def test_knowledge_reverify_reuses_completed_source_candidates(tmp_path, monkeypatch):
+    source_out = tmp_path / "source"
+    source = source_out / "programs" / "v005.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(SOURCE)
+    (source_out / "lineage.jsonl").write_text(json.dumps(
+        {"version": 5, "round": 4, "accepted": True, "reason": "best", "dev": {}}
+    ) + "\n")
+    (source_out / "summary.json").write_text(json.dumps({
+        "task": "stack_blocks", "dev_layouts": list(range(10)), "best_version": 5,
+    }))
+    run = source_out / "runs" / "v005" / "robodojo" / "stack_blocks"
+    for layout in range(10):
+        out = run / f"init{layout}"
+        out.mkdir(parents=True)
+        (out / "program.py").write_text(SOURCE)
+        (out / "result.json").write_text(json.dumps({
+            "success": layout < 9, "steps": 3, "score": 1.0 if layout < 9 else 0.0,
+            "end_reason": "success" if layout < 9 else "finish", "program_sha": source_digest(SOURCE)[:12],
+        }))
+    item = knowledge.candidate(PATTERN, SOURCE)
+    item.update(version=5, dev={}, extraction_gate={})
+    cand = source_out / "knowledge_verification" / "candidate_1"
+    cand.mkdir(parents=True)
+    (cand / "candidate.json").write_text(json.dumps(item))
+    (source_out / "knowledge_verification" / "extraction_gate.json").write_text(json.dumps({"passed": True}))
+    monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
+    monkeypatch.setattr(loop, "LLMClient", lambda config: RoutedLLM([PATTERN]))
+
+    def episodes(self, program, layouts, directory, attempt, cap=0, **kwargs):
+        text = program.read_text()
+        path = str(directory)
+        if "knowledge_transfer_control" in path or "transfer/knowledge" in path:
+            curve = FASTER_HITS if "transfer/knowledge" in path else CONTROL_HITS
+            hits = curve[int(directory.name.removeprefix("v")) - 1]
+        elif "knowledge_verification/candidate" in path:
+            assert kwargs["no_help"]
+            hits = 4
+        else:
+            hits = 6
+        for i, layout in enumerate(layouts):
+            out = directory / self.args.suite / kwargs.get("task", self.args.task) / f"init{layout}"
+            out.mkdir(parents=True)
+            (out / "program.py").write_text(text)
+            (out / "result.json").write_text(json.dumps({
+                "success": i < hits, "steps": 3, "score": float(i < hits),
+                "end_reason": "success" if i < hits else "finish",
+                "program_sha": source_digest(text)[:12],
+            }))
+
+    monkeypatch.setattr(loop.Loop, "_run_episodes", episodes)
+    args = loop.build_parser().parse_args([
+        "--task", "stack_blocks", "--dev", "0-9", "--holdout", "15-19", "--rounds", "0",
+        "--model", "fake", "--out", str(tmp_path / "reverify"),
+        "--knowledge-library", str(tmp_path / "library"), "--knowledge-verify", "10-14",
+        "--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-9",
+        "--knowledge-reverify-from", str(source_out), "--max-asks", "0",
+    ])
+    current = loop.Loop(args)
+    summary = current.run()
+    results = summary["knowledge"]["discovery"]
+    assert results[0]["status"] == "published"
+    assert (current.out / "knowledge_verification/candidate_1/attempt1/prompt.txt").is_file()
+    assert (current.out / "knowledge_verification/candidate_1/candidate.json").is_file()
+    assert list((tmp_path / "library").rglob("*.md"))
+
+
+def test_learning_curve_carries_best_forward(tmp_path):
+    def dev(hits):
+        return {"not_judged": [], "layouts": {
+            str(i): {"success": i < hits, "score": float(i < hits), "steps": 3, "help_calls": 0} for i in range(10)
+        }}
+
+    lineage = [
+        {"round": 0, "version": 1, "accepted": True, "dev": dev(5)},
+        {"round": 1, "version": 2, "accepted": False, "dev": dev(3)},
+        {"round": 2, "version": 2, "error": "no new version"},
+        {"round": 3, "version": 3, "accepted": True, "dev": dev(7)},
+    ]
+    (tmp_path / "lineage.jsonl").write_text("\n".join(map(json.dumps, lineage)))
+    curve = knowledge.learning_curve(tmp_path / "lineage.jsonl", list(range(10)), 4)
+    assert [(p["round"], p["version"], p["successes"]) for p in curve] == [(0, 1, 5), (1, 1, 5), (2, 1, 5), (3, 3, 7), (4, 3, 7)]
+    summary = knowledge._arm_summary(tmp_path, list(range(10)), 4, 0.6)
+    assert summary["rounds_to_rate"] == 3 and summary["final"]["successes"] == 7
+    assert knowledge._arm_summary(tmp_path, list(range(10)), 4, 0.8)["rounds_to_rate"] == 5
+    with pytest.raises(ValueError, match="incomplete"):
+        knowledge.learning_curve(tmp_path / "lineage.jsonl", list(range(11)), 4)
+
+
+# Layouts per target version (10 layouts, rate 0.6) reaching the 0.15 milestone; no whole-task successes.
+CONTROL_MILESTONE = [1, 2, 2, 4, 6, 6]
+FASTER_MILESTONE = [3, 6, 7, 7, 8, 8]
+
+
+@pytest.mark.parametrize("transfer", [False, True])
+def test_process_score_subskill_needs_faster_iterative_target(tmp_path, monkeypatch, transfer):
+    """Zero whole-task successes with a repeatable 0.15 process score: sub-skill is published only when target
+    development shown it reaches the milestone on 6/10 layouts in fewer rounds and scores higher."""
     seed = tmp_path / "seed.py"
     seed.write_text(SOURCE)
     library = tmp_path / "lib"
-    sub_pattern = {**PATTERN, "topic": "manipulation", "name": "Stack first pair", "tags": "bowl block stack pair"}
-    refuted_pattern = {**PATTERN, "topic": "recovery", "name": "Weak retry", "tags": "bowl block retry"}
+    sub_pattern = {
+        **PATTERN, **STAGE, "topic": "manipulation", "name": "Stack first pair", "tags": "bowl block stack pair",
+    }
+    refuted_pattern = {**PATTERN, **STAGE, "topic": "recovery", "name": "Weak retry", "tags": "bowl block retry"}
     raw = [sub_pattern, refuted_pattern]
-    first, second = [knowledge.candidate(x, SOURCE)["id"] for x in raw]
-
-    def answer(k):
-        return {"content": f"PLAN: stack first pair\n```python\ndef run(api):\n    api.move(left_z=0.9)\n```"}
-
-    def reviewed(k):
-        return {"content": f"KNOWLEDGE: {k} useful reached 0.15 stage-1 stack on four layouts"}
-
-    replies = [
-        {"content": json.dumps(raw)},
-        answer(first),
-        reviewed(first),
-        answer(second),
-        reviewed(second),
-        answer(second),
-        reviewed(second),
-        answer(first),
-        reviewed(first),
-    ]
-    llm = ScriptedLLM(replies)
-    monkeypatch.setattr(loop, "LLMClient", lambda config: llm)
+    first, second = [knowledge.candidate(x, SOURCE, 0.15)["id"] for x in raw]
+    monkeypatch.setattr(loop, "LLMClient", lambda config: RoutedLLM(raw))
     monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
 
-    def episodes(self, program, layouts, directory, attempt, *args, **kwargs):
+    def episodes(self, program, layouts, directory, attempt, cap=0, **kwargs):
         text = program.read_text()
-        # Dev: 0 whole-task successes, 5/10 layouts earn 0.15 official process score.
-        # Verify candidate_1: 0 whole-task successes, 4/5 layouts earn 0.15.
-        # Verify candidate_2: 0 whole-task successes, only 3/5 earn 0.15 -> refuted.
-        milestone_hits = 5
-        if "knowledge_verification" in str(directory):
+        path = str(directory)
+        # Dev: 5/10 layouts earn 0.15. Verify candidate_1: 4/5; candidate_2: 3/5 -> refuted.
+        hits = 5
+        if "knowledge_transfer_control" in path or "transfer/knowledge" in path:
+            assert self.args.task == "stack_blocks_random" and layouts == list(range(10)) and cap == 0
+            curve = FASTER_MILESTONE if "candidate_1" in path else CONTROL_MILESTONE
+            hits = curve[int(directory.name.removeprefix("v")) - 1]
+        elif "knowledge_verification" in path:
             assert kwargs["no_help"]
-            milestone_hits = 3 if "candidate_2" in str(directory) else 4
+            hits = 3 if "candidate_2" in path else 4
         for i, layout in enumerate(layouts):
             out = directory / self.args.suite / kwargs.get("task", self.args.task) / f"init{layout}"
             out.mkdir(parents=True)
@@ -262,7 +389,7 @@ def test_process_score_milestone_round_trip(tmp_path, monkeypatch):
                     {
                         "success": False,
                         "steps": 12,
-                        "score": 0.15 if i < milestone_hits else 0.0,
+                        "score": 0.15 if i < hits else 0.0,
                         "end_reason": "finish",
                         "program_sha": source_digest(text)[:12],
                     }
@@ -274,29 +401,15 @@ def test_process_score_milestone_round_trip(tmp_path, monkeypatch):
     def build(task, *args):
         return loop.Loop(
             loop.build_parser().parse_args(
-                [
-                    "--task",
-                    task,
-                    "--model",
-                    "fake",
-                    "--rounds",
-                    "0",
-                    "--dev",
-                    "0-9",
-                    "--holdout",
-                    "19",
-                    "--out",
-                    str(tmp_path / task),
-                    "--knowledge-library",
-                    str(library),
-                    "--max-asks",
-                    "0",
-                    *args,
-                ]
+                ["--task", task, "--model", "fake", "--rounds", "0", "--dev", "0-9", "--holdout", "19",
+                 "--out", str(tmp_path / task), "--knowledge-library", str(library), "--max-asks", "0", *args]
             )
         )
 
-    source = build("stack_blocks", "--seed-program", str(seed), "--knowledge-verify", "10-14")
+    args = ["--seed-program", str(seed), "--knowledge-verify", "10-14", "--knowledge-verify-rounds", "2"]
+    if transfer:
+        args += ["--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-9"]
+    source = build("stack_blocks", *args)
     summary = source.run()
     root = source.out / "knowledge_verification"
     gate = json.loads((root / "extraction_gate.json").read_text())
@@ -305,23 +418,106 @@ def test_process_score_milestone_round_trip(tmp_path, monkeypatch):
     assert len(gate["milestone_layouts"]) == 5
 
     results = summary["knowledge"]["discovery"]
-    assert [r["status"] for r in results] == ["published", "refuted"]
     assert len(results[0]["attempts"][0]["milestone_layouts"]) == 4
-    assert len(results[1]["attempts"]) == 2
+    assert results[1]["status"] == "refuted" and len(results[1]["attempts"]) == 2
+    if not transfer:
+        assert results[0]["status"] == "needs_transfer"
+        assert not list(library.rglob("*.md"))
+        return
+
+    assert results[0]["status"] == "published"
+    pair = results[0]["transfer"]
+    assert pair["metric"] == "iterative" and pair["rate_metric"] == "process_score>=0.15" and pair["passed"]
+    assert [p["milestone_hits"] for p in pair["control"]["curve"]] == CONTROL_MILESTONE
+    assert [p["milestone_hits"] for p in pair["knowledge"]["curve"]] == FASTER_MILESTONE
+    assert all(p["successes"] == 0 for p in pair["knowledge"]["curve"])
+    assert pair["knowledge"]["rounds_to_rate"] == 1 and pair["control"]["rounds_to_rate"] == 4
+    assert pair["faster"] and pair["higher_score"] and pair["final_not_worse"]
+    control_curve = json.loads((root / "candidate_1" / "transfer" / "control_curve.json").read_text())
+    assert control_curve["rounds_to_rate"] == 4
 
     (md_path,) = library.rglob("*.md")
+    assert md_path.parent == library / "subskill" / "manipulation"
     doc_text = md_path.read_text()
     assert "reached process score >= 0.15" in doc_text
+    assert "rate of process score >= 0.15 >= 0.6: knowledge round 1 vs control round 4" in doc_text
+    assert "## Stage (sub-skill, process score >= 0.15)\nfirst block stacked on second" in doc_text
+    meta = json.loads(doc_text.splitlines()[1])
+    assert meta["kind"] == "subskill" and meta["remaining"] == STAGE["remaining"]
 
     # Downstream target task retrieves the verified process-score sub-skill and shows verified_milestone_score
     target = build("stack_bowls")
     assert len(target.knowledge) == 1
-    assert target.knowledge[0]["verification_mode"] == "process_score"
+    assert target.knowledge[0]["kind"] == "subskill"
     assert target.knowledge[0]["milestone_score"] == 0.15
     prompt_text, shown_ids = knowledge.render_prompt(target.knowledge)
-    assert '"verified_milestone_score": 0.15' in prompt_text and shown_ids == [first]
+    assert '"kind": "subskill"' in prompt_text and shown_ids == [first]
+    assert '"verified_milestone_score": 0.15' in prompt_text
     target_summary = target.run()
     assert target_summary["knowledge"]["reported_by_version"]["1"]["grades"][first]["grade"] == "useful"
+
+    # A sub-skill misplaced among whole-task cards is not retrieved.
+    misplaced = library / "manipulation" / md_path.name
+    misplaced.parent.mkdir()
+    md_path.rename(misplaced)
+    assert not target.knowledge_library.retrieve("bowl block stack", "stack_bowls", [], 3)
+
+
+def test_knowledge_verification_iterates_from_accepted_driver(tmp_path, monkeypatch):
+    """A candidate that misses the verify rate in round 1 is not refuted at once: round 2 continues from
+    the accepted driver and can still pass."""
+    seed = tmp_path / "seed.py"
+    seed.write_text(SOURCE)
+    library = tmp_path / "lib"
+    raw = [PATTERN]
+    monkeypatch.setattr(loop, "LLMClient", lambda config: RoutedLLM(raw))
+    monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
+
+    def episodes(self, program, layouts, directory, attempt, cap=0, **kwargs):
+        text = program.read_text()
+        path = str(directory)
+        if "knowledge_transfer_control" in path or "transfer/knowledge" in path:
+            curve = FASTER_HITS if "transfer/knowledge" in path else CONTROL_HITS
+            hits = curve[int(directory.name.removeprefix("v")) - 1]
+        elif "knowledge_verification/candidate" in path:
+            assert kwargs["no_help"]
+            hits = 2 if "attempt1" in path else 4
+        else:
+            hits = 6
+        for i, layout in enumerate(layouts):
+            out = directory / self.args.suite / kwargs.get("task", self.args.task) / f"init{layout}"
+            out.mkdir(parents=True)
+            (out / "program.py").write_text(text)
+            (out / "result.json").write_text(
+                json.dumps(
+                    {
+                        "success": i < hits,
+                        "steps": 3,
+                        "score": float(i < hits),
+                        "end_reason": "success" if i < hits else "finish",
+                        "program_sha": source_digest(text)[:12],
+                    }
+                )
+            )
+
+    monkeypatch.setattr(loop.Loop, "_run_episodes", episodes)
+    source = loop.Loop(
+        loop.build_parser().parse_args(
+            ["--task", "stack_blocks", "--model", "fake", "--rounds", "0", "--dev", "0-9", "--holdout", "19",
+             "--out", str(tmp_path / "stack_blocks"), "--knowledge-library", str(library), "--max-asks", "0",
+             "--seed-program", str(seed), "--knowledge-verify", "10-14", "--knowledge-verify-rounds", "4",
+             "--knowledge-transfer-task", "stack_blocks_random", "--knowledge-transfer-layouts", "0-9"]
+        )
+    )
+    summary = source.run()
+    results = summary["knowledge"]["discovery"]
+    assert results[0]["status"] == "published"
+    assert len(results[0]["attempts"]) == 2
+    assert results[0]["attempts"][0]["report"]["successes"] == 2
+    assert results[0]["attempts"][1]["report"]["successes"] == 4
+    second_prompt = (source.out / "knowledge_verification/candidate_1/attempt2/prompt.txt").read_text()
+    assert "## Current best program (version 1)" in second_prompt
+    assert "Apply the proposed pattern to the current best program" in second_prompt
 
 
 @pytest.mark.parametrize("count,hits", [(9, 9), (10, 5), (11, 6)])

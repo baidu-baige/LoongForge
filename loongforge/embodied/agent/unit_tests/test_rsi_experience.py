@@ -229,6 +229,28 @@ def test_full_optional_loop_archives_dev_only_and_reuses_memory(tmp_path, monkey
     assert "candidate 2" in proposals[-1]  # a new run reads persistent experience
 
 
+@pytest.mark.parametrize("stop, best", [({"stop_rate": 0.5}, 2), ({"stop_score": 0.75}, 3), ({}, 4)])
+def test_stop_target_ends_development_before_rounds(tmp_path, monkeypatch, stop, best):
+    current = loop.Loop(args(tmp_path, dev="0-3", rounds=3, **stop))
+    monkeypatch.setattr(loop.SegmenterClient, "healthy", lambda self: True)
+    monkeypatch.setattr(loop, "LLMClient", lambda config: SimpleNamespace())
+    monkeypatch.setattr(evolve, "propose", lambda *a, **k: evolve.Proposal(SOURCE, "plan", "prompt", "reply"))
+
+    def episodes(program, layouts, run_out, attempt, cap=0):
+        for i in layouts:  # version v succeeds on layouts below v
+            folder = run_out / current.args.suite / current.args.task / f"init{i}"
+            folder.mkdir(parents=True, exist_ok=True)
+            ok = i < int(program.stem[1:])
+            (folder / "result.json").write_text(
+                json.dumps({"success": ok, "score": float(ok), "end_reason": "success" if ok else "finish"})
+            )
+
+    monkeypatch.setattr(current, "_run_episodes", episodes)
+    summary = current.run()
+    assert summary["best_version"] == summary["versions_written"] == best
+    assert summary["rounds_done"] == best - 1
+
+
 def test_invalid_baseline_is_retained_but_not_promoted(tmp_path, monkeypatch):
     seed = tmp_path / "seed.py"
     seed.write_text(SOURCE)
