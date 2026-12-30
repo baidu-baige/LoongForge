@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from loongforge.evaluation.embodied.payload_builders.base import PayloadBuilder
-from loongforge.evaluation.embodied.payload_builders.pi05 import _pack_images
+from loongforge.evaluation.embodied.payload_builders.pi05 import _pack_images, _pack_ordered_views
 from loongforge.evaluation.embodied.payload_builders.registry import register_payload_builder
 
 
@@ -215,6 +215,33 @@ def _encode_ee6d_widowx_initial(state_raw: Dict[str, Any], target_dim: int = 20)
     return state
 
 
+def _encode_ee6d_vlabench(state_raw: Dict[str, Any], target_dim: int = 20) -> np.ndarray:
+    """Build the 20D proprio X-VLA expects on VLABench.
+
+    Matches ``2toINF/X-VLA/evaluation/vlabench/vlabench_client.py``:
+    ``[ee_pos - robot_frame (3), quat_to_rotate6d(ee_quat, scalar_first=False) (6),
+    gripper (1)]`` padded to ``target_dim`` with zeros.
+    """
+    ee_state = np.asarray(state_raw["ee_state"], dtype=np.float64).reshape(-1)
+    if ee_state.size < 8:
+        raise ValueError(f"ee6d_vlabench requires 8D ee_state, got shape {ee_state.shape}")
+    robot_frame = np.asarray(
+        state_raw.get("robot_frame", [0.0, -0.4, 0.78]), dtype=np.float64
+    ).reshape(3)
+    ee_pos = (ee_state[:3] - robot_frame).astype(np.float32)
+    ee_6d = quat_to_rot6d_interleaved(ee_state[3:7])
+    gripper = np.asarray(ee_state[7:8], dtype=np.float32)
+    proprio = np.concatenate([ee_pos, ee_6d, gripper], axis=0)
+    state = np.zeros(target_dim, dtype=np.float32)
+    state[: proprio.size] = proprio
+    return state
+
+
+def _pack_images_xvla_vlabench(images_by_cam: Dict[str, Optional[np.ndarray]]) -> List[np.ndarray]:
+    """Official X-VLA VLABench camera order: ``[cam0_right, cam2_front, cam3_wrist]``."""
+    return _pack_ordered_views(images_by_cam, ("right", "primary", "wrist"), layout_name="vlabench")
+
+
 DEFAULT_DOMAIN_ID_MAP = {
     "libero": 3,
     "robotwin": 6,
@@ -222,6 +249,7 @@ DEFAULT_DOMAIN_ID_MAP = {
     "simplerenv": 0,
     "maniskill": 5,
     "robodojo": 0,
+    "vlabench": 8,
 }
 
 
@@ -238,6 +266,7 @@ class XVLAPayloadBuilder(PayloadBuilder):
     #   ``ee6d_widowx``   — SimplerEnv WidowX (stateful, closed-loop backfill)
     #   ``ee6d_dual``     — RoboTwin dual-arm (stateful, closed-loop endpose backfill)
     #   ``ee6d_robodojo`` — RoboDojo dual-arm (measured ee pose + raw gripper joint)
+    #   ``ee6d_vlabench`` — VLABench single-arm (ee_pos_rel + rot6d + gripper, zero-padded to 20D)
     #   ``passthrough``   — send ``canonical["model_state"]`` as-is (ManiSkill qpos)
     #   ``""``            — no state kwarg emitted
     state_encoding: str = "ee6d"
@@ -247,6 +276,7 @@ class XVLAPayloadBuilder(PayloadBuilder):
     state_dim: int = 20
     domain_id: int = -1  # -1 → auto from DOMAIN_ID_MAP[ctx.benchmark_name]
     max_image_views: int = 0  # >0 → send only the first N packed views (RoboDojo: head only)
+    view_layout: str = ""  # "" = default _pack_images; "vlabench" = [right, primary, wrist]
 
     # Non-annotated attributes: internal (not YAML-overridable).
     unnorm_key = ""
@@ -346,6 +376,9 @@ class XVLAPayloadBuilder(PayloadBuilder):
         if self.state_encoding == "ee6d_robodojo":
             return build_robodojo_proprio(state_raw)
 
+        if self.state_encoding == "ee6d_vlabench":
+            return _encode_ee6d_vlabench(state_raw, target_dim=self.state_dim)
+
         if self.state_encoding in self._STATEFUL_ENCODINGS:
             if self._state_buffer is None:
                 self._state_buffer = self._initial_stateful_proprio(canonical, state_raw)
@@ -359,7 +392,12 @@ class XVLAPayloadBuilder(PayloadBuilder):
 
     def build(self, canonical: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
         """Return the kwargs consumed by ``XVLA.predict_action``."""
-        images: List[np.ndarray] = _pack_images(canonical["images"])
+        if self.view_layout == "vlabench":
+            images: List[np.ndarray] = _pack_images_xvla_vlabench(canonical["images"])
+        elif not self.view_layout:
+            images = _pack_images(canonical["images"])
+        else:
+            raise ValueError(f"Unsupported xvla view_layout: {self.view_layout!r}")
         if int(self.max_image_views) > 0:
             images = images[: int(self.max_image_views)]
         state = self._encode_state(canonical)

@@ -50,6 +50,14 @@ class XVLAModelFactory:
         # XVLA lazily loads tokenizer/image-processor from _processor_path at first inference.
         model._processor_path = tokenizer_path
         model._num_image_views = int(getattr(model_cfg, "num_image_views", 3) or 3)
+        if server_args.eval_image_processor_use_fast is not None:
+            from loongforge.models.embodied.xvla.xvla_processor import XVLAImageProcessorCore
+
+            model._image_transform = XVLAImageProcessorCore(
+                tokenizer_path=tokenizer_path,
+                num_views=model._num_image_views,
+                use_fast=server_args.eval_image_processor_use_fast,
+            )
         if not server_args.random_init:
             model.load_pretrained(pretrained_path, device=str(resolved_device) if resolved_device is not None else None)
         model = model.to(resolved_device)
