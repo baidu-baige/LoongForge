@@ -174,6 +174,40 @@ def test_infra_failures_are_not_completed_and_not_in_denominator() -> None:
     assert [(item["task_id"], item["n_episodes"]) for item in violations] == [(0, 0)]
 
 
+@pytest.mark.parametrize("with_other_task", [False, True])
+def test_infra_only_task_counts_toward_coverage_until_retry(with_other_task: bool) -> None:
+    """Without an explicit task plan, an infra-only task still owes a valid episode."""
+    failed = {
+        "benchmark": "libero",
+        "task_suite": "libero_goal",
+        "task_id": 0,
+        "episode_idx": 0,
+        "success": 0,
+        "failure_reason": "server_unreachable",
+    }
+    succeeded = dict(failed, success=1, failure_reason=None)
+    records = [failed]
+    if with_other_task:
+        records.append(dict(succeeded, task_id=1))
+
+    row = summarize_suites(records)[0]
+    assert row["n_tasks"] == len(records)
+    assert row["min_episodes_per_task"] == 0
+    assert row["episode_floor_met"] is False
+    assert row["episode_floor_violations"] == "task0:0"
+    assert validate_episode_floor(records, min_episodes=1) == [
+        {"benchmark": "libero", "task_suite": "libero_goal", "task_id": 0, "n_episodes": 0, "min_required_episodes": 1}
+    ]
+
+    records.append(succeeded)
+    retried = summarize_suites(records)[0]
+    assert retried["infra_failed"] == 1
+    assert retried["n_episodes"] == retried["n_tasks"]
+    assert retried["success_rate"] == 1.0
+    assert retried["episode_floor_met"] is True
+    assert validate_episode_floor(records, min_episodes=1) == []
+
+
 def test_expected_counts_report_a_fully_missing_task() -> None:
     """A task absent from the records must be visible, not silently skipped."""
     records = [

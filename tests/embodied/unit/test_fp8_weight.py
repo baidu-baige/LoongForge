@@ -98,6 +98,16 @@ def test_parser_accepts_interleaved_launcher_dotlists_and_fp8_flags():
     ]
 
 
+def test_te_format_cli_reaches_recipe():
+    from loongforge.engines.torch.fp8.te.recipe import _recipe_kwargs
+
+    te = SimpleNamespace(Format=SimpleNamespace(E4M3=object()))
+    assert "fp8_format" not in _recipe_kwargs("blockwise", TrainingArgs(), te)
+    parsed = build_arg_parser().parse_args(["--fp8-te-format", "e4m3"])
+    args = TrainingArgs(fp8_te_format=parsed.fp8_te_format)
+    assert _recipe_kwargs("blockwise", args, te)["fp8_format"] is te.Format.E4M3
+
+
 def test_parser_accepts_boolean_storage_option():
     parser = build_arg_parser()
     args = parser.parse_args(["--fp8-param", "--no-fp8-param", "--fp8-recipe", "tensorwise"])

@@ -2790,16 +2790,14 @@ _SAMPLE_DUMP_ANSI_RESET = "\033[0m"
 
 
 def dump_model_input_example_once(tokens, labels, attn_mask, cu_lengths=None, packed_seq_params=None):
-    """Dump the exact tensors flowing into ``model(...)``.
+    """Dump a complete input example before context parallel slicing.
 
     Runs once per process on (rank0, tp0, cp0). Decodes ``tokens`` with each
     token segment colored by its role: green = trainable target (the model
     is asked to predict this token), grey = padded (``attn_mask`` truthy),
     yellow = context (attended but not trained). Consecutive same-role
     tokens are decoded as one segment so multi-byte BPE pieces render
-    correctly. These are the same tensor objects the caller passes to
-    ``model(...)`` — any disalignment would mean someone mutated them in
-    between.
+    correctly. Tokens and labels must cover the same sequence positions.
 
     Labels here are already left-shifted by the collator for next-token
     prediction (``labels[i]`` is the target the model produces from
@@ -2893,10 +2891,10 @@ def dump_model_input_example_once(tokens, labels, attn_mask, cu_lengths=None, pa
         return "C"
 
     header = [
-        "===== model-input example (forward_step entry, same tensor as model(...)) =====",
+        "===== model-input example (before context parallel slicing) =====",
         f"tokens.shape={tuple(tokens.shape)} labels.shape={tuple(labels.shape)} "
         f"attn_mask.shape={tuple(attn_mask.shape) if torch.is_tensor(attn_mask) else None}",
-        f"local_seq_len={seq_len} trainable_tokens={trainable_total}",
+        f"seq_len={seq_len} trainable_tokens={trainable_total}",
         f"cu_lengths={cu_list}",
         f"packed_seq_params={packed_seq_params}",
         f"tp_rank={mpu.get_tensor_model_parallel_rank()} "

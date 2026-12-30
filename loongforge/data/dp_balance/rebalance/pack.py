@@ -395,7 +395,7 @@ def pack_data_for_vlm(vlm_samples):
 
     if len(images_list) > 0:
         images = torch.cat(images_list, dim=0)
-        image_grid_thw = torch.stack(image_grid_thw, dim=0).squeeze()
+        image_grid_thw = torch.stack(image_grid_thw, dim=0).reshape(-1, 3)
     else:
         image_grid_thw = None
 
@@ -411,7 +411,7 @@ def pack_data_for_vlm(vlm_samples):
     pixel_values_videos = None
     if len(videos_list) > 0:
         pixel_values_videos = torch.cat(videos_list, dim=0)
-        video_grid_thw = torch.stack(video_grid_thw, dim=0).squeeze()
+        video_grid_thw = torch.stack(video_grid_thw, dim=0).reshape(-1, 3)
     else:
         video_grid_thw = None
 

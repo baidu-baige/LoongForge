@@ -234,6 +234,23 @@ def test_flat_vlm_inherits_training_options_without_copying_lora(monkeypatch: py
     assert config.image_encoder.peft_config is None
 
 
+def test_decoder_pipeline_split_stays_on_vlm_foundation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single-stage vision component must not inherit the decoder's first or last stage depth."""
+    _, config = parse_training_config(
+        monkeypatch, "--model-name", "qwen2.5-vl-3b", "--max-position-embeddings", "128", "--bf16",
+        "--pipeline-model-parallel-size", "2", "--decoder-first-pipeline-num-layers", "12",
+        "--decoder-last-pipeline-num-layers", "24", "model.image_encoder.apply_rope_fusion=false",
+    )
+
+    assert config.foundation.pipeline_model_parallel_size == 2
+    assert config.foundation.num_layers_in_first_pipeline_stage == 12
+    assert config.foundation.num_layers_in_last_pipeline_stage == 24
+    for component in (config.image_encoder, config.image_projector):
+        assert component.pipeline_model_parallel_size == 1
+        assert component.num_layers_in_first_pipeline_stage is None
+        assert component.num_layers_in_last_pipeline_stage is None
+
+
 def test_image_encoder_keeps_validated_parallel_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
     """The image encoder must use the parallel sizes enforced by component validation."""
     _, config = parse_training_config(
