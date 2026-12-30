@@ -82,9 +82,16 @@ def validate_trace(row, calls):
     start = 0
     for call in calls:
         result = call["result"]
+        # An unknown policy is rejected by vla_act before it contacts the inference server.
+        invalid_policy_name = (
+            call["tool"] == "vla_act"
+            and result.get("rpc_calls") == 0
+            and result.get("executed_steps") == 0
+            and str(result.get("message", "")).startswith("Unknown policy ")
+        )
         if (
             "traceback" in result
-            or result.get("outcome") == "policy_error"
+            or (result.get("outcome") == "policy_error" and not invalid_policy_name)
             or str(result.get("error", "")).startswith("segmentation service unavailable:")
         ):
             raise RuntimeError(f"Inference failure in {row['task']}/{row['init_idx']}")

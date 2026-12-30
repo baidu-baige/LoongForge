@@ -128,7 +128,7 @@ def main():
     target = b2.labels[b2.labels != -100]
     answer = p.tokenizer.decode(target)
     assert len(b2.image_grid_thw) == 6 and 'vla_act' in answer and '180' in answer and '160' not in answer
-    print('Sys2:', b2.input_ids.shape, b2.labels.shape, b2.pixel_values.shape, len(target), repr(answer))
+    print('Sys2:', b2.input_ids.shape, b2.labels.shape, b2.pixel_values.shape, len(target))
 
     tok = AutoTokenizer.from_pretrained(args.sys1_processor, local_files_only=True)
     vis = AutoImageProcessor.from_pretrained(args.sys1_processor, local_files_only=True)

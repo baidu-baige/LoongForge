@@ -11,6 +11,7 @@ repo=$(cd -- "$repo" && pwd -P)
 model=$(cd -- "$model" && pwd -P)
 data=$(cd -- "$data" && pwd -P)
 scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
 export LOONGFORGE_PATH="$repo"
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 export HF_HUB_OFFLINE=1 WANDB_MODE=disabled
@@ -64,8 +65,8 @@ def checked_batch(iterator):
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     target = tokenizer.decode(batch["labels"][batch["loss_mask"].bool()].tolist())
     assert len(batch["image_grid_thw"]) == 6, batch["image_grid_thw"]
-    assert "vla_act" in target and "180" in target and "160" not in target, repr(target)
-    print("DISTILL_NATIVE_BATCH", tuple(batch["tokens"].shape), repr(target), flush=True)
+    assert "vla_act" in target and "180" in target and "160" not in target, "Unexpected supervision for the insert_tubes fixture"
+    print("DISTILL_NATIVE_BATCH", tuple(batch["tokens"].shape), "target_chars", len(target), flush=True)
     return batch
 pretrain_vlm.get_batch = checked_batch
 runpy.run_path(str(root / "loongforge/train.py"), run_name="__main__")

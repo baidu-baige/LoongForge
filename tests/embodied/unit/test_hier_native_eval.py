@@ -119,3 +119,51 @@ def test_unavailable_inference_is_not_a_policy_loss():
     with pytest.raises(ValueError):
         validate_trace(row, [dict(call, result={}, steps_before=1)])
     assert validate_trace(row, [dict(call, result={"outcome": "contact_stall"})]) == 1
+
+
+def test_empty_reply_can_be_rendered_on_retry():
+    from pathlib import Path
+
+    import torch
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    from examples.embodied.hier_distill.native.eval_server import Qwen
+
+    template = Path(__file__).resolve().parents[3] / "loongforge/data/chat_templates/qwen3_vl_hf_training.jinja"
+
+    def render(messages, **kwargs):
+        texts, _ = render_jinja_template([messages], chat_template=template.read_text(), **kwargs)
+        return texts[0]
+
+    qwen = Qwen.__new__(Qwen)
+    qwen.processor = Mock()
+    qwen.processor.apply_chat_template.side_effect = render
+    qwen.processor.return_value.input_ids = torch.tensor([[1]])
+    qwen.processor.return_value.to.return_value = {}
+    qwen.processor.tokenizer.decode.return_value = "<|im_end|>"
+    qwen.model = Mock()
+    qwen.model.generate.return_value = torch.tensor([[1, 2]])
+    messages = [{"role": "user", "content": "Pick up the bowl"}]
+    reply = qwen.predict_action(messages, [])["reply"]
+    assert reply["content"] == "" and not reply["tool_calls"]
+    messages.append({"role": "assistant", "content": reply["content"] or None})
+    messages.append({"role": "user", "content": "Try again"})
+    qwen.predict_action(messages, [])
+    assert "<|im_start|>assistant\n<|im_end|>" in qwen.processor.call_args.kwargs["text"][0]
+
+
+def test_unknown_policy_is_a_planner_mistake():
+    from loongforge.embodied.agent.toolsets.hier import HierBimanualToolset
+    from loongforge.embodied.agent.unit_tests.test_hier_vla import SPEC
+
+    robot = JointRobot()
+    policy = Mock(model_type="pi05")
+    tools = HierBimanualToolset(robot, robot.reset(SPEC), vla_policies=policy)
+    result = tools.vla_act(policy="missing").data
+    policy.predict.assert_not_called()
+    row = dict(case(0, 0), steps=0, tool_calls=1)
+    call = dict(tool="vla_act", steps_before=0, steps_after=0, result=result)
+    assert validate_trace(row, [call]) == 1
+    for change in (dict(rpc_calls=1), dict(message="unavailable"), dict(traceback="failure")):
+        with pytest.raises(RuntimeError, match="Inference failure"):
+            validate_trace(row, [dict(call, result=dict(result, **change))])

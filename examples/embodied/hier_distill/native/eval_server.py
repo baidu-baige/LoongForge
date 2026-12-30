@@ -57,6 +57,9 @@ class Qwen:
         # RPC unpacking gave us a private copy. Convert the planner history to SFT format.
         images = []
         for msg in messages:
+            # The planner records an empty generation as None before asking Qwen to retry.
+            if msg.get("role") == "assistant" and msg.get("content") is None:
+                msg["content"] = ""
             if msg.get("tool_calls"):
                 msg["content"] = ""
                 for call in msg["tool_calls"]:
