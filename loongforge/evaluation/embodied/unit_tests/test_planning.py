@@ -586,6 +586,27 @@ def test_plan_libero_groups_tasks_per_unit_when_configured() -> None:
     assert shards[0]["id"] == "libero_spatial/task=0-1/eps=0-0"
 
 
+def test_plan_libero_grouped_shard_uses_per_task_episode_range() -> None:
+    """A grouped shard keeps offset/count per task while expected sums the group."""
+    config: dict = {
+        "benchmark": {
+            "name": "libero",
+            "suite": "libero_10",
+            "task_ids": [0, 1],
+            "episodes_per_task": 4,
+            "episodes_per_chunk": 2,
+            "tasks_per_unit": 2,
+        }
+    }
+    shards = plan_libero(config, 4)
+    assert [
+        (s["overrides"]["benchmark"]["task_ids"], s["overrides"]["benchmark"]["episode_offset"],
+         s["overrides"]["benchmark"]["episodes_per_task"], s["expected"])
+        for s in shards
+    ] == [([0, 1], 0, 2, 4), ([0, 1], 2, 2, 4)]
+    assert [s["id"] for s in shards] == ["libero_10/task=0-1/eps=0-1", "libero_10/task=0-1/eps=2-3"]
+
+
 def test_plan_libero_keeps_one_task_per_unit_under_per_task_seeding() -> None:
     """Without scene snapshots, per_task seeding requires one task per process."""
     config: dict = {

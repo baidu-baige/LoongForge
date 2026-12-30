@@ -827,6 +827,140 @@ def test_repair_shards_split_a_libero_shard_and_keep_the_remainder() -> None:
     assert [s["expected"] for s in subs] == [2, 2, 1]
 
 
+def _libero_unit_requests(shard: dict) -> list:
+    """(task, episode) pairs a LIBERO unit requests, matching libero_runner.run_batch."""
+    patch = shard["overrides"]["benchmark"]
+    start = int(patch.get("episode_offset") or 0)
+    count = int(patch.get("episodes_per_task") or 0)
+    return [
+        (int(task), episode)
+        for task in patch.get("task_ids") or []
+        for episode in range(start, start + count)
+    ]
+
+
+def _grouped_libero_shard() -> dict:
+    return {
+        "id": "libero_10/task=0-1/eps=0-1",
+        "overrides": {"benchmark": {"suite": "libero_10", "task_ids": [0, 1],
+                                    "episode_offset": 0, "episodes_per_task": 2}},
+        "expected": 4,
+    }
+
+
+def test_repair_shards_split_a_grouped_libero_shard_per_task() -> None:
+    """Offset and count are per task in a grouped shard, so expected must not drive the slice."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    shard = _grouped_libero_shard()
+    subs = coord._repair_shards(shard, 1)
+    assert [s["overrides"]["benchmark"]["task_ids"] for s in subs] == [[0], [0], [1], [1]]
+    assert [_libero_unit_requests(s) for s in subs] == [[(0, 0)], [(0, 1)], [(1, 0)], [(1, 1)]]
+    assert [s["expected"] for s in subs] == [1, 1, 1, 1]
+    assert all(len(_libero_unit_requests(s)) == s["expected"] for s in subs)
+    # The id stays: short_shards unions the records of every unit that carries it.
+    assert {s["id"] for s in subs} == {shard["id"]}
+    # A chunk that already covers the whole shard leaves it grouped.
+    assert coord._repair_shards(shard, 4) == [shard]
+    # A chunk smaller than the group but not the task yields one unit per task.
+    wide = {
+        "id": "libero_10/task=0-1/eps=0-3",
+        "overrides": {"benchmark": {"suite": "libero_10", "task_ids": [0, 1],
+                                    "episode_offset": 0, "episodes_per_task": 4}},
+        "expected": 8,
+    }
+    subs = coord._repair_shards(wide, 6)
+    assert [_libero_unit_requests(s) for s in subs] == [
+        [(0, episode) for episode in range(4)],
+        [(1, episode) for episode in range(4)],
+    ]
+    assert [s["expected"] for s in subs] == [4, 4]
+
+
+def test_repair_shards_grouped_libero_respects_offset_and_tail() -> None:
+    """A non-zero start and a short tail chunk keep the per-task episode range intact."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    shard = {
+        "id": "libero_10/task=2-5/eps=3-5",
+        "overrides": {"benchmark": {"suite": "libero_10", "task_ids": [2, 5],
+                                    "episode_offset": 3, "episodes_per_task": 3}},
+        "expected": 6,
+    }
+    subs = coord._repair_shards(shard, 2)
+    assert [
+        (s["overrides"]["benchmark"]["task_ids"], s["overrides"]["benchmark"]["episode_offset"],
+         s["overrides"]["benchmark"]["episodes_per_task"], s["expected"])
+        for s in subs
+    ] == [([2], 3, 2, 2), ([2], 5, 1, 1), ([5], 3, 2, 2), ([5], 5, 1, 1)]
+    assert all(len(_libero_unit_requests(s)) == s["expected"] for s in subs)
+
+
+def test_repair_shards_leave_a_grouped_libero_shard_alone_under_per_task() -> None:
+    """Without snapshots per_task cannot split a task across processes; snapshots make it safe."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    shard = _grouped_libero_shard()
+    config = {"benchmark": {"name": "libero", "env_seed_mode": "per_task"}}
+    assert coord._repair_shards(shard, 1, config=config) == [shard]
+
+    snapshots = {"benchmark": {"name": "libero", "env_seed_mode": "per_task",
+                               "scene_snapshot_dir": "/tmp/scene_snapshots"}}
+    subs = coord._repair_shards(shard, 1, config=snapshots)
+    assert [_libero_unit_requests(s) for s in subs] == [[(0, 0)], [(0, 1)], [(1, 0)], [(1, 1)]]
+
+
+def test_repair_shards_grouped_shard_ignores_unrecoverable_slot_ids() -> None:
+    """Slot ids are one task's episode indexes; a grouped shard re-splits as a whole."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+
+    shard = _grouped_libero_shard()
+    subs = coord._repair_shards(shard, 1, slots=[0, 3])
+    assert [_libero_unit_requests(s) for s in subs] == [[(0, 0)], [(0, 1)], [(1, 0)], [(1, 1)]]
+    assert all("repair_slot" not in s["overrides"]["benchmark"] for s in subs)
+
+
+def test_repair_shards_grouped_libero_repair_validates() -> None:
+    """Repair units cover exactly the short shard's episodes, so validate() stays clean."""
+    from loongforge.evaluation.embodied.orchestrator import coordinator as coord
+    from loongforge.evaluation.embodied.orchestrator import planning
+    from loongforge.evaluation.embodied.orchestrator.validation import validate
+
+    config = {
+        "benchmark": {
+            "name": "libero",
+            "suite": "libero_10",
+            "task_ids": [0, 1],
+            "episodes_per_task": 4,
+            "episodes_per_chunk": 2,
+            "tasks_per_unit": 2,
+        }
+    }
+    plan = planning.plan_libero(config, 4)
+    assert [(s["overrides"]["benchmark"]["episode_offset"], s["expected"]) for s in plan] == [(0, 4), (2, 4)]
+    first, second = plan
+
+    def records_for(shard: dict) -> list:
+        return [
+            {"episode_id": f"libero/libero_10/task={task}/episode={episode}"}
+            for task, episode in _libero_unit_requests(shard)
+        ]
+
+    # The first shard completed; the second only ran its first episode per task.
+    second_partial = records_for(second)[:2]
+    repair = coord._repair_shards(second, 1, config=config)
+    assert [_libero_unit_requests(s) for s in repair] == [[(0, 2)], [(0, 3)], [(1, 2)], [(1, 3)]]
+    assert all(len(_libero_unit_requests(s)) == s["expected"] for s in repair)
+
+    expected_by_shard = {s["id"]: s["expected"] for s in plan}
+    launched = [first["id"], second["id"], *(s["id"] for s in repair)]
+    records = [records_for(first), second_partial, *(records_for(s) for s in repair)]
+    report = validate(expected_by_shard, launched, records)
+    assert report["ok"] is True
+    assert report["expected"] == report["actual"] == 8
+    assert report["duplicates"] == 0
+
+
 def test_repair_shards_leave_an_unsplittable_shard_alone() -> None:
     from loongforge.evaluation.embodied.orchestrator import coordinator as coord
 
