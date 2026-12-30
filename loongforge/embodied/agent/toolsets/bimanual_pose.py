@@ -199,29 +199,9 @@ class BimanualPoseToolset:
                     " Single-camera `locate` uses metric depth when available; `pixel_to_world` is "
                     "also available for [row, col] surface pixels."
                 )
-            elif self.depth_estimator is not None:
-                p2w_clause = (
-                    "; `pixel_to_world` is also available for [row, col] surface pixels"
-                    if self.expose_pixel_to_world
-                    else ""
-                )
-                cam_desc = (
-                    ", ".join(f'`"{c}"`' for c in self.monocular_depth_cameras)
-                    if self.monocular_depth_cameras is not None
-                    else "any camera"
-                )
-                wrist_clause = (
-                    " Single-camera queries on other (wrist) cameras stay on table-plane RGB."
-                    if self.monocular_depth_cameras is not None
-                    else ""
-                )
+            elif self.depth_estimator is not None and self.expose_pixel_to_world:
                 perception_note += (
-                    f" Single-camera `locate` on {cam_desc} and `move_eef(ground_query=...)` use "
-                    f"calibrated monocular metric depth from RGB as an approximate (~1-2 cm) 3D "
-                    f"estimate{p2w_clause}.{wrist_clause} Because monocular depth is coarse, keep "
-                    "passing `second_camera` to `locate` for exact millimeter-accurate two-view "
-                    "triangulation (`two_view_rgb`, verified by `gap_mm`) whenever precision "
-                    "alignment is needed (small fasteners/parts, narrow slots, tight stacking or pouring)."
+                    " `pixel_to_world` is also available for [row, col] surface pixels."
                 )
         elif self.enable_depth or self.depth_estimator is not None:
             perception_note = (
@@ -364,7 +344,7 @@ class BimanualPoseToolset:
         Args:
             text: Short visual noun phrase for SAM3, e.g. "red block" or "dustbin".
             camera: Camera that sees the object.
-            second_camera: Second camera for millimeter-accurate two-view RGB triangulation (returns gap_mm); use for precision alignment (small parts, narrow slots, fasteners) or stacked/elevated tabletop objects (up to ~0.30 m above table), even when monocular depth is enabled.
+            second_camera: Second camera seeing a stacked/elevated tabletop object (up to ~0.30 m above table).
             object_height_m: Optional height above the table (metres) for single-view RGB measurement.
             threshold: Minimum segmentation confidence, finite and in (0, 1].
         """

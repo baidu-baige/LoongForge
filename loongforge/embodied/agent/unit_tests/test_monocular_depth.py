@@ -274,7 +274,7 @@ def test_bimanual_toolset_default_off_and_monocular_depth_integration() -> None:
     )
     assert "pixel_to_world" not in {t.name for t in ts_default.tools()}
     assert "pixel_to_world" not in ts_default.system_prompt()
-    assert "monocular metric depth" in ts_default.system_prompt()
+    assert ts_default.system_prompt() == ts_off.system_prompt()
     assert ts_default.locate("bowl").data["mode"] == "monocular_depth"
 
     # 2b. Opt-in expose_pixel_to_world=True exposes pixel_to_world and shares per-obs depth cache
@@ -294,7 +294,6 @@ def test_bimanual_toolset_default_off_and_monocular_depth_integration() -> None:
     assert "pixel_to_world" in tool_names
     assert "locate" in tool_names
     assert "pixel_to_world" in ts.system_prompt()
-    assert "monocular metric depth" in ts.system_prompt()
 
     # locate measures true 3D top_z (~0.84 m) and center (0.05, 0.02, 0.84), NOT flat table_z (0.76)
     res = ts.locate("bowl").data
@@ -484,11 +483,12 @@ def test_monocular_depth_head_only_default_and_preserves_two_view_prompt() -> No
         expose_pixel_to_world=True,
     )
 
-    # Prompt and locate docstring preserve two_view_rgb triangulation guidance
-    prompt = ts.system_prompt()
-    assert "two_view_rgb" in prompt
-    assert "gap_mm" in prompt
-    assert "true 3D" not in prompt
+    # Zero-prompt steering: default monocular depth does not alter base RGB prompt or add steering clauses
+    ts_base = BimanualPoseToolset(emb, emb.observe(depth=False), segmenter=_FakeSegmenter(bowl_mask))
+    ts_default_head = BimanualPoseToolset(
+        emb, emb.observe(depth=False), segmenter=_FakeSegmenter(bowl_mask), depth_estimator=depth_client
+    )
+    assert ts_default_head.system_prompt() == ts_base.system_prompt()
     assert "when RGB-only" not in (ts.locate.__doc__ or "")
 
     # Default allowlist ('cam_head',) bypasses monocular depth on wrist cameras with zero HTTP calls
