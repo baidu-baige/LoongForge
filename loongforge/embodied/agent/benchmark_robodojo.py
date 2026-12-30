@@ -130,6 +130,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.append("--no-depth-table-align")
     if args.expose_pixel_to_world:
         argv.append("--expose-pixel-to-world")
+    if args.depth_cameras:
+        argv.extend(["--depth-cameras", args.depth_cameras])
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -237,6 +239,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--expose-pixel-to-world", action="store_true",
         help="Also expose pixel_to_world when using --depth-endpoint alongside --sam3-endpoint (hidden by default)",
+    )
+    p_run.add_argument(
+        "--depth-cameras", default=None,
+        help="Comma-separated cameras eligible for monocular depth (default: cam_head; pass 'all' for every camera)",
     )
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)

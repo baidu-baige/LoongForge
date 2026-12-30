@@ -129,7 +129,7 @@ class _FakeBimanualEmbodiment:
         self.last_targets: Optional[Dict[str, ArmTarget]] = None
 
     def camera_model(self, camera: str, obs: Obs):
-        if camera == "cam_head":
+        if camera in ("cam_head", "cam_left_wrist"):
             return self._K, self._c2w
         return None
 
@@ -160,7 +160,7 @@ class _FakeBimanualEmbodiment:
             steps=self._steps,
             step_limit=200,
             success=False,
-            cameras={"cam_head": frame},
+            cameras={"cam_head": frame, "cam_left_wrist": frame},
             eef_pos=arms["left"].eef_pos,
             eef_quat=arms["left"].eef_quat,
             gripper_gap=arms["left"].gripper_gap,
@@ -467,3 +467,71 @@ def test_monocular_depth_rejects_uncalibrated_view() -> None:
     )
     assert ts_raw.locate("bowl").data["mode"] == "monocular_depth"
     assert ts_raw.pixel_to_world("cam_head", [[60, 80]]).data["mode"] == "monocular_depth"
+
+
+def test_monocular_depth_head_only_default_and_preserves_two_view_prompt() -> None:
+    K, c2w, gt_depth, bowl_mask = _make_camera_setup()
+    raw_depth = (gt_depth / 1.15).astype(np.float32)
+
+    emb = _FakeBimanualEmbodiment(K, c2w)
+    depth_client = _FakeDepthClient(raw_depth)
+    ts = BimanualPoseToolset(
+        emb,
+        emb.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=depth_client,
+        align_monocular_depth=True,
+        expose_pixel_to_world=True,
+    )
+
+    # Prompt and locate docstring preserve two_view_rgb triangulation guidance
+    prompt = ts.system_prompt()
+    assert "two_view_rgb" in prompt
+    assert "gap_mm" in prompt
+    assert "true 3D" not in prompt
+    assert "when RGB-only" not in (ts.locate.__doc__ or "")
+
+    # Default allowlist ('cam_head',) bypasses monocular depth on wrist cameras with zero HTTP calls
+    wrist_loc = ts.locate("bowl", camera="cam_left_wrist").data
+    assert wrist_loc["mode"] == "table_plane_rgb"
+    assert "depth_calibrated" not in wrist_loc
+    assert depth_client.calls == []
+
+    wrist_p2w = ts.pixel_to_world("cam_left_wrist", [[60, 80]]).data
+    assert "error" in wrist_p2w and "disabled on camera" in wrist_p2w["error"]
+    assert depth_client.calls == []
+
+    wrist_mv = ts.move_eef(
+        ground_arm="left", ground_query="bowl", ground_camera="cam_left_wrist", ground_offset=[0.0, 0.0, 0.05]
+    ).data
+    assert wrist_mv["grounded"].get("mode") != "monocular_depth"
+    assert "depth_calibrated" not in wrist_mv["grounded"]
+    assert depth_client.calls == []
+
+    # Head camera still uses calibrated monocular depth normally
+    head_loc = ts.locate("bowl", camera="cam_head").data
+    assert head_loc["mode"] == "monocular_depth"
+    assert len(depth_client.calls) == 1
+
+    # Opt-in monocular_depth_cameras=None enables all cameras (for ablation)
+    emb_all = _FakeBimanualEmbodiment(K, c2w)
+    depth_all = _FakeDepthClient(raw_depth)
+    ts_all = BimanualPoseToolset(
+        emb_all,
+        emb_all.observe(depth=False),
+        segmenter=_FakeSegmenter(bowl_mask),
+        depth_estimator=depth_all,
+        align_monocular_depth=True,
+        monocular_depth_cameras=None,
+    )
+    assert ts_all.locate("bowl", camera="cam_left_wrist").data["mode"] == "monocular_depth"
+    assert len(depth_all.calls) == 1
+
+    # CLI --depth-cameras helper & argument parsing
+    assert agent_run.parse_depth_cameras("cam_head") == ("cam_head",)
+    assert agent_run.parse_depth_cameras("cam_head, cam_left_wrist") == ("cam_head", "cam_left_wrist")
+    assert agent_run.parse_depth_cameras("all") is None
+    args_all = agent_run.build_parser().parse_args(
+        ["--mode", "pose", "--out", "/tmp/out", "--depth-endpoint", "http://127.0.0.1:8798", "--depth-cameras", "all"]
+    )
+    assert args_all.depth_cameras == "all"

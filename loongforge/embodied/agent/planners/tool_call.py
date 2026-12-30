@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import time
 from functools import partial
-from typing import Any, Callable, Dict, List, Mapping, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TYPE_CHECKING
 
 from loongforge.embodied.agent.core.depth_estimator import DepthEstimatorClient
 from loongforge.embodied.agent.core.embodiment import Embodiment
@@ -17,7 +17,7 @@ from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
-from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, canonical_target_axis
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, DEFAULT_MONOCULAR_DEPTH_CAMERAS, canonical_target_axis
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
 
 if TYPE_CHECKING:
@@ -96,6 +96,7 @@ class ToolCallPlanner:
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
         expose_pixel_to_world: bool = False,
+        monocular_depth_cameras: Optional[Sequence[str]] = DEFAULT_MONOCULAR_DEPTH_CAMERAS,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
@@ -105,6 +106,9 @@ class ToolCallPlanner:
         self.depth_estimator = depth_estimator
         self.align_monocular_depth = bool(align_monocular_depth)
         self.expose_pixel_to_world = bool(expose_pixel_to_world)
+        self.monocular_depth_cameras = (
+            None if monocular_depth_cameras is None else tuple(monocular_depth_cameras)
+        )
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -130,6 +134,7 @@ class ToolCallPlanner:
                 perception_options["depth_estimator"] = self.depth_estimator
                 perception_options["align_monocular_depth"] = self.align_monocular_depth
                 perception_options["expose_pixel_to_world"] = self.expose_pixel_to_world
+                perception_options["monocular_depth_cameras"] = self.monocular_depth_cameras
             toolset: Any = (factory or BimanualPoseToolset)(
                 embodiment, initial_obs, enable_depth=use_depth, task_name=str(spec.task), **perception_options
             )

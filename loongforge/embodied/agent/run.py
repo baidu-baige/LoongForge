@@ -30,7 +30,7 @@ import os
 import shutil
 from functools import partial
 from pathlib import Path
-from typing import List
+from typing import List, Optional, Tuple
 
 from loongforge.embodied.agent.core.depth_estimator import DepthEstimatorClient
 from loongforge.embodied.agent.core.recorder import Recorder
@@ -148,6 +148,17 @@ def add_vla_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--replan-every", type=int, default=DEFAULT_REPLAN_EVERY, help="native steps per VLA chunk")
 
 
+def parse_depth_cameras(raw: Optional[str]) -> Optional[Tuple[str, ...]]:
+    """Parse ``--depth-cameras`` into a camera allowlist, or ``None`` for all cameras."""
+    text = (raw or "").strip()
+    if not text:
+        return ("cam_head",)
+    if text.lower() == "all":
+        return None
+    cams = tuple(part.strip() for part in text.split(",") if part.strip())
+    return cams or ("cam_head",)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -168,6 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--expose-pixel-to-world", action="store_true",
         help="Also expose pixel_to_world when using --depth-endpoint alongside --sam3-endpoint (hidden by default)",
+    )
+    parser.add_argument(
+        "--depth-cameras", default="cam_head",
+        help="Comma-separated cameras eligible for monocular depth (default: cam_head; pass 'all' to enable all cameras)",
     )
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
@@ -285,6 +300,7 @@ def main(argv=None) -> None:
         planner_options["depth_estimator"] = depth_estimator
         planner_options["align_monocular_depth"] = not args.no_depth_table_align
         planner_options["expose_pixel_to_world"] = bool(args.expose_pixel_to_world)
+        planner_options["monocular_depth_cameras"] = parse_depth_cameras(args.depth_cameras)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

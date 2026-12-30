@@ -5,7 +5,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from typing import Optional
+from typing import Optional, Sequence
 from uuid import uuid4
 
 from loongforge.embodied.agent.core.depth_estimator import DepthEstimatorClient
@@ -13,7 +13,7 @@ from loongforge.embodied.agent.core.embodiment import JointStepEmbodiment
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.tool import tool
 from loongforge.embodied.agent.core.types import Obs, ToolResult
-from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset
+from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, DEFAULT_MONOCULAR_DEPTH_CAMERAS
 from loongforge.embodied.agent.vla import VLAPolicyClient, VLAPolicyError, VLAResult, VLASkillExecutor
 from loongforge.embodied.agent.vla.executor import DEFAULT_REPLAN_EVERY
 
@@ -34,6 +34,7 @@ class HierBimanualToolset(BimanualPoseToolset):
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
         expose_pixel_to_world: bool = False,
+        monocular_depth_cameras: Optional[Sequence[str]] = DEFAULT_MONOCULAR_DEPTH_CAMERAS,
     ) -> None:
         super().__init__(
             embodiment,
@@ -44,6 +45,7 @@ class HierBimanualToolset(BimanualPoseToolset):
             depth_estimator=depth_estimator,
             align_monocular_depth=align_monocular_depth,
             expose_pixel_to_world=expose_pixel_to_world,
+            monocular_depth_cameras=monocular_depth_cameras,
             max_consecutive_empty_locate=2,
         )
         self._policies = (

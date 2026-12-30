@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from numbers import Real
-from typing import Annotated, Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from pydantic import Field
@@ -134,6 +134,9 @@ def format_bimanual_state_text(obs: Obs, arrival_text: Optional[str] = None) -> 
     return "\n".join(lines)
 
 
+DEFAULT_MONOCULAR_DEPTH_CAMERAS: Tuple[str, ...] = ("cam_head",)
+
+
 class BimanualPoseToolset:
     """Dual-arm grasp-point tools for one episode."""
 
@@ -148,6 +151,7 @@ class BimanualPoseToolset:
         depth_estimator: Optional[DepthEstimatorClient] = None,
         align_monocular_depth: bool = True,
         expose_pixel_to_world: bool = False,
+        monocular_depth_cameras: Optional[Sequence[str]] = DEFAULT_MONOCULAR_DEPTH_CAMERAS,
         max_consecutive_empty_locate: int = 0,
     ) -> None:
         self.embodiment = embodiment
@@ -158,6 +162,9 @@ class BimanualPoseToolset:
         self.depth_estimator = depth_estimator
         self.align_monocular_depth = bool(align_monocular_depth)
         self.expose_pixel_to_world = bool(expose_pixel_to_world)
+        self.monocular_depth_cameras: Optional[Tuple[str, ...]] = (
+            None if monocular_depth_cameras is None else tuple(monocular_depth_cameras)
+        )
         self._segment_cache: Dict[Any, Any] = {}
         self._depth_cache: Dict[Any, Any] = {}
         self._locate_obs_steps: Optional[int] = None
@@ -198,11 +205,23 @@ class BimanualPoseToolset:
                     if self.expose_pixel_to_world
                     else ""
                 )
+                cam_desc = (
+                    ", ".join(f'`"{c}"`' for c in self.monocular_depth_cameras)
+                    if self.monocular_depth_cameras is not None
+                    else "any camera"
+                )
+                wrist_clause = (
+                    " Single-camera queries on other (wrist) cameras stay on table-plane RGB."
+                    if self.monocular_depth_cameras is not None
+                    else ""
+                )
                 perception_note += (
-                    " Single-camera `locate` and `move_eef(ground_query=...)` use monocular metric "
-                    f"depth from RGB to measure true 3D height and position{p2w_clause}. "
-                    "Prefer `camera=\"cam_head\"` for 3D queries (its tabletop view calibrates "
-                    "monocular depth scale; close-up wrist views may lack tabletop context)."
+                    f" Single-camera `locate` on {cam_desc} and `move_eef(ground_query=...)` use "
+                    f"calibrated monocular metric depth from RGB as an approximate (~1-2 cm) 3D "
+                    f"estimate{p2w_clause}.{wrist_clause} Because monocular depth is coarse, keep "
+                    "passing `second_camera` to `locate` for exact millimeter-accurate two-view "
+                    "triangulation (`two_view_rgb`, verified by `gap_mm`) whenever precision "
+                    "alignment is needed (small fasteners/parts, narrow slots, tight stacking or pouring)."
                 )
         elif self.enable_depth or self.depth_estimator is not None:
             perception_note = (
@@ -265,6 +284,11 @@ class BimanualPoseToolset:
             raise ValueError("the table height is unknown for this embodiment")
         return float(table_z)
 
+    def _monocular_depth_allowed(self, camera: str) -> bool:
+        return self.depth_estimator is not None and (
+            self.monocular_depth_cameras is None or camera in self.monocular_depth_cameras
+        )
+
     def _frame_with_depth(
         self, camera: str
     ) -> Tuple[Optional[CameraFrame], str, Optional[float], Optional[str]]:
@@ -272,7 +296,7 @@ class BimanualPoseToolset:
         frame = self.obs.cameras[camera]
         if frame.depth is not None:
             return frame, "depth", None, None
-        if self.depth_estimator is None:
+        if not self._monocular_depth_allowed(camera):
             return None, "table_plane_rgb", None, None
         if self._depth_cache.get("obs") is not self.obs:
             self._depth_cache = {"obs": self.obs}
@@ -340,7 +364,7 @@ class BimanualPoseToolset:
         Args:
             text: Short visual noun phrase for SAM3, e.g. "red block" or "dustbin".
             camera: Camera that sees the object.
-            second_camera: Second camera seeing a stacked/elevated tabletop object (up to ~0.30 m above table) when RGB-only.
+            second_camera: Second camera for millimeter-accurate two-view RGB triangulation (returns gap_mm); use for precision alignment (small parts, narrow slots, fasteners) or stacked/elevated tabletop objects (up to ~0.30 m above table), even when monocular depth is enabled.
             object_height_m: Optional height above the table (metres) for single-view RGB measurement.
             threshold: Minimum segmentation confidence, finite and in (0, 1].
         """
@@ -456,7 +480,7 @@ class BimanualPoseToolset:
         }
         if depth_scale is not None:
             payload["depth_scale"] = depth_scale
-        elif mode == "table_plane_rgb" and self.depth_estimator is not None and self.align_monocular_depth:
+        elif mode == "table_plane_rgb" and self._monocular_depth_allowed(camera) and self.align_monocular_depth:
             payload["depth_calibrated"] = False
         return ToolResult(payload)
 
@@ -566,7 +590,7 @@ class BimanualPoseToolset:
             meta["mode"] = mode
             if depth_scale is not None:
                 meta["depth_scale"] = depth_scale
-        elif self.depth_estimator is not None and self.align_monocular_depth:
+        elif self._monocular_depth_allowed(camera) and self.align_monocular_depth:
             meta["depth_calibrated"] = False
         if len(pool) > 1:
             meta["candidates"] = [
@@ -746,6 +770,17 @@ class BimanualPoseToolset:
             return ToolResult({"error": depth_err})
         target_frame = depth_frame if depth_frame is not None else self.obs.cameras[camera]
         if target_frame.depth is None:
+            if self.depth_estimator is not None and not self._monocular_depth_allowed(camera):
+                allowed = list(self.monocular_depth_cameras or ())
+                return ToolResult(
+                    {
+                        "error": (
+                            f"monocular depth is disabled on camera {camera!r}; "
+                            f"retry with an enabled camera {allowed}"
+                        ),
+                        "depth_calibrated": False,
+                    }
+                )
             return ToolResult(
                 {
                     "error": (
