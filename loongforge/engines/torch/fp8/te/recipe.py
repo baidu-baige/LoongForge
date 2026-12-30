@@ -49,7 +49,7 @@ def _resolve_fp8_format(te_recipe, raw_format: str | None):
     fp8_format = getattr(te_recipe.Format, format_name, None)
     if fp8_format is None:
         raise ValueError(
-            f"Unsupported --fp8-format {raw_format!r} in this "
+            f"Unsupported --fp8-te-format {raw_format!r} in this "
             "TransformerEngine build; expected e4m3, e5m2, or hybrid."
         )
     return fp8_format
@@ -61,7 +61,7 @@ def _recipe_kwargs(recipe_name: str, recipe_args, te_recipe) -> dict:
         return {}
 
     kwargs = {}
-    raw_format = getattr(recipe_args, "fp8_format", None)
+    raw_format = getattr(recipe_args, "fp8_te_format", None)
     fp8_format = _resolve_fp8_format(
         te_recipe,
         raw_format,
@@ -69,7 +69,7 @@ def _recipe_kwargs(recipe_name: str, recipe_args, te_recipe) -> dict:
     if fp8_format is not None:
         if recipe_name == "mxfp8" and raw_format.lower() == "e5m2":
             raise ValueError(
-                "--fp8-format=e5m2 is not supported by "
+                "--fp8-te-format=e5m2 is not supported by "
                 "MXFP8BlockScaling; use e4m3 or hybrid."
             )
         kwargs["fp8_format"] = fp8_format

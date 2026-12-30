@@ -1223,6 +1223,10 @@ def validate_custom_model_args(name: str, args: argparse.Namespace, component_co
         warnings.warn(f"WARNING: Now for {name}, we do not support pipeline_model_parallel_layout.")
         args.pipeline_model_parallel_layout = None
 
+    # Decoder stage depths would override this single-stage component's own layer count.
+    args.decoder_first_pipeline_num_layers = None
+    args.decoder_last_pipeline_num_layers = None
+
     if args.num_query_groups is None:
         # To pass transformer config post init check
         warnings.warn(f"WARNING: Now for {name}, the num_query_groups is None, using default value"
