@@ -349,11 +349,20 @@ class OmniEncoderModel(torch.nn.Module):
         images: Optional[Dict[str, torch.Tensor]] = None,
         image_grid_thw: Optional[torch.Tensor] = None,
         inference_params: Optional[Dict] = None,
+        vision_cp_group: Optional[torch.distributed.ProcessGroup] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Forward function for image encoding."""
         args = get_args()
-        if args.use_vit_dp_balance:
+        if vision_cp_group is not None:
+            from .vision_image_parallel import encode_images_parallel
+
+            image_embeddings = encode_images_parallel(
+                self.image_encoder, self.image_projector, images, image_grid_thw,
+                vision_cp_group, debug=args.vision_image_parallel_debug,
+            )
+            deepstack_image_embeds = []
+        elif args.use_vit_dp_balance:
             if args.enable_encoder_hetero_dp or args.enable_full_hetero_dp:
                 change_parallel_state("image_encoder")
             image_embeddings, window_index, deepstack_image_embeds = dp_balance_vit_encoder(
@@ -363,7 +372,7 @@ class OmniEncoderModel(torch.nn.Module):
             image_embeddings, window_index, deepstack_image_embeds = self.image_encoder(
                 images, image_grid_thw=image_grid_thw
             )
-        if self.image_projector is not None:
+        if vision_cp_group is None and self.image_projector is not None:
             image_embeddings = self.image_projector(image_embeddings, window_index)
 
         if isinstance(image_embeddings, (list, tuple)):
@@ -498,6 +507,19 @@ class OmniEncoderModel(torch.nn.Module):
         deepstack_image_embeds, deepstack_video_embeds = [], []
         # Process image modality
         if "image" in self.encoder_modality:
+            vision_cp_group = None
+            args = get_args()
+            if getattr(args, "enable_vision_image_parallel", False) and args.context_parallel_size > 1:
+                from megatron.core import mpu
+
+                from .vision_image_parallel import check_image_batch
+
+                # Capture the decoder group before the encoder's parallel-state hooks run.
+                vision_cp_group = mpu.get_context_parallel_group()
+                check_image_batch(
+                    vision_cp_group, image_inputs, video_inputs, input_ids,
+                    self.image_encoder.config.image_token_id, args.vision_image_parallel_debug,
+                )
             if image_inputs is None and not self.encoder_modality["image"]:
                 input_embeds = self.encoder_dummy_forward(
                     input_embeds, self.image_encoder, self.image_projector
@@ -507,6 +529,7 @@ class OmniEncoderModel(torch.nn.Module):
                     input_ids=input_ids,
                     input_embeds=input_embeds,
                     inference_params=inference_params,
+                    vision_cp_group=vision_cp_group,
                     **image_inputs,
                 )
             self.encoder_modality["image"] = True
