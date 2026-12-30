@@ -9,12 +9,62 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
-from examples.embodied.hier_distill.export_insert_tubes import export
+from examples.embodied.hier_distill.export_insert_tubes import batch, export
 from examples.embodied.hier_distill.get_distill_batch import Decisions, limit_observations
 
 
 class TestToolExport(TestCase):
+    def test_decisions_only_supports_direct_and_mixed_episodes_without_sys1(self):
+        from examples.embodied.hier_distill.native.sys2 import stage1_batches
+
+        with TemporaryDirectory() as directory:
+            root, out = Path(directory) / "raw", Path(directory) / "sft"
+            for task, calls, success in (
+                ("direct", ["move_eef"], True),
+                ("mixed", ["locate", "move_eef", "vla_act"], True),
+                ("failed", ["move_eef"], False),
+            ):
+                src = root / task
+                (src / "frames").mkdir(parents=True)
+                Image.new("RGB", (2, 2)).save(src / "frames/view.png")
+                meta = dict(suite="s", task=task, tools=[], init_idx=0)
+                result = dict(suite="s", task=task, success=success, score=int(success), llm_turns=len(calls))
+                (src / "meta.json").write_text(json.dumps(meta))
+                (src / "result.json").write_text(json.dumps(result))
+                messages = [dict(role="user", content=[dict(type="image", frame="frames/view.png")])]
+                trace = []
+                for tool in calls:
+                    fn = dict(name=tool, arguments={})
+                    messages.append(dict(role="assistant", content="omit", tool_calls=[dict(function=fn)]))
+                    outcome = {"outcome": "localization_failed"} if tool == "locate" else {}
+                    trace.append(dict(tool=tool, arguments={}, result=outcome))
+                for name, rows in (("transcript", messages), ("trace", trace)):
+                    (src / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+            # The default paired path still needs the manifest and execution log.
+            with self.assertRaises(FileNotFoundError):
+                export(root / "direct", Path(directory) / "paired")
+            batch(root, out, horizon=10, include_failed=False, tool_only=True, decisions_only=True)
+            index = out / "index.json"
+            entries = json.loads(index.read_text())
+            self.assertEqual([(r["sys2_rows"], r["sys1_rows"]) for r in entries], [(1, 0), (3, 0)])
+            for entry in entries:
+                episode = out / entry["output"]
+                self.assertTrue(json.loads((episode / "conversion_report.json").read_text())["decisions_only"])
+                self.assertFalse((episode / "loopengine_replay").exists())
+            batches = list(stage1_batches(index, None, Decisions, 8, 42, 0))
+            (_, pairs), = batches
+            targets = []
+            for ds, j in pairs:
+                row, images = ds[j]
+                self.assertEqual(len(images), 1)
+                self.assertEqual(row["messages"][-1]["content"], "")
+                targets.append(row["messages"][-1]["tool_calls"][0]["function"]["name"])
+            self.assertCountEqual(targets, ["move_eef", "move_eef", "vla_act"])
+
+
     def test_history_keeps_matching_images_and_complete_tool_replies(self):
         messages = [dict(role="system", content="task")]
         paths = ["0.png", "1.png", "2.png", "3.png"]

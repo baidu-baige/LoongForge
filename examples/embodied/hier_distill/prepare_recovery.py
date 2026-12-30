@@ -98,10 +98,7 @@ def candidates(trace, steps, report, horizon=10):
     return events, dict(audit)
 
 
-def prepare_one(src, dest):
-    import cv2
-
-    report = json.loads((dest / "conversion_report.json").read_text())
+def read_source(src, report):
     manifest = json.loads((src / "sys1/manifest.json").read_text())
     if (manifest.get("fps") != 25 or report["action_encoding"] != "robodojo_abs_joint14"
             or report.get("target_kind") != "executed_only" or not report.get("success")):
@@ -111,6 +108,38 @@ def prepare_one(src, dest):
         steps = [json.loads(x) for x in stream]
     if len(steps) != manifest["num_steps"] or len(trace) != report.get("trace_rows", report["sys2_rows"]):
         raise ValueError(f"Source and export counts disagree: {src}")
+    return trace, steps
+
+
+def camera_frames(src, anchors, total_steps):
+    """Return RGB observations at sorted control-step indices."""
+    import cv2
+
+    cols = {}
+    wanted = set(anchors)
+    for cam in ("head", "left_wrist", "right_wrist"):
+        cap = cv2.VideoCapture(str(src / "sys1" / f"cam_{cam}.mp4"))
+        images = []
+        try:
+            for step in range(total_steps):
+                if not cap.grab():
+                    raise ValueError(f"Missing {cam} frame {step}")
+                if step in wanted:
+                    ok, frame = cap.retrieve()
+                    if not ok:
+                        raise ValueError(f"Undecodable {cam} frame {step}")
+                    images.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if cap.grab() or len(images) != len(anchors):
+                raise ValueError(f"Unexpected {cam} frame count")
+        finally:
+            cap.release()
+        cols[cam + "_image"] = np.stack(images)
+    return cols
+
+
+def prepare_one(src, dest):
+    report = json.loads((dest / "conversion_report.json").read_text())
+    trace, steps = read_source(src, report)
     folder = dest / "loopengine_replay"
     meta = folder / "recovery.json"
     path = folder / "recovery.npz"
@@ -141,24 +170,7 @@ def prepare_one(src, dest):
                 or not np.isfinite(cols["actions"]).all() or not np.isfinite(cols["state"]).all()
                 or np.any((cols["actions"][:, :, [6, 13]] < 0) | (cols["actions"][:, :, [6, 13]] > 1))):
             raise ValueError(f"Invalid physical command in {src}")
-        wanted = set(anchors)
-        for cam in ("head", "left_wrist", "right_wrist"):
-            cap = cv2.VideoCapture(str(src / "sys1" / f"cam_{cam}.mp4"))
-            images = []
-            try:
-                for step in range(len(steps)):
-                    if not cap.grab():
-                        raise ValueError(f"Missing {cam} frame {step}")
-                    if step in wanted:
-                        ok, frame = cap.retrieve()
-                        if not ok:
-                            raise ValueError(f"Undecodable {cam} frame {step}")
-                        images.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                if cap.grab() or len(images) != n:
-                    raise ValueError(f"Unexpected {cam} frame count")
-            finally:
-                cap.release()
-            cols[cam + "_image"] = np.stack(images)
+        cols.update(camera_frames(src, anchors, len(steps)))
         with path.open("xb") as stream:
             np.savez_compressed(stream, **cols)
     stats = dict(recovery=n, handoff=sum(e["handoff"] is not None for e in events))

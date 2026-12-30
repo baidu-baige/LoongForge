@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export Tracer v2 teacher trajectories; requires NumPy, OpenCV and Pillow."""
+"""Export Tracer v2 decisions and images. Paired Sys1 replays also require NumPy and OpenCV."""
 import argparse
 import copy
 import gzip
@@ -11,12 +11,10 @@ import tempfile
 from itertools import groupby
 from pathlib import Path
 
-import cv2
-import numpy as np
 from PIL import Image
 
 
-def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
+def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False, *, decisions_only=False):
     src, out = src.resolve(), out.resolve()
     if out == src or src in out.parents:
         raise ValueError('Output must be outside the source episode')
@@ -25,7 +23,9 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
         return json.loads((src / name).read_text())
     def logs(name):
         return [json.loads(line) for line in (src / name).read_text().splitlines() if line.strip()]
-    meta, result, manifest = (load(n) for n in ('meta.json', 'result.json', 'sys1/manifest.json'))
+    meta, result = load('meta.json'), load('result.json')
+    if not decisions_only:
+        manifest = load('sys1/manifest.json')
     trace = logs('trace.jsonl')
     s2 = out / 'fast_rua'
     s2.mkdir()
@@ -85,6 +85,21 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
     sft.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in samples))
     if [json.loads(line) for line in sft.read_text().splitlines()] != samples:
         raise ValueError(f'Decision round trip failed: {src}')
+
+    def write_report(**details):
+        report = dict(trace_rows=len(trace), tool_only=tool_only, score=result['score'], success=result['success'],
+                      sys2_rows=len(samples), sys2_image_counts=[len(s['images']) for s in samples],
+                      task_id=task_id, episode_id=episode_id, **details)
+        (out / 'conversion_report.json').write_text(json.dumps(report, indent=2) + '\n')
+
+    if decisions_only:
+        if not samples:
+            raise ValueError(f'No Sys2 decisions: {src}')
+        write_report(sys1_rows=0, decisions_only=True)
+        return
+
+    import cv2
+    import numpy as np
 
     with gzip.open(src / 'sys1' / manifest['steps_file'], 'rt') as stream:
         steps = [json.loads(line) for line in stream]
@@ -178,17 +193,15 @@ def export(src, out, task_id=0, episode_id=0, horizon=10, tool_only=False):
             np.testing.assert_array_equal(saved[key], array)
             if saved[key].dtype != array.dtype:
                 raise ValueError(f'Archive dtype mismatch: {src}')
-    report = dict(trace_rows=len(trace), tool_only=tool_only, score=result['score'], success=result['success'], sys2_rows=len(samples),
-                  sys2_image_counts=[len(s['images']) for s in samples], sys1_rows=n,
-                  executed_histogram={str(k): int((executed == k).sum()) for k in set(executed.tolist())},
-                  action_encoding='robodojo_abs_joint14', target_kind='executed_only',
-                  padding='zeros outside executed; not original policy outputs',
-                  task_id=task_id, episode_id=episode_id, anchors=anchors, handoffs=links,
-                  columns={k: [list(v.shape), str(v.dtype)] for k, v in cols.items()})
-    (out / 'conversion_report.json').write_text(json.dumps(report, indent=2) + '\n')
+    write_report(sys1_rows=n,
+                 executed_histogram={str(k): int((executed == k).sum()) for k in set(executed.tolist())},
+                 action_encoding='robodojo_abs_joint14', target_kind='executed_only',
+                 padding='zeros outside executed; not original policy outputs',
+                 anchors=anchors, handoffs=links,
+                 columns={k: [list(v.shape), str(v.dtype)] for k, v in cols.items()})
 
 
-def batch(root, out, horizon, include_failed, tool_only=False):
+def batch(root, out, horizon, include_failed, tool_only=False, *, decisions_only=False):
     root, out = root.resolve(), out.resolve()
     if out == root or root in out.parents:
         raise ValueError('Output must be outside the input tree')
@@ -209,7 +222,7 @@ def batch(root, out, horizon, include_failed, tool_only=False):
         try:
             with tempfile.TemporaryDirectory(dir=out) as scratch:
                 dest = Path(scratch) / 'export'
-                export(src, dest, task_id, episode_id, horizon, tool_only=tool_only)
+                export(src, dest, task_id, episode_id, horizon, tool_only=tool_only, decisions_only=decisions_only)
                 summary = json.loads((dest / 'conversion_report.json').read_text())
                 dest.rename(out / name)
             entry.update(output=name, sys2_rows=summary['sys2_rows'], sys1_rows=summary['sys1_rows'])
@@ -227,6 +240,9 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--batch', action='store_true')
+    parser.add_argument('--decisions-only', action='store_true',
+                        help='Stage 1 only: export Sys2 decisions and images, including direct-control episodes. '
+                             'Skip Sys1 logs, videos and replay. Use --batch to generate an index for sys2.py.')
     parser.add_argument('--include-failed', action='store_true', help='Batch mode only; not a positive SFT recommendation')
     parser.add_argument('--horizon', type=int, default=10, help='Output chunk length, not the original policy horizon')
     parser.add_argument('--tool-only', action='store_true',
@@ -235,6 +251,7 @@ if __name__ == '__main__':
     if args.horizon < 1:
         parser.error('--horizon must be positive')
     if args.batch:
-        batch(args.source, args.output, args.horizon, args.include_failed, args.tool_only)
+        batch(args.source, args.output, args.horizon, args.include_failed, args.tool_only,
+              decisions_only=args.decisions_only)
     else:
-        export(args.source, args.output, horizon=args.horizon, tool_only=args.tool_only)
+        export(args.source, args.output, horizon=args.horizon, tool_only=args.tool_only, decisions_only=args.decisions_only)
