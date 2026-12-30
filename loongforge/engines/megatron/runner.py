@@ -35,6 +35,7 @@ _TRAIN_START_TIME = time.time()
 import torch
 from collections import OrderedDict
 from .checkpointing import load_checkpoint, _load_checkpoint_from_path
+from .get_loss_func import reduce_loss_for_logging
 from megatron.core import mpu
 from megatron.core.utils import (
     check_param_hashes_across_dp_replicas,
@@ -1906,46 +1907,16 @@ def train_step(
 
             val = [x[key].view(-1) for x in losses_reduced]
             if val[0].numel() == 2:
-                if args.enable_chunkpipe:
-                    # Skip microbatches with zero tokens (e.g. chunkpipe chunks that
-                    # fall entirely in the prompt region where loss_mask=0) to avoid
-                    # 0/0=NaN in per-token loss computation.
-                    val = [v for v in val if v[1].item() > 0]
-                    if len(val) == 0:
-                        loss_reduced[key] = torch.tensor(0.0)
-                        continue
-                if args.training_phase == TrainingPhase.SFT and not args.legacy_reporting_loss_reduction:
-                    if args.calculate_per_token_loss:
-                        # SFT ChunkPipe: log as ΣS/Σn to align with token-equal-weight gradient
-                        val = torch.vstack(val).sum(dim=0)
-                        torch.distributed.all_reduce(
-                            val,
-                            group=mpu.get_data_parallel_group(with_context_parallel=True),
-                        )
-                        loss_reduced[key] = val[0] / val[1]
-                    else:
-                        # SFT non-ChunkPipe: normalize per sample (mean of S_i/n_i),
-                        # in mcore the normalization happens on micro batch instead of global
-                        val = torch.vstack(val)
-                        val = val[:, 0] / val[:, 1]
-                        val = val.mean()
-                        torch.distributed.all_reduce(
-                            val,
-                            group=mpu.get_data_parallel_group(with_context_parallel=True),
-                        )
-                        val /= torch.distributed.get_world_size(
-                            group=mpu.get_data_parallel_group(with_context_parallel=True)
-                        )
-                        loss_reduced[key] = val
-                else:
-                    # there is one dict per microbatch. in new reporting, we average
-                    # over the total number of tokens across the global batch.
-                    val = torch.vstack(val).sum(dim=0)
-                    torch.distributed.all_reduce(
-                        val,
-                        group=mpu.get_data_parallel_group(with_context_parallel=True),
-                    )
-                    loss_reduced[key] = val[0] / val[1]
+                loss_reduced[key] = reduce_loss_for_logging(
+                    torch.vstack(val),
+                    group=mpu.get_data_parallel_group(with_context_parallel=True),
+                    average_per_microbatch=(
+                        args.training_phase == TrainingPhase.SFT
+                        and not args.legacy_reporting_loss_reduction
+                        and not args.calculate_per_token_loss
+                    ),
+                    skip_empty=args.enable_chunkpipe,
+                )
             elif val[0].numel() == 1:
                 # For the SFT chunkpipe per-sample loss path, each micro-batch
                 # reports D * S_{g,k}/(N_g * G_total), where:
