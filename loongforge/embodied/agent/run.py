@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import List
 
 from loongforge.embodied.agent.core.recorder import Recorder
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec
 from loongforge.embodied.agent.planners.json_block import JsonBlockPlanner
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
@@ -99,6 +100,9 @@ def resolve_llm_config(args: argparse.Namespace) -> LLMConfig:
         temperature=args.temperature,
         max_tokens=args.max_tokens,
         max_image_messages=max_image_messages,
+        image_evict_batch=int(getattr(args, "image_evict_batch", 1) or 1),
+        reasoning_history=str(getattr(args, "reasoning_history", "all") or "all"),
+        image_jpeg_quality=int(getattr(args, "image_jpeg_quality", 95) or 95),
         extra_body=extra_body,
         stream=args.stream,
         require_served_model=not args.allow_model_substitution,
@@ -148,6 +152,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=sorted([*PLANNERS, PROGRAM_MODE]), default="pose")
     add_vla_arguments(parser)
+    parser.add_argument(
+        "--sam3-endpoint", default=None,
+        help="SAM3 HTTP segmentation endpoint (e.g. http://127.0.0.1:8791) to expose the read-only locate tool",
+    )
     parser.add_argument("--program", default=None, help="task program file (required by --mode program)")
     parser.add_argument("--program-timeout", type=float, default=600.0, help="wall-clock seconds per program episode")
     parser.add_argument(
@@ -179,6 +187,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="image-bearing messages kept in requests; 0 keeps all (preset default if omitted)",
     )
+    parser.add_argument(
+        "--image-evict-batch",
+        type=int,
+        default=1,
+        help="batch size for monotonic watermark image eviction (1: sliding window; >1 preserves KV prefix between batches)",
+    )
+    parser.add_argument(
+        "--reasoning-history",
+        choices=("all", "current_turn", "none"),
+        default="all",
+        help="which assistant turns replay reasoning_content (default: all)",
+    )
+    parser.add_argument(
+        "--image-jpeg-quality",
+        type=int,
+        default=95,
+        help="JPEG quality used when encoding cached camera frames for the LLM (default: 95)",
+    )
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--reasoning-effort", default=None, help="sent as reasoning.effort or extra_body.reasoning_effort")
@@ -203,6 +229,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device-id", type=int, default=0, help="GPU device id for RoboDojo Isaac Sim")
     parser.add_argument("--depth", action="store_true", help="enable metric depth & pixel_to_world on RoboDojo")
     parser.add_argument("--no-random", action="store_true", help="exclude *_random variants when expanding RoboDojo suites")
+    parser.add_argument(
+        "--record-sys1",
+        action="store_true",
+        help="record 25 Hz native Sys1 step trajectories (steps.parquet + camera MP4s) under sys1/",
+    )
     return parser
 
 
@@ -210,6 +241,11 @@ def main(argv=None) -> None:
     """Run every (task, episode) pair serially."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    segmenter = None
+    if args.sam3_endpoint and args.mode in ("pose", "hier", PROGRAM_MODE):
+        segmenter = SegmenterClient(args.sam3_endpoint)
+        if args.mode in ("pose", "hier") and not segmenter.healthy():
+            raise SystemExit(f"error: SAM3 service unreachable at {segmenter.endpoint}")
     policy = None
     planner_options = {}
     if args.mode == "hier":
@@ -225,6 +261,8 @@ def main(argv=None) -> None:
             "vla_policies": policy,
             "toolset_factory": partial(HierBimanualToolset, replan_every=args.replan_every),
         }
+    if segmenter is not None and args.mode in ("pose", "hier"):
+        planner_options["segmenter"] = segmenter
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -243,7 +281,7 @@ def main(argv=None) -> None:
             ask_config.max_retries = max(ask_config.max_retries, 12)
         program_planner = ProgramPlanner(
             args.program, timeout_s=args.program_timeout, ask_config=ask_config, max_asks=args.max_asks,
-            max_help=args.max_help,
+            max_help=args.max_help, segmenter=segmenter,
         )  # fmt: skip
     llm_cfg = None if program_planner else resolve_llm_config(args)
     specs = resolve_specs(args)
@@ -254,7 +292,7 @@ def main(argv=None) -> None:
             if _already_done(episode_dir):
                 logger.info("skip %s (done)", spec.tag)
                 continue
-            recorder = Recorder(episode_dir)
+            recorder = Recorder(episode_dir, record_sys1=args.record_sys1)
             llm = None if program_planner else LLMClient(llm_cfg)
             planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns, **planner_options)
             try:

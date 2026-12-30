@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from loongforge.embodied.agent.core.recorder import Recorder
+from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec
 from loongforge.embodied.agent.embodiments.robodojo.env import RoboDojoTaskEnvAdapter
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
@@ -119,7 +120,9 @@ def eval_one_episode(
     root_out.mkdir(parents=True, exist_ok=True)
     recorder = Recorder(root_out / spec.tag)
     adapter = RoboDojoTaskEnvAdapter(TASK_ENV, env_idx=0, enable_depth=use_depth)
-    planner = ToolCallPlanner(llm, max_turns=turns_limit)
+    sam3_url = (os.environ if env is None else env).get("LOONGFORGE_AGENT_SAM3_ENDPOINT", "").strip()
+    perception_options = {"segmenter": SegmenterClient(sam3_url)} if sam3_url else {}
+    planner = ToolCallPlanner(llm, max_turns=turns_limit, **perception_options)
     result = planner.run(adapter, spec, recorder)
 
     record = result.to_dict()

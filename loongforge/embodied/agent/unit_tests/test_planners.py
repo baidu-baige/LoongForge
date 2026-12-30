@@ -182,3 +182,210 @@ def test_chat_reasoning_replays_across_tool_turns(tmp_path) -> None:
 def test_chat_omits_empty_reasoning_content(fields) -> None:
     message = {"role": "assistant", "content": "answer", **fields}
     assert to_openai([message]) == [{"role": "assistant", "content": "answer"}]
+
+
+def test_responses_passes_optional_reasoning_summary_env(monkeypatch):
+    monkeypatch.setenv("LOONGFORGE_REASONING_SUMMARY", "detailed")
+    captured = {}
+
+    class _FakeResp:
+        model = "gpt-6.3-astra"
+        output = []
+        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+
+    client = LLMClient(LLMConfig(model="gpt-6.3-astra", api_style="responses", reasoning_effort="medium", api_key="test"))
+    monkeypatch.setattr(client._client.responses, "create", lambda **kw: (captured.update(kw), _FakeResp())[1])
+    client.chat([{"role": "user", "content": "hi"}])
+    assert captured["reasoning"] == {"effort": "medium", "summary": "detailed"}
+
+
+def test_image_limit_and_413_auto_trim(monkeypatch):
+    from loongforge.embodied.agent.planners.llm import image_limit_in, is_payload_too_large
+
+    assert image_limit_in("Too many images in request: 51, maximum allowed: 50.") == 50
+    assert is_payload_too_large("Error code: 413 - request body exceeds 10 MiB")
+
+    calls = []
+    class _FakeResp:
+        model = "gpt-6.3-astra"
+        output = []
+        usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+
+    client = LLMClient(LLMConfig(model="gpt-6.3-astra", api_style="responses", api_key="test"))
+    def _fake_create(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            raise RuntimeError("Error code: 413 - request body exceeds 10 MiB")
+        return _FakeResp()
+
+    monkeypatch.setattr(client._client.responses, "create", _fake_create)
+    import numpy as np
+    img = {"type": "image", "image": np.zeros((4, 4, 3), dtype=np.uint8)}
+    msgs = [{"role": "user", "content": [img] * 20}]
+    client.chat(msgs)
+    assert len(calls) == 2
+    assert client.max_images == 10
+
+
+def test_monotonic_watermark_eviction_preserves_prefix_between_batches() -> None:
+    rgb = np.zeros((4, 4, 3), np.uint8)
+    messages = []
+    sent_turns = []
+    for turn in range(1, 13):
+        messages.append({"role": "user", "content": [text_part(f"u{turn}"), image_part(rgb)]})
+        messages.append({"role": "assistant", "content": f"a{turn}"})
+        sent = to_openai(messages, max_image_messages=7, image_evict_batch=4)
+        sent_turns.append(sent)
+        img_indices = [
+            i for i, m in enumerate(sent)
+            if isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+        ]
+        assert len(img_indices) <= 7
+        if turn >= 8:
+            assert len(img_indices) >= 4
+    # Turns 9, 10, 11 must share an identical prefix with turn 8 (watermark stays at 4 evicted)
+    for t in (8, 9, 10):  # 0-based indices for turns 9, 10, 11
+        prev = sent_turns[t - 1]
+        assert sent_turns[t][: len(prev)] == prev
+    # Turn 12 (index 11) advances the watermark from 4 to 8 evicted (keeps last 4 image msgs)
+    img_count_12 = sum(
+        1 for m in sent_turns[11]
+        if isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+    )
+    assert img_count_12 == 4
+
+
+def test_reasoning_history_strips_prior_user_turns_but_keeps_current_turn() -> None:
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "content": None, "reasoning_content": "old thought 1", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "user", "content": "turn 2"},
+        {"role": "assistant", "content": None, "reasoning_content": "cur thought 2a", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c2", "content": "{}"},
+    ]
+    # Default preserves full reasoning_content across user turns
+    default_sent = to_openai(messages)
+    assert default_sent[2]["reasoning_content"] == "old thought 1"
+    assert default_sent[5]["reasoning_content"] == "cur thought 2a"
+
+    cur = to_openai(messages, reasoning_history="current_turn")
+    assert "reasoning_content" not in cur[2]
+    assert cur[5]["reasoning_content"] == "cur thought 2a"
+    # Original internal messages must not be mutated (transcript preserves full CoT)
+    assert messages[2]["reasoning_content"] == "old thought 1"
+
+    kept = to_openai(messages, reasoning_history="all")
+    assert kept[2]["reasoning_content"] == "old thought 1"
+    assert kept[5]["reasoning_content"] == "cur thought 2a"
+
+    none = to_openai(messages, reasoning_history="none")
+    assert "reasoning_content" not in none[2]
+    assert "reasoning_content" not in none[5]
+
+
+def test_image_encoding_cache_encodes_each_frame_once_and_stays_out_of_transcript(monkeypatch) -> None:
+    import loongforge.embodied.agent.planners.llm as llm_mod
+    from loongforge.embodied.agent.planners.llm import for_transcript
+
+    calls = 0
+    real_encode = llm_mod._image_data_url
+
+    def counting_encode(rgb, *, quality=95):
+        nonlocal calls
+        calls += 1
+        return real_encode(rgb, quality=quality)
+
+    monkeypatch.setattr(llm_mod, "_image_data_url", counting_encode)
+    part = image_part(np.zeros((8, 8, 3), np.uint8), frame="0000.png")
+    msgs = [{"role": "user", "content": [text_part("obs"), part]}]
+    first = to_openai(msgs, image_jpeg_quality=95)
+    second = to_openai(msgs, image_jpeg_quality=95)
+    assert calls == 1
+    assert first == second
+    # Transcript representation must not leak internal cache dict
+    logged = for_transcript(msgs[0])
+    assert logged["content"][1] == {"type": "image", "frame": "0000.png"}
+
+
+def test_usage_accumulates_cached_tokens(monkeypatch) -> None:
+    resp = SimpleNamespace(
+        model="DeepSeek-V4.1-Flash-1214",
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+        usage=SimpleNamespace(
+            prompt_tokens=2000,
+            completion_tokens=40,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1536),
+        ),
+    )
+    client = LLMClient(LLMConfig(model="DeepSeek-V4.1-Flash-1214", api_key="test"))
+    monkeypatch.setattr(client._client.chat.completions, "create", lambda **kw: resp)
+    client.chat([{"role": "user", "content": "hi"}])
+    assert client.usage.prompt_tokens == 2000
+    assert client.usage.completion_tokens == 40
+    assert client.usage.cached_tokens == 1536
+
+
+@pytest.mark.parametrize("api_style", ["chat", "responses"])
+def test_413_retry_shrinks_from_effective_sent_images(monkeypatch, api_style: str) -> None:
+    """Regression: 12 msgs x 3 imgs with max_image_messages=4 sends 12 imgs, so 413 retry must drop to 6."""
+    sent_image_counts: list[int] = []
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    msgs = [
+        {"role": "user", "content": [text_part(f"turn {i}"), image_part(rgb), image_part(rgb), image_part(rgb)]}
+        for i in range(12)
+    ]
+
+    client = LLMClient(
+        LLMConfig(
+            model="test-model",
+            api_style=api_style,
+            max_image_messages=4,
+            image_evict_batch=1,
+            api_key="test",
+        )
+    )
+
+    if api_style == "chat":
+        def _fake_chat(**kw):
+            n_imgs = sum(
+                1
+                for m in kw["messages"]
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            sent_image_counts.append(n_imgs)
+            if len(sent_image_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.chat.completions, "create", _fake_chat)
+    else:
+        def _fake_responses(**kw):
+            n_imgs = sum(
+                1
+                for item in kw["input"]
+                if isinstance(item.get("content"), list)
+                for p in item["content"]
+                if isinstance(p, dict) and p.get("type") == "input_image"
+            )
+            sent_image_counts.append(n_imgs)
+            if len(sent_image_counts) == 1:
+                raise RuntimeError("Error code: 413 - payload too large")
+            return SimpleNamespace(
+                model="test-model",
+                output=[],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+            )
+
+        monkeypatch.setattr(client._client.responses, "create", _fake_responses)
+
+    client.chat(msgs)
+    assert sent_image_counts == [12, 6]
+    assert client.max_images == 6
