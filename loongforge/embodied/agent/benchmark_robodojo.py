@@ -124,6 +124,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
             argv.extend(["--vla-endpoint", args.vla_endpoint])
     if args.sam3_endpoint:
         argv.extend(["--sam3-endpoint", args.sam3_endpoint])
+    if args.depth_endpoint:
+        argv.extend(["--depth-endpoint", args.depth_endpoint])
+    if args.no_depth_table_align:
+        argv.append("--no-depth-table-align")
+    if args.expose_pixel_to_world:
+        argv.append("--expose-pixel-to-world")
+    if args.depth_cameras:
+        argv.extend(["--depth-cameras", args.depth_cameras])
     if args.preset:
         argv.extend(["--preset", args.preset])
     if args.model:
@@ -219,6 +227,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--sam3-endpoint", default=None,
         help="SAM3 HTTP segmentation endpoint (e.g. http://127.0.0.1:8791) to expose the read-only locate tool",
+    )
+    p_run.add_argument(
+        "--depth-endpoint", default=None,
+        help="Monocular metric depth HTTP endpoint (e.g. http://127.0.0.1:8798) to upgrade RGB-only locate/ground_query to 3D",
+    )
+    p_run.add_argument(
+        "--no-depth-table-align", action="store_true",
+        help="Disable tabletop plane scale calibration on monocular depth maps",
+    )
+    p_run.add_argument(
+        "--expose-pixel-to-world", action="store_true",
+        help="Also expose pixel_to_world when using --depth-endpoint alongside --sam3-endpoint (hidden by default)",
+    )
+    p_run.add_argument(
+        "--depth-cameras", default=None,
+        help="Comma-separated cameras eligible for monocular depth (default: cam_head; pass 'all' for every camera)",
     )
     p_run.add_argument("--preset", choices=sorted(MODEL_PRESETS), default=None)
     p_run.add_argument("--model", default=None)
