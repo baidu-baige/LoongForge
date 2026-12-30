@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import shutil
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import List
@@ -35,6 +36,7 @@ from typing import List
 from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec
+from loongforge.embodied.agent.planners.goal_spec import GOAL_SPEC_CAMERAS_MODES, GoalSpecifier
 from loongforge.embodied.agent.planners.json_block import JsonBlockPlanner
 from loongforge.embodied.agent.planners.llm import MODEL_PRESETS, LLMClient, LLMConfig
 from loongforge.embodied.agent.planners.tool_call import ToolCallPlanner
@@ -107,6 +109,34 @@ def resolve_llm_config(args: argparse.Namespace) -> LLMConfig:
         stream=args.stream,
         require_served_model=not args.allow_model_substitution,
         substitution_wait_s=args.substitution_wait,
+    )
+
+
+def resolve_goal_spec_llm_config(args: argparse.Namespace, main_cfg: LLMConfig) -> LLMConfig:
+    """Resolve an isolated :class:`LLMConfig` for Turn-(-1) Goal Step anchoring."""
+    model = getattr(args, "goal_spec_model", None) or main_cfg.model
+    max_tokens_override = getattr(args, "goal_spec_max_tokens", None)
+    max_tokens = main_cfg.max_tokens if max_tokens_override is None else max_tokens_override
+    effort_override = getattr(args, "goal_spec_reasoning_effort", None)
+    if effort_override is None:
+        reasoning_effort = main_cfg.reasoning_effort
+    else:
+        reasoning_effort = effort_override or None
+    extra_body = dict(main_cfg.extra_body)
+    if main_cfg.api_style == "chat":
+        if reasoning_effort:
+            extra_body["reasoning_effort"] = reasoning_effort
+        else:
+            extra_body.pop("reasoning_effort", None)
+    return replace(
+        main_cfg,
+        model=model,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        max_image_messages=0,
+        image_evict_batch=1,
+        reasoning_history="none",
+        extra_body=extra_body,
     )
 
 
@@ -228,6 +258,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--robodojo-cfg", default="arx_x5", help="RoboDojo env_cfg name (default arx_x5)")
     parser.add_argument("--device-id", type=int, default=0, help="GPU device id for RoboDojo Isaac Sim")
     parser.add_argument("--depth", action="store_true", help="enable metric depth & pixel_to_world on RoboDojo")
+    parser.add_argument(
+        "--enable-goal-spec",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="run an isolated Turn-(-1) initial-frame visual goal anchor before turn 0 (pose/hier modes)",
+    )
+    parser.add_argument(
+        "--goal-spec-cameras",
+        choices=GOAL_SPEC_CAMERAS_MODES,
+        default="all",
+        help="cameras passed to Turn-(-1) Goal Step (all: all initial views; head: overview camera only)",
+    )
+    parser.add_argument(
+        "--goal-spec-model",
+        default=None,
+        help="optional model override for Turn-(-1) Goal Step (defaults to --model)",
+    )
+    parser.add_argument(
+        "--goal-spec-max-tokens",
+        type=int,
+        default=None,
+        help="optional max_tokens override for Turn-(-1) Goal Step (defaults to --max-tokens)",
+    )
+    parser.add_argument(
+        "--goal-spec-reasoning-effort",
+        default=None,
+        help="optional reasoning_effort override for Turn-(-1) Goal Step (defaults to --reasoning-effort)",
+    )
     parser.add_argument("--no-random", action="store_true", help="exclude *_random variants when expanding RoboDojo suites")
     parser.add_argument(
         "--record-sys1",
@@ -261,8 +319,11 @@ def main(argv=None) -> None:
             "vla_policies": policy,
             "toolset_factory": partial(HierBimanualToolset, replan_every=args.replan_every),
         }
-    if segmenter is not None and args.mode in ("pose", "hier"):
-        planner_options["segmenter"] = segmenter
+    if args.mode in ("pose", "hier"):
+        if segmenter is not None:
+            planner_options["segmenter"] = segmenter
+    elif getattr(args, "enable_goal_spec", False):
+        parser.error("--enable-goal-spec requires --mode pose or --mode hier")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -284,6 +345,11 @@ def main(argv=None) -> None:
             max_help=args.max_help, segmenter=segmenter,
         )  # fmt: skip
     llm_cfg = None if program_planner else resolve_llm_config(args)
+    goal_spec_cfg = (
+        resolve_goal_spec_llm_config(args, llm_cfg)
+        if (llm_cfg is not None and getattr(args, "enable_goal_spec", False))
+        else None
+    )
     specs = resolve_specs(args)
     embodiment = build_embodiment(args)
     try:
@@ -294,7 +360,13 @@ def main(argv=None) -> None:
                 continue
             recorder = Recorder(episode_dir, record_sys1=args.record_sys1)
             llm = None if program_planner else LLMClient(llm_cfg)
-            planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns, **planner_options)
+            ep_planner_options = dict(planner_options)
+            if goal_spec_cfg is not None:
+                ep_planner_options["goal_spec"] = GoalSpecifier(
+                    LLMClient(goal_spec_cfg),
+                    cameras=args.goal_spec_cameras,
+                )
+            planner = program_planner or PLANNERS[args.mode](llm, max_turns=args.max_turns, **ep_planner_options)
             try:
                 result = planner.run(embodiment, spec, recorder)
             except Exception as exc:  # keep the batch going; the episode records the failure

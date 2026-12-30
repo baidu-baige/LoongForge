@@ -279,6 +279,12 @@ class Recorder:
         tmp.write_text(json.dumps(payload, indent=2, default=_jsonable, ensure_ascii=False))
         tmp.replace(self.dir / "meta.json")
 
+    def goal_spec(self, data: Dict[str, Any]) -> None:
+        """Write Turn-(-1) initial-frame goal anchor audit record to ``goal_spec.json``."""
+        tmp = self.dir / "goal_spec.json.tmp"
+        tmp.write_text(json.dumps(data, indent=2, default=_jsonable, ensure_ascii=False))
+        tmp.replace(self.dir / "goal_spec.json")
+
     def trace(self, record: Dict[str, Any]) -> None:
         """Append one tool call or action record."""
         self._append("trace.jsonl", record)

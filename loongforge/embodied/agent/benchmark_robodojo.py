@@ -150,6 +150,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         argv.extend(["--robodojo-root", args.robodojo_root])
     if args.depth:
         argv.append("--depth")
+    if getattr(args, "enable_goal_spec", False):
+        argv.append("--enable-goal-spec")
+    if getattr(args, "goal_spec_cameras", None) is not None:
+        argv.extend(["--goal-spec-cameras", str(args.goal_spec_cameras)])
+    if getattr(args, "goal_spec_model", None) is not None:
+        argv.extend(["--goal-spec-model", str(args.goal_spec_model)])
+    if getattr(args, "goal_spec_max_tokens", None) is not None:
+        argv.extend(["--goal-spec-max-tokens", str(args.goal_spec_max_tokens)])
+    if getattr(args, "goal_spec_reasoning_effort", None) is not None:
+        argv.extend(["--goal-spec-reasoning-effort", str(args.goal_spec_reasoning_effort)])
     if args.no_random:
         argv.append("--no-random")
     if args.record_sys1:
@@ -243,6 +253,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-tokens", type=int, default=None)
     p_run.add_argument("--reasoning-effort", default=None)
     p_run.add_argument("--depth", action="store_true", help="enable metric depth + pixel_to_world")
+    p_run.add_argument(
+        "--enable-goal-spec",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="run an isolated Turn-(-1) initial-frame visual goal anchor before turn 0",
+    )
+    p_run.add_argument("--goal-spec-cameras", choices=("all", "head"), default=None)
+    p_run.add_argument("--goal-spec-model", default=None)
+    p_run.add_argument("--goal-spec-max-tokens", type=int, default=None)
+    p_run.add_argument("--goal-spec-reasoning-effort", default=None)
     p_run.add_argument("--no-random", action="store_true", help="exclude *_random Generalization variants")
     p_run.add_argument(
         "--record-sys1",
