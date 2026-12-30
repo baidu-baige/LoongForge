@@ -120,6 +120,31 @@ def test_get_train_dataset_forwards_read_order_kwargs(data_path, expected_path):
     assert kwargs["worker_config"] is worker_config
 
 
+def test_vlm_input_dump_sees_full_labels_before_context_parallel_slicing():
+    tokens = [1, 2, 3, 4]
+    labels = [2, 3, 4, -100]
+    batch = dict(tokens=tokens, labels=labels, attn_mask=None, cu_lengths=[0, 4], packed_seq_params=object())
+    dump = Mock()
+
+    def shard(batch):
+        batch["labels"] = [labels[0], labels[-1]]
+        return batch
+
+    namespace = _load_functions(
+        "loongforge/training/vlm/pretrain_vlm.py",
+        {"get_batch"},
+        {
+            "get_batch_on_this_tp_rank": Mock(return_value=batch),
+            "get_batch_on_this_cp_rank": shard,
+            "dump_model_input_example_once": dump,
+        },
+    )
+    result = namespace["get_batch"](None)
+
+    dump.assert_called_once_with(tokens, labels, None, [0, 4], batch["packed_seq_params"])
+    assert result["labels"] == [2, -100]
+
+
 def test_multimodal_argument_defaults_and_overrides():
     class LanguageModelFamilies:
         @staticmethod
