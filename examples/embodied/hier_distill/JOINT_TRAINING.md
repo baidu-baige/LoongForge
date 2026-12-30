@@ -1,5 +1,7 @@
 # RoboDojo Sys2 + Sys1 局级联合训练
 
+使用 RoboDojo 专用 OpenPI 权重、50 步动作样本和 Qwen 全参数微调时，参见[原生训练与双冻结对照](native/README.md)。下文介绍单卡 PyTorch 方案。
+
 Stage 3 在单张 CUDA 卡上训练 Qwen2.5-VL 的语言注意力 LoRA（Sys2）和 π0.5 的动作专家与投影层（Sys1）。单组训练用 [train_joint_episode.py](train_joint_episode.py)，多组对照用 [compare_joint_episode.py](compare_joint_episode.py)。
 
 ## 1. 准备输入和环境
