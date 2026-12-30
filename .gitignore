@@ -2,6 +2,9 @@
 /.venv/
 /venv/
 
+# Optional RLinf source checkout and its model environments
+/third_party/RLinf/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

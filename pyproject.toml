@@ -272,6 +272,12 @@ internal = [
     {include-group = "notebook"},
 ]
 
+[tool.loongforge.rlinf]
+# The launchers also need the training scripts and Hydra recipes in this checkout.
+repository = "https://github.com/RLinf/RLinf.git"
+commit = "7faf0ce46b39a4484cad272d427c307825ca63a5"
+source_dir = "third_party/RLinf"
+
 [tool.uv]
 no-build-isolation-package = [
     "transformer-engine",
