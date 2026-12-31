@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -46,6 +47,8 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
             )
         self.shuffle = bool(shuffle)
         self.epoch = 0
+        self._yielded = 0
+        self._resume_offset = 0
         self.block_size = self.num_replicas * self.balance_group_size
         self.total_size = int(
             math.ceil(len(self.dataset) / self.block_size) * self.block_size
@@ -53,6 +56,14 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
         self.num_samples = self.total_size // self.num_replicas
 
     def __iter__(self) -> Iterator[int]:
+        self._yielded = self._resume_offset
+        self._resume_offset = 0
+        for index in itertools.islice(self._rank_indices(), self._yielded, None):
+            self._yielded += 1
+            yield index
+
+    def _rank_indices(self) -> List[int]:
+        """Return this rank's indices for the whole epoch."""
         if self.shuffle:
             generator = torch.Generator()
             generator.manual_seed(self.seed + self.epoch)
@@ -75,7 +86,7 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
 
         self._maybe_export_order(rank_indices)
 
-        return iter(rank_indices)
+        return rank_indices
 
     def _maybe_export_order(self, rank_indices):
         export_dir = os.environ.get("LINGBOT_SAMPLE_ORDER_EXPORT_DIR", "")
@@ -138,14 +149,20 @@ class _LingBotBalancedDistributedSampler(Sampler[int]):
     def set_epoch(self, epoch: int) -> None:
         """Set the epoch used to seed deterministic sampler shuffling."""
         self.epoch = int(epoch)
+        self._yielded = 0
+        self._resume_offset = 0
 
     def state_dict(self) -> dict:
         """Return the sampler state needed for checkpointing."""
-        return {"epoch": self.epoch}
+        # StatefulDataLoader does not skip consumed samples for a stateful
+        # sampler, so the position within the epoch must be part of the state.
+        return {"epoch": self.epoch, "yielded": self._yielded}
 
     def load_state_dict(self, state_dict: dict) -> None:
-        """Restore sampler state from a checkpoint dictionary."""
+        """Restore sampler state (epoch-only state restarts the epoch)."""
         self.epoch = int(state_dict.get("epoch", 0))
+        self._yielded = int(state_dict.get("yielded", 0))
+        self._resume_offset = self._yielded
 
 
 @register_sampler_builder("lingbot_va")

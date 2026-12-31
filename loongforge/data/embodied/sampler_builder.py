@@ -16,10 +16,11 @@ shuffling (map-style) or natural iteration (iterable-style).
 from __future__ import annotations
 
 import importlib
+import itertools
 import pkgutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 import torch
 from torch.utils.data import IterableDataset, Sampler
@@ -66,8 +67,18 @@ class _BlockShardSampler(Sampler[int]):
         self.seed = seed
         self.drop_last = drop_last
         self.epoch = 0
+        self._yielded = 0
+        self._resume_offset = 0
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[int]:
+        self._yielded = self._resume_offset
+        self._resume_offset = 0
+        for index in itertools.islice(self._rank_indices(), self._yielded, None):
+            self._yielded += 1
+            yield index
+
+    def _rank_indices(self) -> Iterator[int]:
+        """Yield this rank's indices for the whole epoch."""
         length = len(self.dataset)
         if self.shuffle:
             generator = torch.Generator().manual_seed(self.seed + self.epoch)
@@ -101,14 +112,20 @@ class _BlockShardSampler(Sampler[int]):
     def set_epoch(self, epoch: int) -> None:
         """Set the epoch index for deterministic shuffling."""
         self.epoch = epoch
+        self._yielded = 0
+        self._resume_offset = 0
 
     def state_dict(self) -> dict:
         """Return checkpointable sampler state."""
-        return {"epoch": self.epoch}
+        # StatefulDataLoader does not skip consumed samples for a stateful
+        # sampler, so the position within the epoch must be part of the state.
+        return {"epoch": self.epoch, "yielded": self._yielded}
 
     def load_state_dict(self, state_dict: dict) -> None:
-        """Load checkpointed sampler state."""
+        """Load checkpointed sampler state (epoch-only state restarts the epoch)."""
         self.epoch = int(state_dict.get("epoch", 0))
+        self._yielded = int(state_dict.get("yielded", 0))
+        self._resume_offset = self._yielded
 
 
 def register_sampler_builder(model_type: str):
