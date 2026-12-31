@@ -5,11 +5,31 @@
 # ═══════════════════════════════════════════════════════════════
 # run_fastwam_sft_ddp_finetune.sh - FastWAM SFT Launch Script (DDP)
 #
-# Usage:
+# Usage (legacy FastWAMPolicy):
 #   bash run_fastwam_sft_ddp_finetune.sh
 #   TRAIN_ITERS=50 bash run_fastwam_sft_ddp_finetune.sh                          # override via env
 #   bash run_fastwam_sft_ddp_finetune.sh --train-iters 50                        # override a training param (flag form)
 #   bash run_fastwam_sft_ddp_finetune.sh model.action_dit_pretrained_path=/path   # override YAML model:/data: fields (dotlist form)
+#
+# Composable model (``FastwamModel``): set CONFIG_FILE to a recipe under
+# ``composable/``. ``--model-name fastwam`` with that config file selects the
+# composable implementation; without it the same name selects the legacy one.
+#   CONFIG_FILE="$PWD/configs/models/fastwam/composable/fastwam.yaml" \
+#       bash run_fastwam_sft_ddp_finetune.sh
+#   CONFIG_FILE=configs/models/fastwam/composable/fastwam.yaml \
+#       TRAIN_ITERS=50 bash run_fastwam_sft_ddp_finetune.sh
+#
+# Differences in composable mode, and why:
+#   * No ``model.action_dit_pretrained_path``: that is a ``FastWAMModelConfig``
+#     field and ``FastwamConfig`` has none, so the structured merge would
+#     reject it. The composable DiT starts random unless ``PRETRAINED_CHECKPOINT``
+#     points at a checkpoint to warm-start from.
+#   * ``MODEL_ID`` overrides ``model.model_id`` with the on-disk Wan2.2
+#     directory: the composable tower resolves weights on disk only
+#     (``composable/streams/towers.py``), and a bare repo id would silently
+#     leave the VAE randomly initialised.
+#   * Defaults change to ``outputs/fastwam_composable_sft_ddp`` and
+#     ``--wandb-project loongforge-vla``.
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -40,9 +60,18 @@ export CUBLAS_WORKSPACE_CONFIG=${CUBLAS_WORKSPACE_CONFIG:-:4096:8}
 export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}
 
 # ── Paths ─────────────────────────────────────────────────────
+# Empty selects the legacy model; a composable recipe path selects the composable one.
+CONFIG_FILE=${CONFIG_FILE:-}
 TOKENIZER_PATH=${TOKENIZER_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan2.2-TI2V-5B"}
 DATASET_PATH=${DATASET_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/datasets/LIBERO-fastwam/libero_10_no_noops_lerobot"}
-OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_sft_ddp"}
+if [[ -n "$CONFIG_FILE" ]]; then
+    OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_composable_sft_ddp"}
+    # On-disk Wan2.2 weights for the frozen VAE tower. Must be a directory (or a
+    # weight file), not a HuggingFace repo id.
+    MODEL_ID=${MODEL_ID:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/Wan-AI/Wan2.2-TI2V-5B"}
+else
+    OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/fastwam_sft_ddp"}
+fi
 
 PRETRAINED_CHECKPOINT=${PRETRAINED_CHECKPOINT:-}
 ACTION_DIT_PRETRAINED_PATH=${ACTION_DIT_PRETRAINED_PATH:-"$LOCAL_VLA_ARTIFACTS_ROOT/fastwam/models/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt"}
@@ -53,6 +82,9 @@ MODEL_NAME=${MODEL_NAME:-"fastwam"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )
+if [[ -n "$CONFIG_FILE" ]]; then
+    MODEL_CONFIG_ARGS+=(--config-file "$CONFIG_FILE")
+fi
 
 # ── Data params ───────────────────────────────────────────────
 NUM_WORKERS=${NUM_WORKERS:-16}
@@ -113,15 +145,22 @@ DISTRIBUTED_TRAINING_ARGS=(
 )
 
 # ── Logging params ────────────────────────────────────────────
+if [[ -n "$CONFIG_FILE" ]]; then
+    WANDB_PROJECT=loongforge-vla
+else
+    WANDB_PROJECT=loongforge
+fi
 LOGGING_ARGS=(
     --log-interval 10
-    --wandb-project loongforge
+    --wandb-project "$WANDB_PROJECT"
     --wandb-mode disabled
 )
 
 # ── Model/data dotlist overrides ──────────────────────────────
 MODEL_DATA_OVERRIDES=()
-if [[ -n "$ACTION_DIT_PRETRAINED_PATH" ]]; then
+if [[ -n "$CONFIG_FILE" ]]; then
+    MODEL_DATA_OVERRIDES+=("model.model_id=$MODEL_ID")
+elif [[ -n "$ACTION_DIT_PRETRAINED_PATH" ]]; then
     MODEL_DATA_OVERRIDES+=("model.action_dit_pretrained_path=$ACTION_DIT_PRETRAINED_PATH")
 fi
 if [[ -n "$TEXT_EMBEDDING_CACHE_DIR" ]]; then
@@ -133,6 +172,10 @@ echo "════════════════════════�
 echo "  LoongForge FastWAM SFT (DDP)"
 echo "  GPUs:       $GPUS_PER_NODE x $NNODES node(s)"
 echo "  Model:      $MODEL_NAME"
+if [[ -n "$CONFIG_FILE" ]]; then
+    echo "  Config:     $CONFIG_FILE"
+    echo "  Wan2.2:     $MODEL_ID"
+fi
 echo "  Data:       $DATASET_PATH"
 echo "  Output:     $OUTPUT_DIR"
 echo "════════════════════════════════════════════════════════════"

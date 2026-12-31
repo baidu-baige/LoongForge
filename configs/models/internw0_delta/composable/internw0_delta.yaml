@@ -1,0 +1,77 @@
+# InternW0-Δ — dual-stream world model with four base supervision terms, on the
+# five-layer ``composable`` spec.
+#
+# The training core accepts the community's encoded window, anchor, recent,
+# T5 context, and frozen action VLM cache. The data adapter must supply them.
+#
+# As with vpp2, nothing below names the model (identity is ``--model-name``) and
+# nothing below changes topology: the four heads, the extra visibility rules and
+# the per-frame timestep shape are defined by Python providers, primarily
+# ``models/embodied/composable/factory/internw0_delta/spec.py`` and shared helpers in
+# ``models/embodied/composable/factory/families/video_stream_specs.py``.
+
+model:
+  # Wan2.2 VAE source. Joint DiT weights come from the policy checkpoint.
+  model_id: Wan-AI/Wan2.2-TI2V-5B
+  # Required for raw-pixel training; set a local .pth/.safetensors file or directory.
+  vae_weight_path: null
+  require_vae_weights: true
+  dtype: bfloat16
+  tokenizer_max_len: 128
+
+  geometry:
+    # Window RGB frames only. The provider prepends anchor and recent latents.
+    frame_height: 384
+    frame_width: 256
+    num_frames: 9
+    num_views: 1
+    # VAE temporal compression. This is distinct from action sampling cadence
+    # below even though both are four in the base recipe.
+    vae_temporal_stride: 4
+    action_horizon: 32
+    action_video_freq_ratio: 4
+
+  streams:
+    video:  {residual_width: 3072, num_heads: 24, head_dim: 128, num_layers: 30, ffn_width: 14336}
+    action: {residual_width: 1024, num_heads: 24, head_dim: 128, num_layers: 30, ffn_width: 4096}
+
+  # Both streams sample a timestep here, with different shifts — unlike vpp2,
+  # whose video stream is pinned to pure noise.
+  diffusion:
+    video:  {shift: 6.0}
+    action: {shift: 1.0}
+
+  # Four base terms. Track distillation uses a separate, later recipe.
+  heads: {video_flow: {weight: 0.5}, action_flow: {weight: 1.0},
+          future_delta: {weight: 0.5}, semantic_future: {weight: 0.1}}
+
+  # The only member of this family that uses flex attention. The block size is
+  # not a knob here: it has to agree with the value the visibility/backend
+  # negotiation used, so the provider owns it.
+  attention_backend: flex
+
+  inference_steps: 10
+  proprio_dim: 80
+  # RynnBrain1.1-2B text hidden width, as stored in the Base policy's action K/V.
+  action_vlm_context_width: 2048
+
+data:
+  # Native pretraining uses data.native_pretrain=true with --dataset-path
+  # set to a resolved source manifest (source fields, statistics and mixture).
+  # Posttraining uses data.native_posttrain_recipe=libero, robotwin,
+  # robodojo, ebench or ebench_joint_ee with the corresponding LeRobot roots.
+  # Supply data.norm_stats_path and data.text_embedding_cache_dir for that recipe.
+  # Configure the same weighted pools on all ranks for pretraining.
+  # data.action_loss_pool_families=[ego,ego2robot]
+  # data.require_vlm_cache=false and model.action_vlm_encoder.model_path
+  # load the frozen VLM during model construction on every training rank.
+  # With data.require_vlm_cache=true, no online VLM is built.
+  # Window RGB frames only; anchor/recent are each encoded separately.
+  num_video_frames: 9
+  image_normalize_mode: siglip
+  image_resize_strategy: center_crop
+  text_embedding_cache_dir: data/text_embeds_cache/internw0
+  text_cache_attend_zero_padding: true
+  use_image_transform: true
+  norm_stats_path: null
+  action_padding_strategy: zero

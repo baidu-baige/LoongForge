@@ -109,6 +109,57 @@ def test_torch_variant_requires_only_a_catalog_yaml(
     assert getattr(data, data_field) == 2
 
 
+@pytest.mark.parametrize(("model_name", "config_file", "family"), [
+    ("fastwam", None, "fastwam"),
+    ("fastwam", "my/fastwam.yaml", "fastwam"),
+    ("fastwam", "configs/models/fastwam/composable/fastwam.yaml", "fastwam_composable"),
+    ("fastwam", "/elsewhere/composable/mine.yaml", "fastwam_composable"),
+    ("fastwam", "my/composable_old/fastwam.yaml", "fastwam"),
+    ("fastwam", "my/composable.yaml", "fastwam"),
+    ("vpp2", None, "vpp2"),
+    ("vpp2", "configs/models/vpp2/composable/vpp2.yaml", "vpp2_composable"),
+    ("lingbot_va_libero", None, "lingbot_va"),
+    ("lingbot_va_libero", "configs/models/lingbot_va/composable/lingbot_va_libero.yaml", "lingbot_va_composable"),
+    ("lingbot_va_robotwin", None, "lingbot_va"),
+    ("lingbot_va_robotwin", "configs/models/lingbot_va/composable/lingbot_va_robotwin.yaml", "lingbot_va_composable"),
+    ("internw0_delta", None, "internw0_delta"),
+    ("internw0_delta", "my/internw0_delta.yaml", "internw0_delta"),
+    ("pi05", "/elsewhere/composable/pi05.yaml", "pi05"),
+])
+def test_composable_directory_selects_between_bindings_of_one_name(
+    model_name: str, config_file: str | None, family: str,
+) -> None:
+    """A name with two bindings is resolved by a ``composable`` directory in the path."""
+    assert catalog.get_model_spec(model_name, config_file).model_family == family
+
+
+@pytest.mark.parametrize(("model_name", "composable", "model_class", "model_type"), [
+    ("fastwam", False, "FastWAMModelConfig", "fastwam"),
+    ("fastwam", True, "FastwamConfig", "fastwam_composable"),
+    ("lingbot_va_libero", False, "LingBotVAModelConfig", "lingbot_va"),
+    ("lingbot_va_libero", True, "LingBotVAConfig", "lingbot_va_composable"),
+])
+@pytest.mark.usefixtures("torch_training_config")
+def test_torch_parser_keeps_legacy_and_composable_behind_one_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    model_name: str, composable: bool, model_class: str, model_type: str,
+) -> None:
+    """The legacy default stays, and a composable recipe copied elsewhere still selects composable."""
+    from loongforge.training.torch_args import parse_train_args
+
+    argv = ["train.py", "--model-name", model_name, "--no-save-training-state"]
+    if composable:
+        recipe = catalog.get_config_path(catalog.get_model_spec(model_name, "composable/recipe.yaml"))
+        copy = tmp_path / "composable" / "recipe.yaml"
+        copy.parent.mkdir()
+        copy.write_text(Path(recipe).read_text(encoding="utf-8"), encoding="utf-8")
+        argv += ["--config-file", str(copy)]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    _, model, _ = parse_train_args()
+    assert (type(model).__name__, model.model_type) == (model_class, model_type)
+
+
 @pytest.mark.parametrize(("model_name", "options", "optimizer", "enabled"), [
     ("pi05", (), "AdamW", False),
     ("pi05", (), "muon", False),

@@ -12,6 +12,11 @@
 #   bash run_lingbot_va_robotwin_fsdp_finetune.sh
 #   TRAIN_ITERS=50 bash run_lingbot_va_robotwin_fsdp_finetune.sh   # override via env
 #   bash run_lingbot_va_robotwin_fsdp_finetune.sh --train-iters 50 # override a training param (flag form)
+#
+# Composable model: ``--model-name lingbot_va_robotwin`` also selects the
+# composable implementation when ``--config-file`` points at a recipe under
+# ``composable/``. Its launcher (BF16 DDP + ZeRO-1) lives in
+# ``examples/lingbot_va/finetuning/composable/run_lingbot_va_robotwin_ddp_finetune.sh``.
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
 

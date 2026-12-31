@@ -13,7 +13,7 @@ import importlib
 import pkgutil
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Type
+from typing import Any, ClassVar, Dict, List, Type
 
 import torch
 
@@ -42,15 +42,21 @@ class PreparedBatch:
     containers so subclasses with nested structures (e.g. multi-view image
     dicts) do not need to override the base methods.
     """
+    cpu_only_fields: ClassVar[frozenset[str]] = frozenset()
+
     def to(self, device: torch.device) -> "PreparedBatch":
         """Move all tensor fields to the given device. Returns self."""
         for f in fields(self):
+            if f.name in self.cpu_only_fields:
+                continue
             setattr(self, f.name, _move_to_device(getattr(self, f.name), device))
         return self
 
     def pin_memory(self) -> "PreparedBatch":
         """Pin tensor fields so host-to-device copies can be non-blocking."""
         for f in fields(self):
+            if f.name in self.cpu_only_fields:
+                continue
             setattr(self, f.name, _pin_memory(getattr(self, f.name)))
         return self
 

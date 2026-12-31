@@ -45,7 +45,11 @@ from loongforge.engines.torch.optimizer.tensor_wise_optimizer.tensor_wise_optimi
     TensorWiseOptimizer,
 )
 from loongforge.engines.torch.utils.runtime import resolve_dtype
-from loongforge.models.catalog import EmbodiedModelFamilies, TrainingEngine
+from loongforge.models.catalog import (
+    EmbodiedModelFamilies,
+    TrainingEngine,
+    get_composable_model_families,
+)
 from loongforge.models.embodied import build_model
 from loongforge.training import TrainingPhase
 from loongforge.training.torch_args import (
@@ -59,7 +63,9 @@ logger = logging.getLogger(__name__)
 
 
 @register_model_trainer(
-    EmbodiedModelFamilies.names(), TrainingPhase.SFT, engine=TrainingEngine.TORCH
+    EmbodiedModelFamilies.names() + get_composable_model_families(),
+    TrainingPhase.SFT,
+    engine=TrainingEngine.TORCH,
 )
 class FinetuneTrainer(BaseTrainer):
     """Train from the vla dataloader with model hooks and optional TensorWise optimization."""
