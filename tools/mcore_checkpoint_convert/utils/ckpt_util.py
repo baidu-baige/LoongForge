@@ -12,6 +12,10 @@ from huggingface_hub import split_torch_state_dict_into_shards
 from transformers.modeling_utils import SAFE_WEIGHTS_INDEX_NAME
 from typing import List, Dict, Tuple
 
+# model-00001-of-00016.safetensors (split_torch_state_dict_into_shards) or
+# model.safetensors-00001-of-00016.safetensors (original HF hub)
+_HF_SHARD_RE = re.compile(r"^(model-|model\.safetensors-)(\d+)-of-(\d+)\.safetensors$")
+
 
 def _detect_shard_pattern(path):
     """
@@ -23,9 +27,7 @@ def _detect_shard_pattern(path):
              "model.safetensors-{:05d}-of-{:05d}.safetensors"
     """
     for name in os.listdir(path):
-        # Pattern 1: model-00001-of-00016.safetensors  (split_torch_state_dict_into_shards)
-        # Pattern 2: model.safetensors-00001-of-00016.safetensors  (original HF hub)
-        m = re.match(r"^(model-|model\.safetensors-)(\d+)-of-(\d+)\.safetensors$", name)
+        m = _HF_SHARD_RE.match(name)
         if m:
             # Keep the zero-padding widths used on disk, e.g. model-00001-of-000163.
             return f"{m.group(1)}{{:0{len(m.group(2))}d}}-of-{{:0{len(m.group(3))}d}}.safetensors"
@@ -60,7 +62,8 @@ def load_huggingface_checkpoint(load_path):
         checkpoint_path = os.path.join(load_path, sub_dirs[0])
         state_dict = load_file(checkpoint_path, device="cpu")
     else:
-        num_checkpoints = len(sub_dirs)
+        # Count only shard files; repos may ship extra *.safetensors (e.g. consolidated.safetensors).
+        num_checkpoints = sum(1 for x in sub_dirs if _HF_SHARD_RE.match(x))
         state_dict = merge_transformers_sharded_states(load_path, num_checkpoints)
     return state_dict
 
