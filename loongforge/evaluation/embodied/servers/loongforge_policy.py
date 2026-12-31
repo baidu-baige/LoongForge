@@ -61,6 +61,7 @@ class GenericPredictActionPolicy:
         # not depend on the transport path (with or without batching).
         self._infer_lock = threading.RLock()
         self._episode_kwargs = self._supported_episode_kwargs(model)
+        self._accepts_domain_id = self._model_accepts_kwarg(model, "domain_id")
         self._metadata = {
             "protocol_version": PROTOCOL_VERSION,
             "action_dim": int(action_dim),
@@ -87,6 +88,28 @@ class GenericPredictActionPolicy:
         if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
             return ("episode_id", "episode_step")
         return tuple(name for name in ("episode_id", "episode_step") if name in params)
+
+    @staticmethod
+    def _model_accepts_kwarg(model: PredictActionModel, name: str) -> bool:
+        """Return True when ``model.predict_action`` accepts keyword argument ``name``."""
+        import inspect
+
+        try:
+            params = inspect.signature(model.predict_action).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    @staticmethod
+    def _scalar_domain_id(value: Any) -> Optional[int]:
+        if value is None:
+            return None
+        arr = np.asarray(value).reshape(-1)
+        if arr.size == 0:
+            return None
+        if arr.size > 1 and len({int(v) for v in arr.tolist()}) > 1:
+            raise ValueError(f"mixed domain_id values in payload: {arr.tolist()}")
+        return int(arr[0])
 
     @property
     def metadata(self) -> Dict[str, Any]:
@@ -370,6 +393,12 @@ class GenericPredictActionPolicy:
             if any(p.get("image_mask") != image_mask for p in payloads):
                 raise ValueError("batched inference requires an identical image_mask across payloads")
             extra_kwargs["image_mask"] = image_mask
+        domain_ids = [self._scalar_domain_id(p.get("domain_id")) for p in payloads]
+        if any(did is not None for did in domain_ids):
+            if len(set(domain_ids)) != 1:
+                raise ValueError("batched inference requires an identical domain_id across payloads")
+            if self._accepts_domain_id:
+                extra_kwargs["domain_id"] = domain_ids[0]
         # Same instance-level state as the sequential path: hold the lock so a
         # batched call cannot overlap a plain request from the no-batcher path.
         with self._infer_lock:

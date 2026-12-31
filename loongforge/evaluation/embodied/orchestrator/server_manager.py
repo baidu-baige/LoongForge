@@ -202,6 +202,14 @@ def start_server(args: argparse.Namespace, env_overrides: dict[str, str] | None 
             "--config",
             args.config,
         ]
+    elif args.server_kind == "duort":
+        command = [
+            args.server_python,
+            "-m",
+            "loongforge.evaluation.embodied.servers.duort_server",
+            "--config",
+            args.config,
+        ]
     elif args.server_kind == "mock":
         command = [
             args.server_python,
