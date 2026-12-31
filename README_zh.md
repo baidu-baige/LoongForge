@@ -87,6 +87,7 @@
 
 ## 🔥 最新动态
 
+- **[2026/12]** 🤖 新增 **[基于 RLinf 的具身强化学习](#embodied-rl)** 支持，可使用 **PPO** 或 **GRPO** 在 LIBERO Spatial 上训练 Pi0.5 和 GR00T-N1.7，在 RoboTwin Click Bell 上训练 LingBot-VLA-v2。
 - **[2026/12]** 🤝 **与 [PhyAI](https://github.com/mingti-org/phyai) 合作打通训推链路** —— LoongForge 训练的 **pi05**、**DreamZero** 和 **VPP2** 策略可导出为 PhyAI bundle，由 PhyAI 直接加载进行高效推理与服务化部署，导出时自带自检，确保交接无误。[[快速上手](./docs/source_zh/advance/phyai_quickstart.md)]
 - **[2026/12]** 🎉 **LoongForge 两篇论文获 AAAI 2027 接收** —— **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** 学习视觉变化的紧凑表征，用于指导机器人操作，**[TAOT](https://arxiv.org/abs/2608.03676)** 则优化大规模 MoE 训练中的专家负载均衡。
 - **[2026/11]** ✨ 新增 **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)** 训练支持。
@@ -162,6 +163,30 @@
 * **精度对齐** —— 训练 loss 可与开源基线对齐，已提供多个模型的对比曲线，并随支持模型的扩展持续补充。[[精度对比](./docs/assets/images/precision/)]
 * **多种分布式策略** —— 支持 **DDP / DDP + ZeRO-1 / FSDP / HSDP**，可按模型规模与集群拓扑选择。[[教程](https://loongforge.readthedocs.io/zh-cn/latest/embodied_tutorial/overview.html)]
 * **FP8 通信优化（可选）** —— 在支持的 NVIDIA GPU 上，把跨卡通信数据压缩为 FP8，降低通信量：FSDP2 对参数 AllGather 按 block 压缩 FP8 差值，DDP 对梯度 all-reduce 做 FP8 压缩。[[使用方法](https://loongforge.readthedocs.io/zh-cn/latest/features/fp8_communication.html)]
+
+<a id="embodied-rl"></a>
+### 强化学习（RLinf）
+
+LoongForge 接入 RLinf，支持使用 **PPO** 或 **GRPO** 训练 VLA 策略。按 [RLinf 安装指南](./third_party/README.md#rlinf-setup) 配置环境后，选择对应模型和算法的脚本，加上 `--help` 即可查看所需路径和启动参数。
+
+| 模型 | 仿真任务 | 训练脚本 |
+| --- | --- | --- |
+| Pi0.5 | LIBERO Spatial | [PPO](./examples/pi05/rl/run_libero_pi05_ppo.sh) · [GRPO](./examples/pi05/rl/run_libero_pi05_grpo.sh) |
+| GR00T-N1.7 | LIBERO Spatial | [PPO](./examples/gr00t_n1_7/rl/run_libero_gr00t_n1_7_ppo.sh) · [GRPO](./examples/gr00t_n1_7/rl/run_libero_gr00t_n1_7_grpo.sh) |
+| LingBot-VLA-v2 | RoboTwin Click Bell | [PPO](./examples/lingbot_vla_v2/rl/run_robotwin_lingbotvlav2_ppo.sh) · [GRPO](./examples/lingbot_vla_v2/rl/run_robotwin_lingbotvlav2_grpo.sh) |
+
+**LIBERO Spatial 稳态训练吞吐对比（相对原生 RLinf）**
+
+| 模型 | 算法 | 动作来源 | 原生 RLinf（秒/轮） | LoongForge（秒/轮） | 吞吐提升 |
+| --- | --- | --- | ---: | ---: | ---: |
+| Pi0.5 | PPO | 策略自主采样 | 66.79 | 34.77 | **+92.11%** |
+| Pi0.5 | GRPO | 策略自主采样 | 105.27 | 56.40 | **+86.65%** |
+| GR00T-N1.7 | PPO | 固定动作回放 | 59.31 | 28.30 | **+109.62%** |
+| GR00T-N1.7 | GRPO | 策略自主采样 | 58.77 | 34.76 | **+69.08%** |
+
+2026 年 12 月实测使用 8 张 NVIDIA A800 80 GB，GBS 256，MBS 32。表中每组运行 3 轮，取第 2–3 轮 `time/step` 均值，按每秒提交的动作块数计算吞吐，GRPO 包含轨迹结束后的填充。LoongForge 测试组在启动脚本默认配置之外，还启用了实验性的模型和仿真环境优化。
+
+**GR00T-N1.7 GRPO 补测**中，LoongForge 的稳态吞吐较表中 12 月 19 日的原生 RLinf 基线提升 **102.13%**（17.42 → 35.22 动作块/秒）。12 月 20 日的补测关闭了终态价值推理，并跳过已结束轨迹的仿真步进。共运行 5 轮，第 2–4 轮平均耗时 **29.07 秒/轮**。
 
 ### 评测
 

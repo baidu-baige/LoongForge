@@ -87,6 +87,7 @@ Since optimal training strategies differ across model families and scales, Loong
 
 ## 🔥 Latest News
 
+- **[2026/12]** 🤖 Added **[reinforcement learning with RLinf](#embodied-rl)** — train Pi0.5 and GR00T-N1.7 on LIBERO Spatial or LingBot-VLA-v2 on RoboTwin Click Bell using **PPO** or **GRPO**.
 - **[2026/12]** 🤝 **Training-to-serving with [PhyAI](https://github.com/mingti-org/phyai)** — in collaboration with PhyAI, **pi05**, **DreamZero** and **VPP2** policies trained with LoongForge can now be exported as PhyAI bundles that PhyAI loads directly for efficient inference and serving, with export-time self-checks guarding the handover. [[quickstart](./docs/source/advance/phyai_quickstart.md)]
 - **[2026/12]** 🎉 **Two LoongForge papers accepted at AAAI 2027** — **[LoongForge-VLDA](https://arxiv.org/abs/2610.25874)** on learning compact representations of visual changes for robotic manipulation, and **[TAOT](https://arxiv.org/abs/2608.03676)** on balancing expert workloads in large-scale MoE training.
 - **[2026/11]** ✨ Added training support for **[DeepSeek-V4.1-Flash](./examples/deepseek_v4.1/)**.
@@ -162,6 +163,30 @@ Since optimal training strategies differ across model families and scales, Loong
 * **Precision Alignment** — Training loss aligns with open-source baselines; comparison curves are already available for several models and will keep expanding alongside new model support. [[Precision Comparisons](./docs/assets/images/precision/)]
 * **Multiple Distributed Strategies** — Supports **DDP / DDP + ZeRO-1 / FSDP / HSDP**, selectable by model scale and cluster topology. [[Tutorial](https://loongforge.readthedocs.io/en/latest/embodied_tutorial/overview.html)]
 * **FP8 Communication Optimization (optional)** — On supported NVIDIA GPUs, compresses cross-rank traffic to FP8: blockwise FP8 delta compression for FSDP2 parameter AllGather, and FP8 compression for DDP gradient all-reduce. [[Usage](https://loongforge.readthedocs.io/en/latest/features/fp8_communication.html)]
+
+<a id="embodied-rl"></a>
+### Reinforcement Learning with RLinf
+
+LoongForge integrates with RLinf to train VLA policies using **PPO** or **GRPO**. Follow the [RLinf setup guide](./third_party/README.md#rlinf-setup), then run the script for your model and algorithm with `--help` to see the required paths and launch options.
+
+| Model | Simulation task | Training scripts |
+| --- | --- | --- |
+| Pi0.5 | LIBERO Spatial | [PPO](./examples/pi05/rl/run_libero_pi05_ppo.sh) · [GRPO](./examples/pi05/rl/run_libero_pi05_grpo.sh) |
+| GR00T-N1.7 | LIBERO Spatial | [PPO](./examples/gr00t_n1_7/rl/run_libero_gr00t_n1_7_ppo.sh) · [GRPO](./examples/gr00t_n1_7/rl/run_libero_gr00t_n1_7_grpo.sh) |
+| LingBot-VLA-v2 | RoboTwin Click Bell | [PPO](./examples/lingbot_vla_v2/rl/run_robotwin_lingbotvlav2_ppo.sh) · [GRPO](./examples/lingbot_vla_v2/rl/run_robotwin_lingbotvlav2_grpo.sh) |
+
+**Steady-state training throughput vs. native RLinf on LIBERO Spatial**
+
+| Model | Algorithm | Action source | Native RLinf (s/iteration) | LoongForge (s/iteration) | Throughput gain |
+| --- | --- | --- | ---: | ---: | ---: |
+| Pi0.5 | PPO | Policy sampling | 66.79 | 34.77 | **+92.11%** |
+| Pi0.5 | GRPO | Policy sampling | 105.27 | 56.40 | **+86.65%** |
+| GR00T-N1.7 | PPO | Fixed action replay | 59.31 | 28.30 | **+109.62%** |
+| GR00T-N1.7 | GRPO | Policy sampling | 58.77 | 34.76 | **+69.08%** |
+
+The December 2026 benchmarks used 8 × NVIDIA A800 80 GB GPUs, a global batch size of 256 and a microbatch size of 32. The table uses the mean `time/step` of iterations 2–3 from each three-iteration run. Throughput counts submitted action chunks per second, including GRPO padding. The LoongForge runs used experimental model and simulator optimizations beyond the launcher defaults.
+
+**GR00T-N1.7 GRPO follow-up (+102.13% vs. native RLinf).** On December 20, LoongForge averaged **29.07 s/iteration** over iterations 2–4 of a five-iteration run with final value inference disabled and simulator steps skipped for completed episodes. Throughput reached **35.22 action chunks/s**, compared with **17.42** for the December 19 native RLinf baseline in the table.
 
 ### Evaluation
 
