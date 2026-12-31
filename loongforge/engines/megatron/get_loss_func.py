@@ -12,6 +12,33 @@ from megatron.core import mpu
 import torch.distributed as dist
 
 
+def _loss_ratio(loss_sum: torch.Tensor, count: torch.Tensor) -> torch.Tensor:
+    # Protect only the division. Positive fractional weights must stay unchanged.
+    return loss_sum / count.masked_fill(count == 0, 1)
+
+
+def reduce_loss_for_logging(
+    pairs: torch.Tensor, *, group: dist.ProcessGroup, average_per_microbatch: bool, skip_empty: bool
+) -> torch.Tensor:
+    """Reduce [loss sum, count] pairs without dropping a rank from the collective."""
+    if skip_empty:
+        # ChunkPipe can produce entire chunks of masked prompt tokens.
+        valid = pairs[:, 1] > 0
+        pairs = pairs.masked_fill(~valid[:, None], 0)
+
+    if average_per_microbatch:
+        # Ordinary SFT includes empty microbatches as zeros in its local mean.
+        means = _loss_ratio(pairs[:, 0], pairs[:, 1])
+        value = means.sum() / valid.sum().clamp_min(1) if skip_empty else means.mean()
+        dist.all_reduce(value, group=group)
+        return value / dist.get_world_size(group=group)
+
+    # A locally empty rank must contribute (0, 0) until DP+CP reduction is complete.
+    totals = pairs.sum(dim=0)
+    dist.all_reduce(totals, group=group)
+    return _loss_ratio(totals[0], totals[1])
+
+
 def default_loss_func(
     loss_mask: torch.Tensor,
     output_tensor: torch.Tensor,
@@ -25,37 +52,24 @@ def default_loss_func(
 
     Returns:
         the loss scalar for this micro-batch
-        the number of non-padded tokens in this microbatch
+        the integer count for Megatron, with empty slices contributing zero
         a dict containing reporting metrics on the loss and number of tokens across the data parallel ranks
     """
     args = get_args()
 
-    if (loss_weight is not None and loss_weight.sum() == 0) or (loss_mask.sum() == 0):
-        output_tensor = output_tensor * 0.0
-        valid_mask = False
-    else:
-        valid_mask = True
-    
     losses = output_tensor.view(-1).float()
     loss_mask = loss_mask.view(-1).float()
-
+    weights = loss_mask if loss_weight is None else loss_weight.view(-1)
+    num_tokens = weights.sum().detach()
     if loss_weight is not None:
-        shift_weights = loss_weight.view(-1)
-        shift_weights_sum = shift_weights.sum()
-        if (
-            args.loss_reduction_all_gather and args.context_parallel_size > 1
-        ):  # TODO: check args.loss_reduction_all_gather
-            torch.distributed.all_reduce(
-                shift_weights_sum,
-                op=torch.distributed.ReduceOp.SUM,
-                group=mpu.get_data_parallel_group(with_context_parallel=True),
-            )
-            shift_weights_sum = shift_weights_sum / mpu.get_data_parallel_world_size(
-                with_context_parallel=True
-            )
-        loss = torch.sum(losses * shift_weights)
-    else:
-        loss = torch.sum(losses * loss_mask)
+        # A fully masked slice contributes no weight, even with explicit weights.
+        num_tokens = num_tokens.masked_fill(loss_mask.sum() == 0, 0)
+
+    loss = torch.sum(losses * weights).masked_fill(num_tokens == 0, 0.0)
+    if loss_weight is not None and args.loss_reduction_all_gather and args.context_parallel_size > 1:
+        # Contribute the local count before sharing the mean denominator across ranks.
+        dist.all_reduce(num_tokens, group=mpu.get_data_parallel_group(with_context_parallel=True))
+        num_tokens = num_tokens / mpu.get_data_parallel_world_size(with_context_parallel=True)
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     if args.check_for_nan_in_loss_and_grad:
@@ -64,14 +78,6 @@ def default_loss_func(
             f"Rank {global_rank}: found NaN in local forward loss calculation. "
             f"Device: {torch.cuda.current_device()}, node: {os.uname()[1]}"
         )
-
-    if valid_mask:
-        if loss_weight is not None:
-            num_tokens = shift_weights_sum.clone().detach()
-        else:
-            num_tokens = loss_mask.sum().clone().detach()
-    else:
-        num_tokens = torch.tensor(1.0, device=output_tensor.device)
 
     # Reduce loss for logging.
     reporting_loss = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
