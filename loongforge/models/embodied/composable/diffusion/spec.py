@@ -5,7 +5,7 @@
 
 One ``DiffusionSpec`` describes how a model draws timesteps, adds noise and
 runs iterative inference. Supervision loss terms live on
-``WorldModelSpec.losses`` (the ``composable/losses/`` package), decoupled from
+``ArchSpec.losses`` (the ``composable/losses/`` package), decoupled from
 diffusion so
 non-diffusion and hybrid models do not carry a ``DiffusionSpec`` for their
 losses.
@@ -84,7 +84,7 @@ class ConditionCopy:
 
 @dataclass(frozen=True)
 class StreamNoising:
-    """Declarative per-stream noising policy consumed by ``WorldModel``.
+    """Declarative per-stream noising policy consumed by ``StreamCore``.
 
     Attributes:
         frame_start: Optional leading latent-frame index where noising and

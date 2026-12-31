@@ -115,7 +115,7 @@ class Condition:
 
 @dataclass
 class ConditionBus:
-    """The condition bus, populated by step 2 of ``WorldModel.forward``.
+    """The condition bus, populated by step 2 of ``StreamCore.forward``.
 
     Stream modules then pick conditions off it by name.
 
@@ -269,7 +269,7 @@ class ConditionSpec:
             weight shape, as for ADD_TO_MODULATION which is a plain add.
             Topology and shape, not YAML-visible.
         encoder: Spec of the **trainable** projection producing the value,
-            built inside ``WorldModel`` and owning the third parameter
+            built inside ``StreamCore`` and owning the third parameter
             namespace (``model.condition_encoders``). None means the batch
             supplies the value directly. Do not confuse it with
             ``source_encoder`` below: this one is trained and lives in the
@@ -443,11 +443,11 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
     on the bus, otherwise V7's reconciliation of "names on the bus" against
     "each stream's cross_kv_slots" would count it.
 
-    ``encoders`` is ``WorldModel.condition_encoders``, keyed by condition name.
+    ``encoders`` is ``StreamCore.condition_encoders``, keyed by condition name.
     A condition with an ``encoder`` goes through
     ``value = encoders[name](batch[source_key])``; one without takes
     ``value = batch[source_key]`` directly. Encoders are **not built here**:
-    they hold parameters, so they must sit in ``WorldModel``'s submodule tree
+    they hold parameters, so they must sit in ``StreamCore``'s submodule tree
     to be visible to the optimizer and the checkpoint.
 
     One path has no landing spot yet and raises on being hit rather than
@@ -461,7 +461,7 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
         batch: Raw batch; ``source_key`` is looked up here.
         training: Whether the model is in training mode (gates CFG dropout).
         encoders: Condition name to encoder module, usually
-            ``WorldModel.condition_encoders``.
+            ``StreamCore.condition_encoders``.
 
     Returns:
         A ``ConditionBus`` holding one entry per enabled condition.
@@ -503,7 +503,7 @@ def materialize_conditions(specs: Sequence[ConditionSpec],
                     f"condition {spec.name!r} declares an encoder, but "
                     f"encoders does not hold it; present: "
                     f"{sorted(available)}. Encoders are built into "
-                    "condition_encoders by step 1 of WorldModel.__init__"
+                    "condition_encoders by step 1 of StreamCore.__init__"
                 )
             value = available[spec.name](value)
         mask: Tensor | None = None

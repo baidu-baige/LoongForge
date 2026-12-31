@@ -52,10 +52,10 @@ from .spec import HeadSpec
 
 if TYPE_CHECKING:          # typing only; not imported at runtime, to avoid a
                            # heads <-> spec import cycle
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
     from ..streams.conditions import Condition
 
-__all__ = ["IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
+__all__ = ["CategoryFlowHead", "IdentityHead", "LinearHead", "NormLinearHead", "PatchFlowHead",
            "build_flow_head", "flow_head_form"]
 
 
@@ -75,7 +75,7 @@ class _HeadBase(nn.Module):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
+                 world: ArchSpec) -> None:
         super().__init__()
         if spec.conditions:
             raise ValueError(
@@ -163,7 +163,7 @@ class IdentityHead(_HeadBase):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
+                 world: ArchSpec) -> None:
         super().__init__(spec=spec, geometry=geometry, world=world)
         if spec.output_width != self.input_width:
             raise ValueError(
@@ -190,14 +190,18 @@ class LinearHead(_HeadBase):
     """
 
     def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec) -> None:
+                 world: ArchSpec, cast_input_to_weight: bool = False) -> None:
         super().__init__(spec=spec, geometry=geometry, world=world)
         self.head = nn.Linear(self.input_width, spec.output_width)
+        self.cast_input_to_weight = cast_input_to_weight
 
     def forward(self, hidden: Tensor, *, timestep_embedding: Tensor | None = None,
                 conditions: Mapping[str, Condition]) -> Tensor:
         self._check_timestep_embedding(timestep_embedding)
-        return self.head(self._check_hidden(hidden))
+        hidden = self._check_hidden(hidden)
+        if self.cast_input_to_weight:
+            hidden = hidden.to(dtype=self.head.weight.dtype)
+        return self.head(hidden)
 
 
 class NormLinearHead(_HeadBase):
@@ -208,7 +212,7 @@ class NormLinearHead(_HeadBase):
     ``[B, output_groups * selected_tokens, output_width]``.
     """
 
-    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: ArchSpec,
                  eps: float = 1e-6, output_groups: int = 1,
                  norm_cls: type[nn.LayerNorm] | None = None) -> None:
         super().__init__(spec=spec, geometry=geometry, world=world)
@@ -251,7 +255,7 @@ class PatchFlowHead(_HeadBase):
        needs a token axis added, a per-token slot is already ``[B, L, W]``.
     """
 
-    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: WorldModelSpec,
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: ArchSpec,
                  eps: float = 1e-6,
                  norm_cls: type[nn.LayerNorm] | None = None) -> None:
         super().__init__(spec=spec, geometry=geometry, world=world)
@@ -345,7 +349,7 @@ def flow_head_form(head: HeadSpec) -> str | None:
 
 
 def build_flow_head(*, spec: HeadSpec, geometry: GeometrySpec,
-                    world: WorldModelSpec, form: str,
+                    world: ArchSpec, form: str,
                     **params: Any) -> _HeadBase:
     """Build one output head by form name. ``form`` comes from ``Spec.params``.
 
@@ -380,3 +384,17 @@ def build_flow_head(*, spec: HeadSpec, geometry: GeometrySpec,
             f"available forms are {sorted(_FORMS)}"
         ) from None
     return cls(spec=spec, geometry=geometry, world=world, **params)
+
+
+class CategoryFlowHead(nn.Module):
+    """Decode flow vectors with separate projections for each category."""
+
+    def __init__(self, *, spec: HeadSpec, geometry: GeometrySpec, world: ArchSpec,
+                 hidden_size: int, categories: int):
+        super().__init__()
+        from ..streams.blocks.vl_dit import CategorySpecificMLP
+
+        self.action_decoder = CategorySpecificMLP(categories, hidden_size, hidden_size, spec.output_width)
+
+    def forward(self, hidden: Tensor, ids: Tensor) -> Tensor:
+        return self.action_decoder(hidden, ids)

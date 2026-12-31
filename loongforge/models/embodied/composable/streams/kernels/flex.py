@@ -37,8 +37,10 @@ _KERNEL_OPTIONS = {
 }
 
 
-def _divisible_flex(q: Tensor, k: Tensor, v: Tensor, block_mask: object) -> Tensor:
-    return flex_attention(q, k, v, block_mask=block_mask, kernel_options=_KERNEL_OPTIONS)
+def _divisible_flex(q: Tensor, k: Tensor, v: Tensor, block_mask: object,
+                    enable_gqa: bool = False) -> Tensor:
+    gqa = {"enable_gqa": True} if enable_gqa else {}
+    return flex_attention(q, k, v, block_mask=block_mask, kernel_options=_KERNEL_OPTIONS, **gqa)
 
 
 _COMPILED_FLEX = torch.compile(_divisible_flex, dynamic=True)
@@ -85,14 +87,16 @@ def _tile_scope() -> Iterator[None]:
         _SCOPE_DEPTH -= 1
 
 
-def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object) -> Tensor:
-    """A ``WorldModelSpec.flex_kernel``: compiled FlexAttention with 64-token tiles.
+def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object,
+                 enable_gqa: bool = False) -> Tensor:
+    """A ``ArchSpec.flex_kernel``: compiled FlexAttention with 64-token tiles.
 
     Args:
         q: Queries ``[B, H, L, D]``; ``L`` must be a multiple of 128.
         k: Keys, shaped like ``q``.
         v: Values, shaped like ``q``.
         block_mask: The step's ``BlockMask``.
+        enable_gqa: True when ``k`` and ``v`` carry fewer heads than ``q``.
 
     Returns:
         Attention output ``[B, H, L, D]``.
@@ -104,4 +108,6 @@ def block64_flex(q: Tensor, k: Tensor, v: Tensor, *, block_mask: object) -> Tens
         raise ValueError(f"block64_flex needs sequence lengths divisible by 128, got {q.shape[-2]} and {k.shape[-2]}")
     _install_default_config_hook()
     with _tile_scope():
+        if enable_gqa:
+            return _COMPILED_FLEX(q, k, v, block_mask, True)
         return _COMPILED_FLEX(q, k, v, block_mask)

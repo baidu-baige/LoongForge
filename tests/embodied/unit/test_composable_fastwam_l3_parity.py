@@ -29,7 +29,7 @@ from torch.nn import functional as F
 
 from loongforge.models.embodied.composable.diffusion.loss import Bsmntw
 from loongforge.models.embodied.composable.diffusion.timesteps import TimestepSampler, UniformShift
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.losses.protocols import WeightInputs
 from loongforge.models.embodied.composable.streams.engine import JointAttentionEngine
 from loongforge.models.embodied.fastwam.action.schedulers import WanContinuousFlowMatchScheduler
@@ -141,7 +141,7 @@ def run_arch(case, device) -> dict:
     """The generic path on the same inputs: draw, add_noise and compute_losses."""
     spec = _spec()
     latents, action, pred_video, pred_action, masks = _case_inputs(spec, case, device)
-    model = WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    model = StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                        layout=spec.build_layout())
     batch = dict(video=latents, action=action, **masks)
     torch.manual_seed(2026)

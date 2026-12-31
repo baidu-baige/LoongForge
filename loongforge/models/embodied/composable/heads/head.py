@@ -6,7 +6,7 @@
 The signature follows ``docs/design/mot_layer_interfaces.zh-CN.md`` §5.6.
 
 A head is an ``nn.Module`` (it owns parameters), but the engine never sees it:
-heads are called in step 6 of ``WorldModel.forward``, with the tensor pulled out
+heads are called in step 6 of ``StreamCore.forward``, with the tensor pulled out
 by ``HiddenStateRef.resolve`` as input. That is exactly how heads and streams
 stay decoupled: **a head does not take part in the joint attention**.
 """

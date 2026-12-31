@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from .broadcast import DEFAULT_PER_SAMPLE, BroadcastSpec
 from .loss import (
-    BatchGate, CosineDistance, FrameDeltaTarget, FrameMean, LossMaskSpec, LossSpec, MaskedMean,
-    MeanSquaredError, PooledMaskedMean, SampleMean, TokenMeanSquaredError, VideoLossMask, WeightRamp,
+    ActionDimMaskedMSE, BatchGate, CosineDistance, ElementMean, FrameDeltaTarget, FrameMean, LossMaskSpec,
+    LossSpec, MaskedElementMSE, MaskedMean, MeanSquaredError, PooledMaskedMean, SampleMean,
+    TokenMeanSquaredError, VideoLossMask, WeightRamp,
 )
 from .protocols import (
     GateInputs, LossGate, LossMaskBuilder, LossObjective, ReduceInputs, Reducer, ReducerContext,
@@ -28,5 +29,6 @@ __all__ = [
     # loss specs and implementations
     "LossSpec", "LossMaskSpec", "VideoLossMask", "WeightRamp", "BatchGate", "FrameDeltaTarget",
     "MeanSquaredError", "TokenMeanSquaredError", "CosineDistance",
-    "MaskedMean", "PooledMaskedMean", "SampleMean", "FrameMean",
+    "ActionDimMaskedMSE", "MaskedElementMSE",
+    "ElementMean", "MaskedMean", "PooledMaskedMean", "SampleMean", "FrameMean",
 ]

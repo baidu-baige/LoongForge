@@ -226,6 +226,7 @@ class Pi05TokenizeTransform(BaseTransform):
 
 
 @register_transform_builder("pi05")
+@register_transform_builder("pi05_composable")
 def build_pi05_transforms(ctx: TransformBuilderContext):
     """Build Pi05-specific per-sample transforms."""
     transforms = []

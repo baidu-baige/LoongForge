@@ -68,11 +68,14 @@ class GeometrySpec:
         safe to put into a config fingerprint.
     """
 
-    frame_height: int                   # Pixel frame height.
-    frame_width: int                    # Pixel frame width (kept separate
+    frame_height: int = 0               # Pixel frame height; 0 when num_frames=0.
+    frame_width: int = 0                # Pixel frame width (kept separate
                                         # from height: inputs may be
-                                        # non-square).
-    num_frames: int                     # RGB frames in one causal VAE window.
+                                        # non-square); 0 when num_frames=0.
+    num_frames: int = 0                 # RGB frames in one causal VAE window.
+                                        # 0 => no video chain (VLM-as-a-stream);
+                                        # the static length then comes from
+                                        # ``static_seq_len``.
     num_views: int = 1                  # Number of cameras. VPP2's
                                         # concat_multi_camera=horizontal => 2
     vae_spatial_stride: int = 16        # VAE spatial compression ratio; must
@@ -115,17 +118,64 @@ class GeometrySpec:
     align_to: int = 1                   # Sequence-length alignment
                                         # granularity (ownership still
                                         # undecided, master plan §10-1)
+    static_seq_len: int | None = None   # Explicit static length of stream 0 for
+                                        # a no-video geometry (num_frames=0);
+                                        # must be None when has_video (the
+                                        # length then comes from
+                                        # ``padded_seq_len`` alone, INV-2)
 
     # Independently encoded latent frames prepended by the provider.
     prefix_latent_frames: int = field(default=0, kw_only=True, metadata={"yaml_overridable": False})
 
+    @property
+    def has_video(self) -> bool:
+        """Whether this geometry describes a video frame chain.
+
+        ``num_frames=0`` is the no-video state: the video-derived properties
+        (``latent_grid``, ``patch_grid``, ``video_seq_len``, ``padded_seq_len``,
+        ...) raise, and ``static_seq_len`` carries the static length of stream 0.
+        """
+        return self.num_frames > 0
+
     def __post_init__(self) -> None:
-        positive = (
-            "frame_height", "frame_width", "num_frames", "num_views",
-            "vae_spatial_stride", "vae_temporal_stride",
-            "action_video_freq_ratio", "align_to", "latent_channels",
+        if isinstance(self.num_frames, bool) or not isinstance(self.num_frames, int) or self.num_frames < 0:
+            raise ValueError(
+                f"GeometrySpec.num_frames must be a non-negative int, got {self.num_frames!r}"
+            )
+        video_fields = (
+            "frame_height", "frame_width", "num_views", "vae_spatial_stride",
+            "vae_temporal_stride", "latent_channels",
         )
-        for field_name in positive:
+        if self.has_video:
+            for field_name in video_fields:
+                value = getattr(self, field_name)
+                if value <= 0:
+                    raise ValueError(
+                        f"GeometrySpec.{field_name} must be positive, got {value}"
+                    )
+            if self.static_seq_len is not None:
+                raise ValueError(
+                    "GeometrySpec.static_seq_len must be None when num_frames > 0: "
+                    "a video geometry takes its static length from padded_seq_len (INV-2)"
+                )
+        else:
+            for field_name in video_fields:
+                value = getattr(self, field_name)
+                if value < 0:
+                    raise ValueError(
+                        f"GeometrySpec.{field_name} must not be negative when "
+                        f"num_frames=0, got {value}"
+                    )
+            if type(self.static_seq_len) is not int or self.static_seq_len <= 0:
+                raise ValueError(
+                    "GeometrySpec.static_seq_len must be a positive int when "
+                    f"num_frames=0 (no video chain), got {self.static_seq_len!r}"
+                )
+            if self.prefix_latent_frames != 0:
+                raise ValueError(
+                    "GeometrySpec.prefix_latent_frames must be 0 when num_frames=0"
+                )
+        for field_name in ("action_video_freq_ratio", "align_to"):
             value = getattr(self, field_name)
             if value <= 0:
                 raise ValueError(
@@ -160,10 +210,18 @@ class GeometrySpec:
             )
         # Force the whole chain's exactness checks now: errors must surface at
         # construction time, not at the first property access.
-        _ = self.patch_grid
+        if self.has_video:
+            _ = self.patch_grid
         _ = self.num_chunks
 
     # ---- Derived quantities: all properties, never recomputed elsewhere ----
+
+    def _require_video(self, what: str) -> None:
+        if not self.has_video:
+            raise ValueError(
+                f"GeometrySpec.{what} requires a video chain, but num_frames=0 "
+                "(no-video geometry); stream 0's static length is static_seq_len"
+            )
 
     def latent_frames_for(self, num_frames: int) -> int:
         """Count latent frames for one causal VAE call, excluding any prefix.
@@ -171,6 +229,7 @@ class GeometrySpec:
         The first frame is encoded on its own. Each subsequent group of
         ``vae_temporal_stride`` frames contributes one latent frame.
         """
+        self._require_video("latent_frames_for")
         if type(num_frames) is not int or num_frames < 1:
             raise ValueError("VAE clip frame count must be a positive integer")
         return 1 + _exact_div(num_frames - 1, self.vae_temporal_stride,
@@ -179,6 +238,7 @@ class GeometrySpec:
     @property
     def window_latent_frames(self) -> int:
         """Latent frames from the window alone, excluding any separately encoded prefix."""
+        self._require_video("window_latent_frames")
         return self.latent_frames_for(self.num_frames)
 
     @property
@@ -191,6 +251,7 @@ class GeometrySpec:
         Returns:
             The (t, h, w) latent grid sizes.
         """
+        self._require_video("latent_grid")
         return (
             self.prefix_latent_frames + self.window_latent_frames,
             _exact_div(self.frame_height, self.vae_spatial_stride,
@@ -202,6 +263,7 @@ class GeometrySpec:
     @property
     def patch_grid(self) -> tuple[int, int, int]:
         """The grid (t, h, w) after patchification, i.e. tokens per axis."""
+        self._require_video("patch_grid")
         latent = self.latent_grid
         axis_names = ("t", "h", "w")
         return tuple(  # type: ignore[return-value]
@@ -214,12 +276,14 @@ class GeometrySpec:
     @property
     def tokens_per_frame(self) -> int:
         """Tokens in one latent frame = patch_grid[1] x patch_grid[2]."""
+        self._require_video("tokens_per_frame")
         _, h, w = self.patch_grid
         return h * w
 
     @property
     def video_seq_len(self) -> int:
         """Total tokens of the video stream (unaligned) = prod(patch_grid)."""
+        self._require_video("video_seq_len")
         t, h, w = self.patch_grid
         return t * h * w
 
@@ -231,6 +295,7 @@ class GeometrySpec:
         CUDA graph capture requires the sequence length to be identical across
         steps, so the length may only come from here, never from the data.
         """
+        self._require_video("padded_seq_len")
         return math.ceil(self.video_seq_len / self.align_to) * self.align_to
 
     @property
@@ -261,6 +326,7 @@ class GeometrySpec:
         L3 noising scheme. The geometry layer only supplies the **number** of
         chunks; it does not map chunks onto tokens.
         """
+        self._require_video("build_labels")
         _, h, w = self.patch_grid
         real = self.video_seq_len
         total = self.padded_seq_len

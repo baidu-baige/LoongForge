@@ -14,7 +14,7 @@ import torch
 from loongforge.models.embodied.composable.diffusion.schedule import RectifiedFlow
 from loongforge.models.embodied.composable.factory.families.video_stream_transfer import PROPRIO_PAYLOAD_KEY
 from loongforge.models.embodied.composable.factory.internw0_delta.config import InternW0DeltaConfig
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ class Legacy:
                 PROPRIO_PAYLOAD_KEY: self.proprio.state_dict()}
 
 
-def build_legacy(spec: WorldModelSpec) -> Legacy:
+def build_legacy(spec: ArchSpec) -> Legacy:
     """Build the source model to the shape ``spec`` describes.
 
     Every number is read off the spec, so the two sides cannot drift apart

@@ -16,7 +16,7 @@ would also swap the interpolation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from torch import Tensor
 
@@ -71,21 +71,36 @@ class RectifiedFlow:
             timestep equal to sigma; the Wan family uses 1000 (master
             ``WanContinuousFlowMatchScheduler``), so its time embeddings read
             t in [0, 1000].
+        velocity_sign: ``1`` (default): ``t`` is the noise weight and the target
+            is ``noise - clean``. ``-1``: ``t`` is the clean weight (gr00t:
+            ``noisy = (1-t)*noise + t*actions``, ``velocity = actions - noise``,
+            ``t = (1 - Beta) * 0.999``), so ``x_t = t*clean + (1-t)*noise``,
+            the target flips to ``clean - noise`` and ``sigma(t)`` is ``1 - t``.
     """
 
     num_train_timesteps: int = 1
+    velocity_sign: Literal[1, -1] = 1
 
     def __post_init__(self) -> None:
         _check_num_train_timesteps("RectifiedFlow", self.num_train_timesteps)
+        if isinstance(self.velocity_sign, bool) or self.velocity_sign not in (1, -1):
+            raise ValueError(
+                f"RectifiedFlow.velocity_sign must be 1 or -1, got {self.velocity_sign!r}")
 
     def add_noise(self, clean: Tensor, noise: Tensor, t: Tensor) -> Tensor:
+        if self.velocity_sign < 0:
+            return t * clean + (1.0 - t) * noise
         return (1.0 - t) * clean + t * noise
 
     def target(self, clean: Tensor, noise: Tensor, t: Tensor) -> Tensor:
-        """The velocity ``noise - clean``; independent of ``t`` under rectified flow."""
+        """The velocity ``noise - clean`` (``clean - noise`` when reversed); independent of ``t``."""
+        if self.velocity_sign < 0:
+            return clean - noise
         return noise - clean
 
     def sigma(self, t: Tensor) -> Tensor:
+        if self.velocity_sign < 0:
+            return 1.0 - t
         return t
 
 

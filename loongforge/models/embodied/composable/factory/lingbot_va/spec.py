@@ -35,7 +35,7 @@ from ...losses.loss import FrameMean, LossSpec
 from ...spec.core import Spec, register_provider
 from ...spec.overrides import StreamShift, reject_config, resolve_diffusion, resolve_geometry, resolve_scalars
 from ...spec.pairs import pairs
-from ...spec.world import WorldModelSpec
+from ...spec.arch import ArchSpec
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.blocks.wan_dit import PackedRope3D, diffusers_sinusoidal_embedding
 from ...streams.conditions import ConditionSpec, InjectionKind
@@ -78,7 +78,7 @@ def _lingbot_va(config: Any = None, *,
                 window_size: int = 64,
                 text_width: int = 4096,
                 fused_kernels: bool = True,
-                **stream_scalars: Any) -> WorldModelSpec:
+                **stream_scalars: Any) -> ArchSpec:
     """Build the LingBot-VA spec, the ``lingbot_va_composable`` provider.
 
     The geometry is nominal: every step takes its frame and grid sizes from the
@@ -99,7 +99,7 @@ def _lingbot_va(config: Any = None, *,
         **stream_scalars: Per-stream width and depth overrides.
 
     Returns:
-        The validated ``WorldModelSpec``.
+        The validated ``ArchSpec``.
     """
     reject_config(MODEL_TYPE, config)
     scalars = resolve_scalars(MODEL_TYPE, _LINGBOT_STREAM_SCALARS, stream_scalars, STREAM_SCALAR_KEYS)
@@ -177,7 +177,7 @@ def _lingbot_va(config: Any = None, *,
         (1, geometry.action_dim, frames, geometry.action_horizon // frames, 1), chunk=chunk_size)
     visibility = visibility_of(window_size)
 
-    return WorldModelSpec(
+    return ArchSpec(
         model_type=MODEL_TYPE,
         geometry=geometry,
         attention_groups=(group,),

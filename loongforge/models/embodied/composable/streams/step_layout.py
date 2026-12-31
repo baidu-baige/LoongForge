@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-step layouts (``WorldModelSpec.step_layout``): packings drawn anew every training step."""
+"""Per-step layouts (``ArchSpec.step_layout``): packings drawn anew every training step."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from ..spec.pairs import pairs
 from ..visibility.mask import AttentionPlan
 
 if TYPE_CHECKING:
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
     from ..visibility.combine import Visibility
 
 __all__ = ["ChunkWindowLayout"]
@@ -71,7 +71,7 @@ class ChunkWindowLayout:
         if len(self.phases) != 4:
             raise ValueError(f"ChunkWindowLayout needs one phase per block (4), got {self.phases}")
 
-    def __call__(self, spec: WorldModelSpec, raw: Mapping[str, Tensor]
+    def __call__(self, spec: ArchSpec, raw: Mapping[str, Tensor]
                  ) -> tuple[TokenLayout, tuple[AttentionPlan, ...]]:
         chunk = int(torch.randint(1, self.chunk_size + 1, (1,)).item())
         window = int(torch.randint(self.min_window, self.window_size + 1, (1,)).item())

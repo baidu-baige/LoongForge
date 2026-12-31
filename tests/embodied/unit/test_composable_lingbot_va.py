@@ -96,7 +96,7 @@ def test_a_dense_backend_override_drops_the_flex_kernel():
 
 
 def test_the_flex_kernel_has_one_owner():
-    from loongforge.models.embodied.composable.factory.world_model import WorldModel
+    from loongforge.models.embodied.composable.factory.stream_core import StreamCore
     from loongforge.models.embodied.composable.streams.engine import JointAttentionEngine
 
     def kernel(q, k, v, *, block_mask):
@@ -104,7 +104,7 @@ def test_the_flex_kernel_has_one_owner():
 
     spec = replace(_tiny_config().build_spec(), flex_kernel=kernel)
     with pytest.raises(ValueError, match="the spec is its one owner"):
-        WorldModel.from_spec(spec, engine_cls=JointAttentionEngine, engine_options={"flex_kernel": kernel})
+        StreamCore.from_spec(spec, engine_cls=JointAttentionEngine, engine_options={"flex_kernel": kernel})
 
 
 def test_layout_blocks_and_padding():

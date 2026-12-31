@@ -22,7 +22,7 @@ from typing import Iterable
 import torch
 
 from loongforge.models.embodied.composable.geometry.phases import CONDITION
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.visibility.combine import join_stream_visibility
 from loongforge.models.embodied.composable.visibility.mask import AttentionPlan
 
@@ -113,10 +113,10 @@ def assert_same_mask(got: torch.Tensor, want: torch.Tensor,
         f"query rows {rows[:8]}{' ...' if len(rows) > 8 else ''}")
 
 
-def structural_mask(spec: WorldModelSpec) -> torch.Tensor:
+def structural_mask(spec: ArchSpec) -> torch.Tensor:
     """Compile a spec's own visibility declaration to its ``[S, S]`` matrix.
 
-    The same two calls step 2 of ``WorldModel.__init__`` makes, without
+    The same two calls step 2 of ``StreamCore.__init__`` makes, without
     allocating any stream: a mask comparison needs the declaration and the
     layout and nothing else, which is what lets the parametrized cases afford
     one spec per configuration. Each harness also has one case tying this back
@@ -133,7 +133,7 @@ def structural_mask(spec: WorldModelSpec) -> torch.Tensor:
         spec.build_layout()).structural
 
 
-def condition_frames(spec: WorldModelSpec) -> int:
+def condition_frames(spec: ArchSpec) -> int:
     """Recover the condition-frame count from the ``phase`` label.
 
     A provider takes the count as an argument and turns it into the label; the
@@ -162,7 +162,7 @@ def condition_frames(spec: WorldModelSpec) -> int:
     return hits // spec.geometry.tokens_per_frame
 
 
-def drop_heads(spec: WorldModelSpec, names: Iterable[str]) -> WorldModelSpec:
+def drop_heads(spec: ArchSpec, names: Iterable[str]) -> ArchSpec:
     """Remove heads from a spec, together with the loss terms that name them.
 
     The loss terms have to go too: V6 requires every ``LossSpec.head`` to name

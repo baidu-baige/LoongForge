@@ -38,7 +38,7 @@ from safetensors.torch import save_file
 from loongforge.models.embodied.composable.factory.base import resolve_dtype
 from loongforge.models.embodied.composable.factory.fastwam.config import FastwamConfig
 from loongforge.models.embodied.composable.factory.internw0_delta.config import InternW0DeltaConfig
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.heads.flow import NormLinearHead, build_flow_head
 from loongforge.models.embodied.composable.losses.protocols import WeightInputs
 from loongforge.models.embodied.composable.streams import towers
@@ -66,7 +66,7 @@ from loongforge.models.embodied.composable.factory import (ArchModelConfig,
 from loongforge.models.embodied.composable.losses.loss import WeightRamp
 from loongforge.models.embodied.composable.spec.core import Spec
 from loongforge.models.embodied.composable.spec.overrides import StreamShift, resolve_diffusion
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.source_cache import CachedSourceRows
 from loongforge.models.embodied.composable.streams.sources import (ImageFeatures, LatentClips, SourceContext,
                                                              VideoLatents, encode_latents)
@@ -341,7 +341,7 @@ class StubVAE(torch.nn.Module):
     time, which is why the composable shell takes both encoders by injection.
     """
 
-    def __init__(self, spec: WorldModelSpec) -> None:
+    def __init__(self, spec: ArchSpec) -> None:
         super().__init__()
         self.channels = spec.geometry.latent_channels
         self.grid = spec.geometry.latent_grid
@@ -383,7 +383,7 @@ class StubImageEncoder(torch.nn.Module):
         return self.encode_image(frames)
 
 
-def make_shell(spec: WorldModelSpec) -> Vpp2ArchModel:
+def make_shell(spec: ArchSpec) -> Vpp2ArchModel:
     """A shell around ``spec``, wired to stub encoders."""
     from loongforge.models.embodied.composable.factory import Vpp2Config
 
@@ -458,7 +458,7 @@ def test_shell_turns_a_pixel_batch_into_a_scalar_loss(shell, decoded_frames):
     assert torch.isfinite(loss)
     for term in shell.spec.losses:
         assert metrics[f"loss_{term.name}"].ndim == 0
-    assert shell.core.forward.__func__ is WorldModel.forward
+    assert shell.core.forward.__func__ is StreamCore.forward
     assert {h.source_stream for h in shell.spec.heads} == {"action"}
     assert {"loss", "loss_action", "loss_video"} <= set(metrics)
     assert torch.equal(metrics["loss_action"], loss.detach())
@@ -498,7 +498,7 @@ def test_shell_fills_one_batch_key_per_stream_and_condition(shell):
 
 
 def test_shell_passes_the_declared_masks_through(shell):
-    """Mask keys come off the spec (``WorldModelSpec.loss_masks``), arrive as
+    """Mask keys come off the spec (``ArchSpec.loss_masks``), arrive as
     bool, and stay absent when the sample has none."""
     horizon = shell.spec.geometry.action_horizon
     sample = pixel_batch(shell)
@@ -729,7 +729,7 @@ def test_build_core_rejects_a_backend_the_engine_does_not_implement():
 
     ``flash`` used to sit in a whitelist next to the spec that no engine
     consulted, so a config naming it passed spec validation and then raised in
-    the engine constructor. ``WorldModel.from_spec`` now names the engine and
+    the engine constructor. ``StreamCore.from_spec`` now names the engine and
     its list before any parameter is allocated.
     """
     spec = dataclasses.replace(tiny_spec("vpp2_composable"), attention_backend="flash")
@@ -822,10 +822,10 @@ def test_provider_kwargs_stops_at_the_family_fields(model_name):
     assert set(kwargs) <= topology[model_name]
 
 
-def replace_video_stream(spec: WorldModelSpec, **changes) -> WorldModelSpec:
+def replace_video_stream(spec: ArchSpec, **changes) -> ArchSpec:
     """Rewrite the ``video`` stream in place, inside its attention group.
 
-    ``WorldModelSpec.streams`` is derived from ``attention_groups``, so a
+    ``ArchSpec.streams`` is derived from ``attention_groups``, so a
     stream cannot be swapped by ``dataclasses.replace(spec, streams=...)``.
 
     Args:
@@ -843,7 +843,7 @@ def replace_video_stream(spec: WorldModelSpec, **changes) -> WorldModelSpec:
     return dataclasses.replace(spec, attention_groups=groups)
 
 
-def stub_towers(spec: WorldModelSpec, seen: dict) -> WorldModelSpec:
+def stub_towers(spec: ArchSpec, seen: dict) -> ArchSpec:
     """Swap both ``source_encoder`` specs for stubs that record their path.
 
     The real builders import the dreamzero VAE and allocate on CUDA, and the
@@ -1672,7 +1672,7 @@ def test_from_pretrained_assembles_the_declared_core_and_towers(monkeypatch, mod
     assert all(p.dtype == dtype for p in model.core.parameters())
     assert vae.weight.dtype == (cls.tower_dtypes or {}).get("vae", dtype)
     assert any(p.requires_grad for p in model.core.parameters())
-    assert type(model.core) is WorldModel
+    assert type(model.core) is StreamCore
     assert type(model.core.engine) is cls.core_options["engine_cls"]
     model.train()
     assert not model.vae.training

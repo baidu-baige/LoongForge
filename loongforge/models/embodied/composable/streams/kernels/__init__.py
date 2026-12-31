@@ -4,7 +4,7 @@
 """Fused kernels a spec passes to blocks and engines as constructor callables.
 
 ``te_rms_norm`` is a ``qk_norm_cls``, ``triton_rope_pair`` a ``rope_apply_fn``
-and ``block64_flex`` a ``WorldModelSpec.flex_kernel``. Transformer
+and ``block64_flex`` an ``ArchSpec.flex_kernel``. Transformer
 Engine and Triton are imported on first call, so building a spec needs neither.
 """
 

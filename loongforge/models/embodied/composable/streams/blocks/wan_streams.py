@@ -51,7 +51,7 @@ from .wan_dit import (
 
 if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = ["ActionStream", "WanDiTStream", "WanVideoStream",
            "build_context_projector", "pack_cross_kv"]
@@ -150,7 +150,7 @@ def build_context_projector(form: str, *, in_width: int,
     )
 
 
-def _condition_width(world: WorldModelSpec, slot: str) -> int:
+def _condition_width(world: ArchSpec, slot: str) -> int:
     """Return a condition's declared width, raising if it has none.
 
     ``ConditionSpec.width is None`` means "this condition enters no weight
@@ -196,7 +196,7 @@ class WanDiTStream(nn.Module):
     subclass; it is the one parameter group where the two streams differ.
 
     ``world`` is required: condition widths (``ConditionSpec.width``) and the
-    channel-concat channel count live only in ``WorldModelSpec``, and letting
+    channel-concat channel count live only in ``ArchSpec``, and letting
     a stream walk the condition table itself would create a second
     implementation of "slot name to width".
 
@@ -207,7 +207,7 @@ class WanDiTStream(nn.Module):
     """
 
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, context_proj: Mapping[str, str] | None = None,
+                 world: ArchSpec, context_proj: Mapping[str, str] | None = None,
                  eps: float = 1e-6, qk_norm: bool = True,
                  cross_attn_norm: bool = True, norm_cls: type[nn.LayerNorm] | None = None,
                  cross_attn_contiguous_mask: bool = False,
@@ -349,7 +349,8 @@ class WanDiTStream(nn.Module):
     # ---- the four-stage protocol ----
 
     def prepare(self, x: Tensor, *, timestep: Tensor | None = None,
-                conditions: ConditionBus | None = None) -> StreamState:
+                conditions: ConditionBus | None = None,
+                sample: Mapping[str, Any] | None = None) -> StreamState:
         """Tokenize, embed the timestep, and project the conditions in one go.
 
         Cross-attention conditions are projected **once** here and stored in
@@ -363,6 +364,8 @@ class WanDiTStream(nn.Module):
                 per-frame form its ``_expand_timestep`` documents.
             conditions: Condition bus; required if the stream declares
                 cross-attention or channel-concat conditions.
+            sample: Whole batch of this step; unused here because the WAN
+                streams read only ``x`` and ``conditions``.
 
         Returns:
             A ``StreamState`` with hidden tokens, optional modulation, and
@@ -628,7 +631,7 @@ class WanDiTStream(nn.Module):
         while the existing code has only one projector (the proprio tensor in
         ``vpp2.py:520-539`` is concatenated ahead of ``text_embedding``).
 
-        Concatenation order comes from ``WorldModelSpec.appended_to``
+        Concatenation order comes from ``ArchSpec.appended_to``
         (declaration order), not from dictionary order or bus insertion
         order.
 
@@ -801,7 +804,7 @@ class WanVideoStream(WanDiTStream):
     """
 
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, rope_end: int = 1024,
+                 world: ArchSpec, rope_end: int = 1024,
                  rope_on_device: bool = False,
                  patch_embed: str = "conv3d",
                  **kwargs: Any) -> None:
@@ -1015,7 +1018,7 @@ class ActionStream(WanDiTStream):
     """
 
     def __init__(self, *, spec: StreamSpec, geometry: GeometrySpec,
-                 world: WorldModelSpec, rope_end: int = 1024,
+                 world: ArchSpec, rope_end: int = 1024,
                  channels_first: bool = False,
                  **kwargs: Any) -> None:
         """Build the Linear entry and the 1-D RoPE table.

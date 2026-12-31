@@ -25,8 +25,14 @@ duplicated here.  The data side reads them from the ``model_cfg`` instance passe
 alongside this ``DataConfig``.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
+
+if TYPE_CHECKING:
+    from loongforge.models.embodied.composable.factory.pi05.config import Pi05ArchConfig
+    from loongforge.training.torch_args import TrainingArgs
 
 
 @dataclass(frozen=True)
@@ -61,3 +67,17 @@ class Pi05DataConfig:
     # of the eval decoder ``pi05_aloha_robotwin`` — so train/eval action spaces
     # match. Off by default (LIBERO / other benchmarks unaffected).
     use_aloha_pi_delta_actions: bool = False
+
+
+
+def resolve_pi05_composable_model_config(
+    training_args: TrainingArgs | None,
+    model_cfg: Pi05ArchConfig,
+    data_cfg: Pi05DataConfig,
+) -> Pi05ArchConfig:
+    """Reject mismatched static image/text sizes before building the model or tokenizer."""
+    if model_cfg.num_images != data_cfg.num_images:
+        raise ValueError("model.num_images and data.num_images must agree for the Pi05 static prefix")
+    if model_cfg.max_token_len != data_cfg.max_token_len:
+        raise ValueError("model.max_token_len and data.max_token_len must agree for the Pi05 static prefix")
+    return model_cfg

@@ -5,7 +5,7 @@
 两份内容必须一致。
 
 目标：**模型就是一份 spec。** provider 函数用现有组件装出模型，`modeling.py`
-只声明一个带类属性的类，所有世界-动作模型（WAM）都走同一个 `WorldModel` core。
+只声明一个带类属性的类，所有世界-动作模型（WAM）都走同一个 `StreamCore` core。
 模型需要的功能若还没有组件提供，新代码写进负责它的那一层，做成 spec 可以选用的
 通用组件；不写进模型包，不自定义 `nn.Module`，也不覆写方法。
 
@@ -18,15 +18,15 @@
 | L2 流 | `streams/` | `StreamSpec`、`ConditionSpec`、引擎、blocks、冻结塔、batch 来源、逐步布局、融合算子 | 在 `blocks/` 加 block，在 `sources.py` 加 `BatchSource`，在 `kernels/` 加算子 |
 | L3 监督 | `losses/`、`diffusion/` | `LossSpec` 及其部件；timestep、schedule、加噪、步进 | 新 `LossObjective` / `Reducer` / `TimestepDistribution` |
 | L4 输出头 | `heads/` | `HeadSpec`、输出头、`HiddenStateRef` | 新 head 类 |
-| 配置层 | `spec/` | `Spec` + `build`、provider 注册表、`WorldModelSpec`、`pairs`、`DeclaresBatchInputs` | 模型不改这里 |
-| 装配 | `factory/` | `ArchModelBase`、`WorldModel`、族、模型包 | 每个模型一个包 |
+| 配置层 | `spec/` | `Spec` + `build`、provider 注册表、`ArchSpec`、`pairs`、`DeclaresBatchInputs` | 模型不改这里 |
+| 装配 | `factory/` | `ArchModelBase`、`StreamCore`、族、模型包 | 每个模型一个包 |
 
 ## 2. 模型包结构
 
 ```
 factory/<model>/
 ├── __init__.py     import spec（完成 provider 注册），导出公共名字
-├── spec.py         @register_provider(MODEL_TYPE)：返回 WorldModelSpec
+├── spec.py         @register_provider(MODEL_TYPE)：返回 ArchSpec
 ├── config.py       ArchModelConfig 子类；provider_kwargs() 挑出 provider 参数
 ├── modeling.py     @register_model：模型类，只有类属性
 ├── transfer.py     checkpoint 改名表（*_to_arch）
@@ -60,6 +60,8 @@ factory/<model>/
 | `tower_config_fields` | `ArchModelBase` | `塔名 -> {构造参数 -> config 字段}` |
 | `frozen_streams`、`active_streams` | `ArchModelBase` | 冻结或训练哪些流 |
 | `spec_checks` | `ArchModelBase` | `fn(spec)`，在 core 构造前运行 |
+| `module_dtypes` | `ArchModelBase` | 固定可训练模块的数据类型，键为模块路径匹配模式 |
+| `batch_source` | `ArchModelBase` | 可选的批次适配器，在族读取各 stream 前转换 prepared batch |
 | `batch_checks` | `ArchModelBase` | `fn(batch)`，在 `encode_batch` 末尾运行 |
 | `metric_aliases`、`zero_metrics` | `ArchModelBase` | 指标别名与恒为零的指标 |
 | `split_sources`、`split_transfer`、`preserved_module_paths` | `SplitCheckpointMixin` | 拆分热启动 |
@@ -75,12 +77,16 @@ L2 的 blocks（`streams/blocks/`）和 L4 的 heads（`heads/`），在 `spec.p
 通用化（`WanVideoStream` 已有 `patch_embed`、`rope_fn`、`norm_cls`、`packed` 等），
 再由 spec 传入。改 block 时 `nn.Module` 的属性名一个不改（INV-3）。
 
-### C3. 所有 WAM 都用 `VideoStreamFamilyBase` 与 `WorldModel`
+### C3. 所有 WAM 都用 `VideoStreamFamilyBase` 与 `StreamCore`
 
 WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑定
-`core_cls = WorldModel` 和联合注意力引擎。模型不改绑 `core_cls`，不在自己和族 base
-之间再加一层壳，也不绕开 `WorldModel.from_spec` 构造 core。族跑不了的拓扑要在
+`core_cls = StreamCore` 和联合注意力引擎。模型不改绑 `core_cls`，不在自己和族 base
+之间再加一层壳，也不绕开 `StreamCore.from_spec` 构造 core。族跑不了的拓扑要在
 `factory/families/` 下新建族；这是需要先对齐的设计变更，不属于新增模型的范围。
+
+WAM 之外的族（`families/vlm_stream.py` 的 `VlmStreamFamilyBase`）不受
+`StreamCore` 约束：族 base 按自己的拓扑绑定 `core_cls`。模型类本身仍不改绑
+`core_cls`，只继承族 base 的选择。
 
 ### C4. 每个子功能都是一个 spec 条目
 
@@ -96,16 +102,16 @@ WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑�
 | 来源编码哪几帧像素 | `LatentClips.frames`、`ImageFeatures.frames`（`FrameSelector`） | `FirstFrame`、`vpp2.Vpp2ConditionFrames` |
 | 冻结编码器 | `StreamSpec.source_encoder`，`ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`、`build_wan_clip`、`CachedSourceRows` |
 | 条件注入 | `ConditionSpec(kind, encoder, value_mask, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`、`FeaturePadMask` |
-| 结构可见性 | `WorldModelSpec.visibility` | 规则 `same_stream`、`stream_edge`、`label_edge`、`frame_causal`、`chunk_causal`、`same_sample`、`noise_gate` 等，用 `&`、`\|`、`~` 组合 |
-| 逐样本 padding mask | `WorldModelSpec.attention_masks`、`ConditionSpec.mask_key` | `AttentionMaskBuilder` 的实现 |
+| 结构可见性 | `ArchSpec.visibility` | 规则 `same_stream`、`stream_edge`、`label_edge`、`frame_causal`、`chunk_causal`、`same_sample`、`noise_gate` 等，用 `&`、`\|`、`~` 组合 |
+| 逐样本 padding mask | `ArchSpec.attention_masks`、`ConditionSpec.mask_key` | `AttentionMaskBuilder` 的实现 |
 | token 标签、布局、逐步布局 | `token_labels`、`layout_transform`、`step_layout` | `streams.step_layout.ChunkWindowLayout` |
-| 融合算子（C9） | block 参数 `qk_norm_cls`、`rope_apply_fn`；`WorldModelSpec.flex_kernel` | `streams.kernels.{te_rms_norm, triton_rope_pair, block64_flex}` |
+| 融合算子（C9） | block 参数 `qk_norm_cls`、`rope_apply_fn`；`ArchSpec.flex_kernel` | `streams.kernels.{te_rms_norm, triton_rope_pair, block64_flex}` |
 | timestep | `DiffusionSpec.timesteps -> TimestepSampler(distribution, broadcast, rng)` | `UniformShift`、`LogitNormal`、`BetaDist`、`Constant`、`ShiftedGrid` |
 | 噪声 schedule、逐流加噪 | `DiffusionSpec.schedule`、`stream_noising` | `RectifiedFlow`、`ConstantSigma`、`StreamNoising`、`ConditionCopy` |
 | 推理步进 | `DiffusionSpec.solver`、`sampling_gate` | `EulerSampler`、`UniformSteps` |
 | 输出头 | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`、`NormLinearHead`、`PatchFlowHead`、`IdentityHead` |
 | 损失 | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`、`TokenMeanSquaredError`、`CosineDistance`、`SampleMean`、`MaskedMean`、`FrameMean`、`PooledMaskedMean`、`Bsmntw`、`GridWeight`、`TimestepThresholdGate`、`BatchGate`、`FrameDeltaTarget`、`WeightRamp` |
-| 逐流损失 mask | `WorldModelSpec.loss_masks` | `LossMaskSpec`、`VideoLossMask` |
+| 逐流损失 mask | `ArchSpec.loss_masks` | `LossMaskSpec`、`VideoLossMask` |
 | 组件要读的额外 batch 键 | 组件实现 `DeclaresBatchInputs` | 壳会转发所有声明过的键 |
 | 跨 spec 或跨 batch 的不变式 | `spec_checks`、`batch_checks`（C1） | `vpp2.validate_vpp2_action_spec`、`vpp2.REQUIRE_CONTEXT_MASK` |
 
@@ -126,14 +132,14 @@ WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑�
 - 运行期 `geometry` 不 import 其他层，`visibility` 只 import `geometry`，`streams`
   只 import 这两层。`losses`、`diffusion`、`heads` 可以 import 这三层。
   `diffusion` 可以 import `losses`；`losses` 运行期不 import `diffusion`。
-- 各层可以 import `spec/` 的机制模块（`core`、`pairs`、`batch_inputs`）。`spec.world`
+- 各层可以 import `spec/` 的机制模块（`core`、`pairs`、`batch_inputs`）。`spec.arch`
   只在 `TYPE_CHECKING` 下 import；任何层都不 import `factory/`。
 - 模型包可以 import 各层、`spec/` 和自己的族，不 import 别的模型包。两个模型共用的
   代码下沉到层或族里。
 
 ### C6. 共享代码里没有模型名
 
-各层包、`spec/`、`factory/base.py`、`factory/world_model.py`、`factory/families/`
+各层包、`spec/`、`factory/base.py`、`factory/stream_core.py`、`factory/families/`
 下的代码不按流名、条件名、塔名或 `model_type` 分支。名字只从 spec 或类属性声明
 传进来；族的 `tower_sources` 表和族的 spec 构造函数（`video_stream_specs.py`）
 就是这类声明。组件字段可以用 sample 键作默认值（`VideoLatents.key = "video"`），
@@ -166,8 +172,8 @@ WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑�
 
 - 融合算子是 `streams/kernels/` 下的一个可调用对象，签名与它替换的通用实现相同。
   block 通过构造参数接收它（`qk_norm_cls`、`rope_apply_fn`），参数默认值就是通用
-  实现。FlexAttention 算子是 spec 字段 `WorldModelSpec.flex_kernel`，由
-  `WorldModel.from_spec` 交给引擎，不经 `core_options["engine_options"]` 设置。
+  实现。FlexAttention 算子是 spec 字段 `ArchSpec.flex_kernel`，由
+  `StreamCore.from_spec` 交给引擎，不经 `core_options["engine_options"]` 设置。
 - `forward` 不读 config 开关、环境变量或 import 探测结果来选算子。需要用户在融合
   算子和通用实现之间选择时，由 provider 把一个标量映射到这些组件（C7；LingBot-VA
   的 `fused_kernels` 同时决定三个算子）。
@@ -203,11 +209,12 @@ WAM 模型类继承 `VideoStreamFamilyBase`。这个类就是 WAM 壳：它绑�
 - **单流 WAM**（视频与动作 token 在同一条流里）。壳按 `spec.streams` 循环，不假定
   只有两条流；`AttentionGroup(shared_trunk=...)` 也已经能让两条流共用一套 blocks
   （LingBot-VA）。但现有四个模型都是两条流，真正的单流 spec 要先补壳层测试。
-- **VLM 在 core 内**（pi05 这类，即 `factory/base.py` 里的 VLM-as-a-stream）。VLM
-  权重在 `core.blocks` 里，壳产出图像与文本 token 而不是 latent。这是新族，
-  要先作为设计变更对齐，再写模型包。
-- **冻结 VLM 在 core 外**（VLM-as-a-tower）。多一个 `tower_sources` 条目，加一个
-  条件的 `source_encoder` 即可，不引入新概念。
+- **VLM 在 core 内**（pi05 这类，即 `factory/base.py` 里的 VLM-as-a-stream）：
+  由自己的族 `families/vlm_stream.py` 的 `VlmStreamFamilyBase` 覆盖，不走
+  `VideoStreamFamilyBase`。
+- **冻结 VLM 在 core 外**（VLM-as-a-tower）。交替使用交叉注意力和自注意力的单条扩散流
+  使用 `VlmTowerDitFamilyBase` 和 `VlmTowerDitCore`。通过 `tower_sources` 和条件的
+  `source_encoder` 绑定塔，只有交叉注意力层使用塔输出的掩码。
 
 ## 6. 收尾检查
 

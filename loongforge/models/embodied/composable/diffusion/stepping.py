@@ -132,7 +132,7 @@ class UniformSteps:
 
 
 class Sampler(Protocol):
-    """One ODE / SDE update step. The inference loop of ``WorldModel`` calls it
+    """One ODE / SDE update step. The inference loop of ``StreamCore`` calls it
     in step (2)."""
 
     def step(self, trajectory: Trajectory,

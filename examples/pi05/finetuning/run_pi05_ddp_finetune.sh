@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
-export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
+export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"${EMBODIED_CI_ROOT:-/workspace}/vla_artifacts"}
 
 # ── Distributed ───────────────────────────────────────────────
 # Cluster schedulers commonly export WORLD_SIZE (node count) and RANK (node rank).
@@ -45,10 +45,19 @@ OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/pi05_ddp"}
 TENSORBOARD_DIR=${TENSORBOARD_DIR:-"$OUTPUT_DIR/tensorboard"}
 
 # ── Model config ──────────────────────────────────────────────
+# Select the composable recipe with CONFIG_FILE=configs/models/pi05/composable/pi05.yaml.
+CONFIG_FILE=${CONFIG_FILE:-""}
 MODEL_NAME=${MODEL_NAME:-"pi05"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )
+if [[ -n "$CONFIG_FILE" ]]; then
+    MODEL_CONFIG_ARGS+=(--config-file "$CONFIG_FILE")
+fi
+VISION_CHECKPOINT_PATTERN="model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers.*"
+if [[ "/$CONFIG_FILE/" == *"/composable/"* ]]; then
+    VISION_CHECKPOINT_PATTERN="core.blocks.vlm.vision_tower.vision_model.encoder.layers.*"
+fi
 
 # ── Data params ───────────────────────────────────────────────
 NUM_WORKERS=${NUM_WORKERS:-16}
@@ -90,7 +99,7 @@ TRAINING_ARGS=(
     # Checkpoint
     --save-interval "$SAVE_INTERVAL"
     --pretrained-checkpoint "$CHECKPOINT_PATH"
-    --activation-checkpoint-module-patterns "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers.*"
+    --activation-checkpoint-module-patterns "$VISION_CHECKPOINT_PATTERN"
 )
 
 DISTRIBUTED_TRAINING_ARGS=(

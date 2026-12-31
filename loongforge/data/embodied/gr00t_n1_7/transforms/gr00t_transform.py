@@ -42,8 +42,8 @@ from loongforge.data.embodied.gr00t_n1_7.transforms.image_augmentations import (
 )
 from loongforge.data.embodied.gr00t_n1_7.transforms.data_configuration_gr00t_n1_7 import (
     GrootN1d7DataConfig,
+    data_policy_config,
 )
-from loongforge.models.embodied.gr00t_n1_7.model_configuration_gr00t_n1_7 import GrootN1d7Config
 
 
 EMBODIMENT_TAG_TO_PROJECTOR_INDEX = {
@@ -434,7 +434,7 @@ def _resolve_runtime_semantics(
     dataset_stats: Optional[Dict[str, Any]],
     dataset: Any,
 ) -> GrootN1d7RuntimeSemantics:
-    policy_cfg = GrootN1d7Config.from_config(model_cfg)
+    policy_cfg = data_policy_config(model_cfg)
     data_cfg = GrootN1d7DataConfig() if data_cfg is None else data_cfg
     embodiment_tag = data_cfg.embodiment_tag
     data_action_horizon = _resolve_data_action_horizon(policy_cfg, data_cfg)
@@ -646,7 +646,7 @@ def _resolve_video_key_mapping(
     }
 
 
-def _resolve_embodiment_id(policy_cfg: GrootN1d7Config, data_cfg: Any) -> int:
+def _resolve_embodiment_id(policy_cfg: Any, data_cfg: Any) -> int:
     checkpoint_path = _resolve_checkpoint_path(policy_cfg)
     if checkpoint_path is not None:
         mapping = _read_json_if_exists(checkpoint_path / "embodiment_id.json")
@@ -697,7 +697,7 @@ class GrootN1d7FeatureTransform(BaseTransform):
         training: bool = True,
     ):
         super().__init__(apply_to=[], training=training)
-        self.policy_cfg = GrootN1d7Config.from_config(model_cfg)
+        self.policy_cfg = data_policy_config(model_cfg)
         self.data_cfg = GrootN1d7DataConfig() if data_cfg is None else data_cfg
         self.embodiment_tag = self.data_cfg.embodiment_tag
         self.max_state_dim = int(self.policy_cfg.max_state_dim)
@@ -1354,6 +1354,7 @@ _QWEN_CHAT_TEMPLATE = (
 )
 
 
+@register_transform_builder("gr00t_n1_7_composable")
 @register_transform_builder("Gr00tN1d7")
 def build_groot_n1_7_transforms(ctx: TransformBuilderContext):
     """Build GR00T-N1.7-specific per-sample transforms."""

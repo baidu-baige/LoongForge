@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The generic composable ``WorldModel`` on the vpp2 provider versus actual master
+"""The generic composable ``StreamCore`` on the vpp2 provider versus actual master
 ``model/vpp2`` code, action stage (L3/L4; Lane C v2 T39).
 
 The oracle runs master's own source unmodified: the scheduler module, the
@@ -16,7 +16,7 @@ L0-L2.
 There is no VPP2 recipe here: master's action stage trains the action term
 only, which the generic path expresses as the ``video_flow`` term switched off
 (YAML ``heads.video_flow.enabled: false``); the padding comes from the
-provider's ``WorldModelSpec.loss_masks``. Freezing the video stream is not
+provider's ``ArchSpec.loss_masks``. Freezing the video stream is not
 an L3 matter and is not compared.
 
 The oracle is the legacy ``models/embodied/vpp2`` package of this repository,
@@ -41,7 +41,7 @@ from torch.nn import functional as F
 
 from loongforge.models.embodied.composable.diffusion.loss import Bsmntw
 from loongforge.models.embodied.composable.diffusion.timesteps import TimestepSampler, UniformShift
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.losses.protocols import WeightInputs
 from loongforge.models.embodied.composable.spec.core import get_provider
 import loongforge.models.embodied.composable.factory  # noqa: F401 -- register providers
@@ -94,10 +94,10 @@ def _tiny_spec(action_shift: float, horizon: int = HORIZON):
     return replace(spec, losses=losses)
 
 
-def _tiny_model(action_shift: float, horizon: int = HORIZON) -> WorldModel:
-    """The generic WorldModel on the shrunk provider, assembled as production does."""
+def _tiny_model(action_shift: float, horizon: int = HORIZON) -> StreamCore:
+    """The generic StreamCore on the shrunk provider, assembled as production does."""
     spec = _tiny_spec(action_shift, horizon)
-    return WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    return StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                       layout=spec.build_layout())
 
 

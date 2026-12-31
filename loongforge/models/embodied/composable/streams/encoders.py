@@ -29,14 +29,14 @@ from .conditions import ConditionSpec, InjectionKind
 
 if TYPE_CHECKING:          # typing only; not imported at runtime so that
                            # spec and streams do not form an import cycle
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 __all__ = ["FrozenEncoder", "I2VChannelBlock", "TokenEncoder", "TypedTokenEncoder",
            "i2v_channel_block", "linear_token_encoder"]
 
 
 class FrozenEncoder(nn.Module):
-    """Base class for frozen shell-level modality encoders outside ``WorldModel``."""
+    """Base class for frozen shell-level modality encoders outside ``StreamCore``."""
 
     def _freeze(self) -> None:
         self.eval().requires_grad_(False)
@@ -107,7 +107,7 @@ class TypedTokenEncoder(TokenEncoder):
 
 
 def linear_token_encoder(*, spec: ConditionSpec, geometry: GeometrySpec,
-                         world: WorldModelSpec,
+                         world: ArchSpec,
                          encoder_cls: type[TokenEncoder] = TokenEncoder) -> nn.Module:
     """Build a Linear from ``source_width`` to the host slot's ``width``.
 
@@ -205,7 +205,7 @@ class I2VChannelBlock(nn.Module):
 
 
 def i2v_channel_block(*, spec: ConditionSpec, geometry: GeometrySpec,
-                      world: WorldModelSpec) -> nn.Module:
+                      world: ArchSpec) -> nn.Module:
     """Build the parameter-free i2v block encoder for a CHANNEL_CONCAT slot.
 
     The target frame count is ``geometry.latent_grid[0]`` and the channel

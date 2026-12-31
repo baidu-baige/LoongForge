@@ -12,7 +12,7 @@ from ..base import RenameRules, remap_state_dict
 from ..families.video_stream_transfer import CATCH_ALL, HEAD_RULES, TEXT_RULES, attach_proprio
 
 if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = ["VPP2_PROJECTION_MODULE_PATHS", "VPP2_RENAME_RULES",
            "VPP2_VIDEO_TOKEN_PREFIXES", "vpp2_split_to_arch",
@@ -69,9 +69,9 @@ VPP2_PROJECTION_MODULE_PATHS = (
 
 
 def vpp2_to_arch(payload: Mapping[str, Any], *,
-                 target_spec: WorldModelSpec | None = None,
+                 target_spec: ArchSpec | None = None,
                  drop: Iterable[str] = ()) -> dict[str, Any]:
-    """Map a VPP2 checkpoint onto ``WorldModel.state_dict()`` keys.
+    """Map a VPP2 checkpoint onto ``StreamCore.state_dict()`` keys.
 
     ``payload`` may be the whole checkpoint (containing a ``"mot"`` key, the
     shape written at ``vpp2.py:1799``) or ``mot.state_dict()`` itself; both

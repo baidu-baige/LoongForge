@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 from ..base import RenameRules, remap_state_dict
 
 if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = ["LINGBOT_VA_RENAME_RULES", "lingbot_va_to_arch"]
 
@@ -57,9 +57,9 @@ _UNUSED_PREFIXES = (
 
 
 def lingbot_va_to_arch(payload: Mapping[str, Any], *,
-                       target_spec: WorldModelSpec | None = None,
+                       target_spec: ArchSpec | None = None,
                        drop: Iterable[str] = ()) -> dict[str, Any]:
-    """Map a LingBot-VA diffusers transformer state dict onto ``WorldModel.state_dict()`` keys.
+    """Map a LingBot-VA diffusers transformer state dict onto ``StreamCore.state_dict()`` keys.
 
     Args:
         payload: The transformer state dict (the sharded safetensors merged).

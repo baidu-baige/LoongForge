@@ -352,7 +352,21 @@ MODEL_CONFIG_REGISTRY = {
             "lingbot_vla_v2": "lingbot_vla_v2/lingbot_vla_v2.yaml",
         },
         EmbodiedModelFamilies.PI05: {
-            "pi05": "pi05/pi05.yaml",
+            "pi05": ComposableTorchBinding(
+                model_family="pi05_composable",
+                legacy_yaml="pi05/pi05.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="pi05/composable/pi05.yaml",
+                    model_config_cls="loongforge.models.embodied.composable.factory.pi05.config:Pi05ArchConfig",
+                    data_config_cls=(
+                        "loongforge.data.embodied.pi05.transforms.data_configuration_pi05:Pi05DataConfig"
+                    ),
+                    resolve_model_config=(
+                        "loongforge.data.embodied.pi05.transforms.data_configuration_pi05:"
+                        "resolve_pi05_composable_model_config"
+                    ),
+                ),
+            ),
         },
         EmbodiedModelFamilies.VLDA: {
             "vlda": "vlda/vlda.yaml",
@@ -379,7 +393,20 @@ MODEL_CONFIG_REGISTRY = {
             ),
         },
         EmbodiedModelFamilies.GR00T_N1_7: {
-            "gr00t_n1_7": "gr00t_n1_7/gr00t_n1_7.yaml",
+            "gr00t_n1_7": ComposableTorchBinding(
+                model_family="gr00t_n1_7_composable",
+                legacy_yaml="gr00t_n1_7/gr00t_n1_7.yaml",
+                composable=TorchConfigBinding(
+                    yaml_file="gr00t_n1_7/composable/gr00t_n1_7.yaml",
+                    model_config_cls=(
+                        "loongforge.models.embodied.composable.factory.gr00t_n1_7.config:Gr00tN1d7ArchConfig"
+                    ),
+                    data_config_cls=(
+                        "loongforge.data.embodied.gr00t_n1_7.transforms.data_configuration_gr00t_n1_7:"
+                        "GrootN1d7DataConfig"
+                    ),
+                ),
+            ),
         },
         EmbodiedModelFamilies.COSMOS3: {
             "cosmos3_nano": "cosmos3/nano.yaml",

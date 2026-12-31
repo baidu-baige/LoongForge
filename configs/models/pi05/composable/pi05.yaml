@@ -1,0 +1,16 @@
+# Pi05 composable training; select with --model-name pi05 --config-file <this file>.
+model:
+  action_dim: 7  # 仅用前 7 维动作计算损失，不能超过 geometry.action_dim。
+  max_token_len: 200
+  num_images: 2
+  geometry:
+    action_dim: 32  # 动作补齐后的模型输入输出宽度，对应原版 pi05 的 max_action_dim。
+    action_horizon: 50
+  attention_backend: flex
+  attention_block_size: 128
+
+data:
+  image_size: 224
+  image_normalize_mode: identity
+  max_token_len: 200
+  num_images: 2

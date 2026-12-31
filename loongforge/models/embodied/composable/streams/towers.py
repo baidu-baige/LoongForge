@@ -33,11 +33,11 @@ import torch
 from torch import nn
 
 if TYPE_CHECKING:
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["build_wan_clip", "build_wan_vae"]
+__all__ = ["Qwen3VlTower", "build_qwen3_vl", "build_wan_clip", "build_wan_vae"]
 
 # The VAE generation is selected by latent width rather than by a YAML string.
 # The two generations differ in channel count *and* spatial stride, and
@@ -106,7 +106,7 @@ def _load_into(module: nn.Module, weights: Optional[str], what: str, *,
                 what, weights, strict, len(state), len(missing), len(unexpected))
 
 
-def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
+def build_wan_vae(*, spec: ArchSpec, path: str = "", require_weights: bool = False,
                   strict: bool = False, scale_dtype: torch.dtype | None = None) -> nn.Module:
     """Build the frozen video VAE matching the spec's latent geometry.
 
@@ -160,7 +160,7 @@ def build_wan_vae(*, spec: WorldModelSpec, path: str = "", require_weights: bool
                          channels=channels, scale_dtype=scale_dtype)
 
 
-def build_wan_clip(*, spec: WorldModelSpec, path: str = "", require_weights: bool = False,
+def build_wan_clip(*, spec: ArchSpec, path: str = "", require_weights: bool = False,
                    strict: bool = False) -> nn.Module:
     """Build the frozen CLIP image encoder feeding the ``clip_image`` slot.
 
@@ -194,3 +194,47 @@ def build_wan_clip(*, spec: WorldModelSpec, path: str = "", require_weights: boo
     encoder = WanImageEncoder(image_encoder_pretrained_path=weights)
     _load_into(encoder.model, weights, "CLIP", strict=strict)
     return WanClipEncoderComponent(encoder.model, encoder.transforms.transforms[-1], fp32_norm=LayerNorm)
+
+
+class Qwen3VlTower(nn.Module):
+    """Return the selected decoder output before final RMS normalization."""
+
+    def __init__(self, model: nn.Module, select_layer: int):
+        super().__init__()
+        self.model = model
+        layers = model.language_model.layers
+        if not 1 <= select_layer <= len(layers):
+            raise ValueError(f"select_layer must be between 1 and {len(layers)}")
+        del layers[select_layer:]
+        self._features = None
+        layers[-1].register_forward_hook(self._capture)
+
+    def _capture(self, module, args, output):
+        self._features = output[0] if isinstance(output, (tuple, list)) else output
+
+    def forward(self, pixels: torch.Tensor, *, input_ids: torch.Tensor, attention_mask: torch.Tensor,
+                image_grid_thw: torch.Tensor, position_ids: torch.Tensor | None = None,
+                mm_token_type_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        images = input_ids == self.model.config.image_token_id
+        options = {}
+        if position_ids is not None:
+            options["position_ids"] = position_ids
+        else:
+            options["mm_token_type_ids"] = images.long() if mm_token_type_ids is None else mm_token_type_ids
+        try:
+            self.model(input_ids=input_ids, attention_mask=attention_mask, image_grid_thw=image_grid_thw,
+                       pixel_values=pixels.to(dtype=self.model.visual.dtype), use_cache=False, **options)
+            if self._features is None:
+                raise RuntimeError("Selected decoder layer produced no features")
+            return self._features.float(), attention_mask == 1, images
+        finally:
+            self._features = None
+
+
+def build_qwen3_vl(*, spec: ArchSpec, model_name: str, select_layer: int,
+                   dtype: str | torch.dtype = torch.float32) -> Qwen3VlTower:
+    """Load the vision and language backbone without the unused vocabulary projection."""
+    from transformers import Qwen3VLModel
+
+    model = Qwen3VLModel.from_pretrained(model_name, dtype=dtype, attn_implementation="sdpa")
+    return Qwen3VlTower(model, select_layer).requires_grad_(False).eval()

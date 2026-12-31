@@ -12,7 +12,7 @@ distillation loss is added here (or in any module) by implementing
 ``diffusion/loss.py``; this package never imports ``diffusion`` at runtime.
 
 The **number** of loss terms differs per model (1 / 2 / 3 / 5 terms), so
-``WorldModelSpec.losses`` is a tuple rather than a fixed set of parameters.
+``ArchSpec.losses`` is a tuple rather than a fixed set of parameters.
 """
 
 from __future__ import annotations
@@ -47,15 +47,18 @@ from .protocols import (
 if TYPE_CHECKING:
     from ..geometry.spec import GeometrySpec
     from ..heads.hidden_ref import HiddenStateRef
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 __all__ = [
+    "ActionDimMaskedMSE",
     "BatchGate",
     "CosineDistance",
+    "ElementMean",
     "FrameDeltaTarget",
     "FrameMean",
     "LossMaskSpec",
     "LossSpec",
+    "MaskedElementMSE",
     "MaskedMean",
     "MeanSquaredError",
     "PooledMaskedMean",
@@ -161,7 +164,7 @@ class FrameDeltaTarget:
                 f"FrameDeltaTarget.frame_start must be a non-negative integer, got {self.frame_start!r}"
             )
 
-    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+    def check(self, spec: ArchSpec, *, loss: str) -> None:
         """Validate ``stream`` and temporal patch size against ``spec``."""
         known_streams = set(spec.stream_names)
         if self.stream not in known_streams:
@@ -188,7 +191,7 @@ class FrameDeltaTarget:
         self,
         batch: Mapping[str, Any],
         clean_streams: Mapping[str, Tensor],
-        spec: WorldModelSpec,
+        spec: ArchSpec,
     ) -> Tensor:
         if spec.geometry.patch_size[0] != 1:
             raise ValueError(
@@ -266,6 +269,24 @@ class SampleMean(Reducer):
 
 
 @dataclass(frozen=True)
+class ElementMean(Reducer):
+    """Average all objective elements in one reduction, preserving slice strides."""
+
+    def check(self, loss: LossSpec) -> None:
+        if loss.weight_of is not None or loss.gate is not None:
+            raise ValueError(f"LossSpec({loss.name!r}): ElementMean requires no timestep weight or gate")
+
+    def check_mask(self, loss: LossSpec, mask: LossMaskBuilder | None, *, stream: str) -> None:
+        if mask is not None:
+            raise ValueError(f"LossSpec({loss.name!r}): ElementMean does not accept a loss mask")
+
+    def __call__(self, objective: LossObjective, inputs: ReduceInputs) -> Tensor:
+        if inputs.weight is not None or inputs.valid_mask is not None or inputs.active is not None:
+            raise ValueError("ElementMean does not accept weights, masks or active-sample gates")
+        return objective.unreduced(inputs.prediction, inputs.target).mean()
+
+
+@dataclass(frozen=True)
 class MaskedMean(Reducer):
     """Average valid elements across the batch, optionally syncing across DP ranks.
 
@@ -279,9 +300,18 @@ class MaskedMean(Reducer):
         distributed: When True, all-reduce detached numerator and valid-count
             statistics across the DP process group while keeping local gradients
             exact.
+        eps: Optional denominator offset. None divides by the valid count
+            clamped at 1.0; a float adds ``eps`` to the count instead, which
+            matches gr00t's ``action_loss.sum() / (action_mask.sum() + 1e-6)``
+            even when valid counts differ across samples.
     """
 
     distributed: bool = False
+    eps: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.eps is not None and (isinstance(self.eps, bool) or self.eps <= 0):
+            raise ValueError(f"MaskedMean.eps must be positive, got {self.eps!r}")
 
     def check(self, loss: LossSpec) -> None:
         axes = loss.broadcast.axes
@@ -327,11 +357,16 @@ class MaskedMean(Reducer):
         counted = valid_mask.to(device=error.device, dtype=error.dtype)
         numerator = error.sum()
         if not self.distributed:
-            return numerator / counted.sum().clamp(min=1.0)
+            return numerator / self._denominator(counted.sum())
         statistics, size = _sum_detached_loss_statistics(
             torch.stack((numerator, counted.sum())), inputs.context.group)
         total, count = statistics.unbind()
-        return _distributed_straight_through(numerator, total, count.clamp(min=1.0), size)
+        return _distributed_straight_through(numerator, total, self._denominator(count), size)
+
+    def _denominator(self, count: Tensor) -> Tensor:
+        if self.eps is None:
+            return count.clamp(min=1.0)
+        return count + self.eps
 
     @staticmethod
     def _align_weight(weight: Tensor, error: Tensor, inputs: ReduceInputs) -> Tensor:
@@ -627,6 +662,88 @@ class MeanSquaredError(LossObjective):
 
 
 @dataclass(frozen=True)
+class ActionDimMaskedMSE(LossObjective):
+    """MSE over the leading ``action_dim`` channels of the last axis -> ``[B]``.
+
+    Models that pad their action width to a fixed maximum (pi05: 32) but
+    supervise only the leading channels (7) slice before averaging:
+    ``loss_map[:, :, :action_dim].mean()``. With the default ``SampleMean``
+    this is the mean over ``B * T * action_dim`` elements.
+
+    Attributes:
+        action_dim: Number of channels kept from the last (feature) axis;
+            must be positive and no larger than the prediction's width.
+    """
+
+    action_dim: int
+    elementwise = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.action_dim, bool) or not isinstance(self.action_dim, int) or self.action_dim <= 0:
+            raise ValueError(
+                f"ActionDimMaskedMSE.action_dim must be a positive int, got {self.action_dim!r}")
+
+    def unreduced(self, prediction: Tensor, target: Tensor) -> Tensor:
+        """Float32 squared error over the first ``action_dim`` channels ``[B, ..., action_dim]``."""
+        _check_same_shape(prediction, target, objective="ActionDimMaskedMSE")
+        if self.action_dim > prediction.shape[-1]:
+            raise ValueError(
+                f"ActionDimMaskedMSE(action_dim={self.action_dim}): prediction shape "
+                f"{tuple(prediction.shape)} has fewer than {self.action_dim} elements on its last axis")
+        # Slice after the elementwise error so a full-batch mean retains the reference strides.
+        return (prediction.float() - target.float()).square()[..., :self.action_dim]
+
+    def __call__(self, prediction: Tensor, target: Tensor, *,
+                 valid_mask: Tensor | None = None) -> Tensor:
+        _reject_valid_mask(valid_mask, objective="ActionDimMaskedMSE")
+        return self.unreduced(prediction, target).flatten(1).mean(dim=1)
+
+
+@dataclass(frozen=True)
+class MaskedElementMSE(LossObjective):
+    """Elementwise masked MSE whose denominator is ``valid count + eps``.
+
+    ``unreduced`` is the float32 squared error over the full prediction shape.
+    With an elementwise bool ``valid_mask`` matching that shape, ``__call__``
+    returns per-sample ``sum(error[valid]) / (valid.sum() + eps)``.
+
+    For a whole-batch denominator (gr00t:
+    ``action_loss.sum() / (action_mask.sum() + 1e-6)``, exact even when the
+    valid count differs across samples) use ``MaskedMean(eps=1e-6)`` as the
+    loss term's reducer; it shares ``unreduced`` and aligns the mask itself.
+
+    Attributes:
+        eps: Offset added to the valid-element count before dividing.
+    """
+
+    eps: float = 1e-6
+    elementwise = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.eps, bool) or self.eps <= 0:
+            raise ValueError(f"MaskedElementMSE.eps must be positive, got {self.eps!r}")
+
+    def unreduced(self, prediction: Tensor, target: Tensor) -> Tensor:
+        """Elementwise float32 squared error ``[B, ...]``."""
+        _check_same_shape(prediction, target, objective="MaskedElementMSE")
+        return (prediction.float() - target.float()).square()
+
+    def __call__(self, prediction: Tensor, target: Tensor, *,
+                 valid_mask: Tensor | None = None) -> Tensor:
+        error = self.unreduced(prediction, target)
+        if valid_mask is None:
+            return error.flatten(1).mean(dim=1)
+        mask = valid_mask.to(device=error.device, dtype=torch.bool)
+        if mask.shape != error.shape:
+            raise ValueError(
+                f"MaskedElementMSE: valid_mask {tuple(mask.shape)} must match the "
+                f"elementwise error shape {tuple(error.shape)}")
+        kept = torch.where(mask, error, 0.0).flatten(1)
+        count = mask.flatten(1).sum(dim=1, dtype=error.dtype)
+        return kept.sum(dim=1) / (count + self.eps)
+
+
+@dataclass(frozen=True)
 class TokenMeanSquaredError(LossObjective):
     """Per-token MSE, then the mean over each sample's valid tokens. ``[B]``.
 
@@ -709,7 +826,7 @@ class LossMaskSpec:
     Reads dataset padding flags (such as ``action_is_pad`` or ``image_is_pad``)
     and masks those padded steps/frames out of loss reduction without changing
     any static tensor shape (unlike L0/L1 alignment ``is_padding`` slots).
-    Usable both per stream on ``WorldModelSpec.loss_masks`` and per loss term
+    Usable both per stream on ``ArchSpec.loss_masks`` and per loss term
     on ``LossSpec.loss_mask``. A batch without ``pad_key`` has no masked units,
     matching legacy ``sample.get("action_is_pad", None)``.
 
@@ -1036,7 +1153,7 @@ class WeightRamp:
 
 @dataclass(frozen=True)
 class LossSpec:
-    """One supervision loss term on ``WorldModelSpec.losses``, logged as ``loss_<name>``.
+    """One supervision loss term on ``ArchSpec.losses``, logged as ``loss_<name>``.
 
     Exactly **one** of ``stream`` and ``head`` may be set: a loss is computed
     either on the output of one stream or on one output head. Setting both is
@@ -1057,7 +1174,7 @@ class LossSpec:
         target_ref: Optional ``HiddenStateRef`` resolving the target from a
             captured stream hidden state (e.g. online self-distillation).
         target_fn: Optional ``TargetBuilder`` deriving the supervision target
-            from clean stream tensors during ``WorldModel.add_noise``.
+            from clean stream tensors during ``StreamCore.add_noise``.
         loss_mask: Optional ``LossMaskBuilder`` for this term. ``LossMaskSpec``
             handles step, frame and cell masks. ``VideoLossMask`` combines
             frame padding with spatial validity for latent or patch targets.
@@ -1124,7 +1241,7 @@ class LossSpec:
         if self.loss_mask is not None:
             _check_loss_mask(self.loss_mask, f"LossSpec({self.name!r}).loss_mask")
         if self.stream is not None and self.loss_mask is not None:
-            raise ValueError("stream losses take their valid_mask from WorldModelSpec.loss_masks")
+            raise ValueError("stream losses take their valid_mask from ArchSpec.loss_masks")
         if not isinstance(self.objective, LossObjective):
             raise TypeError(
                 f"LossSpec({self.name!r}).objective must implement LossObjective, "

@@ -102,7 +102,7 @@ ordered all-reduce 显式规定参数顺序和 bucket 顺序，使 composable �
 ### 4. 两侧执行路径不同，但不是已验证的剩余 loss 根因
 
 master 使用 legacy VPP2 的模型组织和 action-stage 执行路径，composable 使用通用
-`WorldModel`、`VideoStreamFamilyBase`、stream execution 和 `Spec` 驱动的执行路径。
+`StreamCore`、`VideoStreamFamilyBase`、stream execution 和 `Spec` 驱动的执行路径。
 两侧虽然已经通过 CPU oracle 对 sampled noise、timestep、target、mask、loss
 weighting/reduction 和 head 行为进行对照，但完整 transformer forward/backward
 并不是同一份代码。

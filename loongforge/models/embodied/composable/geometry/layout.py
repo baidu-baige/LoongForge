@@ -321,7 +321,7 @@ class TokenLayout:
                       ) -> TokenLayout:
         """Materialize the layout from L0 geometry and the stream list.
 
-        This is step 2 of ``WorldModel.__init__``.
+        This is step 2 of ``StreamCore.__init__``.
 
         Only ``.name`` is read from ``streams``, and their order *is* the
         concat order (same order as ``AttentionGroup.streams`` -- exactly what
@@ -329,7 +329,8 @@ class TokenLayout:
 
         ``token_counts`` gives the per-stream token count. When omitted the
         default convention applies: stream 0 is the one the geometry describes
-        (the video backbone) and gets ``padded_seq_len``; every other stream
+        (the video backbone) and gets ``padded_seq_len`` (or ``static_seq_len``
+        for a no-video geometry, ``has_video=False``); every other stream
         gets ``action_horizon``. It is deliberately not a ``StreamSpec`` field
         because "how many tokens does this stream have" is decided by the
         geometry, not declared by the stream; two declarations would inevitably
@@ -340,11 +341,14 @@ class TokenLayout:
           frame   [total] long  video tokens take the geometric frame index;
                                 action tokens take
                                 ``step // action_video_freq_ratio``, i.e. the
-                                latent frame they align to
+                                latent frame they align to; with no video
+                                geometry stream 0 tokens get -1
           row/col [total] long  video tokens take the geometric patch row and
-                                column; action tokens get -1
+                                column; action tokens (and stream 0 tokens of a
+                                no-video geometry) get -1
           is_padding [total] bool  video tokens take the geometric alignment padding
-                                flag; action tokens get False
+                                flag; action tokens (and a no-video stream 0)
+                                get False
           chunk   [total] long  chunk index of action tokens; video tokens -1
 
         ``noise_level`` is **not** attached here: it is the noise-bucket label
@@ -410,6 +414,13 @@ class LabelView:
         return flat.unsqueeze(1) if self.side == "query" else flat.unsqueeze(0)
 
 
+def _stream0_len(geometry: GeometrySpec) -> tuple[int, str]:
+    """Static length of stream 0 and the field it comes from (INV-2)."""
+    if geometry.has_video:
+        return geometry.padded_seq_len, "geometry.padded_seq_len"
+    return geometry.static_seq_len, "geometry.static_seq_len"
+
+
 def _resolve_token_counts(geometry: GeometrySpec, names: Sequence[str],
                           given: Mapping[str, int] | None) -> dict[str, int]:
     """Per-stream token counts.
@@ -417,6 +428,7 @@ def _resolve_token_counts(geometry: GeometrySpec, names: Sequence[str],
     An explicit table wins; otherwise the default convention documented on
     ``from_geometry`` applies.
     """
+    stream0_len, source = _stream0_len(geometry)
     if given is not None:
         missing = sorted(set(names) - set(given))
         stray = sorted(set(given) - set(names))
@@ -432,16 +444,15 @@ def _resolve_token_counts(geometry: GeometrySpec, names: Sequence[str],
                     f"TokenLayout.from_geometry: stream {name!r} token count "
                     f"must be positive, got {given[name]}"
                 )
-        if given[names[0]] != geometry.padded_seq_len:
+        if given[names[0]] != stream0_len:
             raise ValueError(
                 f"TokenLayout.from_geometry: stream 0 {names[0]!r} has token "
-                f"count {given[names[0]]} != geometry.padded_seq_len "
-                f"{geometry.padded_seq_len}. The video backbone length has "
-                "geometry as its only source (INV-2: the single source of "
-                "static shape)"
+                f"count {given[names[0]]} != {source} "
+                f"{stream0_len}. The backbone length has geometry as its only "
+                "source (INV-2: the single source of static shape)"
             )
         return dict(given)
-    counts = {names[0]: geometry.padded_seq_len}
+    counts = {names[0]: stream0_len}
     for name in names[1:]:
         if geometry.action_horizon <= 0:
             raise ValueError(
@@ -476,12 +487,13 @@ def _build_joint_labels(geometry: GeometrySpec,
         stream[seg.start:seg.stop] = code
 
     video = segments[0]
-    geo = geometry.build_labels()
-    sl = slice(video.start, video.stop)
-    frame[sl] = geo["frame"]
-    row[sl] = geo["row"]
-    col[sl] = geo["col"]
-    pad[sl] = geo["is_padding"]
+    if geometry.has_video:
+        geo = geometry.build_labels()
+        sl = slice(video.start, video.stop)
+        frame[sl] = geo["frame"]
+        row[sl] = geo["row"]
+        col[sl] = geo["col"]
+        pad[sl] = geo["is_padding"]
 
     ratio = geometry.action_video_freq_ratio
     for seg in segments[1:]:

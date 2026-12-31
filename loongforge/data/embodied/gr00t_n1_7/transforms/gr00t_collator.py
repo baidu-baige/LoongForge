@@ -21,8 +21,8 @@ from loongforge.data.embodied.transforms.collator import (
 )
 from loongforge.data.embodied.gr00t_n1_7.transforms.data_configuration_gr00t_n1_7 import (
     GrootN1d7DataConfig,
+    data_policy_config,
 )
-from loongforge.models.embodied.gr00t_n1_7.model_configuration_gr00t_n1_7 import GrootN1d7Config
 
 
 @dataclass
@@ -121,13 +121,14 @@ class Gr00tN1d7DataCollator:
         return BatchFeature(data={"inputs": batch})
 
 
+@register_preprocessor("gr00t_n1_7_composable")
 @register_preprocessor("Gr00tN1d7")
 class GrootN1d7Preprocessor(BasePreprocessor):
     """Batch-level preprocessor for GR00T-N1.7."""
 
     def __init__(
         self,
-        policy_cfg: GrootN1d7Config,
+        policy_cfg: Any,
         data_cfg: Any,
         max_length: Optional[int] = None,
     ):
@@ -146,7 +147,7 @@ class GrootN1d7Preprocessor(BasePreprocessor):
         dataset=None,
     ) -> "GrootN1d7Preprocessor":
         """Construct from LoongForge model config."""
-        policy_cfg = GrootN1d7Config.from_config(model_cfg)
+        policy_cfg = data_policy_config(model_cfg)
         data_cfg = GrootN1d7DataConfig() if data_cfg is None else data_cfg
         max_length = None
         if training_args is not None:

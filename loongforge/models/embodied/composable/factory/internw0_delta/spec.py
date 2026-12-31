@@ -37,7 +37,7 @@ from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                                resolve_geometry, resolve_scalars)
 from ...spec.pairs import pairs
-from ...spec.world import WorldModelSpec
+from ...spec.arch import ArchSpec
 from ...streams.blocks import ActionStream, QwenVLEncoder, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import TypedTokenEncoder, linear_token_encoder
@@ -117,7 +117,7 @@ def _internw0_delta(config: Any = None, *,
                     online_vlm: bool = False,
                     vae_scale_dtype: torch.dtype | None = None,
                     diffusion: Mapping[str, Any] | None = None,
-                    **stream_scalars: Any) -> WorldModelSpec:
+                    **stream_scalars: Any) -> ArchSpec:
     """Build the InternW0-Delta spec; ``--model-name internw0_delta``."""
     reject_config("internw0_delta", config)
     use_vlm = action_vlm_context_width is not None
@@ -306,7 +306,7 @@ def _internw0_delta(config: Any = None, *,
                           source_key="proprio", value_mask=preprocess.PROPRIO_VALUE_MASK),
         )
 
-    return WorldModelSpec(
+    return ArchSpec(
         model_type="internw0_delta",
         geometry=geometry,
         attention_groups=(group,),

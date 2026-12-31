@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``WorldModel``: the implementation that makes the specs collaborate.
+"""``StreamCore``: the implementation that makes the specs collaborate.
 
 Signatures and step order follow
 ``docs/design/mot_spec_model_matrix.zh-CN.md`` §4.5 (four ``__init__`` steps,
@@ -9,7 +9,7 @@ seven training steps, three inference steps, six extension points).
 
 This class does **assembly and orchestration only**, and contains no model
 algorithm:
-  - shape facts live in ``WorldModelSpec`` (already past V1-V9 at construction);
+  - shape facts live in ``ArchSpec`` (already past V1-V9 at construction);
   - how a layer computes lives in ``StreamModule`` (Lane B);
   - noising and loss live in ``DiffusionSpec`` (Lane C);
   - visibility lives in ``Visibility`` (Lane A).
@@ -40,24 +40,24 @@ from ..heads.spec import HeadSpec
 from ..losses.loss import LossSpec
 from ..losses.protocols import GateInputs, ReduceInputs, ReducerContext, StreamWindowMask, WeightInputs
 from ..spec.core import build
-from ..spec.world import WorldModelSpec
+from ..spec.arch import ArchSpec
 from ..streams.conditions import ConditionBus, materialize_conditions
 from ..streams.engine import AttentionGroup, EngineOutput, StreamEngine, restrict_to_streams
 from ..streams.spec import StreamSpec
 from ..visibility.combine import Visibility, join_stream_visibility
 from ..visibility.mask import ATTENTION_KEYS_VALID, AttentionPlan, validate_attention_masks
 
-__all__ = ["STEP_HOOK_EVENTS", "StepHook", "WorldModel"]
+__all__ = ["STEP_HOOK_EVENTS", "StepHook", "StreamCore"]
 
 _EMPTY_HEAD_CONDITIONS = MappingProxyType({})
 
 
-# What ``WorldModel.register_step_hook`` reports, in the order of one forward.
+# What ``StreamCore.register_step_hook`` reports, in the order of one forward.
 STEP_HOOK_EVENTS = ("draw", "runtime", "outputs", "losses")
-StepHook = Callable[["WorldModel", str, Any], None]
+StepHook = Callable[["StreamCore", str, Any], None]
 
 
-class WorldModel(nn.Module):
+class StreamCore(nn.Module):
     """The world model. ``spec`` in, ``(loss, metrics)`` out (interface I4).
 
     The four ``__init__`` steps (model_matrix §4.5.1, order is fixed):
@@ -77,7 +77,7 @@ class WorldModel(nn.Module):
     frozen_streams: tuple[str, ...] = ()
     loss_process_group: dist.ProcessGroup | None = None
 
-    def __init__(self, spec: WorldModelSpec, *,
+    def __init__(self, spec: ArchSpec, *,
                  engine: StreamEngine,
                  layout: TokenLayout,
                  block_options: Mapping[str, Mapping[str, Any]] | None = None,
@@ -97,7 +97,7 @@ class WorldModel(nn.Module):
         #    ``world=spec`` is injected because a condition's raw width
         #    (``ConditionSpec.width``) and the channel count of a channel
         #    concat are **cross-layer** shape facts, and only
-        #    ``WorldModelSpec`` sees the stream names and the condition table
+        #    ``ArchSpec`` sees the stream names and the condition table
         #    at once. Without it, every stream would walk the condition table
         #    itself and the "slot name to width" map would have N
         #    implementations.
@@ -105,7 +105,7 @@ class WorldModel(nn.Module):
         unknown_blocks = sorted(set(per_block) - set(spec.stream_names))
         if unknown_blocks:
             raise ValueError(
-                f"WorldModel: block_options names unknown streams {unknown_blocks}; "
+                f"StreamCore: block_options names unknown streams {unknown_blocks}; "
                 f"streams are {list(spec.stream_names)}"
             )
         self.blocks = nn.ModuleDict({
@@ -137,7 +137,8 @@ class WorldModel(nn.Module):
         for index, group in enumerate(spec.attention_groups):
             # Rules refer to global stream labels. Restrict the resulting
             # structural mask once, before overlaying per-batch validity.
-            plan = AttentionPlan.from_visibility(self._group_visibility(group), layout)
+            plan = AttentionPlan.from_visibility(
+                self._group_visibility(group), layout, symmetric_padding=spec.symmetric_padding)
             _, self.plans[index] = restrict_to_streams(layout, plan, group.stream_names)
 
         # 3. Build the heads and derive the capture requests. Every declared
@@ -179,13 +180,13 @@ class WorldModel(nn.Module):
             self.layer_index_maps.update(group.layer_index_maps())
 
     @classmethod
-    def from_spec(cls, spec: WorldModelSpec, *,
+    def from_spec(cls, spec: ArchSpec, *,
                   engine_cls: type[StreamEngine] | None = None,
                   engine_options: Mapping[str, Any] | None = None,
                   block_options: Mapping[str, Mapping[str, Any]] | None = None,
                   frozen_streams: Collection[str] | None = None,
                   active_streams: Collection[str] | None = None
-                  ) -> WorldModel:
+                  ) -> StreamCore:
         """Build the core on ``engine_cls``, checking it before allocating.
 
         This is the one place that answers "can this backend run here", and it
@@ -214,7 +215,7 @@ class WorldModel(nn.Module):
         """
         if engine_cls is None:
             raise NotImplementedError(
-                f"model {spec.model_type!r}: WorldModel needs an engine_cls; "
+                f"model {spec.model_type!r}: StreamCore needs an engine_cls; "
                 "a model class must inherit from a family base in "
                 "factory/families/, whose core_options decide the attention "
                 "topology")
@@ -247,7 +248,7 @@ class WorldModel(nn.Module):
                 + tuple(f"heads.{name}" for name in self.heads
                         if name not in active))
 
-    def train(self, mode: bool = True) -> WorldModel:
+    def train(self, mode: bool = True) -> StreamCore:
         """Keep ``frozen_module_paths()`` in eval mode."""
         super().train(mode)
         for path in self.frozen_module_paths():
@@ -407,7 +408,7 @@ class WorldModel(nn.Module):
             # forward no longer calls it, so an override would be dead code
             # while the step drew its random numbers in a different order.
             raise TypeError(
-                f"{cls.__name__} overrides WorldModel.sample_timesteps, which was "
+                f"{cls.__name__} overrides StreamCore.sample_timesteps, which was "
                 "replaced by draw(): noise and timesteps are drawn together in the "
                 "order TimestepSampler.rng declares, and add_noise(batch, draw) "
                 "draws nothing. Declare the order and t dtype on the provider "
@@ -504,8 +505,14 @@ class WorldModel(nn.Module):
             gets those latent frames back as x_0 after noising (fastwam
             ``mot/fastwam.py:529``); L2 gives them timestep 0 from the same
             declaration. Prefix frames inside the window still consume RNG.
-          - ``WorldModelSpec.loss_masks`` becomes ``loss_valid_mask``: the units
+          - ``ArchSpec.loss_masks`` becomes ``loss_valid_mask``: the units
             that are not padding (or are kept), minus the clean prefix.
+
+        A stream with ``needs_timestep=False`` has no entry in
+        ``diffusion.timesteps``; its clean batch tensor goes to
+        ``DiffusionRuntime.raw`` so the default ``stream_inputs`` can feed it
+        without an override. ``DiffusionRuntime.sample`` carries the whole
+        batch to ``StreamModule.prepare``.
         """
         if self.spec.diffusion is None:
             clean_streams = {spec.name: self._raw_tensor(batch, spec) for spec in self.spec.streams}
@@ -522,7 +529,8 @@ class WorldModel(nn.Module):
                                     targets=targets, derived_targets=derived_targets,
                                     model_timesteps={}, loss_valid_mask=loss_valid_mask,
                                     key_valid=key_valid, query_valid=query_valid,
-                                    keys_all_valid=self._keys_all_valid(batch))
+                                    keys_all_valid=self._keys_all_valid(batch),
+                                    sample=batch)
         schedule = self.spec.diffusion.schedule
         clean_streams: dict[str, Tensor] = {}
         noised = {}
@@ -531,6 +539,7 @@ class WorldModel(nn.Module):
         loss_valid_mask = {}
         condition_latents: dict[str, Tensor] = {}
         condition_timesteps: dict[str, Tensor] = {}
+        raw_streams: dict[str, Tensor] = {}
         for name, timestep_sampler in self.spec.diffusion.timesteps:
             policy = self.spec.diffusion.noising_for(name)
             if not timestep_sampler.broadcast.is_per_sample and policy.frame_dim is None:
@@ -568,6 +577,8 @@ class WorldModel(nn.Module):
             if spec.batch_key in batch or has_mask:
                 clean = self._raw_tensor(batch, spec)
                 clean_streams[spec.name] = clean
+                if not spec.needs_timestep and spec.batch_key in batch:
+                    raw_streams[spec.name] = clean
                 if has_mask:
                     valid_mask = self._loss_valid_mask(batch, spec.name, clean, prefix=0)
                     if valid_mask is not None:
@@ -581,7 +592,8 @@ class WorldModel(nn.Module):
                                 loss_valid_mask=loss_valid_mask, key_valid=key_valid,
                                 query_valid=query_valid, keys_all_valid=self._keys_all_valid(batch),
                                 condition_latents=condition_latents, condition_timesteps=condition_timesteps,
-                                layout=draw.layout, plans=draw.plans)
+                                layout=draw.layout, plans=draw.plans,
+                                raw=raw_streams, sample=batch)
 
     def _build_derived_targets(
         self,
@@ -604,7 +616,7 @@ class WorldModel(nn.Module):
         batch: Mapping[str, Any],
         clean_streams: Mapping[str, Tensor],
     ) -> tuple[Tensor | None, dict[str, Tensor]]:
-        """Evaluate ``WorldModelSpec.attention_masks`` when declared."""
+        """Evaluate ``ArchSpec.attention_masks`` when declared."""
         if self.spec.attention_masks is None:
             return None, {}
         result = self.spec.attention_masks(batch, self.spec, self.layout, clean_streams)
@@ -709,18 +721,25 @@ class WorldModel(nn.Module):
         Patchify does not belong here: it would move geometry-dependent
         algorithm into the assembly layer, while ``prepare`` already has to
         read ``geometry.patch_size``.
+
+        Streams with ``needs_timestep=False`` are not in ``runtime.noised``;
+        ``add_noise`` puts their clean batch tensor in ``runtime.raw`` and
+        this method merges it after ``runtime.noised`` (a noised entry wins
+        if both exist).
         """
         missing = [spec.name for spec in self.spec.streams
-                   if spec.name not in runtime.noised]
+                   if spec.name not in runtime.noised and spec.name not in runtime.raw]
         if missing:
             raise KeyError(
-                f"WorldModel.stream_inputs: streams {missing} have no raw "
-                "tensor. They are not in runtime.noised and this method was "
-                "not overridden. A pure condition stream "
-                "(needs_timestep=False) must override this method and read "
-                "its own raw input from batch"
+                f"StreamCore.stream_inputs: streams {missing} have no raw "
+                "tensor. They are not in runtime.noised or runtime.raw and "
+                "this method was not overridden. A pure condition stream "
+                "(needs_timestep=False) must either carry its tensor in the "
+                "batch under StreamSpec.batch_key or override this method"
             )
         inputs = dict(runtime.noised)
+        for name, value in runtime.raw.items():
+            inputs.setdefault(name, value)
         for name, copy in runtime.condition_latents.items():
             inputs[name] = torch.cat((inputs[name], copy), dim=0)
         return inputs
@@ -763,6 +782,7 @@ class WorldModel(nn.Module):
             {name: self.blocks[name] for name in group.stream_names},
             plan, layout, conditions=conditions,
             timesteps={name: self._model_timestep(runtime, name) for name in group.stream_names},
+            sample=runtime.sample,
             **kwargs)
 
     @staticmethod
@@ -901,7 +921,7 @@ class WorldModel(nn.Module):
         weight = None
         if loss.weight_of is not None:
             diffusion = self.spec.diffusion
-            assert diffusion is not None  # WorldModelSpec validates the source sampler.
+            assert diffusion is not None  # ArchSpec validates the source sampler.
             weight = loss.weight_of(WeightInputs(
                 t=runtime.model_timesteps[stream],
                 sampler=diffusion.sampler_for(stream),
@@ -925,7 +945,7 @@ class WorldModel(nn.Module):
                        outputs: Mapping[str, Tensor], *,
                        step: int,
                        batch: Mapping[str, Any] | None = None) -> tuple[Tensor, dict[str, Any]]:
-        """Extension point 6, step 7. Weighted sum over ``WorldModelSpec.losses``."""
+        """Extension point 6, step 7. Weighted sum over ``ArchSpec.losses``."""
         terms: list[Tensor] = []
         metrics: dict[str, Any] = {}
         group = resolve_loss_group(self.loss_process_group, training=self.training)
@@ -975,7 +995,7 @@ class WorldModel(nn.Module):
                 "and is not implemented yet"
             )
         raise NotImplementedError(
-            "WorldModel.sample three-step orchestration is not implemented "
+            "StreamCore.sample three-step orchestration is not implemented "
             "yet (assembly layer); criteria in "
             "mot_spec_model_matrix.zh-CN.md §4.5.3"
         )

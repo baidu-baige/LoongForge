@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Condition-bus assembly, checked without a ``WorldModel``
+"""Condition-bus assembly, checked without a ``StreamCore``
 (``materialize_conditions`` in ``streams/conditions.py``).
 
 Joint visibility composition is checked against the three real providers in
@@ -82,7 +82,7 @@ def test_encoder_bearing_condition_runs_its_encoder_on_the_raw_material():
     ``value = encoders[name](batch[source_key])``.
 
     The encoder is **not** built inside ``materialize_conditions``: it holds
-    parameters, so it has to live in ``WorldModel``'s submodule tree to be seen
+    parameters, so it has to live in ``StreamCore``'s submodule tree to be seen
     by the optimizer and the checkpoint. That is why it is passed in by name
     here, turning a 16-wide source into the 5-wide value asserted below.
     """

@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
-export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
+export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"${EMBODIED_CI_ROOT:-/workspace}/vla_artifacts"}
 
 # ── Distributed ───────────────────────────────────────────────
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
@@ -48,6 +48,8 @@ OUTPUT_DIR=${OUTPUT_DIR:-"$LOONGFORGE_PATH/outputs/pi05_robotwin"}
 TENSORBOARD_DIR=${TENSORBOARD_DIR:-"$OUTPUT_DIR/tensorboard"}
 
 # ── Model & Data config ───────────────────────────────────────
+# Select the composable recipe with CONFIG_FILE=configs/models/pi05/composable/pi05.yaml.
+CONFIG_FILE=${CONFIG_FILE:-""}
 MODEL_NAME=${MODEL_NAME:-"pi05"}
 ACTION_HORIZON=${ACTION_HORIZON:-30}
 ACTION_DIM=${ACTION_DIM:-14}
@@ -59,15 +61,33 @@ USE_ALOHA_PI_DELTA=${USE_ALOHA_PI_DELTA:-"true"}
 MODEL_CONFIG_ARGS=(
     --model-name "$MODEL_NAME"
 )
+if [[ -n "$CONFIG_FILE" ]]; then
+    MODEL_CONFIG_ARGS+=(--config-file "$CONFIG_FILE")
+fi
+VISION_CHECKPOINT_PATTERN="model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers.*"
+if [[ "/$CONFIG_FILE/" == *"/composable/"* ]]; then
+    VISION_CHECKPOINT_PATTERN="core.blocks.vlm.vision_tower.vision_model.encoder.layers.*"
+fi
 
-DOTLIST_OVERRIDES=(
-    "model.action_horizon=${ACTION_HORIZON}"
-    "model.action_dim=${ACTION_DIM}"
-    "model.state_dim=${STATE_DIM}"
-    "data.num_images=${NUM_IMAGES}"
-    "data.normalization_mode=${NORMALIZATION_MODE}"
-    "data.use_aloha_pi_delta_actions=${USE_ALOHA_PI_DELTA}"
-)
+if [[ "/$CONFIG_FILE/" == *"/composable/"* ]]; then
+    DOTLIST_OVERRIDES=(
+        "model.geometry.action_horizon=${ACTION_HORIZON}"
+        "model.action_dim=${ACTION_DIM}"
+        "model.num_images=${NUM_IMAGES}"
+        "data.num_images=${NUM_IMAGES}"
+        "data.normalization_mode=${NORMALIZATION_MODE}"
+        "data.use_aloha_pi_delta_actions=${USE_ALOHA_PI_DELTA}"
+    )
+else
+    DOTLIST_OVERRIDES=(
+        "model.action_horizon=${ACTION_HORIZON}"
+        "model.action_dim=${ACTION_DIM}"
+        "model.state_dim=${STATE_DIM}"
+        "data.num_images=${NUM_IMAGES}"
+        "data.normalization_mode=${NORMALIZATION_MODE}"
+        "data.use_aloha_pi_delta_actions=${USE_ALOHA_PI_DELTA}"
+    )
+fi
 
 # ── Data params ───────────────────────────────────────────────
 NUM_WORKERS=${NUM_WORKERS:-16}
@@ -114,7 +134,7 @@ TRAINING_ARGS=(
     # Checkpoint
     --save-interval "$SAVE_INTERVAL"
     --pretrained-checkpoint "$CHECKPOINT_PATH"
-    --activation-checkpoint-module-patterns "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers.*"
+    --activation-checkpoint-module-patterns "$VISION_CHECKPOINT_PATTERN"
 )
 
 DISTRIBUTED_TRAINING_ARGS=(

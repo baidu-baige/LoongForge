@@ -15,8 +15,8 @@ file can be deleted.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -25,6 +25,9 @@ from ..geometry.layout import TokenLayout
 from ..visibility.mask import AttentionPlan
 from .spec import StreamSpec
 from .state import QKV, StreamState
+
+if TYPE_CHECKING:
+    from .conditions import ConditionBus
 
 __all__ = ["StreamRegistry", "STREAMS", "StreamAdapter", "plan_from_legacy_mask"]
 
@@ -121,12 +124,16 @@ class StreamAdapter:
         self.spec = spec
 
     def prepare(self, x: Tensor, *,
-                timestep: Tensor | None) -> StreamState:
+                timestep: Tensor | None,
+                conditions: ConditionBus | None = None,
+                sample: Mapping[str, Any] | None = None) -> StreamState:
         """Build the layer-0 state. Must be overridden per legacy model.
 
         Args:
             x: Raw input tensor for this stream.
             timestep: Diffusion timestep, or None.
+            conditions: Condition bus, or None.
+            sample: Whole batch of this step, or None.
 
         Raises:
             NotImplementedError: Always. Legacy blocks place patchify and

@@ -285,3 +285,56 @@ def test_label_views_broadcast_shapes():
     assert q.positions().shape == (layout.total, 1)
     assert k.positions().shape == (1, layout.total)
     assert q.has("frame") and not q.has("noise_level")
+
+
+def no_video_geometry(**extra) -> GeometrySpec:
+    """A no-video geometry (VLM-as-a-stream): static length plus action stream."""
+    kwargs = dict(static_seq_len=6, action_horizon=4, action_dim=7,
+                  action_video_freq_ratio=2)
+    kwargs.update(extra)
+    return GeometrySpec(**kwargs)
+
+
+def test_no_video_geometry_requires_static_seq_len_and_rejects_video_fields():
+    """``num_frames=0`` is the no-video state: ``static_seq_len`` is the only
+    length source and every video-derived quantity raises."""
+    geo = no_video_geometry()
+    assert not geo.has_video and small_geometry().has_video
+    for name in ("latent_grid", "patch_grid", "video_seq_len", "padded_seq_len",
+                 "tokens_per_frame", "window_latent_frames"):
+        with pytest.raises(ValueError, match="requires a video chain"):
+            getattr(geo, name)
+    with pytest.raises(ValueError, match="requires a video chain"):
+        geo.build_labels()
+    with pytest.raises(ValueError, match="requires a video chain"):
+        geo.latent_frames_for(5)
+    with pytest.raises(ValueError, match="static_seq_len must be a positive int"):
+        no_video_geometry(static_seq_len=None)
+    with pytest.raises(ValueError, match="static_seq_len must be None when num_frames > 0"):
+        small_geometry(static_seq_len=12)
+    with pytest.raises(ValueError, match="frame_width must not be negative"):
+        no_video_geometry(frame_width=-1)
+    with pytest.raises(ValueError, match="prefix_latent_frames must be 0"):
+        no_video_geometry(prefix_latent_frames=1)
+
+
+def test_layout_uses_static_seq_len_for_stream_zero_when_there_is_no_video():
+    """INV-2 forks: stream 0's length is ``static_seq_len`` when there is no
+    video chain, and its frame/row/col labels stay -1 with no padding."""
+    geo = no_video_geometry()
+    layout = TokenLayout.from_geometry(geo, [_Stream("vlm"), _Stream("action")])
+    assert [(s.stream, s.start, s.stop) for s in layout.segments] == [
+        ("vlm", 0, 6), ("action", 6, 10)]
+    assert layout.labels_of("stream_id").tolist() == [0] * 6 + [1] * 4
+    assert layout.labels_of("frame").tolist() == [-1] * 6 + [0, 0, 1, 1]
+    assert layout.labels_of("row").tolist() == [-1] * 10
+    assert layout.labels_of("col").tolist() == [-1] * 10
+    assert not layout.labels_of("is_padding").any()
+    assert layout.labels_of("chunk").tolist() == [-1] * 6 + [0, 0, 1, 1]
+    # Explicit token_counts must agree with static_seq_len
+    with pytest.raises(ValueError, match="geometry.static_seq_len"):
+        TokenLayout.from_geometry(geo, [_Stream("vlm"), _Stream("action")],
+                                  token_counts={"vlm": 5, "action": 4})
+    explicit = TokenLayout.from_geometry(geo, [_Stream("vlm"), _Stream("action")],
+                                         token_counts={"vlm": 6, "action": 4})
+    assert explicit.total == 10

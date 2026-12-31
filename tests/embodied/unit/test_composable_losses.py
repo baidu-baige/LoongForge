@@ -4,12 +4,12 @@
 """Unit tests for decoupled supervision losses and cross-model extensibility (T40).
 
 Covers the four Lane C v2 §1.17 contracts:
-  1. Pure non-diffusion ``WorldModelSpec(diffusion=None, losses=..., loss_masks=...)``
+  1. Pure non-diffusion ``ArchSpec(diffusion=None, losses=..., loss_masks=...)``
      runs training forward + backward with zero RNG consumption, while V5 rejects
      ``diffusion=None`` whenever any stream declares ``needs_timestep=True``.
   2. ``LossSpec.target_key`` reads explicit targets from the batch and supports
      per-term ``LossSpec.loss_mask`` (taking precedence over stream-level masks),
-     with ``WorldModelSpec`` collecting both for the shell.
+     with ``ArchSpec`` collecting both for the shell.
   3. ``LossSpec.gate`` (both built-in ``BatchGate`` and a timestep-based custom
      ``LossGate``) averages only active samples, logs detached 0-D
      ``loss_<name>_active`` metrics, and preserves autograd gradients on an
@@ -30,7 +30,7 @@ import torch
 
 from loongforge.models.embodied.composable import LossMaskBuilder
 from loongforge.models.embodied.composable.diffusion import Bsmntw, StreamNoising, TimestepThresholdGate
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.heads import HeadSpec
 from loongforge.models.embodied.composable.losses import (
     BatchGate, FrameDeltaTarget, LossMaskSpec, LossSpec, MaskedMean, MeanSquaredError,
@@ -41,13 +41,13 @@ from loongforge.models.embodied.composable.losses.loss import _distributed_strai
 from loongforge.models.embodied.composable.losses.protocols import (
     LossObjective, ReduceInputs, Reducer, ReducerContext, TimestepWeight, WeightInputs,
 )
-from loongforge.models.embodied.composable.spec import WorldModelSpec
+from loongforge.models.embodied.composable.spec import ArchSpec
 from loongforge.models.embodied.composable.spec.batch_inputs import BatchInputs, DeclaresBatchInputs
 from loongforge.models.embodied.composable.spec.pairs import keys_of, pairs, value_of
 from loongforge.models.embodied.composable.streams.engine import JointAttentionEngine
 from loongforge.models.embodied.composable.streams.spec import StreamSpec
 from tests.embodied.unit.test_composable_blocks import tiny_spec
-from tests.embodied.unit.test_composable_world_model import BATCH, fake_batch, world
+from tests.embodied.unit.test_composable_stream_core import BATCH, fake_batch, world
 
 
 @dataclass(frozen=True)
@@ -69,7 +69,7 @@ def _non_diffusion_spec(
     *,
     losses: tuple[LossSpec, ...] | None = None,
     loss_masks: tuple[tuple[str, LossMaskSpec], ...] | None = None,
-) -> WorldModelSpec:
+) -> ArchSpec:
     """Turn the shrunk fastwam topology into a pure non-diffusion model."""
     base = tiny_spec("fastwam_composable")
     group = base.attention_groups[0]
@@ -103,7 +103,7 @@ def _non_diffusion_spec(
         )
     if loss_masks is None:
         loss_masks = (("action", LossMaskSpec("action_is_pad")),)
-    return WorldModelSpec(
+    return ArchSpec(
         model_type="non_diffusion_toy",
         geometry=base.geometry,
         attention_groups=(replace(group, streams=tuple(streams)),),
@@ -120,10 +120,10 @@ def _non_diffusion_spec(
 
 
 def test_non_diffusion_spec_runs_forward_backward_without_rng():
-    """``WorldModelSpec(diffusion=None)`` trains end-to-end with zero RNG draws
+    """``ArchSpec(diffusion=None)`` trains end-to-end with zero RNG draws
     and applies stream-level ``loss_masks``."""
     spec = _non_diffusion_spec()
-    model = WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    model = StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                        layout=spec.build_layout())
     pad = torch.tensor([
         [False, False, True, True],
@@ -152,7 +152,7 @@ def test_non_diffusion_spec_runs_forward_backward_without_rng():
 def test_diffusion_none_is_rejected_when_any_stream_needs_timestep():
     """V5: omitting ``diffusion`` is only legal when every stream has ``needs_timestep=False``."""
     base = tiny_spec("fastwam_composable")
-    with pytest.raises(ValueError, match="WorldModelSpec.diffusion is None"):
+    with pytest.raises(ValueError, match="ArchSpec.diffusion is None"):
         replace(base, diffusion=None)
 
 
@@ -163,7 +163,7 @@ def test_non_diffusion_rejects_sample_and_timestep_weights():
         replace(base, losses=(
             LossSpec(name="bad", head="action_flow", target_key="action_target", weight_of=Bsmntw()),
         ))
-    model = WorldModel(base, engine=JointAttentionEngine(backend="dense"),
+    model = StreamCore(base, engine=JointAttentionEngine(backend="dense"),
                        layout=base.build_layout())
     with pytest.raises(NotImplementedError, match="has no DiffusionSpec"):
         model.sample(fake_batch(tiny_spec("fastwam_composable")))
@@ -233,7 +233,7 @@ def test_mask_windows_follow_the_active_loss_set():
     term = LossSpec(name="video", head="video_flow", loss_mask=VideoLossMask(
         base.geometry, "image_is_pad", frame_range=(1, None)), reducer=MaskedMean())
     spec = replace(base, losses=(term, base.losses_of(head="action_flow")[0]))
-    model = WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    model = StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                        layout=spec.build_layout(), active_streams=("action",))
     assert "video" not in model._term_mask_windows
 
@@ -508,7 +508,7 @@ def test_reducer_selects_sample_or_token_denominator_for_the_same_objective():
 
 def test_target_key_and_per_term_loss_mask_override_stream_mask():
     """``LossSpec.target_key`` reads directly from batch and ``LossSpec.loss_mask``
-    takes precedence over stream-level ``WorldModelSpec.loss_masks``."""
+    takes precedence over stream-level ``ArchSpec.loss_masks``."""
     base = tiny_spec("vpp2_composable")
     losses = (
         LossSpec(name="video_flow", head="video_flow", enabled=False),
@@ -1177,7 +1177,7 @@ def test_video_loss_mask_latent_patch_defaults_and_validation():
 
 
 def test_reducer_context_forwards_per_step_batch_and_group():
-    """``WorldModel`` passes a typed ``ReducerContext`` with each step's batch and DP group."""
+    """``StreamCore`` passes a typed ``ReducerContext`` with each step's batch and DP group."""
     seen: list[ReducerContext] = []
 
     class RecordingReducer(Reducer):

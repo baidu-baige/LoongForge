@@ -27,7 +27,7 @@ class FastwamConfig(VideoStreamFamilyConfig):
 
     Attributes:
         inference_steps: Euler steps declared for the action stream at eval
-            time. A declaration only; ``WorldModel.sample`` is not implemented.
+            time. A declaration only; ``StreamCore.sample`` is not implemented.
         action_width: Packed action dimension, which is both the action stream's
             entry width and the ``action_flow`` head's output width.
         proprio_dim: Raw proprioception width, or ``None`` to drop the condition

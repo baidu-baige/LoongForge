@@ -18,7 +18,7 @@ Three things live here, shared by construction rather than by convention:
   "pixels in" is a statement about one family and not about the architecture.
 
 The shell talks to its core only through ``ArchCore`` and imports no core
-implementation: each family base binds ``core_cls`` (``WorldModel`` for the
+implementation: each family base binds ``core_cls`` (``StreamCore`` for the
 video-stream family), and a VLA family may bind another core class.
 
 The per-family layer lives in ``factory/families/``. A family base declares
@@ -28,16 +28,16 @@ model package under ``factory/<model_name>/`` then adds only its registry
 key, its ``config_cls``, its ``transfer`` table and class-attribute
 declarations such as ``tower_config_fields``.
 
-Three families are planned, one of which exists:
+Three families are planned, two of which exist:
 
 * ``families/video_stream.py`` -- video + action streams over joint
   attention, with a frozen Wan VAE and CLIP encoder in the shell. Holds
   ``fastwam``, ``vpp2``, ``internw0_delta`` and ``lingbot_va``; the rules a
   model package follows are in ``composable/AGENTS.md``.
-* **VLM-as-a-stream** (unbuilt). The VLM is a stream *inside* the core, so its
-  weights live in ``core.blocks.vlm.*``, it is trained with the rest, and the
-  shell's ``encode_batch`` produces image and text tokens rather than latents.
-  ``pi05`` is this shape (spec_config §5.4).
+* ``families/vlm_stream.py`` -- **VLM-as-a-stream**. The VLM is a stream
+  *inside* the core, so its weights live in ``core.blocks.vlm.*``, it is
+  trained with the rest, and the shell's ``encode_batch`` produces image and
+  text tokens rather than latents. ``pi05`` is this shape (spec_config §5.4).
 * **VLM-as-a-tower** (unbuilt). The VLM is *outside* the core and frozen; the
   core holds the action stream alone and the VLM's output arrives through a
   condition slot (``pretrained: {vlm: ...}`` plus a ``CROSS_KV`` condition,
@@ -45,11 +45,12 @@ Three families are planned, one of which exists:
   ``tower_sources`` entry reading that condition's ``source_encoder``, not a
   new concept.
 
-The two VLA families are described here rather than stubbed as empty modules:
-the boundary that matters is whether the VLM's parameters are inside the core,
-because that single answer decides the state-dict namespace, whether the
-optimizer sees those parameters, and which of ``encode_batch`` / a condition
-``source_encoder`` carries the modality. An empty file would not record it.
+The unbuilt VLA family is described here rather than stubbed as an empty
+module: the boundary that matters is whether the VLM's parameters are inside
+the core, because that single answer decides the state-dict namespace, whether
+the optimizer sees those parameters, and which of ``encode_batch`` / a
+condition ``source_encoder`` carries the modality. An empty file would not
+record it.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import (Any, Callable, Dict, Mapping, Optional, Protocol,
                     Sequence, Tuple, Union)
@@ -70,7 +72,7 @@ from torch import Tensor, nn
 from loongforge.engines.torch.distributed.context import DistributedContext, bound_rank_device
 
 from ..spec.core import Spec, build
-from ..spec.world import WorldModelSpec, build_world_model_spec
+from ..spec.arch import ArchSpec, build_arch_spec
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +195,7 @@ class ArchModelConfig(ABC):
             term that consumes the head after the provider has run.
         attention_backend: Backend name, or ``None`` to keep the provider's
             choice. Which names are accepted is answered by the family's
-            engine (``WorldModel.from_spec``), not by a list here.
+            engine (``StreamCore.from_spec``), not by a list here.
         attention_block_size: Block size for ``flex``, which is the only backend
             that takes one.
         tokenizer_max_len: Length of the cached text embeddings, i.e. the token
@@ -227,8 +229,8 @@ class ArchModelConfig(ABC):
             Keyword arguments for the model's registered provider.
         """
 
-    def build_spec(self) -> WorldModelSpec:
-        """Build the ``WorldModelSpec`` this config describes.
+    def build_spec(self) -> ArchSpec:
+        """Build the ``ArchSpec`` this config describes.
 
         Not cached: the config is frozen, the spec is a tree of frozen
         dataclasses, and building it is pure dataclass construction. Callers who
@@ -242,7 +244,7 @@ class ArchModelConfig(ABC):
         # guaranteeing the lookup never sees an empty table.
         from . import fastwam, internw0_delta, lingbot_va, vpp2  # noqa: F401
 
-        return build_world_model_spec(self)
+        return build_arch_spec(self)
 
     @property
     def action_horizon(self) -> int:
@@ -295,20 +297,20 @@ def resolve_dtype(name: str) -> torch.dtype:
 
 
 class TransferFn(Protocol):
-    """Checkpoint rename table mapping upstream payloads into ``WorldModel.state_dict``."""
+    """Checkpoint rename table mapping upstream payloads into ``StreamCore.state_dict``."""
 
     def __call__(
         self,
         payload: Mapping[str, Any],
         *,
-        target_spec: Optional[WorldModelSpec] = None,
+        target_spec: Optional[ArchSpec] = None,
     ) -> Dict[str, Any]: ...
 
 
 class ArchCore(Protocol):
     """What the shell needs from its core, and nothing more.
 
-    ``WorldModel`` is the implementation the video-stream family binds. A VLA family whose core is,
+    ``StreamCore`` is the implementation the video-stream family binds. A VLA family whose core is,
     for example, a VLM backbone plus an action expert implements these four
     members and needs no stream engine or token layout.
     """
@@ -381,7 +383,7 @@ class TowerSource:
         return (f"stream {self.stream!r}" if self.stream is not None
                 else f"condition {self.condition!r}")
 
-    def declared_in(self, spec: WorldModelSpec) -> Optional[Spec]:
+    def declared_in(self, spec: ArchSpec) -> Optional[Spec]:
         """The ``source_encoder`` this tower reads, or ``None``."""
         if self.stream is not None:
             entry = next((s for s in spec.streams if s.name == self.stream),
@@ -396,7 +398,7 @@ class ArchModelBase(nn.Module, ABC):
     """Abstract trainer-facing wrapper around one core (``ArchCore``).
 
     The core is pure assembly: it takes an encoded batch (latents, for
-    ``WorldModel``) and returns ``(loss, metrics)``. The trainer hands the model whatever its data pipeline
+    ``StreamCore``) and returns ``(loss, metrics)``. The trainer hands the model whatever its data pipeline
     produces -- pixels for a video family, image and text tokens for a VLM
     family. Translating one into the other is the shell's job, and it is the
     part this class leaves **abstract**: ``encode_batch`` and ``forward`` are
@@ -411,7 +413,7 @@ class ArchModelBase(nn.Module, ABC):
     Attributes:
         core_cls: The ``ArchCore`` implementation, bound by the family base.
         core_options: Keyword arguments for ``core_cls.from_spec``, declared
-            by the family base. For ``WorldModel`` this carries
+            by the family base. For ``StreamCore`` this carries
             ``engine_cls``: a class attribute, not a config field, because the
             engine *is* the topology. The backend **kernel** stays a YAML knob
             (``attention_backend``), because that one does not change what is
@@ -442,6 +444,8 @@ class ArchModelBase(nn.Module, ABC):
     again is lossy, and the loss is invisible because the dtype afterwards
     looks right. Pinned towers are also frozen and kept in ``eval``.
     """
+    module_dtypes: Mapping[str, torch.dtype] = {}
+    """Trainable module path patterns with a pinned dtype, preserved through model-wide casts."""
     config_cls: type = ArchModelConfig
     transfer: Optional[TransferFn] = None
     """Checkpoint rename table ``fn(payload, *, target_spec=None, drop=()) -> state_dict``."""
@@ -450,8 +454,10 @@ class ArchModelBase(nn.Module, ABC):
 
     # Opt-in declarations. Each defaults to "nothing", so a model that needs
     # none of them states nothing.
-    spec_checks: Tuple[Callable[[WorldModelSpec], None], ...] = ()
+    spec_checks: Tuple[Callable[[ArchSpec], None], ...] = ()
     """Validate the spec before core allocation or when accepting an injected core."""
+    batch_source: Optional[Callable[..., Mapping[str, Any]]] = None
+    """Optional prepared-batch adapter ``fn(batch, *, spec, device) -> mapping``."""
     batch_checks: Tuple[Callable[[Mapping[str, Any]], Any], ...] = ()
     """Checks on the encoded batch, run at the end of ``encode_batch``."""
     metric_aliases: Mapping[str, str] = {}
@@ -550,14 +556,35 @@ class ArchModelBase(nn.Module, ABC):
         """Use the final unshard precision for internally encoded inputs."""
         self._dtype = dtype
 
-    def _apply_registered(self, fn) -> None:
+    def _apply_registered(self, fn: Callable[[Tensor], Tensor]) -> None:
         pinned_dtypes = self.tower_dtypes or {}
+        pinned_modules = {}
+        for pattern, dtype in self.module_dtypes.items():
+            matched = [(name, module) for name, module in self.named_modules() if fnmatchcase(name, pattern)]
+            if not matched:
+                raise ValueError(f"module_dtypes pattern {pattern!r} matched no module")
+            for name, module in matched:
+                if not name or any(
+                    name == parent or name.startswith(parent + ".") or parent.startswith(name + ".")
+                    for parent in pinned_modules
+                ):
+                    raise ValueError(f"module_dtypes patterns overlap at {name!r}")
+                if any(name == tower or name.startswith(tower + ".") for tower in pinned_dtypes):
+                    raise ValueError(f"module_dtypes pattern {pattern!r} overlaps a pinned tower")
+                pinned_modules[name] = (module, dtype)
         pinned_towers = {
             tower_name: self._modules.pop(tower_name)
             for tower_name in pinned_dtypes if tower_name in self._modules
         }
+        for name in pinned_modules:
+            parent, _, leaf = name.rpartition(".")
+            self.get_submodule(parent)._modules[leaf] = None
         try:
             super()._apply(fn)
+            for module, dtype in pinned_modules.values():
+                module._apply(lambda tensor, dtype=dtype: tensor.to(
+                    device=fn(tensor.new_empty(0)).device,
+                    dtype=dtype if tensor.is_floating_point() else tensor.dtype))
             for tower_name, tower_dtype in pinned_dtypes.items():
                 tower = pinned_towers.get(tower_name, self._rank_local_towers.get(tower_name))
                 if tower is None:
@@ -570,6 +597,9 @@ class ArchModelBase(nn.Module, ABC):
 
                 tower._apply(move)
         finally:
+            for name, (module, _) in pinned_modules.items():
+                parent, _, leaf = name.rpartition(".")
+                self.get_submodule(parent)._modules[leaf] = module
             self._modules.update(pinned_towers)
 
     def train(self, mode: bool = True) -> "ArchModelBase":
@@ -606,7 +636,7 @@ class ArchModelBase(nn.Module, ABC):
         return metrics
 
     @property
-    def spec(self) -> WorldModelSpec:
+    def spec(self) -> ArchSpec:
         """The built spec. Single source for geometry, conditions and losses."""
         return self.core.spec
 
@@ -615,7 +645,7 @@ class ArchModelBase(nn.Module, ABC):
         return self._rank_local_towers.get(name)
 
     @classmethod
-    def build_core(cls, spec: WorldModelSpec, *, config: Optional[ArchModelConfig] = None) -> ArchCore:
+    def build_core(cls, spec: ArchSpec, *, config: Optional[ArchModelConfig] = None) -> ArchCore:
         """Assemble the core for one built spec via ``core_cls.from_spec``.
 
         Runs ``spec_checks`` first, then forwards ``core_options`` with the
@@ -639,12 +669,12 @@ class ArchModelBase(nn.Module, ABC):
         return cls.core_cls.from_spec(spec, **options)
 
     @classmethod
-    def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
+    def _tower_sources_for(cls, spec: ArchSpec) -> Mapping[str, TowerSource]:
         """Resolve the family's tower bindings for this model instance."""
         return cls.tower_sources
 
     @classmethod
-    def build_towers(cls, cfg: ArchModelConfig, spec: WorldModelSpec) -> Dict[str, Optional[nn.Module]]:
+    def build_towers(cls, cfg: ArchModelConfig, spec: ArchSpec) -> Dict[str, Optional[nn.Module]]:
         """Build each declared frozen encoder once, allowing explicit module injection in tests."""
         sources = cls._tower_sources_for(spec)
         # Validate the whole binding before any constructor loads weights.
@@ -677,7 +707,7 @@ class ArchModelBase(nn.Module, ABC):
         return cls._instantiate_towers(cfg, spec, sources, paths=paths)
 
     @classmethod
-    def _instantiate_towers(cls, cfg: ArchModelConfig, spec: WorldModelSpec,
+    def _instantiate_towers(cls, cfg: ArchModelConfig, spec: ArchSpec,
                             sources: Mapping[str, TowerSource], *,
                             paths: Mapping[str, str]) -> Dict[str, Optional[nn.Module]]:
         """Resolve all constructor arguments before loading any of the requested towers."""
@@ -699,7 +729,7 @@ class ArchModelBase(nn.Module, ABC):
 
     @classmethod
     def _plan_tower(cls, name: str, source: TowerSource, cfg: ArchModelConfig,
-                    spec: WorldModelSpec, path: Optional[str]) -> Optional[Tuple[Spec, Dict[str, Any]]]:
+                    spec: ArchSpec, path: Optional[str]) -> Optional[Tuple[Spec, Dict[str, Any]]]:
         encoder = source.declared_in(spec)
         if encoder is None and source.required:
             raise ValueError(
@@ -854,8 +884,8 @@ class ArchModelBase(nn.Module, ABC):
         Args:
             path: Checkpoint written by the upstream implementation: a
                 ``torch.save`` file, a ``.safetensors`` file, or a directory
-                (or its ``transformer/`` subdirectory) of sharded safetensors
-                listed by one ``*.safetensors.index.json``.
+                (or its ``transformer/`` subdirectory) containing ``model.safetensors``
+                or sharded safetensors listed by one ``*.safetensors.index.json``.
             device: Optional device to move the model to afterwards.
 
         Returns:
@@ -895,6 +925,9 @@ def _read_checkpoint(path: str) -> Any:
             return load_file(str(root))
         directory = root / "transformer" if (root / "transformer").is_dir() else root
         indexes = sorted(directory.glob("*.safetensors.index.json"))
+        single_file = directory / "model.safetensors"
+        if not indexes and single_file.is_file():
+            return load_file(str(single_file))
         if len(indexes) != 1:
             raise FileNotFoundError(f"expected one *.safetensors.index.json in {directory}, found {len(indexes)}")
         weight_map = json.loads(indexes[0].read_text(encoding="utf-8"))["weight_map"]

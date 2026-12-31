@@ -1,11 +1,11 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""L3 loss protocols: the contracts ``WorldModel`` computes losses through.
+"""L3 loss protocols: the contracts ``StreamCore`` computes losses through.
 
-``WorldModel`` only ever calls these four interfaces, so a new kind of loss
+``StreamCore`` only ever calls these four interfaces, so a new kind of loss
 (self-distillation, classification, a custom reduction) is one class that
-implements one of them; nothing in ``factory/world_model.py`` changes. The
+implements one of them; nothing in ``factory/stream_core.py`` changes. The
 implementations and the ``LossSpec`` declaration live in ``losses/loss.py``;
 the timestep-dependent ones in ``diffusion/loss.py``.
 
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from .loss import LossSpec
     from ..diffusion.timesteps import TimestepSampler
     from ..geometry.layout import TokenLayout
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 __all__ = [
     "GateInputs", "LossGate", "LossMaskBuilder", "LossObjective",
@@ -46,7 +46,7 @@ __all__ = [
 class SpecCheckable(Protocol):
     """Optional construction-time spec check implemented by targets or gates."""
 
-    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+    def check(self, spec: ArchSpec, *, loss: str) -> None:
         ...
 
 
@@ -213,7 +213,7 @@ class LossMaskBuilder(Protocol):
 
     @property
     def batch_keys(self) -> tuple[str, ...]:
-        """Batch keys the shell should forward into ``WorldModel`` when present."""
+        """Batch keys the shell should forward into ``StreamCore`` when present."""
         ...
 
     def valid(self, batch: Mapping[str, Any], raw: Tensor, *, stream: str,
@@ -263,7 +263,7 @@ class LossGate(ABC):
     @property
     @abstractmethod
     def batch_keys(self) -> tuple[str, ...]:
-        """Batch keys the shell should forward into ``WorldModel`` when present."""
+        """Batch keys the shell should forward into ``StreamCore`` when present."""
         ...
 
     @abstractmethod
@@ -303,13 +303,13 @@ class TimestepWeight(ABC):
 class TargetBuilder(Protocol):
     """Builds a derived supervision target from clean stream tensors (Lane C).
 
-    Called by ``WorldModel.add_noise`` with the batch, the (value-masked) clean
-    stream tensors, and the active ``WorldModelSpec`` so derived targets such as
+    Called by ``StreamCore.add_noise`` with the batch, the (value-masked) clean
+    stream tensors, and the active ``ArchSpec`` so derived targets such as
     inter-frame deltas live on ``LossSpec.target_fn`` rather than in a
-    ``WorldModel`` subclass.
+    ``StreamCore`` subclass.
     """
 
     def __call__(self, batch: Mapping[str, Any], clean_streams: Mapping[str, Tensor],
-                 spec: WorldModelSpec) -> Tensor:
+                 spec: ArchSpec) -> Tensor:
         """Return the supervision target tensor for one ``LossSpec``."""
         ...

@@ -11,5 +11,9 @@ shell owns. ``factory/<model_name>/`` then adds only its registry key, its
 """
 
 from .video_stream import VideoStreamFamilyBase, VideoStreamFamilyConfig
+from .vlm_stream import VlmStreamFamilyBase, VlmStreamFamilyConfig
+from .vlm_tower_dit import VlmTowerDitFamilyBase, VlmTowerDitFamilyConfig
 
-__all__ = ["VideoStreamFamilyBase", "VideoStreamFamilyConfig"]
+__all__ = ["VideoStreamFamilyBase", "VideoStreamFamilyConfig",
+           "VlmStreamFamilyBase", "VlmStreamFamilyConfig",
+           "VlmTowerDitFamilyBase", "VlmTowerDitFamilyConfig"]
