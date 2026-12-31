@@ -119,3 +119,5 @@ Measured runs and worker-count sweeps: [LIBERO](../../../docs/source/embodied_tu
 ## Model Interface
 
 LoongForge model servers share a `predict_action(images, instructions, state=None, dataset_stats=None)` interface instead of a bespoke policy adapter per model. Client-side payload assembly lives in the per-model `PayloadBuilder`; env-side action decoding lives in the `ActionDecoder`; normalization stays inside the model's `predict_action()`. Architecture and protocol: the [evaluation protocol](../../../docs/source/embodied_tutorial/eval_docs/eval_protocol.md). Step-by-step integration checklist: the [model integration guide](../../../docs/source/embodied_tutorial/eval_docs/model_integration.md).
+
+For dual-system VLA checkpoints supported by [DuoRT](https://github.com/duort-project/duort) (`pi05`, `gr00tn1d7`, `xvla`, `lingbot_vla_v2`), set `model.backend: duort` and point `server.python` to an environment with `duort` installed to serve single-GPU or parallel batched evaluation (`server.batching`) through DuoRT's CUDA-Graph / FP8 runtime (`server.duort_precision: auto | bf16 | fp8`).
