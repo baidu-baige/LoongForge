@@ -13,6 +13,7 @@ to N=1 instead of taking a separate code path.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TYPE_CHECKING
 
@@ -166,7 +167,8 @@ class StreamModule(Protocol):
 
     def prepare(self, x: Tensor, *,
                 timestep: Tensor | None = None,
-                conditions: ConditionBus | None = None) -> StreamState:
+                conditions: ConditionBus | None = None,
+                sample: Mapping[str, Any] | None = None) -> StreamState:
         """Turn the raw input tensor into this stream's layer-0 state.
 
         Called once per forward pass.
@@ -196,6 +198,12 @@ class StreamModule(Protocol):
                 ``extras`` is cheaper than reprojecting per layer, and it
                 keeps the ``pre_attn`` / ``post_attn`` signatures independent
                 of how many conditions exist.
+            sample: The whole batch of this step, for a stream whose
+                ``prepare`` reads per-sample metadata or several batch keys
+                the spec does not declare as the stream's single raw tensor
+                (a VLM's ``input_ids`` and pixel values, for example). None
+                when no batch is available; streams that only need ``x``
+                ignore it.
 
         Returns:
             A ``StreamState`` whose ``hidden`` is ``[B, L, residual_width]``,

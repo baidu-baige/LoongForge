@@ -153,7 +153,7 @@ that folds a type embedding into a bias, where `W x + (b + e)` against
 
 The new side is uniform: call `engine.run` with
 `captures={name: tuple(range(num_layers))}` for every stream. Call the engine
-directly rather than `WorldModel.forward`, because the harness needs its own
+directly rather than `StreamCore.forward`, because the harness needs its own
 `[B]` timesteps and all layers, while `spec.captures()` requests only the layers
 some head declared (`test_composable_vpp2_parity.py:248-273`).
 

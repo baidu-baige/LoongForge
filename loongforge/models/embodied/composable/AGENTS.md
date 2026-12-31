@@ -6,7 +6,7 @@ them together with the repository-root `AGENTS.md`. The Chinese version is
 
 The goal: **a model is a spec.** A provider function assembles the model from
 existing components, `modeling.py` declares a class with attributes only, and
-every world-action model (WAM) runs through the one `WorldModel` core. When a
+every world-action model (WAM) runs through the one `StreamCore` core. When a
 model needs something no component does yet, the new code goes into the layer
 that owns it, as a generic component the spec can select. It never goes into
 the model package as a custom `nn.Module` or as an overridden method.
@@ -20,15 +20,15 @@ the model package as a custom `nn.Module` or as an overridden method.
 | L2 streams | `streams/` | `StreamSpec`, `ConditionSpec`, engine, blocks, towers, batch sources, per-step layouts, fused kernels | new block in `blocks/`, new `BatchSource` in `sources.py`, new kernel in `kernels/` |
 | L3 supervision | `losses/`, `diffusion/` | `LossSpec` and its parts; timesteps, schedules, noising, stepping | new `LossObjective` / `Reducer` / `TimestepDistribution` |
 | L4 heads | `heads/` | `HeadSpec`, output heads, `HiddenStateRef` | new head class |
-| config | `spec/` | `Spec` + `build`, provider registry, `WorldModelSpec`, `pairs`, `DeclaresBatchInputs` | nothing per model |
-| assembly | `factory/` | `ArchModelBase`, `WorldModel`, families, model packages | one package per model |
+| config | `spec/` | `Spec` + `build`, provider registry, `ArchSpec`, `pairs`, `DeclaresBatchInputs` | nothing per model |
+| assembly | `factory/` | `ArchModelBase`, `StreamCore`, families, model packages | one package per model |
 
 ## 2. Model package layout
 
 ```
 factory/<model>/
 ├── __init__.py     imports spec (registers the provider), re-exports the public names
-├── spec.py         @register_provider(MODEL_TYPE): returns a WorldModelSpec
+├── spec.py         @register_provider(MODEL_TYPE): returns an ArchSpec
 ├── config.py       ArchModelConfig subclass; provider_kwargs() picks the provider arguments
 ├── modeling.py     @register_model: the model class, class attributes only
 ├── transfer.py     checkpoint rename table (*_to_arch)
@@ -64,6 +64,8 @@ code lives in `transfer.py` or `preprocess.py`, never in `modeling.py`.
 | `tower_config_fields` | `ArchModelBase` | `tower name -> {constructor kwarg -> config field}` |
 | `frozen_streams`, `active_streams` | `ArchModelBase` | streams to freeze or train |
 | `spec_checks` | `ArchModelBase` | `fn(spec)`, run before the core is built |
+| `module_dtypes` | `ArchModelBase` | trainable module path patterns whose dtype stays pinned |
+| `batch_source` | `ArchModelBase` | optional prepared-batch adapter before family stream readers |
 | `batch_checks` | `ArchModelBase` | `fn(batch)`, run at the end of `encode_batch` |
 | `metric_aliases`, `zero_metrics` | `ArchModelBase` | metric renames and constant-zero metrics |
 | `split_sources`, `split_transfer`, `preserved_module_paths` | `SplitCheckpointMixin` | split warm start |
@@ -82,15 +84,20 @@ constructor parameter (`WanVideoStream` takes `patch_embed`, `rope_fn`,
 `norm_cls`, `packed`, ...), then pass that parameter from the spec. Changing a
 block must leave the `nn.Module` attribute names alone (INV-3).
 
-### C3. Every WAM uses `VideoStreamFamilyBase` and `WorldModel`
+### C3. Every WAM uses `VideoStreamFamilyBase` and `StreamCore`
 
 A WAM model class inherits `VideoStreamFamilyBase`. That class is the WAM
-shell: it binds `core_cls = WorldModel` and the joint-attention engine. A
+shell: it binds `core_cls = StreamCore` and the joint-attention engine. A
 model does not rebind `core_cls`, does not add a shell class between itself
 and the family base, and does not build its core outside
-`WorldModel.from_spec`. A topology the family cannot run needs a new family
+`StreamCore.from_spec`. A topology the family cannot run needs a new family
 under `factory/families/`; that is a design change to agree on first, not
 part of adding a model.
+
+Families outside the WAM stack (`VlmStreamFamilyBase` in
+`families/vlm_stream.py`) are not held to `StreamCore`: a family base binds
+whatever `core_cls` its topology needs. A model class still never rebinds
+`core_cls` itself; it inherits the family base's choice.
 
 ### C4. Every sub-function is a spec entry
 
@@ -106,16 +113,16 @@ component. Look the need up in this table before writing code.
 | which pixel frames a source encodes | `LatentClips.frames`, `ImageFeatures.frames` (`FrameSelector`) | `FirstFrame`, `vpp2.Vpp2ConditionFrames` |
 | frozen encoder | `StreamSpec.source_encoder`, `ConditionSpec.source_encoder` / `source_encoder_stream` / `source_cache` | `build_wan_vae`, `build_wan_clip`, `CachedSourceRows` |
 | condition injection | `ConditionSpec(kind, encoder, value_mask, ...)` | `InjectionKind.{CROSS_ATTENTION, ADD_TO_MODULATION, CONCAT_TOKENS, CHANNEL_CONCAT, APPEND_TO_SLOT}`, `FeaturePadMask` |
-| structural visibility | `WorldModelSpec.visibility` | rules `same_stream`, `stream_edge`, `label_edge`, `frame_causal`, `chunk_causal`, `same_sample`, `noise_gate`, ... combined with `&`, `\|`, `~` |
-| per-sample padding masks | `WorldModelSpec.attention_masks`, `ConditionSpec.mask_key` | `AttentionMaskBuilder` implementations |
+| structural visibility | `ArchSpec.visibility` | rules `same_stream`, `stream_edge`, `label_edge`, `frame_causal`, `chunk_causal`, `same_sample`, `noise_gate`, ... combined with `&`, `\|`, `~` |
+| per-sample padding masks | `ArchSpec.attention_masks`, `ConditionSpec.mask_key` | `AttentionMaskBuilder` implementations |
 | token labels, layout, per-step layout | `token_labels`, `layout_transform`, `step_layout` | `streams.step_layout.ChunkWindowLayout` |
-| fused kernel (C9) | block parameters `qk_norm_cls`, `rope_apply_fn`; `WorldModelSpec.flex_kernel` | `streams.kernels.{te_rms_norm, triton_rope_pair, block64_flex}` |
+| fused kernel (C9) | block parameters `qk_norm_cls`, `rope_apply_fn`; `ArchSpec.flex_kernel` | `streams.kernels.{te_rms_norm, triton_rope_pair, block64_flex}` |
 | timesteps | `DiffusionSpec.timesteps -> TimestepSampler(distribution, broadcast, rng)` | `UniformShift`, `LogitNormal`, `BetaDist`, `Constant`, `ShiftedGrid` |
 | noise schedule, per-stream noising | `DiffusionSpec.schedule`, `stream_noising` | `RectifiedFlow`, `ConstantSigma`, `StreamNoising`, `ConditionCopy` |
 | inference stepping | `DiffusionSpec.solver`, `sampling_gate` | `EulerSampler`, `UniformSteps` |
 | output head | `HeadSpec(impl=Spec(...), source=HiddenStateRef(...))` | `LinearHead`, `NormLinearHead`, `PatchFlowHead`, `IdentityHead` |
 | loss | `LossSpec(objective, reducer, weight_of, gate, loss_mask, target_fn, ramp)` | `MeanSquaredError`, `TokenMeanSquaredError`, `CosineDistance`, `SampleMean`, `MaskedMean`, `FrameMean`, `PooledMaskedMean`, `Bsmntw`, `GridWeight`, `TimestepThresholdGate`, `BatchGate`, `FrameDeltaTarget`, `WeightRamp` |
-| loss mask per stream | `WorldModelSpec.loss_masks` | `LossMaskSpec`, `VideoLossMask` |
+| loss mask per stream | `ArchSpec.loss_masks` | `LossMaskSpec`, `VideoLossMask` |
 | extra batch keys a component reads | the component implements `DeclaresBatchInputs` | the shell forwards every declared key |
 | invariants across the spec or the batch | `spec_checks`, `batch_checks` (C1) | `vpp2.validate_vpp2_action_spec`, `vpp2.REQUIRE_CONTEXT_MASK` |
 
@@ -142,7 +149,7 @@ When no component fits, add one to the owning layer:
   and `heads` may import all three. `diffusion` may import `losses`;
   `losses` never imports `diffusion` at runtime.
 - Layer packages may import the mechanism modules of `spec/` (`core`,
-  `pairs`, `batch_inputs`). They import `spec.world` only under
+  `pairs`, `batch_inputs`). They import `spec.arch` only under
   `TYPE_CHECKING`, and they never import `factory/`.
 - A model package imports layers, `spec/` and its own family. It never
   imports another model package. Code two models share moves down into a
@@ -151,7 +158,7 @@ When no component fits, add one to the owning layer:
 ### C6. Shared code holds no model names
 
 Code under the layer packages, `spec/`, `factory/base.py`,
-`factory/world_model.py` and `factory/families/` does not branch on a stream,
+`factory/stream_core.py` and `factory/families/` does not branch on a stream,
 condition or tower name, or on `model_type`. Names reach that code from the
 spec or from a class-attribute declaration. The family's `tower_sources`
 table and the family spec builder (`video_stream_specs.py`) are such
@@ -194,7 +201,7 @@ declarations. A component field may default to a sample key
   the portable code it replaces. A block takes it as a constructor parameter
   (`qk_norm_cls`, `rope_apply_fn`) whose default is the portable
   implementation. The FlexAttention kernel is the spec field
-  `WorldModelSpec.flex_kernel`, which `WorldModel.from_spec` hands to the
+  `ArchSpec.flex_kernel`, which `StreamCore.from_spec` hands to the
   engine; it is not set through `core_options["engine_options"]`.
 - `forward` never picks a kernel by reading a config flag, an environment
   variable or an import probe. When users choose between the fused and the
@@ -242,11 +249,12 @@ declarations. A component field may default to a sample key
   set of blocks (LingBot-VA). The four shipped models all have two
   streams, so a truly single-stream spec needs its own shell test first.
 - **VLM inside the core** (pi05 style, "VLM-as-a-stream" in
-  `factory/base.py`). The VLM's weights live in `core.blocks`, and the shell
-  produces image and text tokens instead of latents. This is a new family,
-  agreed as a design change before any model package is written.
-- **Frozen VLM outside the core** ("VLM-as-a-tower"). One more
-  `tower_sources` entry plus a condition `source_encoder`; no new concept.
+  `factory/base.py`): covered by its own family, `VlmStreamFamilyBase` in
+  `families/vlm_stream.py`, not by `VideoStreamFamilyBase`.
+- **Frozen VLM outside the core** ("VLM-as-a-tower"). For a single diffusion
+  stream with alternating cross/self attention, use `VlmTowerDitFamilyBase`
+  and `VlmTowerDitCore`. Bind the tower via `tower_sources` and the
+  condition's `source_encoder`. Only cross layers consume the tower masks.
 
 ## 6. Checks before you finish
 

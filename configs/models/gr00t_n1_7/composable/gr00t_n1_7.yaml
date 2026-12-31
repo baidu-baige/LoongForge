@@ -1,0 +1,37 @@
+# GR00T-N1.7 training with a frozen tower. The action checkpoint is loaded separately.
+model:
+  model_name: nvidia/Cosmos-Reason2-2B
+  base_model_path: nvidia/GR00T-N1.7-3B
+  select_layer: 16
+  tune_top_llm_layers: 0
+  geometry:
+    action_dim: 132
+    action_horizon: 40
+  max_state_dim: 132
+  max_num_embodiments: 32
+  max_seq_len: 1024
+  hidden_size: 1024
+  input_embedding_dim: 1536
+  backbone_embedding_dim: 2048
+  attend_text_every_n_blocks: 2
+  state_dropout_prob: 0.2
+  attn_dropout: 0.2
+  num_timestep_buckets: 1000
+  streams:
+    action:
+      num_heads: 32
+      num_layers: 32
+    vl:
+      num_heads: 32
+      num_layers: 4
+  diffusion:
+    action:
+      alpha: 1.5
+      beta: 1.0
+      scale: 0.999
+
+data:
+  embodiment_tag: new_embodiment
+  preprocess_action_horizon: 16
+  shortest_image_edge: 256
+  crop_fraction: 0.95

@@ -51,3 +51,14 @@ class GrootN1d7DataConfig:
 
     use_image_transform: bool = False
     use_action_transform: bool = False
+
+
+def data_policy_config(model_cfg: Any) -> Any:
+    """Use the composable geometry directly; defer legacy imports until the data package is ready."""
+    from loongforge.models.embodied.composable.factory.gr00t_n1_7.config import Gr00tN1d7ArchConfig
+
+    if isinstance(model_cfg, Gr00tN1d7ArchConfig):
+        return model_cfg
+    from loongforge.models.embodied.gr00t_n1_7.model_configuration_gr00t_n1_7 import GrootN1d7Config
+
+    return GrootN1d7Config.from_config(model_cfg)

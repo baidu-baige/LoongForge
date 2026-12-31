@@ -33,8 +33,10 @@ from loongforge.models.embodied.composable.geometry.layout import TokenLayout
 from loongforge.models.embodied.composable.geometry.spec import GeometrySpec
 from loongforge.models.embodied.composable.losses.broadcast import BroadcastSpec
 from loongforge.models.embodied.composable.losses.loss import (
-    CosineDistance, LossMaskSpec, LossSpec, MeanSquaredError, TokenMeanSquaredError,
+    ActionDimMaskedMSE, CosineDistance, LossMaskSpec, LossSpec, MaskedElementMSE, MaskedMean,
+    MeanSquaredError, TokenMeanSquaredError,
 )
+from loongforge.models.embodied.composable.losses.protocols import ReduceInputs
 
 CPU = torch.device("cpu")
 N = 4096
@@ -64,6 +66,8 @@ def small_layout() -> TokenLayout:
     UniformShift(), UniformShift(shift=3.0), UniformShift(shift=5.0),
     LogitNormal(), LogitNormal(mean=-0.5, std=1.5),
     BetaDist(), BetaDist(alpha=0.5, beta=2.0),
+    BetaDist(alpha=1.5, beta=1.0, scale=0.999, offset=0.001),
+    BetaDist(alpha=1.5, beta=1.0, one_minus=True, scale=0.999),
     Constant(), Constant(value=1.0),
 ])
 def test_every_distribution_lands_in_the_unit_interval(dist):
@@ -115,7 +119,9 @@ def test_constant_is_the_no_noise_declaration():
 @pytest.mark.parametrize("bad", [
     (UniformShift, {"shift": 0.0}), (LogitNormal, {"std": 0.0}),
     (BetaDist, {"alpha": 0.0}), (BetaDist, {"beta": -1.0}),
-    (BetaDist, {"eps": 0.0}), (Constant, {"value": 1.5}),
+    (BetaDist, {"eps": 0.0}), (BetaDist, {"scale": 0.0}),
+    (BetaDist, {"offset": -0.1}), (BetaDist, {"scale": 1.0, "offset": 0.01}),
+    (Constant, {"value": 1.5}),
 ])
 def test_distribution_parameters_are_validated_at_construction(bad):
     """Degenerate distribution parameters are rejected when the object is built,
@@ -123,6 +129,23 @@ def test_distribution_parameters_are_validated_at_construction(bad):
     cls, kwargs = bad
     with pytest.raises(ValueError):
         cls(**kwargs)
+
+
+def test_beta_dist_affine_and_one_minus_match_the_legacy_formulas():
+    """pi05 draws ``Beta(1.5, 1) * 0.999 + 0.001`` and gr00t
+    ``(1 - Beta(1.5, 1)) * 0.999``. Both reuse the same draw, so seeding twice
+    must give exact equality with the explicit formula."""
+    shape = (N,)
+    torch.manual_seed(7)
+    base = BetaDist(alpha=1.5, beta=1.0).sample(shape, device=CPU, dtype=torch.float32)
+    torch.manual_seed(7)
+    pi05 = BetaDist(alpha=1.5, beta=1.0, scale=0.999, offset=0.001).sample(
+        shape, device=CPU, dtype=torch.float32)
+    torch.manual_seed(7)
+    gr00t = BetaDist(alpha=1.5, beta=1.0, one_minus=True, scale=0.999).sample(
+        shape, device=CPU, dtype=torch.float32)
+    assert torch.equal(pi05, base * 0.999 + 0.001)
+    assert torch.equal(gr00t, (1.0 - base) * 0.999)
 
 
 def test_sampler_axis_sizes_must_match_the_broadcast_axes():
@@ -167,6 +190,27 @@ def test_rectified_flow_is_the_straight_line():
     clean, noise = torch.zeros(1, 3), torch.ones(1, 3)
     half = flow.add_noise(clean, noise, torch.full((1, 1), 0.5))
     assert torch.allclose(half, torch.full((1, 3), 0.5))
+
+
+def test_reversed_rectified_flow_uses_the_clean_weight_as_t():
+    """gr00t's convention: t is the clean weight, so ``x_t = t*clean +
+    (1-t)*noise``, the target flips to ``clean - noise`` and ``sigma(t) = 1 - t``."""
+    flow = RectifiedFlow(velocity_sign=-1)
+    clean = torch.randn(2, 5)
+    noise = torch.randn(2, 5)
+    t = torch.rand(2, 1)
+    assert torch.allclose(flow.add_noise(clean, noise, t), t * clean + (1.0 - t) * noise)
+    assert torch.allclose(flow.target(clean, noise, t), clean - noise)
+    assert torch.allclose(flow.sigma(t), 1.0 - t)
+    assert torch.allclose(flow.add_noise(clean, noise, torch.zeros(2, 1)), noise)
+    assert torch.allclose(flow.add_noise(clean, noise, torch.ones(2, 1)), clean)
+    # Default stays the noise-weight convention
+    default = RectifiedFlow()
+    assert torch.equal(default.add_noise(clean, noise, t), (1.0 - t) * clean + t * noise)
+    assert torch.equal(default.target(clean, noise, t), noise - clean)
+    for bad in (0, 2, True):
+        with pytest.raises(ValueError, match="velocity_sign must be 1 or -1"):
+            RectifiedFlow(velocity_sign=bad)
 
 
 def test_constant_sigma_zero_is_the_identity():
@@ -299,6 +343,63 @@ def test_mean_squared_error_is_independent_of_element_count():
     large = mse(torch.ones(2, 4000), torch.zeros(2, 4000))
     assert torch.allclose(small, torch.ones(2))
     assert torch.allclose(large, torch.ones(2))
+
+
+def test_action_dim_masked_mse_matches_the_pi05_legacy_slice():
+    """pi05 pads the action width to 32 and averages only the first 7 channels:
+    ``loss_map[:, :, :action_dim].mean()``."""
+    pred, target = torch.randn(2, 10, 32), torch.randn(2, 10, 32)
+    objective = ActionDimMaskedMSE(action_dim=7)
+    expected = (pred.float() - target.float()).square()[:, :, :7].mean(dim=(1, 2))
+    assert torch.allclose(objective(pred, target), expected)
+    assert objective.unreduced(pred, target).shape == (2, 10, 7)
+    with pytest.raises(ValueError, match="fewer than 33 elements"):
+        ActionDimMaskedMSE(action_dim=33)(pred, target)
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="must be a positive int"):
+            ActionDimMaskedMSE(action_dim=bad)
+    with pytest.raises(ValueError, match="has no masked reduction"):
+        objective(pred, target, valid_mask=torch.ones(2, 10, 32, dtype=torch.bool))
+
+
+def test_masked_element_mse_divides_by_the_masked_count_plus_eps():
+    """With a per-element mask the per-sample value is
+    ``sum(error[mask]) / (mask.sum() + eps)``, matching gr00t's masked action loss."""
+    pred, target = torch.randn(2, 6, 4), torch.randn(2, 6, 4)
+    mask = torch.rand(2, 6, 4) > 0.3
+    objective = MaskedElementMSE(eps=1e-6)
+    error = (pred.float() - target.float()).square()
+    expected = (error * mask).flatten(1).sum(dim=1) / (mask.flatten(1).sum(dim=1) + 1e-6)
+    assert torch.allclose(objective(pred, target, valid_mask=mask), expected)
+    # Without a mask it degenerates to plain MSE
+    assert torch.allclose(objective(pred, target), error.flatten(1).mean(dim=1))
+    with pytest.raises(ValueError, match="must match the elementwise error shape"):
+        objective(pred, target, valid_mask=torch.ones(2, 6, 1, dtype=torch.bool))
+    with pytest.raises(ValueError, match="must be positive"):
+        MaskedElementMSE(eps=0.0)
+
+
+def test_masked_mean_eps_matches_the_gr00t_global_denominator():
+    """gr00t normalizes over the whole batch: ``action_loss.sum() /
+    (action_mask.sum() + 1e-6)``, which differs from per-sample denominators when
+    valid counts vary. ``MaskedMean(eps=1e-6)`` reproduces it exactly."""
+    pred, target = torch.randn(3, 6, 4), torch.randn(3, 6, 4)
+    mask = torch.zeros(3, 6, 4, dtype=torch.bool)
+    mask[0, :4] = True
+    mask[1, :1] = True
+    mask[2, :6] = True
+    inputs = ReduceInputs(prediction=pred, target=target, valid_mask=mask)
+    error = (pred.float() - target.float()).square()
+    legacy = (error * mask).sum() / (mask.sum() + 1e-6)
+    reduced = MaskedMean(eps=1e-6)(MaskedElementMSE(), inputs)
+    assert torch.allclose(reduced, legacy)
+    # Default eps=None keeps the clamped count denominator bit-identical
+    default = MaskedMean()(MaskedElementMSE(), inputs)
+    assert torch.allclose(default, (error * mask).sum() / mask.sum().clamp(min=1.0))
+    with pytest.raises(ValueError, match="must be positive"):
+        MaskedMean(eps=0.0)
+    with pytest.raises(ValueError, match="must be positive"):
+        MaskedMean(eps=True)
 
 
 def test_cosine_distance_is_scale_invariant_and_mse_is_not():

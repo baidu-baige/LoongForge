@@ -54,15 +54,15 @@ import torch
 
 from loongforge.models.embodied.composable.factory import (PROPRIO_PAYLOAD_KEY,
                                                     vpp2_to_arch)
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.conditions import materialize_conditions
 from loongforge.models.embodied.composable.streams.engine import EngineOutput
 
 from composable_parity import (assert_identical, assert_same_mask, condition_frames,
                          structural_mask)
 from test_composable_blocks import BATCH, tiny_spec
-from test_composable_world_model import world
+from test_composable_stream_core import world
 
 
 def _vpp2_root() -> Path:
@@ -134,7 +134,7 @@ class Legacy:
                 PROPRIO_PAYLOAD_KEY: self.proprio.state_dict()}
 
 
-def build_legacy(spec: WorldModelSpec) -> Legacy:
+def build_legacy(spec: ArchSpec) -> Legacy:
     """Construct the VPP2 modules from the same numbers as ``spec``.
 
     Every scalar is read off the spec rather than written twice. Two sets of
@@ -184,8 +184,8 @@ class Sides:
     directly instead of going through ``sample_timesteps``.
     """
 
-    spec: WorldModelSpec
-    model: WorldModel
+    spec: ArchSpec
+    model: StreamCore
     legacy: Legacy
     batch: dict[str, torch.Tensor]
     video_timestep: torch.Tensor
@@ -261,7 +261,7 @@ def _run_new(sides: Sides, text_valid: torch.Tensor) -> tuple[Any, ...]:
     """Run this architecture: bus, both ``prepare``s, the engine, the heads.
 
     ``engine.run`` is called directly rather than through
-    ``WorldModel.forward`` for two reasons: the timesteps have to be the
+    ``StreamCore.forward`` for two reasons: the timesteps have to be the
     ``[B]`` ones this fixture chose, and every joint layer has to be captured,
     while ``spec.captures()`` requests only the layers some head declared.
     """
@@ -579,7 +579,7 @@ def test_an_all_valid_text_mask_also_matches_and_gives_a_different_answer(
 MASK_MODE = "bidirectional"
 
 
-def legacy_structural(spec: WorldModelSpec) -> torch.Tensor:
+def legacy_structural(spec: ArchSpec) -> torch.Tensor:
     """Build the ``[S, S]`` matrix VPP2 itself would attend under.
 
     ``_build_mot_attention_mask`` is called unbound on a stand-in, because the

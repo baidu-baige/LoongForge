@@ -57,6 +57,7 @@ class Pi05PreparedBatch(PreparedBatch):
 
 
 @register_preprocessor("pi05")
+@register_preprocessor("pi05_composable")
 class Pi05Preprocessor(BasePreprocessor):
     """DataLoader collate_fn for PaliGemmaPi05.
 

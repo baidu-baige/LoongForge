@@ -116,7 +116,7 @@ def condition_phases(layout: TokenLayout, *, condition_frames: int,
 
 def phase_labels(*, condition_frames: int, anchor_frames: int = 0
                  ) -> Callable[[TokenLayout], Mapping[str, Tensor]]:
-    """Bind the phase parameters into a ``WorldModelSpec.token_labels`` hook.
+    """Bind the phase parameters into an ``ArchSpec.token_labels`` hook.
 
     A provider cannot build the label itself: the label is per token, so it
     needs the layout, which only exists after ``from_geometry``. Returning the

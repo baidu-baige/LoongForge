@@ -13,7 +13,7 @@ from ..base import RenameRules, remap_state_dict
 from ..families.video_stream_transfer import VIDEO_STREAM_RENAME_RULES, attach_proprio
 
 if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = ["FUTURE_DELTA_QUERY_PREFIX", "INTERNW0_DELTA_REJECTED",
            "INTERNW0_DELTA_RENAME_RULES", "internw0_delta_to_arch"]
@@ -54,9 +54,9 @@ INTERNW0_DELTA_REJECTED: dict[str, str] = {
 
 
 def internw0_delta_to_arch(payload: Mapping[str, Any], *, action_vlm: bool | None = None,
-                           target_spec: WorldModelSpec | None = None,
+                           target_spec: ArchSpec | None = None,
                            drop: Iterable[str] = ()) -> dict[str, Any]:
-    """Map an InternW0-Delta checkpoint onto ``WorldModel.state_dict()`` keys.
+    """Map an InternW0-Delta checkpoint onto ``StreamCore.state_dict()`` keys.
 
     ``payload`` may be the whole checkpoint written by
     ``save_wam_checkpoint`` (``wam/training/checkpoint.py:9-25``) or the

@@ -142,11 +142,20 @@ class BetaDist:
         beta: Second Beta shape parameter; must be positive.
         eps: Lower bound on the denominator; same meaning as ``eps`` in the
             existing scheduler.
+        one_minus: Draw ``1 - Beta`` instead of ``Beta`` (gr00t: ``(1 - Beta) *
+            0.999``).
+        scale: Multiplier applied after ``one_minus``; must be positive and
+            ``scale + offset <= 1`` keeps the result in [0, 1].
+        offset: Constant added after the multiplier; must be non-negative
+            (pi05: ``Beta * 0.999 + 0.001``).
     """
 
     alpha: float = 1.0          # [YAML]
     beta: float = 1.0           # [YAML]
     eps: float = 1e-6           # denominator floor; same as scheduler's ``eps``
+    one_minus: bool = False     # [YAML]
+    scale: float = 1.0          # [YAML]
+    offset: float = 0.0         # [YAML]
 
     def __post_init__(self) -> None:
         for name in ("alpha", "beta"):
@@ -157,12 +166,21 @@ class BetaDist:
                 )
         if self.eps <= 0:
             raise ValueError(f"BetaDist.eps must be positive, got {self.eps}")
+        if self.scale <= 0:
+            raise ValueError(f"BetaDist.scale must be positive, got {self.scale}")
+        if self.offset < 0:
+            raise ValueError(f"BetaDist.offset must be non-negative, got {self.offset}")
+        if self.scale + self.offset > 1.0:
+            raise ValueError(
+                f"BetaDist needs scale + offset <= 1, got {self.scale} + {self.offset}")
 
     def sample(self, shape: tuple[int, ...], *,
                device: torch.device, dtype: torch.dtype) -> Tensor:
         """Ratio of two standard gammas. Line-for-line the same as the existing
         ``scheduler_continuous.py:59-64`` (including ``clamp(min=eps)`` and the
-        trailing ``clamp(0, 1)``).
+        trailing ``clamp(0, 1)``). ``one_minus`` and ``scale``/``offset`` are
+        applied afterwards; their defaults skip both ops so the draw stays
+        bit-identical.
 
         ``torch.distributions.Beta`` is avoided: with very small ``alpha`` /
         ``beta`` it draws exact 0 or 1, and ``x_t`` carries no gradient signal
@@ -182,7 +200,12 @@ class BetaDist:
         b = torch.full(shape, self.beta, device=device, dtype=torch.float32)
         ga = torch._standard_gamma(a)
         value = ga / (ga + torch._standard_gamma(b)).clamp(min=self.eps)
-        return value.clamp(min=0.0, max=1.0).to(dtype=dtype)
+        value = value.clamp(min=0.0, max=1.0)
+        if self.one_minus:
+            value = 1.0 - value
+        if self.scale != 1.0 or self.offset != 0.0:
+            value = value * self.scale + self.offset
+        return value.to(dtype=dtype)
 
 
 @dataclass(frozen=True)
@@ -328,7 +351,7 @@ class RngPolicy:
 
 @dataclass(frozen=True)
 class TimestepSampler:
-    """Distribution plus broadcast spec. Step (1) of ``WorldModel.forward``
+    """Distribution plus broadcast spec. Step (1) of ``StreamCore.forward``
     calls it.
 
     ``broadcast`` is attached to the sampler rather than to the distribution:

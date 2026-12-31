@@ -25,8 +25,8 @@ from loongforge.models.embodied.composable.spec.core import Spec
 from loongforge.models.embodied.composable.spec.pairs import pairs
 from loongforge.models.embodied.composable.streams.conditions import ConditionBus
 from loongforge.models.embodied.composable.streams.engine import (
-    AttentionGroup, EngineOutput, JointAttentionEngine, assert_shape_signature,
-    restrict_to_streams)
+    AttentionGroup, EngineOutput, JointAttentionEngine, SplitStreamAttention,
+    assert_shape_signature, restrict_to_streams)
 from loongforge.models.embodied.composable.streams.routing import KVRoute
 from loongforge.models.embodied.composable.streams.spec import LayerMapping, StreamSpec
 from loongforge.models.embodied.composable.streams.state import QKV, StreamState
@@ -65,15 +65,16 @@ class _ToyStream:
         self.trace = trace
         gen = torch.Generator().manual_seed(seed)
         attn_width = stream_spec.num_heads * stream_spec.head_dim
+        kv_width = stream_spec.kv_heads * stream_spec.head_dim
         scale = attn_width ** -0.5
-        self.to_qkv = [torch.randn(stream_spec.residual_width, 3 * attn_width,
+        self.to_qkv = [torch.randn(stream_spec.residual_width, attn_width + 2 * kv_width,
                                    generator=gen) * scale
                        for _ in range(stream_spec.num_layers)]
         self.from_attn = [torch.randn(attn_width, stream_spec.residual_width,
                                       generator=gen) * scale
                           for _ in range(stream_spec.num_layers)]
 
-    def prepare(self, x: torch.Tensor, *, timestep, conditions=None):
+    def prepare(self, x: torch.Tensor, *, timestep, conditions=None, sample=None):
         """Wrap the already token-shaped input into a ``StreamState``."""
         self.trace.append((self.spec.name, "prepare", timestep is None))
         # The toy stream's input is already [B, L, W], so prepare only wraps it.
@@ -87,9 +88,12 @@ class _ToyStream:
         self.trace.append((self.spec.name, "pre_attn", local_layer_id))
         batch, tokens, _ = state.hidden.shape
         packed = state.hidden @ self.to_qkv[local_layer_id]
-        shape = (batch, tokens, self.spec.num_heads, self.spec.head_dim)
-        q, k, v = (part.reshape(shape) for part in packed.chunk(3, dim=-1))
-        return QKV(q=q, k=k, v=v)
+        attn_width = self.spec.num_heads * self.spec.head_dim
+        kv_width = self.spec.kv_heads * self.spec.head_dim
+        q, k, v = packed.split([attn_width, kv_width, kv_width], dim=-1)
+        return QKV(q=q.reshape(batch, tokens, self.spec.num_heads, self.spec.head_dim),
+                   k=k.reshape(batch, tokens, self.spec.kv_heads, self.spec.head_dim),
+                   v=v.reshape(batch, tokens, self.spec.kv_heads, self.spec.head_dim))
 
     def post_attn(self, state: StreamState, attn_out: torch.Tensor, *,
                   local_layer_id: int) -> StreamState:
@@ -120,7 +124,8 @@ def joint_layout(*, video: int = VIDEO_TOKENS,
         labels=pairs({"stream_id": torch.tensor([0] * video + [1] * action)}))
 
 
-def two_streams(*, num_layers: int = 3, action_extra: dict | None = None):
+def two_streams(*, num_layers: int = 3, action_extra: dict | None = None,
+                extra: dict | None = None):
     """Every argument the engine needs: group / layout / modules / inputs /
     trace.
 
@@ -128,9 +133,9 @@ def two_streams(*, num_layers: int = 3, action_extra: dict | None = None):
     step 1 of the engine calls ``prepare``, and ``prepare`` consumes raw inputs
     (tokenization belongs to the stream).
     """
-    video_spec = spec("video", num_layers=num_layers)
+    video_spec = spec("video", num_layers=num_layers, **(extra or {}))
     action_spec = spec("action", num_layers=num_layers, residual_width=12,
-                       **(action_extra or {}))
+                       **(extra or {}), **(action_extra or {}))
     group = AttentionGroup(streams=(video_spec, action_spec),
                            num_layers=num_layers)
     trace: list = []
@@ -235,6 +240,10 @@ def test_cross_stream_edge_actually_changes_the_result():
 def _self_attend(qkv: QKV) -> torch.Tensor:
     """Per-stream attention reference. In and out are both [B, L, H, D]."""
     q, k, v = (t.transpose(1, 2) for t in (qkv.q, qkv.k, qkv.v))
+    if k.shape[1] != q.shape[1]:
+        repeat = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(repeat, dim=1)
+        v = v.repeat_interleave(repeat, dim=1)
     scores = (q @ k.transpose(-1, -2)) / math.sqrt(qkv.head_dim)
     out = torch.softmax(scores, dim=-1) @ v
     return out.transpose(1, 2)
@@ -429,7 +438,7 @@ def test_prepare_eats_a_raw_tensor_and_tokenizes_it():
     trace: list = []
 
     class _Patchifying(_ToyStream):
-        def prepare(self, x, *, timestep, conditions=None):
+        def prepare(self, x, *, timestep, conditions=None, sample=None):
             # The raw input is [B, C, L] and needs a transpose to be a token
             # sequence
             trace.append((self.spec.name, "prepare", timestep is None))
@@ -452,12 +461,29 @@ def test_prepare_must_produce_the_layout_segment_length():
     group, layout, modules, raw, _ = two_streams()
 
     class _Short(_ToyStream):
-        def prepare(self, x, *, timestep, conditions=None):
+        def prepare(self, x, *, timestep, conditions=None, sample=None):
             return StreamState(stream=self.spec.name, hidden=x[:, :-1])
 
     modules["action"] = _Short(group.spec_of("action"), trace=[], seed=2)
     with pytest.raises(ValueError, match="the layout gives it a segment length"):
         run(JointAttentionEngine(), group, layout, modules, raw)
+
+
+def test_run_forwards_the_batch_to_every_prepare():
+    """``sample`` reaches every stream's ``prepare`` unchanged."""
+    group, layout, modules, inputs, _ = two_streams(num_layers=1)
+    seen: dict = {}
+    for name, module in modules.items():
+        original = module.prepare
+
+        def spy(x, *, timestep, conditions=None, sample=None, _n=name, _p=original):
+            seen[_n] = sample
+            return _p(x, timestep=timestep, conditions=conditions, sample=sample)
+
+        module.prepare = spy
+    sample = {"input_ids": torch.zeros(BATCH, 3, dtype=torch.long)}
+    run(JointAttentionEngine(), group, layout, modules, inputs, sample=sample)
+    assert seen == {"video": sample, "action": sample}
 
 
 def test_module_changing_token_count_is_rejected():
@@ -585,6 +611,109 @@ def test_sdpa_backend_matches_dense_backend():
     for name in group.stream_names:
         assert torch.allclose(dense.require(name).hidden,
                               sdpa.require(name).hidden, atol=1e-6)
+
+
+def test_stream_spec_validates_num_kv_heads():
+    """``num_kv_heads`` is unset (MHA), a divisor of ``num_heads``, or rejected."""
+    assert spec("video").kv_heads == NUM_HEADS
+    assert spec("video", num_kv_heads=1).kv_heads == 1
+    assert spec("video", num_kv_heads=NUM_HEADS).kv_heads == NUM_HEADS
+    with pytest.raises(ValueError, match="num_kv_heads must be positive"):
+        spec("video", num_kv_heads=0)
+    with pytest.raises(ValueError, match="must be a multiple of num_kv_heads"):
+        StreamSpec(name="video", impl=Spec(impl=_ToyStream), residual_width=16,
+                   num_heads=3, num_kv_heads=2, head_dim=HEAD_DIM, num_layers=2,
+                   timestep_embed_width=256)
+
+
+def test_group_rejects_unequal_kv_head_counts():
+    video_spec = spec("video", num_kv_heads=2)
+    narrow = spec("action", residual_width=12, num_kv_heads=1)
+    with pytest.raises(ValueError, match="must share kv head count"):
+        AttentionGroup(streams=(video_spec, narrow), num_layers=3)
+
+
+def test_unset_num_kv_heads_is_bit_identical_to_num_heads():
+    """The default path adds no ``enable_gqa`` keyword and matches explicit MHA."""
+    a_group, a_layout, a_modules, a_states, _ = two_streams()
+    b_group, b_layout, b_modules, b_states, _ = two_streams(
+        extra={"num_kv_heads": NUM_HEADS})
+    visibility = same_stream() | stream_edge("video", "action")
+    out_a = run(JointAttentionEngine(), a_group, a_layout, a_modules, a_states,
+                plan=AttentionPlan.from_visibility(visibility, a_layout))
+    out_b = run(JointAttentionEngine(), b_group, b_layout, b_modules, b_states,
+                plan=AttentionPlan.from_visibility(visibility, b_layout))
+    for name in a_group.stream_names:
+        assert torch.equal(out_a.require(name).hidden, out_b.require(name).hidden)
+
+
+@pytest.mark.parametrize("backend", ["dense", "sdpa"])
+def test_gqa_joint_attention_matches_repeat_interleave_reference(backend):
+    group, layout, modules, states, _ = two_streams(extra={"num_kv_heads": 1})
+    diag = run(JointAttentionEngine(backend=backend), group, layout, modules,
+               states, plan=AttentionPlan.from_visibility(same_stream(), layout))
+    reference = _per_stream_reference(group, modules, states)
+    for name in group.stream_names:
+        assert torch.allclose(diag.require(name).hidden,
+                              reference[name].hidden, atol=1e-6)
+    # Cross-stream: action also reads video's keys with grouped kv heads.
+    crossed = run(
+        JointAttentionEngine(backend=backend), group, layout, modules, states,
+        plan=AttentionPlan.from_visibility(
+            same_stream() | stream_edge("video", "action"), layout))
+    assert torch.allclose(crossed.require("video").hidden,
+                          reference["video"].hidden, atol=1e-6)
+    assert not torch.allclose(crossed.require("action").hidden,
+                              reference["action"].hidden, atol=1e-6)
+
+
+def test_runtime_rejects_mismatched_kv_head_counts():
+    group, layout, modules, states, _ = two_streams()
+
+    class _OneKvHead(_ToyStream):
+        def pre_attn(self, state, *, local_layer_id):
+            qkv = super().pre_attn(state, local_layer_id=local_layer_id)
+            k = qkv.k[..., :1, :]
+            return QKV(q=qkv.q, k=k, v=qkv.v[..., :1, :])
+
+    modules["action"] = _OneKvHead(group.spec_of("action"), trace=[], seed=2)
+    with pytest.raises(ValueError, match="share kv head counts"):
+        run(JointAttentionEngine(), group, layout, modules, states)
+
+
+def test_joint_attention_passes_enable_gqa_only_when_enabled():
+    from loongforge.models.embodied.composable.streams.engine import _joint_attention
+
+    seen = []
+
+    def fake(q, k, v, *, block_mask=None, **kwargs):
+        seen.append(kwargs)
+        return q
+
+    q = torch.randn(1, 1, 4, 8)
+    k = torch.randn(1, 1, 2, 8)
+    _joint_attention(QKV(q=q, k=k, v=k), None, backend="flex",
+                     flex_kernel=fake, enable_gqa=True)
+    _joint_attention(QKV(q=q, k=q, v=q), None, backend="flex", flex_kernel=fake)
+    assert seen == [{"enable_gqa": True}, {}]
+
+
+def test_split_attention_supports_gqa():
+    layout = joint_layout()
+    plan = AttentionPlan.from_visibility(same_stream(), layout)
+    gen = torch.Generator().manual_seed(0)
+    q = torch.randn(BATCH, layout.total, NUM_HEADS, HEAD_DIM, generator=gen)
+    kv = torch.randn(BATCH, layout.total, 1, HEAD_DIM, generator=gen)
+    bundles = {
+        "video": QKV(q=q[:, :VIDEO_TOKENS], k=kv[:, :VIDEO_TOKENS],
+                     v=kv[:, :VIDEO_TOKENS]),
+        "action": QKV(q=q[:, VIDEO_TOKENS:], k=kv[:, VIDEO_TOKENS:],
+                      v=kv[:, VIDEO_TOKENS:]),
+    }
+    out = SplitStreamAttention(frozen=("video",)).run_attention(
+        0, bundles, plan, layout)
+    for name, bundle in bundles.items():
+        assert torch.allclose(out[name], _self_attend(bundle), atol=1e-6)
 
 
 class _ZeroOverride:

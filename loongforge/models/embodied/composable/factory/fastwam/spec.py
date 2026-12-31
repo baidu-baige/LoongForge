@@ -27,7 +27,7 @@ from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
 from ...spec.pairs import pairs
-from ...spec.world import WorldModelSpec
+from ...spec.arch import ArchSpec
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import linear_token_encoder
@@ -116,7 +116,7 @@ def _fastwam(config: Any = None, *,
              action_width: int = 7,
              proprio_dim: int | None = 8,
              diffusion: Mapping[str, Any] | None = None,
-             **stream_scalars: Any) -> WorldModelSpec:
+             **stream_scalars: Any) -> ArchSpec:
     """Build the fastwam spec; ``--model-name fastwam``.
 
     The baseline member of the family, already present in the landing repo.
@@ -171,7 +171,7 @@ def _fastwam(config: Any = None, *,
         **stream_scalars: Per-stream width and depth overrides.
 
     Returns:
-        The validated ``WorldModelSpec`` for fastwam.
+        The validated ``ArchSpec`` for fastwam.
 
     Raises:
         NotImplementedError: ``config`` is not ``None``.
@@ -286,7 +286,7 @@ def _fastwam(config: Any = None, *,
                  output_width=geometry.action_dim),
     )
 
-    return WorldModelSpec(
+    return ArchSpec(
         model_type="fastwam_composable",
         geometry=geometry,
         attention_groups=(group,),

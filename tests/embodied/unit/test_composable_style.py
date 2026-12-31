@@ -241,7 +241,7 @@ def test_a_torch_module_in_a_model_package_is_a_finding():
     """C2: every spelling of a ``torch.nn`` base fires inside a model package.
 
     Family packages and ``factory/`` top-level files own the shared modules
-    (``VideoStreamFamilyBase``, ``WorldModel``), so they are out of scope.
+    (``VideoStreamFamilyBase``, ``StreamCore``), so they are out of scope.
     """
     src = ('import torch\n'
            'from torch import nn\n'
@@ -258,7 +258,7 @@ def test_a_torch_module_in_a_model_package_is_a_finding():
     found = code_checks.model_modules(f"/r/{scope}demo/preprocess.py", src)
     assert [f.line for f in found] == [6, 10, 14]
     for path in (f"/r/{scope}families/video_stream.py",
-                 f"/r/{scope}world_model.py", "/r/tools/demo/x.py"):
+                 f"/r/{scope}stream_core.py", "/r/tools/demo/x.py"):
         assert code_checks.model_modules(path, src) == [], path
 
 

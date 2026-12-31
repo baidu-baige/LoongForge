@@ -12,15 +12,15 @@ from ..base import remap_state_dict
 from ..families.video_stream_transfer import VIDEO_STREAM_RENAME_RULES, attach_proprio
 
 if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = ["fastwam_to_arch"]
 
 
 def fastwam_to_arch(payload: Mapping[str, Any], *,
-                    target_spec: WorldModelSpec | None = None,
+                    target_spec: ArchSpec | None = None,
                     drop: Iterable[str] = ()) -> dict[str, Any]:
-    """Map a fastwam checkpoint onto ``WorldModel.state_dict()`` keys.
+    """Map a fastwam checkpoint onto ``StreamCore.state_dict()`` keys.
 
     No rules of its own: fastwam's expert key names are exactly the family's
     (``VIDEO_STREAM_RENAME_RULES``). What it does need is the same

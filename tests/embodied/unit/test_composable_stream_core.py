@@ -1,11 +1,11 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``WorldModel``'s seven training steps: a real provider spec in, (loss, metrics) out.
+"""``StreamCore``'s seven training steps: a real provider spec in, (loss, metrics) out.
 
 Division of labour with ``test_composable_blocks.py``: that file drives the engine's
 four-stage protocol by hand, while this one goes through
-``WorldModel.forward``, the **single public entry point** (interface I4), and
+``StreamCore.forward``, the **single public entry point** (interface I4), and
 checks six things:
   1. both buildable providers produce a 0-dim loss, and after backward every
      parameter has a gradient;
@@ -37,12 +37,12 @@ from loongforge.models.embodied.composable.diffusion.loss import Bsmntw
 from loongforge.models.embodied.composable.diffusion.runtime import DiffusionDraw, DiffusionRuntime
 from loongforge.models.embodied.composable.diffusion.spec import DiffusionSpec, StreamNoising
 from loongforge.models.embodied.composable.diffusion.timesteps import RngPolicy, TimestepSampler
-from loongforge.models.embodied.composable.factory.world_model import STEP_HOOK_EVENTS, WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import STEP_HOOK_EVENTS, StreamCore
 from loongforge.models.embodied.composable.losses.broadcast import BroadcastSpec
 from loongforge.models.embodied.composable.losses.loss import FrameDeltaTarget, LossMaskSpec, LossSpec, WeightRamp
 from loongforge.models.embodied.composable.spec.core import Spec
 from loongforge.models.embodied.composable.spec.pairs import pairs
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.conditions import ConditionSpec, InjectionKind
 from loongforge.models.embodied.composable.streams.engine import AttentionGroup, JointAttentionEngine
 from loongforge.models.embodied.composable.visibility.mask import pack_key_masks
@@ -55,21 +55,21 @@ BUILDABLE = ("vpp2_composable", "fastwam_composable")
 
 
 @pytest.fixture(params=BUILDABLE)
-def spec(request) -> WorldModelSpec:
+def spec(request) -> ArchSpec:
     """A production spec shrunk to test widths, for each buildable model."""
     return tiny_spec(request.param)
 
 
-def world(spec: WorldModelSpec) -> WorldModel:
+def world(spec: ArchSpec) -> StreamCore:
     """Assemble exactly as production does: spec plus engine plus layout.
 
     The backend is dense; backend negotiation is covered by the L1 cases.
     """
-    return WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    return StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                       layout=spec.build_layout())
 
 
-def fake_batch(spec: WorldModelSpec, **extra) -> dict:
+def fake_batch(spec: ArchSpec, **extra) -> dict:
     """The two key classes a batch owes: per-stream raw tensors and conditions.
 
     Stream keys are ``StreamSpec.batch_key`` (neither provider sets
@@ -110,7 +110,7 @@ def fake_batch(spec: WorldModelSpec, **extra) -> dict:
     return batch
 
 
-def with_losses(spec: WorldModelSpec, *losses: LossSpec) -> WorldModelSpec:
+def with_losses(spec: ArchSpec, *losses: LossSpec) -> ArchSpec:
     """Swap the loss table, keep the rest; ``replace`` re-runs V1-V9."""
     return replace(spec, losses=tuple(losses))
 
@@ -163,7 +163,7 @@ def test_metrics_hold_tensors_not_python_floats(spec):
 
 
 def test_backward_reaches_every_parameter(spec):
-    """One backward must leave a gradient on every ``WorldModel`` parameter.
+    """One backward must leave a gradient on every ``StreamCore`` parameter.
 
     Streams and heads are checked together. A missing gradient usually means a
     head was built but never called during the head step of the forward, or a
@@ -270,7 +270,7 @@ def test_head_condition_names_are_validated_at_construction():
 
 
 def test_loss_override_receives_runtime_and_head_outputs():
-    class CustomModel(WorldModel):
+    class CustomModel(StreamCore):
         def compute_losses(self, runtime, outputs, *, step, batch=None):
             assert set(outputs) == {"video_flow", "action_flow"}
             return super().compute_losses(runtime, outputs, step=step, batch=batch)
@@ -515,7 +515,7 @@ def test_internw0_delta_base_heads_build_without_track():
 # ---- step 1: one draw, in the declared order ----
 
 
-def _replay(model: WorldModel, batch: dict, draws: tuple[str, str]) -> dict:
+def _replay(model: StreamCore, batch: dict, draws: tuple[str, str]) -> dict:
     """Draw by hand, stream by stream in the declared key order."""
     out = {}
     for name, sampler in model.spec.diffusion.timesteps:
@@ -591,7 +591,7 @@ def test_engine_receives_the_training_timestep_not_sigma():
 def test_overriding_the_removed_sample_timesteps_is_rejected():
     """forward no longer calls it, so an override would silently be dead code."""
     with pytest.raises(TypeError, match="replaced by draw"):
-        class Legacy(WorldModel):  # noqa: F841 -- definition itself must fail
+        class Legacy(StreamCore):  # noqa: F841 -- definition itself must fail
             def sample_timesteps(self, batch):
                 return {}
 
@@ -619,6 +619,63 @@ def test_timestep_weight_on_a_stream_without_timesteps_is_rejected():
         replace(base, attention_groups=(replace(group, streams=streams),),
                 diffusion=replace(base.diffusion, timesteps=pairs(timesteps)),
                 losses=losses)
+
+
+def _no_timestep_action_spec():
+    """fastwam with the action stream a pure condition stream (needs_timestep=False)."""
+    base = tiny_spec("fastwam_composable")
+    group = base.attention_groups[0]
+    streams = tuple(replace(stream, needs_timestep=False, timestep_embed_width=None)
+                    if stream.name == "action" else stream for stream in group.streams)
+    timesteps = {name: sampler for name, sampler in base.diffusion.timesteps if name != "action"}
+    losses = tuple(replace(loss, weight_of=None) if loss.head == "action_flow" else loss
+                   for loss in base.losses)
+    return replace(base, attention_groups=(replace(group, streams=streams),),
+                   diffusion=replace(base.diffusion, timesteps=pairs(timesteps)),
+                   losses=losses)
+
+
+def test_no_timestep_stream_carries_its_batch_tensor_in_runtime_raw():
+    """A ``needs_timestep=False`` stream is not noised; its clean batch tensor
+    rides ``DiffusionRuntime.raw`` and the default ``stream_inputs`` feeds it."""
+    spec = _no_timestep_action_spec()
+    model = world(spec)
+    batch = fake_batch(spec)
+    runtime = model.add_noise(batch, model.draw(batch))
+    assert set(runtime.noised) == {"video"}
+    assert runtime.raw["action"] is batch["action"]
+    assert runtime.sample is batch
+    inputs = model.stream_inputs(runtime)
+    assert inputs["action"] is batch["action"]
+    assert torch.equal(inputs["video"], runtime.noised["video"])
+
+
+def test_no_timestep_stream_missing_from_batch_still_raises():
+    """``stream_inputs`` only synthesizes an input from ``batch_key``; absent
+    from both ``noised`` and the batch it still names the stream."""
+    spec = replace(_no_timestep_action_spec(), loss_masks=())
+    model = world(spec)
+    batch = fake_batch(spec)
+    batch.pop("action")
+    runtime = model.add_noise(batch, model.draw(batch))
+    with pytest.raises(KeyError, match="have no raw tensor"):
+        model.stream_inputs(runtime)
+
+
+def test_stream_core_forwards_the_batch_to_every_prepare():
+    """Step 5 hands ``runtime.sample`` (the whole batch) to every stream."""
+    spec = tiny_spec("fastwam_composable")
+    model = world(spec)
+    seen = {}
+    for name, block in model.blocks.items():
+        def prepare(x, *, timestep=None, sample=None, _name=name, _prepare=block.prepare, **kwargs):
+            seen[_name] = sample
+            return _prepare(x, timestep=timestep, sample=sample, **kwargs)
+        block.prepare = prepare
+    batch = fake_batch(spec)
+    model(batch)
+    assert set(seen) == set(model.blocks)
+    assert all(sample is batch for sample in seen.values())
 
 
 # ---- step hook: read-only observation of steps 1, 3, 6 and 7 ----
@@ -671,7 +728,7 @@ def _zero_outputs(runtime: DiffusionRuntime) -> dict:
             "action_flow": torch.zeros_like(runtime.targets["action"])}
 
 
-def _video_loss(model: WorldModel, runtime: DiffusionRuntime, outputs: dict) -> torch.Tensor:
+def _video_loss(model: StreamCore, runtime: DiffusionRuntime, outputs: dict) -> torch.Tensor:
     return model.compute_losses(runtime, outputs, step=0)[1]["loss_video_flow"]
 
 
@@ -1028,7 +1085,7 @@ def test_query_only_attention_masks_snapshot_the_hook_mapping():
     assert runtime.query_valid["action"] is valid
 
 
-def test_world_model_attention_masks_populates_runtime_masks():
+def test_stream_core_attention_masks_populates_runtime_masks():
     """Attention masks populate key and query validity independently of the loss mask."""
     base = tiny_spec("vpp2_composable")
 
@@ -1127,7 +1184,7 @@ def test_existing_positional_spec_arguments_retain_their_meaning():
     loss = LossSpec(original.name, None, original.head, original.objective, original.weight,
                     original.ramp, original.broadcast, True, original.weight_of, None, mask)
     assert loss.loss_mask is mask and loss.target_ref is None
-    spec = WorldModelSpec(base.model_type, base.geometry, base.attention_groups,
+    spec = ArchSpec(base.model_type, base.geometry, base.attention_groups,
                           base.diffusion, base.heads, (loss,), base.conditions, base.visibility,
                           base.loss_masks, base.token_labels, "sdpa", None)
     assert spec.attention_backend == "sdpa" and spec.layout_transform is None

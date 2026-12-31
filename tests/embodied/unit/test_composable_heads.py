@@ -36,12 +36,12 @@ from loongforge.models.embodied.composable.heads.hidden_ref import HiddenStateRe
 from loongforge.models.embodied.composable.losses.loss import FrameDeltaTarget
 from loongforge.models.embodied.composable.spec.core import Spec, build
 from loongforge.models.embodied.composable.spec.pairs import value_of
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.engine import EngineOutput
 
 from test_composable_blocks import (BATCH, MODEL_TYPES, build_streams, fake_bus, fake_inputs,
                               run_engine, tiny_spec)
-from test_composable_world_model import fake_batch, world
+from test_composable_stream_core import fake_batch, world
 from tests.embodied.unit.internw0_delta_fixtures import _tiny_spec
 
 # The head table of each provider. The form names are an implementation detail,
@@ -57,12 +57,12 @@ UNBUILT_HEADS = {}
 
 
 @pytest.fixture(params=MODEL_TYPES)
-def spec(request) -> WorldModelSpec:
+def spec(request) -> ArchSpec:
     return tiny_spec(request.param)
 
 
-def build_heads(spec: WorldModelSpec) -> dict[str, torch.nn.Module]:
-    """Same single call as step 3 of ``WorldModel.__init__``, skipping the heads
+def build_heads(spec: ArchSpec) -> dict[str, torch.nn.Module]:
+    """Same single call as step 3 of ``StreamCore.__init__``, skipping the heads
     that cannot be built."""
     skip = UNBUILT_HEADS.get(spec.model_type, ())
     return {head.name: build(head.impl, spec=head, geometry=spec.geometry,
@@ -70,7 +70,7 @@ def build_heads(spec: WorldModelSpec) -> dict[str, torch.nn.Module]:
             for head in spec.heads if head.name not in skip}
 
 
-def run_heads(spec: WorldModelSpec):
+def run_heads(spec: ArchSpec):
     """Run the engine, then the heads.
 
     The timestep a head consumes is the source stream's
@@ -455,8 +455,8 @@ def test_a_custom_frame_padding_key_is_declared_as_a_bool_input(name):
     assert value_of(core.spec.batch_inputs, "aux_pad") == torch.bool
 
 
-def _with_head_conditions(base: WorldModelSpec, head: str,
-                          names: tuple[str, ...]) -> WorldModelSpec:
+def _with_head_conditions(base: ArchSpec, head: str,
+                          names: tuple[str, ...]) -> ArchSpec:
     return replace(base, heads=tuple(
         replace(spec, conditions=names) if spec.name == head else spec
         for spec in base.heads))

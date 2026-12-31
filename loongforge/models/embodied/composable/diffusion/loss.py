@@ -22,7 +22,7 @@ from ..losses.protocols import GateInputs, LossGate, TimestepWeight, WeightInput
 from .timesteps import Constant, ShiftedGrid, TimestepSampler, UniformShift
 
 if TYPE_CHECKING:
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 __all__ = ["Bsmntw", "GridWeight", "TimestepThresholdGate"]
 
@@ -49,7 +49,7 @@ class TimestepThresholdGate(LossGate):
                 f"TimestepThresholdGate.max_timestep must be finite, got {self.max_timestep!r}"
             )
 
-    def check(self, spec: WorldModelSpec, *, loss: str) -> None:
+    def check(self, spec: ArchSpec, *, loss: str) -> None:
         """Validate ``stream`` against the model's diffusion timestep table."""
         timesteps = spec.diffusion.timestep_streams if spec.diffusion is not None else ()
         if self.stream not in timesteps:

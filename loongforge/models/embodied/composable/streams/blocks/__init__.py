@@ -17,6 +17,14 @@ in one file would make them reference each other.
 from __future__ import annotations
 
 from .qwen_vl_encoder import QwenVLEncoder, QwenVLEncoderConfig
+from .gemma import (
+    GemmaRMSNorm,
+    GemmaSwiGLU,
+    GemmaVlmStream,
+    SiglipVisionTower,
+    gated_residual,
+    sin_first_sinusoidal_embedding,
+)
 from .wan_dit import (
     FP32LayerNorm,
     RMSNorm,
@@ -41,10 +49,12 @@ from .wan_streams import (
 )
 
 __all__ = [
-    "ActionStream", "FP32LayerNorm", "QwenVLEncoder", "QwenVLEncoderConfig",
-    "RMSNorm", "SelfAttentionIO", "SlottedCrossAttention", "WanClipEncoderComponent",
-    "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
+    "ActionStream", "FP32LayerNorm", "GemmaRMSNorm", "GemmaSwiGLU",
+    "GemmaVlmStream", "QwenVLEncoder", "QwenVLEncoderConfig",
+    "RMSNorm", "SelfAttentionIO", "SiglipVisionTower", "SlottedCrossAttention",
+    "WanClipEncoderComponent", "WanDiTBlock", "WanDiTStream", "WanVaeEncoder",
     "WanVideoStream", "assemble_freqs_3d", "build_context_projector",
-    "modulate", "pack_cross_kv", "rope_apply", "rope_freqs_1d",
-    "rope_freqs_3d", "sinusoidal_embedding",
+    "gated_residual", "modulate", "pack_cross_kv", "rope_apply",
+    "rope_freqs_1d", "rope_freqs_3d", "sin_first_sinusoidal_embedding",
+    "sinusoidal_embedding",
 ]

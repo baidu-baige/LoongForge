@@ -19,8 +19,8 @@ import pytest
 import torch
 
 from loongforge.models.embodied.composable.factory import internw0_delta_to_arch
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.conditions import materialize_conditions
 from loongforge.models.embodied.composable.streams.engine import EngineOutput
 
@@ -29,7 +29,7 @@ from tests.embodied.unit.internw0_delta_fixtures import Legacy, build_legacy
 from composable_parity import (assert_identical, assert_same_mask,
                          condition_frames, deviation)
 from test_composable_blocks import BATCH, tiny_spec
-from test_composable_world_model import world
+from test_composable_stream_core import world
 
 
 def _source_root() -> Path:
@@ -72,7 +72,7 @@ DEVICES = ("cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA is required for device parity")))
 
 
-def parity_spec() -> WorldModelSpec:
+def parity_spec() -> ArchSpec:
     """Use the full video stream including future-delta queries."""
     return tiny_spec("internw0_delta")
 
@@ -81,8 +81,8 @@ def parity_spec() -> WorldModelSpec:
 class Sides:
     """Both implementations, holding one set of weights, and their input."""
 
-    spec: WorldModelSpec
-    model: WorldModel
+    spec: ArchSpec
+    model: StreamCore
     legacy: Legacy
     batch: dict[str, torch.Tensor]
     timesteps: dict[str, torch.Tensor]
@@ -367,7 +367,7 @@ def test_an_all_valid_text_mask_also_matches_and_gives_a_different_answer(
 # ---- the visibility matrix, against the builder the source uses ----
 
 
-def legacy_structural(spec: WorldModelSpec) -> torch.Tensor:
+def legacy_structural(spec: ArchSpec) -> torch.Tensor:
     """Build the ``[S, S]`` matrix the source itself would attend under."""
     geo = spec.geometry
     return _frame_attention.build_frame_memory_attention_mask(

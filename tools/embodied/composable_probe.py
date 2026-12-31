@@ -38,9 +38,9 @@ from pathlib import Path
 
 import torch
 
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.spec.core import get_provider, provider_names
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.conditions import materialize_conditions, InjectionKind
 from loongforge.models.embodied.composable.streams.engine import JointAttentionEngine
 
@@ -62,7 +62,7 @@ TINY_STREAM_WIDTHS = {
 }
 
 
-def _recipe_probe_spec(model_type: str, config_file: Path) -> WorldModelSpec:
+def _recipe_probe_spec(model_type: str, config_file: Path) -> ArchSpec:
     """Shrink a training recipe while keeping its condition slots and depth."""
     from omegaconf import OmegaConf
 
@@ -92,7 +92,7 @@ def _recipe_probe_spec(model_type: str, config_file: Path) -> WorldModelSpec:
     return replace(config, geometry=geometry, streams=streams).build_spec()
 
 
-def tiny_spec(model_type: str, config_file: Path | None = None) -> WorldModelSpec:
+def tiny_spec(model_type: str, config_file: Path | None = None) -> ArchSpec:
     """Return a provider's topology with its widths and geometry shrunk.
 
     The pixel sizes are derived from the VAE stride rather than hardcoded,
@@ -135,7 +135,7 @@ def tiny_spec(model_type: str, config_file: Path | None = None) -> WorldModelSpe
         **scalars)
 
 
-def drop_heads(spec: WorldModelSpec, names: Sequence[str]) -> WorldModelSpec:
+def drop_heads(spec: ArchSpec, names: Sequence[str]) -> ArchSpec:
     """Remove heads from a spec, together with the loss terms that name them.
 
     The loss terms have to go too: V6 requires every ``LossSpec.head`` to name
@@ -161,7 +161,7 @@ def drop_heads(spec: WorldModelSpec, names: Sequence[str]) -> WorldModelSpec:
     )
 
 
-def world(spec: WorldModelSpec) -> WorldModel:
+def world(spec: ArchSpec) -> StreamCore:
     """Assemble the model the way production does: spec, engine, layout.
 
     Args:
@@ -171,11 +171,11 @@ def world(spec: WorldModelSpec) -> WorldModel:
         A dense-backend model in eval mode.
     """
     layout = spec.build_layout()
-    return WorldModel(spec, engine=JointAttentionEngine(backend="dense"),
+    return StreamCore(spec, engine=JointAttentionEngine(backend="dense"),
                       layout=layout).eval()
 
 
-def fake_batch(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
+def fake_batch(spec: ArchSpec) -> dict[str, torch.Tensor]:
     """Build one batch from the spec's declarations alone.
 
     Stream tensors are keyed by ``StreamSpec.batch_key`` and condition
@@ -227,7 +227,7 @@ def fake_batch(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
     return batch
 
 
-def probe_keys(spec: WorldModelSpec) -> None:
+def probe_keys(spec: ArchSpec) -> None:
     """Print the spec's declarations and every ``state_dict`` key and shape.
 
     Args:
@@ -259,7 +259,7 @@ def probe_keys(spec: WorldModelSpec) -> None:
         print(f"  {key} {tuple(value.shape)}")
 
 
-def probe_entry(spec: WorldModelSpec) -> None:
+def probe_entry(spec: ArchSpec) -> None:
     """Print the shapes the entry stage produces, per stream.
 
     The RoPE table is read off the stream module rather than the state dict
@@ -296,7 +296,7 @@ def probe_entry(spec: WorldModelSpec) -> None:
 
 
 @torch.no_grad()
-def probe_timestep(spec: WorldModelSpec) -> None:
+def probe_timestep(spec: ArchSpec) -> None:
     """Compare the expanded per-token timestep against the legacy formulas.
 
     Both legacy formulas are reproduced here rather than imported, so the

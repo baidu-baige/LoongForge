@@ -6,6 +6,7 @@
 # run_gr00t_n1_7_ddp_finetune.sh - GR00T-N1.7 Training Launch Script (DDP)
 #
 # Usage:
+#   CONFIG_FILE=configs/models/gr00t_n1_7/composable/gr00t_n1_7.yaml bash run_gr00t_n1_7_ddp_finetune.sh
 #   bash run_gr00t_n1_7_ddp_finetune.sh
 #   TRAIN_ITERS=50 bash run_gr00t_n1_7_ddp_finetune.sh            # override via env
 #   bash run_gr00t_n1_7_ddp_finetune.sh --train-iters 500         # override a training param (flag form)
@@ -17,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Environment ───────────────────────────────────────────────
 export LOONGFORGE_PATH=${LOONGFORGE_PATH:-"$(cd "$SCRIPT_DIR/../../.." && pwd)"}
-export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"/ssd2/loongforge_embodied_ci/vla_artifacts"}
+export LOCAL_VLA_ARTIFACTS_ROOT=${LOCAL_VLA_ARTIFACTS_ROOT:-"${EMBODIED_CI_ROOT:-/workspace}/vla_artifacts"}
 
 GR00T_N1_7_OPS_SRC=${GR00T_N1_7_OPS_SRC:-"${LOONGFORGE_PATH}/ops/cuda_source/gr00t_n1_7_op"}
 
@@ -38,7 +39,10 @@ build_groot_n1_7_ops() {
         pip install --no-build-isolation -e "${GR00T_N1_7_OPS_SRC}"
 }
 
-build_groot_n1_7_ops
+CONFIG_FILE=${CONFIG_FILE:-""}
+if [[ "/$CONFIG_FILE/" != *"/composable/"* ]]; then
+    build_groot_n1_7_ops
+fi
 
 # ── Distributed ───────────────────────────────────────────────
 # Cluster schedulers commonly export WORLD_SIZE (node count) and RANK (node rank).
@@ -124,13 +128,23 @@ TRAINING_ARGS=(
     --save-interval "$SAVE_INTERVAL"
     --pretrained-checkpoint "$CHECKPOINT_PATH"
     --deterministic-mode
-    --cuda-graph-impl local
-    --cuda-graph-scope full_iteration
-    --cuda-graph-warmup-steps 3
-    --cuda-graph-pad-length 0
-    --cuda-graph-ddp-sync-in-graph
     --no-check-for-nan-in-loss-and-grad
 )
+
+if [[ -n "$CONFIG_FILE" ]]; then
+    MODEL_CONFIG_ARGS+=(--config-file "$CONFIG_FILE")
+fi
+if [[ "/$CONFIG_FILE/" == *"/composable/"* ]]; then
+    MODEL_CONFIG_ARGS+=("model.model_name=$COSMOS_LOCAL_PATH" "model.base_model_path=$CHECKPOINT_PATH")
+else
+    TRAINING_ARGS+=(
+        --cuda-graph-impl local
+        --cuda-graph-scope full_iteration
+        --cuda-graph-warmup-steps 3
+        --cuda-graph-pad-length 0
+        --cuda-graph-ddp-sync-in-graph
+    )
+fi
 
 DISTRIBUTED_TRAINING_ARGS=(
     --distributed-strategy ddp

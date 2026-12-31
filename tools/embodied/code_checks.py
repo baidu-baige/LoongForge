@@ -267,9 +267,9 @@ _REFLECTIVE_MODULES = frozenset({"inspect", "importlib"})
 _POST_INIT_LOOP = ("a __post_init__ loop over this dataclass's own field "
                    "names; the names are literals in the same function")
 REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
-    ("factory/world_model.py", "<module>", "MappingProxyType"):
+    ("factory/stream_core.py", "<module>", "MappingProxyType"):
         "read-only outputs and metrics handed to step hooks for one forward",
-    ("factory/world_model.py", "WorldModel.__init_subclass__", "vars"):
+    ("factory/stream_core.py", "StreamCore.__init_subclass__", "vars"):
         "refuses a subclass that overrides the retired sample_timesteps",
     ("diffusion/timesteps.py", "BetaDist.__post_init__", "getattr"):
         _POST_INIT_LOOP,
@@ -296,9 +296,9 @@ REFLECTION_ALLOWED: dict[tuple[str, str, str], str] = {
     ("factory/base.py", "ArchModelBase._sample_at_step", "hasattr"):
         "accepts both a batch object with to_sample and a plain mapping",
     ("spec/__init__.py", "<module>", "__getattr__"):
-        "PEP 562 lazy export that breaks the spec <-> world import cycle",
+        "PEP 562 lazy export that breaks the spec <-> arch import cycle",
     ("spec/__init__.py", "__getattr__", "getattr"):
-        "PEP 562 lazy export that breaks the spec <-> world import cycle",
+        "PEP 562 lazy export that breaks the spec <-> arch import cycle",
     ("spec/core.py", "_impl_name", "getattr"):
         "error-message label for an arbitrary callable, lambdas included",
     ("spec/overrides.py", "resolve_diffusion", "getattr"):
@@ -390,7 +390,7 @@ MODEL_ATTRIBUTES = frozenset({
     "config_cls", "transfer", "core_options", "engine_option_fields",
     "tower_sources", "tower_dtypes", "tower_config_fields",
     "frozen_streams", "active_streams", "spec_checks", "batch_checks",
-    "metric_aliases", "zero_metrics",
+    "metric_aliases", "zero_metrics", "batch_source", "module_dtypes",
     "split_sources", "split_transfer", "preserved_module_paths",
 })
 
@@ -398,7 +398,7 @@ MODEL_ATTRIBUTES = frozenset({
 def _model_package_parts(path: str) -> list[str] | None:
     """Return ``[<model>, ...]`` for a file inside a model package, else None.
 
-    ``factory/`` top-level files (``base.py``, ``world_model.py``, ...) and the
+    ``factory/`` top-level files (``base.py``, ``stream_core.py``, ...) and the
     shared family packages are not model packages.
     """
     posix = pathlib.Path(path).as_posix()

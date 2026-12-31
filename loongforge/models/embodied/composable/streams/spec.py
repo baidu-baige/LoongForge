@@ -230,13 +230,16 @@ class StreamSpec:
             label value in TokenLayout, the capture hook key, and the
             optimizer parameter group.
         impl: Spec for this stream's block implementation.
-            ``WorldModel.__init__`` calls
+            ``StreamCore.__init__`` calls
             ``build(impl, spec=self, geometry=...)`` and the product must
             satisfy the StreamModule protocol (§4.3). Required, no default,
             and never YAML-visible.
         residual_width: [YAML] Residual stream width, i.e. the block's input
             and output width.
         num_heads: [YAML] Number of attention heads.
+        num_kv_heads: [YAML] Key/value head count for grouped-query
+            attention. None means ``num_heads``, i.e. plain multi-head
+            attention. Must divide ``num_heads``.
         head_dim: [YAML] Per-head width. Must be equal across joint streams
             (validator V3).
         num_layers: [YAML] Layer count of this stream alone, independent of
@@ -287,7 +290,7 @@ class StreamSpec:
             than a built module because the spec layer must stay allocation
             free: the shell builds it, injecting the weight path its own
             config carries. Distinct from ``ConditionSpec.encoder``, which is
-            a *trainable* projection living inside ``WorldModel``.
+            a *trainable* projection living inside ``StreamCore``.
         source: How the shell reads this stream's tensor from a sample
             (``streams/sources.py``). ``None`` reads ``batch_key`` as is,
             cast to the model dtype.
@@ -309,6 +312,9 @@ class StreamSpec:
     head_dim: int
     num_layers: int
     ffn_width: int | None = None
+    # GQA: keys and values carry fewer heads than queries. None means
+    # num_heads, so an unset value keeps the plain multi-head path.
+    num_kv_heads: int | None = None
     # ---- layer mapping ----
     layer_mapping: LayerMapping = LayerMapping.ONE_TO_ONE
     participating_layers: tuple[int, ...] | None = None
@@ -348,6 +354,18 @@ class StreamSpec:
                 f"StreamSpec({self.name!r}).ffn_width must be positive or "
                 f"None, got {self.ffn_width}"
             )
+        if self.num_kv_heads is not None:
+            if self.num_kv_heads <= 0:
+                raise ValueError(
+                    f"StreamSpec({self.name!r}).num_kv_heads must be positive "
+                    f"or None, got {self.num_kv_heads}"
+                )
+            if self.num_heads % self.num_kv_heads:
+                raise ValueError(
+                    f"StreamSpec({self.name!r}): num_heads="
+                    f"{self.num_heads} must be a multiple of num_kv_heads="
+                    f"{self.num_kv_heads}"
+                )
         if self.layer_mapping is LayerMapping.AT_LAYERS:
             if not self.participating_layers:
                 raise ValueError(
@@ -439,6 +457,17 @@ class StreamSpec:
             exists.
         """
         return self.num_heads * self.head_dim
+
+    @property
+    def kv_heads(self) -> int:
+        """Resolved key and value head count.
+
+        Returns:
+            ``num_kv_heads`` when set, otherwise ``num_heads``. Equality with
+            ``num_heads`` means plain multi-head attention; the joint engine
+            takes the grouped-query path only when the two differ.
+        """
+        return self.num_heads if self.num_kv_heads is None else self.num_kv_heads
 
     @property
     def mlp_width(self) -> int:

@@ -1,7 +1,7 @@
 # Copyright 2026 The LoongForge Authors.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``WorldModelSpec``, its construction-time checks, and ``build_world_model_spec``.
+"""``ArchSpec``, its construction-time checks, and ``build_arch_spec``.
 
 Signatures follow ``docs/design/mot_spec_config.zh-CN.md`` §3.2 / §3.8.
 
@@ -10,8 +10,8 @@ The nine checks are grouped by the layer they belong to, one method per layer:
 ``_validate_diffusion_layer`` (L3) and ``_validate_head_layer`` (L4). L0
 (geometry and layout) has nothing to check here, so it has no method.
 
-This file closes the config chain: once a ``WorldModelSpec`` is constructed
-successfully, every layer check has passed and ``WorldModel.__init__`` no
+This file closes the config chain: once an ``ArchSpec`` is constructed
+successfully, every layer check has passed and ``StreamCore.__init__`` no
 longer has to validate any shape.
 
 **Every check raises ``ValueError``; there is not a single ``assert``.**
@@ -45,7 +45,7 @@ from .batch_inputs import BatchInputs, DeclaresBatchInputs
 from .core import get_provider
 from .pairs import check_pairs, keys_of, value_of
 
-__all__ = ["WorldModelConfig", "WorldModelSpec", "build_world_model_spec"]
+__all__ = ["ArchConfigProtocol", "ArchSpec", "build_arch_spec"]
 
 LabelProducer = Callable[[TokenLayout], Mapping[str, Tensor]]
 """Builds extra per-token labels from the geometry-derived layout."""
@@ -57,11 +57,11 @@ LayoutTransform = Callable[[TokenLayout], TokenLayout]
 class StepLayout(Protocol):
     """Per-step token layout and attention plans, for models whose layout changes every step."""
 
-    def __call__(self, spec: WorldModelSpec, raw: Mapping[str, Tensor]
+    def __call__(self, spec: ArchSpec, raw: Mapping[str, Tensor]
                  ) -> tuple[TokenLayout, tuple[AttentionPlan, ...]]:
         """Draw this step's layout parameters and build the layout.
 
-        Called by ``WorldModel.draw`` after every stream's noise and timesteps
+        Called by ``StreamCore.draw`` after every stream's noise and timesteps
         are drawn, so host-side draws made here follow them.
 
         Args:
@@ -75,11 +75,11 @@ class StepLayout(Protocol):
 
 
 @dataclass(frozen=True)
-class WorldModelSpec:
-    """Complete declaration of one world model.
+class ArchSpec:
+    """Complete declaration of a model architecture.
 
     The return type of a provider and the model-declaration input consumed by
-    ``WorldModel``. Runtime construction also receives the engine and token layout.
+    ``StreamCore``. Runtime construction also receives the engine and token layout.
 
     ``attention_groups`` is a **tuple of attention groups**, not a flat list of streams:
     in EWAM the VL stream and the video stream do not share one joint
@@ -111,9 +111,11 @@ class WorldModelSpec:
         step_layout: Optional per-step layout. When set, the layout built from
             ``geometry`` only serves construction checks, and each step runs on
             the layout and plans this returns.
-        attention_masks: Optional builder called by ``WorldModel.add_noise``.
+        attention_masks: Optional builder called by ``StreamCore.add_noise``.
             True in ``key_valid`` [B, total] permits a key. True in per-stream
             ``query_valid`` [B, L] keeps the query's residual.
+        symmetric_padding: Also mask queries with key validity, without zeroing residuals.
+            False retains key-only padding.
         attention_backend: Concrete backend resolved from YAML; ``"auto"`` is
             rejected by the L1 check.
         attention_block_size: Only meaningful for ``backend="flex"``; it must
@@ -142,12 +144,14 @@ class WorldModelSpec:
     # Only meaningful for backend="flex"; must match Scenario.block_size.
     layout_transform: LayoutTransform | None = None
     attention_masks: AttentionMaskBuilder | None = None
+    symmetric_padding: bool = False
+    # Also exclude padded queries from attention, retaining their residual states.
     step_layout: StepLayout | None = None
     flex_kernel: Callable[..., Tensor] | None = None
 
     def __post_init__(self) -> None:
-        check_pairs("WorldModelSpec.visibility", self.visibility, Visibility)
-        check_pairs("WorldModelSpec.loss_masks", self.loss_masks)
+        check_pairs("ArchSpec.visibility", self.visibility, Visibility)
+        check_pairs("ArchSpec.loss_masks", self.loss_masks)
         for name, hook in (
             ("token_labels", self.token_labels),
             ("layout_transform", self.layout_transform),
@@ -156,7 +160,7 @@ class WorldModelSpec:
             ("flex_kernel", self.flex_kernel),
         ):
             if hook is not None and not callable(hook):
-                raise ValueError(f"WorldModelSpec.{name} must be callable, got {type(hook).__name__}")
+                raise ValueError(f"ArchSpec.{name} must be callable, got {type(hook).__name__}")
         self._validate_stream_layer()
         self._validate_diffusion_layer()
         self._validate_head_layer()
@@ -415,7 +419,7 @@ class WorldModelSpec:
         36 = 16 stream channels + 4 mask + 16 condition-frame latent. It is a
         **derived quantity** and does not deserve a field.
 
-        It lives on ``WorldModelSpec`` rather than ``StreamSpec`` because the
+        It lives on ``ArchSpec`` rather than ``StreamSpec`` because the
         sum needs the stream name and the condition table at the same time,
         and only this class holds both. Conditions with ``enabled=False``
         still count: turning a condition off changes its value, not the shape
@@ -448,6 +452,7 @@ class WorldModelSpec:
         self._check_stream_identity()
         self._check_layer_mapping()
         self._check_joint_head_dim()
+        self._check_joint_kv_heads()
         self._check_kv_routes()
         self._check_condition_slots()
         self._check_appended_slots()
@@ -465,7 +470,7 @@ class WorldModelSpec:
         """
         if not self.attention_groups:
             raise ValueError(
-                f"WorldModelSpec({self.model_type!r}).attention_groups must not be "
+                f"ArchSpec({self.model_type!r}).attention_groups must not be "
                 f"empty (L2/V1)"
             )
         names = [spec.name for spec in self.streams]
@@ -524,6 +529,29 @@ class WorldModelSpec:
                     f"model {self.model_type!r}: attention group "
                     f"{list(group.stream_names)} has unequal head_dim "
                     f"(L2/V3): {head_dims}"
+                )
+
+    def _check_joint_kv_heads(self) -> None:
+        """Joint streams share one kv head count.
+
+        Keys and values are concatenated along the token axis in one joint
+        attention, so the kv head count has to match across the streams of a
+        group even when ``num_heads`` differs (GQA).
+
+        Raises:
+            ValueError: Streams in one group disagree on their kv head count.
+        """
+        for group in self.attention_groups:
+            # Resolved kv counts default to num_heads; unequal num_heads is the
+            # engine's runtime check, not this one.
+            if len({spec.num_heads for spec in group.streams}) != 1:
+                continue
+            kv_heads = {spec.name: spec.kv_heads for spec in group.streams}
+            if len(set(kv_heads.values())) != 1:
+                raise ValueError(
+                    f"model {self.model_type!r}: attention group "
+                    f"{list(group.stream_names)} has unequal num_kv_heads "
+                    f"(L2/V3): {kv_heads}"
                 )
 
     def _check_kv_routes(self) -> None:
@@ -694,9 +722,11 @@ class WorldModelSpec:
             if needs:
                 raise ValueError(
                     f"streams {needs} declare needs_timestep=True, but "
-                    "WorldModelSpec.diffusion is None (L3/V5)")
+                    "ArchSpec.diffusion is None (L3/V5)")
         else:
-            self.diffusion.validate_against(self.streams, latent_frames=self.geometry.latent_grid[0])
+            self.diffusion.validate_against(
+                self.streams,
+                latent_frames=self.geometry.latent_grid[0] if self.geometry.has_video else None)
             for _, sampler in self.diffusion.timesteps:
                 sampler.broadcast.validate(self._layout)
 
@@ -744,7 +774,7 @@ class WorldModelSpec:
     def effective_loss_mask(self, loss: LossSpec, *, is_stream_target: bool | None = None) -> LossMaskBuilder | None:
         """Return the mask builder used to validate and compute ``loss``.
 
-        Resolution matches ``WorldModel._loss_value``:
+        Resolution matches ``StreamCore._loss_value``:
           1. Explicit per-term ``loss.loss_mask`` always wins.
           2. Otherwise, stream-level ``self.loss_mask_of(stream)`` applies when
              ``loss`` supervises the stream flow target (``is_stream_target``) or
@@ -767,15 +797,15 @@ class WorldModelSpec:
         """L3: loss terms are non-empty, unique, and bound to valid sources (V6)."""
         if not self.losses:
             raise ValueError(
-                "WorldModelSpec.losses must not be empty: a model with no loss "
+                "ArchSpec.losses must not be empty: a model with no loss "
                 "cannot train (L3/V6)"
             )
         names = [loss.name for loss in self.losses]
         if len(set(names)) != len(names):
-            raise ValueError(f"WorldModelSpec.losses has duplicate names: {names} (L3/V6)")
+            raise ValueError(f"ArchSpec.losses has duplicate names: {names} (L3/V6)")
         known_streams = set(self.stream_names)
         if not all(isinstance(name, str) for name, _ in self.loss_masks):
-            raise TypeError("WorldModelSpec.loss_masks requires string stream names")
+            raise TypeError("ArchSpec.loss_masks requires string stream names")
         unknown_masks = sorted(set(keys_of(self.loss_masks)) - known_streams)
         if unknown_masks:
             raise ValueError(
@@ -881,7 +911,9 @@ class WorldModelSpec:
                 known_streams=known,
                 tag="L4/V8",
             )
-            if spec.needs_timestep_embedding and self.stream(spec.source_stream).token_timestep is not None:
+            if (self.geometry.has_video
+                    and spec.needs_timestep_embedding
+                    and self.stream(spec.source_stream).token_timestep is not None):
                 region = self.resolve_ref(spec.source).token_range
                 stop = self._layout.range_of(spec.source_stream).length if region is None else region[1]
                 if stop > self.geometry.padded_seq_len:
@@ -896,7 +928,7 @@ class WorldModelSpec:
         That question belongs to the engine, and the engine is chosen by the
         model family (``core_options["engine_cls"]`` on the family shell),
         which does not exist at spec-construction time.
-        ``WorldModel.from_spec`` asks it, before any parameter is allocated. A name whitelist at this layer would be a
+        ``StreamCore.from_spec`` asks it, before any parameter is allocated. A name whitelist at this layer would be a
         second list that no engine consults, and the two drift: a backend in
         the list with no implementation passes here and raises in the engine
         constructor, while a backend an engine does implement is rejected
@@ -943,8 +975,8 @@ class WorldModelSpec:
             )
 
 
-class WorldModelConfig(Protocol):
-    """What ``build_world_model_spec`` reads off a model config.
+class ArchConfigProtocol(Protocol):
+    """What ``build_arch_spec`` reads off a model config.
 
     Every composable model shares these; nothing here names a model or a topology
     (rule R5). A per-model config adds only *provider keyword arguments* on
@@ -1085,8 +1117,8 @@ def _reweight(loss: LossSpec, knobs: Mapping[str, Any]) -> LossSpec:
     return out
 
 
-def _apply_heads(spec: WorldModelSpec,
-                 heads: dict[str, Any]) -> WorldModelSpec:
+def _apply_heads(spec: ArchSpec,
+                 heads: dict[str, Any]) -> ArchSpec:
     """Rewrite the loss table from the ``heads:`` section.
 
     This one override is safe *after* the provider has run, unlike the
@@ -1124,8 +1156,8 @@ def _apply_heads(spec: WorldModelSpec,
     return replace(spec, losses=losses)
 
 
-def _apply_backend(spec: WorldModelSpec, backend: str | None,
-                   block_size: int | None) -> WorldModelSpec:
+def _apply_backend(spec: ArchSpec, backend: str | None,
+                   block_size: int | None) -> ArchSpec:
     """Swap the attention backend, keeping ``attention_block_size`` consistent.
 
     The two fields are coupled by the L1 check: a block size is required
@@ -1167,8 +1199,8 @@ def _apply_backend(spec: WorldModelSpec, backend: str | None,
                    flex_kernel=spec.flex_kernel if backend == "flex" else None)
 
 
-def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
-    """Turn one model config into a ``WorldModelSpec``.
+def build_arch_spec(config: ArchConfigProtocol) -> ArchSpec:
+    """Turn one model config into an ``ArchSpec``.
 
     The four steps are ordered and the order is load-bearing:
 
@@ -1193,12 +1225,12 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
        derived from it (see ``_resolve_geometry``).
 
     Args:
-        config: A model config (``WorldModelConfig``): ``model_type``, the six
+        config: A model config (``ArchConfigProtocol``): ``model_type``, the six
             shared sections, and ``provider_kwargs()`` for the per-model
             extras.
 
     Returns:
-        A validated ``WorldModelSpec``. The four layer checks run inside
+        A validated ``ArchSpec``. The four layer checks run inside
         ``__post_init__``, both for this path and for a hand-written spec in a
         test, so no check can be bypassed by constructing one directly.
 
@@ -1206,7 +1238,7 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
         ValueError: No ``model_type``, or a section is malformed.
         KeyError: ``model_type`` is not a registered provider.
         TypeError: The provider returned something other than a
-            ``WorldModelSpec``, or a section has the wrong Python type.
+            ``ArchSpec``, or a section has the wrong Python type.
     """
     model_type = config.model_type
     if not model_type:
@@ -1228,10 +1260,10 @@ def build_world_model_spec(config: WorldModelConfig) -> WorldModelSpec:
         kwargs["diffusion"] = diffusion
 
     spec = provider(**kwargs)
-    if not isinstance(spec, WorldModelSpec):
+    if not isinstance(spec, ArchSpec):
         raise TypeError(
             f"provider(model_type={model_type!r}) returned "
-            f"{type(spec).__name__}, it must return a WorldModelSpec"
+            f"{type(spec).__name__}, it must return an ArchSpec"
         )
     spec = _apply_heads(spec, _plain(config.heads))
     return _apply_backend(spec, config.attention_backend,

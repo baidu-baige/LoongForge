@@ -25,7 +25,7 @@ from ..geometry.layout import SegmentRange, TokenLayout
 from .combine import Visibility
 
 if TYPE_CHECKING:
-    from ..spec.world import WorldModelSpec
+    from ..spec.arch import ArchSpec
 
 __all__ = [
     "AttentionMaskBuilder", "AttentionPlan", "Capability",
@@ -45,7 +45,7 @@ would depend on something only known at run time.
 
 
 def _block_mask(structural: Tensor, *, block_size: int,
-                key_valid: Tensor | None) -> Any:
+                key_valid: Tensor | None, symmetric_padding: bool = False) -> Any:
     """Build a FlexAttention ``BlockMask`` from the structural channel.
 
     The two channels are **composed into one mask_mod** here, instead of folding
@@ -59,6 +59,7 @@ def _block_mask(structural: Tensor, *, block_size: int,
         structural: ``[total, total]`` bool, shared across the batch.
         block_size: BlockMask block size.
         key_valid: ``[B, total]`` bool per-sample valid bits, or None.
+        symmetric_padding: Apply those validity bits to query rows too.
 
     Returns:
         A FlexAttention ``BlockMask``.
@@ -75,7 +76,8 @@ def _block_mask(structural: Tensor, *, block_size: int,
         keep = structural[q_idx, kv_idx]
         if valid is None:
             return keep
-        return keep & valid[b, kv_idx]
+        keep = keep & valid[b, kv_idx]
+        return keep & valid[b, q_idx] if symmetric_padding else keep
 
     total = int(structural.shape[0])
     batch = None if valid is None else int(valid.shape[0])
@@ -106,6 +108,7 @@ class AttentionPlan:
     Attributes:
         structural: Batch-shared structural visibility, or None for all visible.
         key_valid: Per-sample valid bits, or None for all valid.
+        symmetric_padding: Apply the same validity bits to query rows as well as key columns.
         layout: The layout these channels came from.
         keys_all_valid: Host-side report that ``key_valid`` is all True, or
             None when unknown. It lets a flex engine drop the key mask
@@ -116,6 +119,8 @@ class AttentionPlan:
     key_valid: Tensor | None = None     # [B, total] bool, per-sample; None = all valid
     layout: TokenLayout | None = None   # Source layout; lets B assert order (C8)
     keys_all_valid: bool | None = None
+    symmetric_padding: bool = False
+    # Reuse key validity for query rows without zeroing residual states.
     # structural=None is **the normal case for a monolithic model**
     # (interfaces §2.3): one stream and no causality means all visible, and then
     # materializing an all-True [L, L] tensor is pure wasted memory and blocks
@@ -166,8 +171,9 @@ class AttentionPlan:
     @classmethod
     def from_visibility(cls, visibility: Visibility | None,
                         layout: TokenLayout,
-                        *, key_valid: Tensor | None = None) -> AttentionPlan:
-        """Step 2 of ``WorldModel.__init__``: materialize the structural channel once.
+                        *, key_valid: Tensor | None = None,
+                        symmetric_padding: bool = False) -> AttentionPlan:
+        """Step 2 of ``StreamCore.__init__``: materialize the structural channel once.
 
         ``visibility is None`` means fully bidirectional, and ``structural``
         stays None (absent means unconstrained; single-stream models and the
@@ -177,12 +183,14 @@ class AttentionPlan:
             visibility: The visibility expression, or None for bidirectional.
             layout: Token layout to evaluate against.
             key_valid: Per-sample valid bits, or None.
+            symmetric_padding: Also exclude padded query rows while retaining residual states.
 
         Returns:
             The constructed ``AttentionPlan``.
         """
         structural = None if visibility is None else visibility.evaluate(layout)
-        return cls(structural=structural, key_valid=key_valid, layout=layout)
+        return cls(structural=structural, key_valid=key_valid, layout=layout,
+                   symmetric_padding=symmetric_padding)
 
     def dense_bool(self) -> Tensor:
         """Both channels composed into a ``[B or 1, 1, Lq, Lk]`` bool tensor.
@@ -204,7 +212,9 @@ class AttentionPlan:
             base = self.structural.unsqueeze(0).unsqueeze(0)
         if self.key_valid is None:
             return base
-        return base & self.key_valid.to(base.device)[:, None, None, :]
+        valid = self.key_valid.to(base.device)
+        base = base & valid[:, None, None, :]
+        return base & valid[:, None, :, None] if self.symmetric_padding else base
 
     def materialize(self, backend: str, *,
                     block_size: int | None = None) -> Any:
@@ -213,7 +223,7 @@ class AttentionPlan:
         dense → ``[B or 1, 1, Lq, Lk]`` bool (batch dim broadcast when possible)
         flex  → BlockMask (structural lookup, key_valid folded into the same
                 mask_mod); **only this path reads block_size**, taken from
-                ``WorldModelSpec.attention_block_size``
+                ``ArchSpec.attention_block_size``
         sdpa  → additive float bias (-inf where invisible)
         both channels None → returns None, so the caller takes the maskless
                 fast path
@@ -258,7 +268,7 @@ class AttentionPlan:
                     "the BlockMask gets captured by torch.compile"
                 )
             return _block_mask(self.structural, block_size=block_size,
-                               key_valid=self.key_valid)
+                               key_valid=self.key_valid, symmetric_padding=self.symmetric_padding)
         raise ValueError(
             f"AttentionPlan.materialize: unknown backend {backend!r}; "
             f"registered backends are {list(KNOWN_BACKENDS)}"
@@ -295,7 +305,7 @@ class Scenario:
 
     phase: Literal["train", "inference"]
     backend: str                     # The **resolved** value of
-                                     # WorldModelSpec.attention_backend
+                                     # ArchSpec.attention_backend
     has_kv_cache: bool = False
     cuda_graph: bool = False
     block_size: int | None = None    # Meaningful for backend="flex" only. It is
@@ -413,7 +423,7 @@ class CompiledMask:
     def negotiate_capability(vis: Visibility, scenario: Scenario) -> Capability:
         """Capability negotiation, done once at construction time.
 
-        **Must be called from build_world_model_spec, not from forward.**
+        **Must be called from build_arch_spec, not from forward.**
 
         The class of defect this is meant to catch: EXACT during training,
         UNSUPPORTED during inference. Today that defect shows up as "training
@@ -528,7 +538,7 @@ class AttentionMaskBuilder(Protocol):
     def __call__(
         self,
         batch: Mapping[str, Any],
-        spec: WorldModelSpec,
+        spec: ArchSpec,
         layout: TokenLayout,
         clean_streams: Mapping[str, Tensor],
     ) -> tuple[Tensor | None, Mapping[str, Tensor]]:

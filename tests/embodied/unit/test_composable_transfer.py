@@ -42,7 +42,7 @@ from loongforge.models.embodied.composable.factory import (
     internw0_delta_to_arch, remap_state_dict, vpp2_to_arch)
 
 from test_composable_blocks import tiny_spec
-from test_composable_world_model import fake_batch, world
+from test_composable_stream_core import fake_batch, world
 
 # Composable key -> legacy key. Dual to ``VPP2_RENAME_RULES`` one for one, in the
 # same order: special cases first, wildcards last, since the final rule
@@ -103,7 +103,7 @@ def legacy_payload(model, rules: tuple[tuple[str, str], ...] = LEGACY_RULES
     indistinguishable.
 
     Args:
-        model: The assembled ``WorldModel`` whose key set is inverted.
+        model: The assembled ``StreamCore`` whose key set is inverted.
         rules: Inverse rule table; the extra member of the family passes a
             table of its own.
     """

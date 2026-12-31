@@ -58,7 +58,7 @@ class BroadcastSpec:
     def validate(self, layout: TokenLayout) -> None:
         """Check I2: every axis name must be a label present in the layout.
 
-        **Must be called at construction time** (V5 / V6 of ``WorldModelSpec``).
+        **Must be called at construction time** (V5 / V6 of ``ArchSpec``).
         Checking during forward is too late: by then the error shows up as a
         broadcast tensor whose shape happens to multiply cleanly.
 

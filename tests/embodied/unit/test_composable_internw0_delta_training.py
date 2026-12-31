@@ -51,7 +51,7 @@ from loongforge.models.embodied.composable.factory.internw0_delta.modeling impor
     InternW0DeltaArchModel,
 )
 from loongforge.models.embodied.composable.factory.internw0_delta.transfer import internw0_delta_to_arch
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from loongforge.models.embodied.composable.geometry.phases import Phase
 from loongforge.models.embodied.composable.heads.hidden_ref import HiddenStateRef
 from loongforge.models.embodied.composable.losses.loss import LossMaskSpec, MaskedMean, MeanSquaredError
@@ -120,7 +120,7 @@ def community():
 
 
 def _build_core(spec):
-    return WorldModel(spec, engine=JointAttentionEngine(backend="dense"), layout=spec.build_layout())
+    return StreamCore(spec, engine=JointAttentionEngine(backend="dense"), layout=spec.build_layout())
 
 
 @pytest.fixture(scope="module")

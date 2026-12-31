@@ -13,7 +13,7 @@ time.
 
 The V7-level reconciliation (does the host slot exist, are the widths equal)
 lives in ``test_composable_providers.py``: those checks need a whole
-``WorldModelSpec``, while everything here needs a single declaration.
+``ArchSpec``, while everything here needs a single declaration.
 
 The last section covers the slot-level key padding mask, which rides on
 ``Condition`` rather than on a channel of its own. It is tested here because

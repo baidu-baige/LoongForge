@@ -6,7 +6,7 @@
 Every WAM on the composable stack is a subclass of ``VideoStreamFamilyBase`` with
 declarations only, and everything they share above the spec layer is here:
 
-* the core, ``WorldModel``, and its engine, ``JointAttentionEngine``, because
+* the core, ``StreamCore``, and its engine, ``JointAttentionEngine``, because
   equal-depth streams attending jointly per layer *is* this family's topology;
 * the batch path, a loop over the spec: each stream and condition is read by
   the ``BatchSource`` it declares (``streams/sources.py``), so the shell names
@@ -33,12 +33,12 @@ from torch import Tensor, nn
 from loongforge.engines.torch.distributed.context import DistributedContext
 
 from ...spec.batch_inputs import DeclaresBatchInputs
-from ...spec.world import WorldModelSpec
+from ...spec.arch import ArchSpec
 from ...streams.conditions import ConditionSpec
 from ...streams.engine import JointAttentionEngine
 from ...streams.sources import BatchSource, SampleCondition, SampleTensor, SourceContext
 from ..base import ArchCore, ArchModelBase, ArchModelConfig, TowerSource
-from ..world_model import WorldModel
+from ..stream_core import StreamCore
 
 __all__ = ["VideoStreamFamilyBase", "VideoStreamFamilyConfig"]
 
@@ -62,7 +62,7 @@ class VideoStreamFamilyConfig(ArchModelConfig):
     compile_vae_encode: bool = False
 
 
-def _readers(spec: WorldModelSpec, source: TowerSource) -> Optional[Tuple[BatchSource, ...]]:
+def _readers(spec: ArchSpec, source: TowerSource) -> Optional[Tuple[BatchSource, ...]]:
     """The sources that run ``source``'s tower, or ``None`` when its spec entry is absent."""
     if source.stream is not None:
         stream = next((s for s in spec.streams if s.name == source.stream), None)
@@ -89,7 +89,7 @@ class VideoStreamFamilyBase(ArchModelBase):
     """
 
     config_cls: type = VideoStreamFamilyConfig
-    core_cls = WorldModel
+    core_cls = StreamCore
     core_options = {"engine_cls": JointAttentionEngine}
     tower_sources = {
         "vae": TowerSource(stream="video"),
@@ -97,7 +97,7 @@ class VideoStreamFamilyBase(ArchModelBase):
     }
 
     @classmethod
-    def _tower_sources_for(cls, spec: WorldModelSpec) -> Mapping[str, TowerSource]:
+    def _tower_sources_for(cls, spec: ArchSpec) -> Mapping[str, TowerSource]:
         sources = dict(cls.tower_sources)
         for name, source in tuple(sources.items()):
             if source.stream is None:
@@ -180,7 +180,7 @@ class VideoStreamFamilyBase(ArchModelBase):
     def on_train_begin(self, *, ctx: DistributedContext) -> None:
         """Also bind the trainer's data-parallel group as the loss group unless explicitly overridden."""
         super().on_train_begin(ctx=ctx)
-        if isinstance(self.core, WorldModel) and self.core.loss_process_group is None:
+        if isinstance(self.core, StreamCore) and self.core.loss_process_group is None:
             self.core.loss_process_group = ctx.data_parallel_group
 
     def forward(self, batch: Any, iteration: Optional[int] = None

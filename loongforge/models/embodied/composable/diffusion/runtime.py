@@ -3,14 +3,15 @@
 
 """L3 per-step diffusion state: the random draws of one step and the intermediates built from them (Lane C).
 
-``WorldModel.draw`` produces a ``DiffusionDraw``; ``WorldModel.add_noise``
+``StreamCore.draw`` produces a ``DiffusionDraw``; ``StreamCore.add_noise``
 turns it into a ``DiffusionRuntime`` that the engine, heads and losses read.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from torch import Tensor
 
@@ -44,7 +45,7 @@ class DiffusionRuntime:
         loss_valid_mask: Stream name to a bool validity mask of positions that count
             in that stream's flow losses (True counts), over the units left
             after the clean prefix frames. ``add_noise`` fills it from
-            ``WorldModelSpec.loss_masks``; a stream without an entry counts
+            ``ArchSpec.loss_masks``; a stream without an entry counts
             everything.
         key_valid: Optional ``[B, total]`` bool key-validity mask overlaid onto
             each attention group's ``AttentionPlan``.
@@ -57,8 +58,14 @@ class DiffusionRuntime:
         condition_latents: Stream name to its ``StreamNoising.condition_copy``
             input, fed after the noised copy along the batch dim.
         condition_timesteps: Stream name to the condition copy's model timesteps.
-        layout: This step's layout from ``WorldModelSpec.step_layout``, or None.
+        layout: This step's layout from ``ArchSpec.step_layout``, or None.
         plans: This step's per-group attention plans, empty without ``step_layout``.
+        raw: Stream name to its clean batch tensor for streams that carry no
+            timestep (``StreamSpec.needs_timestep=False``) and are not in
+            ``noised``. ``StreamCore.add_noise`` fills it; the default
+            ``StreamCore.stream_inputs`` merges it into the per-stream inputs.
+        sample: The whole batch of this step, forwarded to every stream's
+            ``prepare``. None when no batch is available.
     """
 
     timesteps: dict[str, Tensor]
@@ -75,6 +82,8 @@ class DiffusionRuntime:
     condition_timesteps: dict[str, Tensor] = field(default_factory=dict)
     layout: TokenLayout | None = None
     plans: tuple[AttentionPlan, ...] = ()
+    raw: dict[str, Tensor] = field(default_factory=dict)
+    sample: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def require(self, stream: str) -> tuple[Tensor, Tensor, Tensor]:
         """Return (x_t, target, timestep) for one stream.
@@ -96,7 +105,7 @@ class DiffusionRuntime:
 class DiffusionDraw:
     """Every random number of one training step, drawn before any noising.
 
-    Produced by ``WorldModel.draw`` and consumed by ``WorldModel.add_noise``,
+    Produced by ``StreamCore.draw`` and consumed by ``StreamCore.add_noise``,
     which draws nothing itself. Keeping the draws in one object is what makes
     their order a declaration (``TimestepSampler.rng``) instead of a side
     effect of which method happens to call ``torch.rand`` first.
@@ -111,7 +120,7 @@ class DiffusionDraw:
             evaluated once during ``draw()`` and reused by ``add_noise()``.
         condition_copies: Stream name to its ``ConditionCopy.draw`` result
             (None on a miss), for streams with a condition copy.
-        layout: This step's layout from ``WorldModelSpec.step_layout``, or None.
+        layout: This step's layout from ``ArchSpec.step_layout``, or None.
         plans: This step's per-group attention plans, empty without ``step_layout``.
     """
 

@@ -81,8 +81,8 @@ class AttentionGroup:
             raise ValueError(
                 f"AttentionGroup.streams has duplicate stream names: {names}"
             )
-        # V3: joint streams must share head_dim. num_heads and
-        # residual_width may differ. This is the only width constraint left
+        # V3: joint streams must share head_dim and kv head count. num_heads
+        # and residual_width may differ. This is the only width constraint left
         # after relaxing the "all three num_layers equal" rule.
         head_dims = {spec.name: spec.head_dim for spec in self.streams}
         if len(set(head_dims.values())) != 1:
@@ -90,6 +90,16 @@ class AttentionGroup:
                 f"AttentionGroup streams must share head_dim (L2/V3), got "
                 f"{head_dims}"
             )
+        # The kv check compares resolved counts, which default to num_heads, so
+        # it only applies when num_heads already agree; unequal num_heads is
+        # reported by the engine with its own message.
+        if len({spec.num_heads for spec in self.streams}) == 1:
+            kv_heads = {spec.name: spec.kv_heads for spec in self.streams}
+            if len(set(kv_heads.values())) != 1:
+                raise ValueError(
+                    f"AttentionGroup streams must share kv head count "
+                    f"(L2/V3), got {kv_heads}"
+                )
         known = set(names)
         for route in self.routes:
             missing = {route.src, route.dst} - known
@@ -120,8 +130,9 @@ class AttentionGroup:
                 f"streams in stream order {names}")
 
         def layer_shape(spec: StreamSpec) -> tuple[Any, ...]:
-            return (spec.residual_width, spec.num_heads, spec.head_dim, spec.num_layers, spec.layer_mapping,
-                    spec.participating_layers, spec.stride, spec.modulation_slots, spec.cross_kv_slots)
+            return (spec.residual_width, spec.num_heads, spec.kv_heads, spec.head_dim, spec.num_layers,
+                    spec.layer_mapping, spec.participating_layers, spec.stride, spec.modulation_slots,
+                    spec.cross_kv_slots)
 
         owner = self.spec_of(trunk[0])
         for name in trunk[1:]:
@@ -285,7 +296,7 @@ class StreamEngine(Protocol):
     Attributes:
         SUPPORTED_BACKENDS: Backend names this implementation accepts in its
             constructor. It is part of the protocol because the model family
-            is validated against it (``WorldModel.from_spec``) before the
+            is validated against it (``StreamCore.from_spec``) before the
             engine is constructed.
     """
 
@@ -302,7 +313,8 @@ class StreamEngine(Protocol):
             captures: Mapping[str, Sequence[int]] | None = None,
             override: LayerAttentionOverride | None = None,
             frozen_streams: Collection[str] = (),
-            query_valid: Mapping[str, Tensor] | None = None) -> EngineOutput:
+            query_valid: Mapping[str, Tensor] | None = None,
+            sample: Mapping[str, Any] | None = None) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         Args:
@@ -325,6 +337,8 @@ class StreamEngine(Protocol):
                 queries are isolated from trainable streams.
             query_valid: Optional per-stream bool [B, L] masks. False rows are zeroed
                 after prepare, each residual update and finalize.
+            sample: The whole batch of this step, forwarded to every stream's
+                ``prepare``. None when no batch is available.
 
         Returns:
             An ``EngineOutput`` with the final states and the captures.
@@ -453,7 +467,7 @@ def restrict_to_streams(layout: TokenLayout, plan: AttentionPlan,
     key_valid = plan.key_valid
     if key_valid is not None:
         key_valid = key_valid.index_select(1, index.to(key_valid.device))
-    return sub_layout, AttentionPlan(structural=structural, key_valid=key_valid, layout=sub_layout)
+    return sub_layout, replace(plan, structural=structural, key_valid=key_valid, layout=sub_layout)
 
 
 _COMPILED_FLEX_ATTENTION: Callable[..., Tensor] | None = None
@@ -470,7 +484,8 @@ def _get_compiled_flex_attention() -> Callable[..., Tensor]:
 
 
 def _joint_attention(packed: QKV, mask: Any, *, backend: str,
-                     flex_kernel: Callable[..., Tensor] | None = None) -> Tensor:
+                     flex_kernel: Callable[..., Tensor] | None = None,
+                     enable_gqa: bool = False) -> Tensor:
     """Run one joint attention call.
 
     Args:
@@ -479,6 +494,9 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str,
             tensor for dense, or a floating-point bias for sdpa.
         backend: One of ``"flex"``, ``"dense"``, ``"sdpa"``.
         flex_kernel: Optional override for the FlexAttention call.
+        enable_gqa: True when K and V carry fewer heads than Q. Both kernels
+            broadcast the kv heads themselves; the flag is passed only in
+            that case so the equal-head call signature stays as it was.
 
     Returns:
         ``[B, L, num_heads, head_dim]``. ``QKV`` stores heads and head_dim
@@ -495,14 +513,15 @@ def _joint_attention(packed: QKV, mask: Any, *, backend: str,
     q = packed.q.transpose(1, 2)
     k = packed.k.transpose(1, 2)
     v = packed.v.transpose(1, 2)
+    gqa = {"enable_gqa": True} if enable_gqa else {}
     if backend == "flex":
         if flex_kernel is None:
             from torch.nn.attention.flex_attention import flex_attention
 
             flex_kernel = flex_attention
-        out = flex_kernel(q, k, v, block_mask=mask)
+        out = flex_kernel(q, k, v, block_mask=mask, **gqa)
     elif backend in ("dense", "sdpa"):
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, **gqa)
     else:
         raise ValueError(
             f"_joint_attention: backend {backend!r} is not implemented. "
@@ -602,6 +621,8 @@ class SplitStreamAttention:
         first = qkvs[active[0]].q
         if len({b.q.shape[2] for b in qkvs.values()}) != 1:
             raise ValueError("split attention requires matching head counts")
+        if len({b.k.shape[2] for b in qkvs.values()}) != 1:
+            raise ValueError("split attention requires matching kv head counts")
         sub_layout, mask = self._prepare_mask(
             active, plan, layout, first.device)
         outputs: dict[str, Tensor] = {}
@@ -615,11 +636,12 @@ class SplitStreamAttention:
             else:
                 k = torch.cat([qkvs[n].k for n in active], dim=1)
                 v = torch.cat([qkvs[n].v for n in active], dim=1)
+            gqa = {"enable_gqa": True} if bundle.q.shape[2] != k.shape[2] else {}
             with torch.set_grad_enabled(
                     torch.is_grad_enabled() and name not in self.frozen):
                 out = F.scaled_dot_product_attention(
                     bundle.q.transpose(1, 2), k.transpose(1, 2),
-                    v.transpose(1, 2), attn_mask=rows)
+                    v.transpose(1, 2), attn_mask=rows, **gqa)
                 outputs[name] = out.transpose(1, 2).contiguous()
         return outputs
 
@@ -670,7 +692,7 @@ class JointAttentionEngine:
 
     Attributes:
         SUPPORTED_BACKENDS: The backend names this engine implements. Read by
-            ``WorldModel.from_spec`` so that a model family answers
+            ``StreamCore.from_spec`` so that a model family answers
             "can this backend run here" with the engine it actually uses,
             instead of a whitelist sitting next to the spec that no engine
             consults.
@@ -744,7 +766,8 @@ class JointAttentionEngine:
             captures: Mapping[str, Sequence[int]] | None = None,
             override: LayerAttentionOverride | None = None,
             frozen_streams: Collection[str] = (),
-            query_valid: Mapping[str, Tensor] | None = None) -> EngineOutput:
+            query_valid: Mapping[str, Tensor] | None = None,
+            sample: Mapping[str, Any] | None = None) -> EngineOutput:
         """Run every joint layer of one attention group.
 
         See ``StreamEngine.run`` for the argument contract and the fixed
@@ -765,6 +788,8 @@ class JointAttentionEngine:
                 queries are isolated from trainable streams.
             query_valid: Optional per-stream bool [B, L] masks. False rows are zeroed
                 after prepare, each residual update and finalize.
+            sample: The whole batch of this step, forwarded to every stream's
+                ``prepare``. None when no batch is available.
 
         Returns:
             An ``EngineOutput`` with the finalized states and the captures.
@@ -780,7 +805,8 @@ class JointAttentionEngine:
         if group.shared_trunk:
             return self._run_shared_trunk(
                 group, inputs, modules, plan, layout, conditions=conditions, timesteps=timesteps,
-                captures=captures, override=override, frozen_streams=frozen_streams, query_valid=query_valid)
+                captures=captures, override=override, frozen_streams=frozen_streams, query_valid=query_valid,
+                sample=sample)
         names = group.stream_names
         for label, got in (("inputs", set(inputs)), ("modules", set(modules))):
             if got != set(names):
@@ -818,7 +844,8 @@ class JointAttentionEngine:
         # path into L2 at all.
         live = {name: modules[name].prepare(inputs[name],
                                             timestep=timesteps.get(name),
-                                            conditions=conditions)
+                                            conditions=conditions,
+                                            sample=sample)
                 for name in names}
         _assert_prepared_against_layout(live, layout)
         if plan.key_valid is not None:
@@ -883,7 +910,8 @@ class JointAttentionEngine:
                           conditions: ConditionBus, timesteps: Mapping[str, Tensor | None],
                           captures: Mapping[str, Sequence[int]] | None,
                           override: LayerAttentionOverride | None, frozen_streams: Collection[str],
-                          query_valid: Mapping[str, Tensor] | None) -> EngineOutput:
+                          query_valid: Mapping[str, Tensor] | None,
+                          sample: Mapping[str, Any] | None) -> EngineOutput:
         """Run ``group.shared_trunk`` as one stream through its owner's layers, then split it back.
 
         The members' segments are joined into the owner's, the members' prepared
@@ -915,7 +943,8 @@ class JointAttentionEngine:
                                         total=sum(lengths.values()))),
             replace(plan, layout=merged_layout), merged_layout, conditions=conditions,
             timesteps=fold(timesteps, {name: timesteps.get(name) for name in trunk}),
-            captures=requested, frozen_streams=frozen_streams, query_valid=query_valid)
+            captures=requested, frozen_streams=frozen_streams, query_valid=query_valid,
+            sample=sample)
         states = dict(output.states)
         states.update(modules[owner].split_state(states.pop(owner), lengths))
         captured = {key: value for key, value in output.captured.items() if key[0] != owner}
@@ -954,15 +983,19 @@ class JointAttentionEngine:
             mask = mask.to(dtype=query_dtype)
         return self.backend, mask
 
-    def _execute_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
+    def _execute_attention(self, packed: QKV, mask: Any, backend: str,
+                           enable_gqa: bool = False) -> Tensor:
         if backend == "flex" and self._compiled_flex is not None and packed.q.device.type == "cuda":
-            return _joint_attention(packed, mask, backend=backend, flex_kernel=self._compiled_flex)
-        return _joint_attention(packed, mask, backend=backend)
+            return _joint_attention(packed, mask, backend=backend, flex_kernel=self._compiled_flex,
+                                    enable_gqa=enable_gqa)
+        return _joint_attention(packed, mask, backend=backend, enable_gqa=enable_gqa)
 
-    def _joint_attention(self, packed: QKV, mask: Any, backend: str) -> Tensor:
+    def _joint_attention(self, packed: QKV, mask: Any, backend: str,
+                         enable_gqa: bool = False) -> Tensor:
         if self._checkpoint_mixed_attn and torch.is_grad_enabled():
-            return checkpoint(self._execute_attention, packed, mask, backend, use_reentrant=False)
-        return self._execute_attention(packed, mask, backend)
+            return checkpoint(self._execute_attention, packed, mask, backend, enable_gqa,
+                              use_reentrant=False)
+        return self._execute_attention(packed, mask, backend, enable_gqa)
 
     def _post_attn(self, module, state: StreamState, attention: Tensor, *, local_layer_id: int) -> StreamState:
         if (self._checkpoint_mixed_attn and torch.is_grad_enabled()
@@ -992,8 +1025,9 @@ class JointAttentionEngine:
 
         Raises:
             ValueError: If the participating streams disagree on
-                ``num_heads``, or if the concatenated token count differs
-                from the restricted layout total.
+                ``num_heads`` or kv head counts, if the kv head count does
+                not divide ``num_heads``, or if the concatenated token count
+                differs from the restricted layout total.
         """
 
         heads = {name: int(qkvs[name].q.shape[2]) for name in active}
@@ -1005,9 +1039,22 @@ class JointAttentionEngine:
                 "topology with unequal num_heads needs per-stream separate "
                 "attention, not one joint mask"
             )
+        kv_heads = {name: int(qkvs[name].k.shape[2]) for name in active}
+        if len(set(kv_heads.values())) != 1:
+            raise ValueError(
+                f"joint attention requires participating streams to share "
+                f"kv head counts (otherwise keys cannot be concatenated along "
+                f"the token axis), got {kv_heads}"
+            )
         q = torch.cat([qkvs[name].q for name in active], dim=1)
         k = torch.cat([qkvs[name].k for name in active], dim=1)
         v = torch.cat([qkvs[name].v for name in active], dim=1)
+        enable_gqa = q.shape[2] != k.shape[2]
+        if enable_gqa and q.shape[2] % k.shape[2]:
+            raise ValueError(
+                f"joint attention num_heads={q.shape[2]} must be a multiple "
+                f"of the kv head count {k.shape[2]}"
+            )
         key = (active, q.device, q.dtype if self.backend == "sdpa" else None)
         if key not in masks:
             sub_layout, sub_plan = restrict_to_streams(layout, plan, active)
@@ -1028,7 +1075,8 @@ class JointAttentionEngine:
                 f"streams {list(active)} are "
                 f"{[(s.stream, s.length) for s in sub_layout.segments]}"
             )
-        out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend)
+        out = self._joint_attention(QKV(q=q, k=k, v=v), mask, effective_backend,
+                                    enable_gqa=enable_gqa)
         return sub_layout.split(out, dim=1)
 
 
@@ -1041,8 +1089,10 @@ class _TrunkAdapter:
         self.total = total
 
     def prepare(self, inputs: Mapping[str, Tensor], *, timestep: Mapping[str, Tensor | None],
-                conditions: ConditionBus) -> StreamState:
-        states = {name: module.prepare(inputs[name], timestep=timestep[name], conditions=conditions)
+                conditions: ConditionBus,
+                sample: Mapping[str, Any] | None = None) -> StreamState:
+        states = {name: module.prepare(inputs[name], timestep=timestep[name], conditions=conditions,
+                                       sample=sample)
                   for name, module in self.members.items()}
         return self.owner.merge_states(states, total=self.total)
 

@@ -46,7 +46,7 @@ class HiddenStateRef:
         token_range: Optional ``(start, stop)`` slice along axis 1 of the
             resolved tensor.
         phase: Optional ``phase`` label selecting the slice from the layout
-            instead; ``WorldModelSpec.resolve_ref`` turns it into
+            instead; ``ArchSpec.resolve_ref`` turns it into
             ``token_range``. Mutually exclusive with ``token_range``.
         detach: When True, detach the resolved tensor from autograd (for
             online self-distillation teacher targets).
@@ -113,7 +113,7 @@ class HiddenStateRef:
             KeyError: If the stream or the requested capture is missing.
         """
         if self.phase is not None:
-            raise ValueError(f"HiddenStateRef({self.stream!r}).phase must be resolved by WorldModelSpec.resolve_ref")
+            raise ValueError(f"HiddenStateRef({self.stream!r}).phase must be resolved by ArchSpec.resolve_ref")
         tensor = (output.require(self.stream).hidden if self.layer is None
                   else output.require_capture(self.stream, self.layer))
         if self.token_range is not None:

@@ -30,7 +30,7 @@ from ...spec.core import Spec, register_provider
 from ...spec.overrides import (StreamShift, reject_config, resolve_diffusion,
                           resolve_geometry, resolve_scalars)
 from ...spec.pairs import pairs
-from ...spec.world import WorldModelSpec
+from ...spec.arch import ArchSpec
 from ...streams.blocks import ActionStream, WanVideoStream
 from ...streams.conditions import ConditionSpec, InjectionKind
 from ...streams.encoders import i2v_channel_block, linear_token_encoder
@@ -136,7 +136,7 @@ def _vpp2(config: Any = None, *,
           proprio_dim: int = 8,
           action_only_first_frame_fast_path: bool = True,
           diffusion: Mapping[str, Any] | None = None,
-          **stream_scalars: Any) -> WorldModelSpec:
+          **stream_scalars: Any) -> ArchSpec:
     """Build the VPP2 spec; this is what ``--model-name vpp2`` resolves to.
 
     **Differences from the code examples in §4.3 / §4.4.** The examples are
@@ -148,7 +148,7 @@ def _vpp2(config: Any = None, *,
        ``frame_height=`` / ``frame_width=`` / ``action_video_freq_ratio=``,
        per the field table of interfaces §3.1. Height and width are separate
        because non-square inputs exist.
-    2. ``WorldModelSpec(streams=, routes=)`` becomes
+    2. ``ArchSpec(streams=, routes=)`` becomes
        ``attention_groups=(AttentionGroup(streams=..., num_layers=..., routes=...),)``.
        "Which streams share one joint attention" has to be visible in the
        type (EWAM's VL stream does not share one).
@@ -181,8 +181,8 @@ def _vpp2(config: Any = None, *,
 
     Args:
         config: Positional config object, rejected. It exists because
-            ``build_world_model_spec`` historically called ``provider(config)``;
-            applying YAML overrides is step 3 of ``build_world_model_spec`` and
+            ``build_arch_spec`` historically called ``provider(config)``;
+            applying YAML overrides is step 3 of ``build_arch_spec`` and
             belongs to the config layer, so a non-``None`` value raises
             instead of being ignored.
         geometry: The YAML ``geometry:`` section, merged over the provider's
@@ -201,7 +201,7 @@ def _vpp2(config: Any = None, *,
             against ``STREAM_SCALAR_KEYS``.
 
     Returns:
-        The validated ``WorldModelSpec`` for VPP2.
+        The validated ``ArchSpec`` for VPP2.
 
     Raises:
         NotImplementedError: ``config`` is not ``None``.
@@ -361,7 +361,7 @@ def _vpp2(config: Any = None, *,
     # Derived: latent (17, 28, 56) -> patch (17, 14, 28), so 392 tokens per
     # frame and 6664 tokens in total; ``num_chunks = 32 / 4 = 8``.
     # These fields are marked [YAML] (spec_config §3.3); the override is
-    # applied in step 3 of ``build_world_model_spec``.
+    # applied in step 3 of ``build_arch_spec``.
     geometry = resolve_geometry("vpp2_composable", dict(
         frame_height=224,
         frame_width=224,
@@ -488,7 +488,7 @@ def _vpp2(config: Any = None, *,
                       source_key="proprio"),
     )
 
-    return WorldModelSpec(
+    return ArchSpec(
         model_type="vpp2_composable",
         geometry=geometry,
         attention_groups=(group,),

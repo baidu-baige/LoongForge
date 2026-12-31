@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from loongforge.models.embodied.composable.diffusion.runtime import DiffusionDraw
-from loongforge.models.embodied.composable.factory.world_model import WorldModel
+from loongforge.models.embodied.composable.factory.stream_core import StreamCore
 from vpp2_action_reference import (
     WanActionScheduler,
     weighted_action_loss,
@@ -23,7 +23,7 @@ from loongforge.models.embodied.composable.factory.vpp2.preprocess import (
 from loongforge.models.embodied.composable.losses.loss import WeightRamp
 from test_composable_blocks import tiny_spec
 from test_composable_losses import DeclaredHook
-from test_composable_world_model import fake_batch
+from test_composable_stream_core import fake_batch
 
 
 def action_core(spec=None):
@@ -73,8 +73,8 @@ def test_video_is_frozen_without_changing_shared_forward(monkeypatch):
 
     shell = make_shell(tiny_spec("vpp2_composable")).train()
     core = shell.core
-    assert Vpp2ArchModel.core_cls is WorldModel
-    assert type(core) is WorldModel
+    assert Vpp2ArchModel.core_cls is StreamCore
+    assert type(core) is StreamCore
     assert core.frozen_streams == ("video",)
     observed = {}
     core.register_step_hook(lambda model, event, value: observed.update({event: value}))

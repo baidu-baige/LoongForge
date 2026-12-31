@@ -4,7 +4,7 @@
 """Keyed fields of the frozen specs, stored as ``((key, value), ...)``.
 
 A frozen dataclass field keyed by name (``TokenLayout.labels``,
-``DiffusionSpec.timesteps``, ``WorldModelSpec.loss_masks`` and
+``DiffusionSpec.timesteps``, ``ArchSpec.loss_masks`` and
 ``visibility``) is a tuple of pairs rather than a dict. A tuple is immutable as
 it stands, so no read-only view has to be swapped in behind the frozen
 dataclass's back, and the spec deep-copies and pickles. The pair order is the

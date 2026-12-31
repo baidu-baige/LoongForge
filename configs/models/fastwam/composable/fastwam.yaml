@@ -61,7 +61,7 @@ model:
   # ``action_flow`` head's output width.
   action_width: 7
   proprio_dim: 8
-  inference_steps: 20     # declaration only; WorldModel.sample is not implemented
+  inference_steps: 20     # declaration only; StreamCore.sample is not implemented
 
 data:
   # Must equal model.geometry.num_frames (see the comment there).

@@ -32,7 +32,7 @@ import torch
 
 from loongforge.models.catalog import ModelSpec, get_model_spec
 from loongforge.models.embodied.composable.spec.core import build, get_provider
-from loongforge.models.embodied.composable.spec.world import WorldModelSpec
+from loongforge.models.embodied.composable.spec.arch import ArchSpec
 from loongforge.models.embodied.composable.streams.blocks import (
     ActionStream, WanVideoStream, build_context_projector)
 from loongforge.models.embodied.composable.streams.blocks.wan_dit import FP32LayerNorm
@@ -77,7 +77,7 @@ def composable_model_spec(model_type: str) -> ModelSpec:
     return get_model_spec(*COMPOSABLE_RECIPES[model_type])
 
 
-def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
+def tiny_spec(model_type: str, **overrides: object) -> ArchSpec:
     """The real provider topology with shrunken widths and geometry.
 
     The condition table and the visibility rules are kept as the provider
@@ -127,19 +127,19 @@ def tiny_spec(model_type: str, **overrides: object) -> WorldModelSpec:
 
 
 @pytest.fixture(params=MODEL_TYPES)
-def spec(request) -> WorldModelSpec:
+def spec(request) -> ArchSpec:
     return tiny_spec(request.param)
 
 
-def build_streams(spec: WorldModelSpec) -> dict[str, torch.nn.Module]:
-    """Same single call as step 1 of ``WorldModel.__init__``: ``build(stream.impl,
+def build_streams(spec: ArchSpec) -> dict[str, torch.nn.Module]:
+    """Same single call as step 1 of ``StreamCore.__init__``: ``build(stream.impl,
     …)``."""
     return {stream.name: build(stream.impl, spec=stream,
                                geometry=spec.geometry, world=spec)
             for stream in spec.streams}
 
 
-def fake_inputs(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
+def fake_inputs(spec: ArchSpec) -> dict[str, torch.Tensor]:
     """Per-stream **raw input tensors**: video ``[B, C, F, H, W]``, action
     ``[B, T, D]``."""
     geo = spec.geometry
@@ -150,7 +150,7 @@ def fake_inputs(spec: WorldModelSpec) -> dict[str, torch.Tensor]:
     }
 
 
-def fake_bus(spec: WorldModelSpec, *, skip: str | None = None) -> ConditionBus:
+def fake_bus(spec: ArchSpec, *, skip: str | None = None) -> ConditionBus:
     """Materialise one bus from the condition table, widths from
     ``ConditionSpec.width``.
 
@@ -183,7 +183,7 @@ def fake_bus(spec: WorldModelSpec, *, skip: str | None = None) -> ConditionBus:
     return bus
 
 
-def run_engine(spec: WorldModelSpec, modules, bus: ConditionBus):
+def run_engine(spec: ArchSpec, modules, bus: ConditionBus):
     """Run the engine once. The backend is always dense; backend negotiation is
     an L1 case (covered in the providers file)."""
     group = spec.attention_groups[0]

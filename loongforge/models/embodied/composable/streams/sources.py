@@ -25,12 +25,13 @@ import torch
 from torch import Tensor
 
 from ..geometry.spec import GeometrySpec
+from ..spec.batch_inputs import BatchInputs, DeclaresBatchInputs
 
 if TYPE_CHECKING:
     from .conditions import ConditionSpec
 
 __all__ = [
-    "ActionChunk", "BatchSource", "FirstFrame", "FrameSelector", "ImageFeatures", "LatentClips",
+    "ActionChunk", "BatchSource", "ConditionedChunk", "FirstFrame", "FrameSelector", "ImageFeatures", "LatentClips",
     "SampleCondition", "SampleTensor", "SourceContext", "VideoLatents", "encode_latents",
 ]
 
@@ -172,6 +173,19 @@ class ActionChunk(SampleTensor):
         if action.shape != (ctx.batch_size or action.shape[0], geometry.action_horizon, geometry.action_dim):
             raise ValueError("action must match geometry [B,action_horizon,action_dim]")
         return action
+
+
+@dataclass(frozen=True)
+class ConditionedChunk(ActionChunk, DeclaresBatchInputs):
+    """Action source with state and category inputs for the stream and its decoder."""
+
+    state_key: str = "state"
+    category_key: str = "embodiment_id"
+    image_key: str = "image_mask"
+
+    @property
+    def batch_inputs(self) -> BatchInputs:
+        return ((self.state_key, None), (self.category_key, torch.long))
 
 
 @dataclass(frozen=True)

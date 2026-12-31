@@ -27,7 +27,7 @@ from ...streams.sources import BatchSource, SourceContext, encode_latents
 from ...visibility.mask import pack_key_masks
 
 if TYPE_CHECKING:
-    from ...spec.world import WorldModelSpec
+    from ...spec.arch import ArchSpec
 
 __all__ = [
     "ACTION_DIM_PAD_KEY",
@@ -139,7 +139,7 @@ def _video_token_masks(
 
 def _internw0_attention_masks(
     batch: Mapping[str, Any],
-    spec: WorldModelSpec,
+    spec: ArchSpec,
     layout: TokenLayout,
     clean_streams: Mapping[str, Tensor],
 ) -> tuple[Tensor | None, Mapping[str, Tensor]]:
@@ -209,7 +209,7 @@ class _InternW0AttentionMasks(DeclaresBatchInputs):
     def __call__(
         self,
         batch: Mapping[str, Any],
-        spec: WorldModelSpec,
+        spec: ArchSpec,
         layout: TokenLayout,
         clean_streams: Mapping[str, Tensor],
     ) -> tuple[Tensor | None, Mapping[str, Tensor]]:
