@@ -457,6 +457,50 @@ def _can_split_episode_offset(
     return str(raw_mode).strip().lower() != "per_task"
 
 
+def _split_episode_shard(
+    shard: Dict[str, Any], offset_key: str, count_key: str, count: int, chunk: int
+) -> List[Dict[str, Any]]:
+    """Slice one shard's ``count`` episodes into ``chunk``-episode repair units."""
+    if chunk <= 0 or count <= chunk:
+        return [shard]
+    out: List[Dict[str, Any]] = []
+    for start in range(0, count, chunk):
+        take = min(chunk, count - start)
+        sub = copy.deepcopy(shard)
+        b = sub["overrides"]["benchmark"]
+        b[offset_key] = int(b[offset_key]) + start
+        if count_key in b:
+            b[count_key] = take
+        sub["expected"] = take
+        out.append(sub)
+    return out
+
+
+def _split_grouped_episode_shard(
+    shard: Dict[str, Any], task_ids: List[int], count: int, chunk: int
+) -> List[Dict[str, Any]]:
+    """Split a grouped LIBERO shard into one task per unit, sliced per task episode range.
+
+    ``episode_offset``/``episodes_per_task`` apply to every task in ``task_ids``
+    while ``expected`` counts the whole group, so shifting ``episode_offset`` by
+    a slice of ``expected`` moves every task past its own range and declares
+    fewer episodes than it requests. Splitting task and episode range together
+    keeps each unit's declared count equal to the episodes the runner runs.
+    """
+    if chunk <= 0 or count <= chunk:
+        return [shard]
+    per_task = int(shard["overrides"]["benchmark"].get("episodes_per_task") or 0) or count // len(task_ids)
+    out: List[Dict[str, Any]] = []
+    for task_id in task_ids:
+        single = copy.deepcopy(shard)
+        b = single["overrides"]["benchmark"]
+        b["task_ids"] = [task_id]
+        b["episodes_per_task"] = per_task
+        single["expected"] = per_task
+        out.extend(_split_episode_shard(single, "episode_offset", "episodes_per_task", per_task, chunk))
+    return out
+
+
 def _repair_shards(
     shard: Dict[str, Any],
     chunk: int,
@@ -476,7 +520,9 @@ def _repair_shards(
     ``_missing_slots``); each becomes a one-episode unit tagged with
     ``repair_slot`` so the next round can tell the slots apart. Without it the
     whole shard is re-split, which is the safe over-approximation used for
-    benchmarks whose slot ids cannot be recovered from the records.
+    benchmarks whose slot ids cannot be recovered from the records. Grouped
+    LIBERO shards (several ``task_ids`` per unit, episode range per task) always
+    take that whole-shard path, split by task and episode range.
     """
     count = int(shard.get("expected") or 0)
     patch = ((shard.get("overrides") or {}).get("benchmark") or {})
@@ -490,6 +536,9 @@ def _repair_shards(
         offset_key, count_key = "start_seed", "test_num"
     else:
         return [shard]
+    task_ids = [int(task) for task in (patch.get("task_ids") or [])]
+    if offset_key == "episode_offset" and len(task_ids) > 1:
+        return _split_grouped_episode_shard(shard, task_ids, count, chunk)
     if slots:
         out: List[Dict[str, Any]] = []
         for slot in slots:
@@ -502,19 +551,7 @@ def _repair_shards(
             sub["expected"] = 1
             out.append(sub)
         return out
-    if chunk <= 0 or count <= chunk:
-        return [shard]
-    out = []
-    for start in range(0, count, chunk):
-        take = min(chunk, count - start)
-        sub = copy.deepcopy(shard)
-        b = sub["overrides"]["benchmark"]
-        b[offset_key] = int(b[offset_key]) + start
-        if count_key in b:
-            b[count_key] = take
-        sub["expected"] = take
-        out.append(sub)
-    return out
+    return _split_episode_shard(shard, offset_key, count_key, count, chunk)
 
 
 def _attempt_key(shard: Dict[str, Any]) -> Tuple[Any, str, int]:
