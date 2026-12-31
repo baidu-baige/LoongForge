@@ -53,6 +53,10 @@ def omni_model_provider(
     """
     args = get_args()
     model_config = get_model_config()
+    if getattr(args, "enable_vision_image_parallel", False) and args.context_parallel_size > 1:
+        from .vision_image_parallel import validate_vision_image_parallel
+
+        validate_vision_image_parallel(args, model_config)
     # check_model_config(model_config)
     # build_transformer_config(args)
     # FIXME: Need to handle when model_type is encoder_and_decoder

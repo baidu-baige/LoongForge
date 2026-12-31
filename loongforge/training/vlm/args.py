@@ -299,6 +299,18 @@ def add_vlm_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Encoder Tensor Model Parallel Size for Heterogeneous TP Training.",
     )
 
+    group.add_argument(
+        "--enable-vision-image-parallel",
+        action="store_true",
+        help="Distribute whole images across decoder CP ranks for RiceViT and its 2x2 MLP projector. "
+             "Use for image-heavy multi-image batches with TP=1 and micro-batch size 1.",
+    )
+    group.add_argument(
+        "--vision-image-parallel-debug",
+        action="store_true",
+        help="With image parallelism, check IDs and sampled pixels across CP ranks and log image loads.",
+    )
+
     # Encoder heterogeneous data parallelism
     group.add_argument(
         '--enable-encoder-hetero-dp',
