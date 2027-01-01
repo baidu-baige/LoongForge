@@ -15,6 +15,7 @@ from loongforge.embodied.agent.core.recorder import Recorder
 from loongforge.embodied.agent.core.segmenter import SegmenterClient
 from loongforge.embodied.agent.core.toolkit import Toolkit
 from loongforge.embodied.agent.core.types import EpisodeResult, EpisodeSpec, Obs
+from loongforge.embodied.agent.planners.goal_spec import GoalSpecResult, GoalSpecifier
 from loongforge.embodied.agent.planners.llm import LLMClient, LLMError, for_transcript, image_part, text_part
 from loongforge.embodied.agent.toolsets.bimanual_pose import BimanualPoseToolset, canonical_target_axis
 from loongforge.embodied.agent.toolsets.pose import PoseToolset, pose_summary
@@ -92,12 +93,14 @@ class ToolCallPlanner:
         vla_policies: Optional[Mapping[str, VLAPolicyClient] | VLAPolicyClient] = None,
         toolset_factory: Optional[Callable[..., Any]] = None,
         segmenter: Optional[SegmenterClient] = None,
+        goal_spec: Optional[GoalSpecifier] = None,
     ) -> None:
         self.llm = llm
         self.max_turns = max_turns
         self.vla_policies = vla_policies
         self.toolset_factory = toolset_factory
         self.segmenter = segmenter
+        self.goal_spec = goal_spec
         if vla_policies is not None:
             self.mode = "hier"
 
@@ -124,23 +127,76 @@ class ToolCallPlanner:
             toolset = PoseToolset(embodiment, initial_obs)
         toolkit = Toolkit(toolset.tools(), recorder)
         advancing = {item.name for item in toolkit.list_tools() if item.advances}
-        recorder.meta(
-            {
-                "suite": spec.suite,
-                "task": spec.task,
-                "init_idx": spec.init_idx,
-                "step_limit": initial_obs.step_limit,
-                "instruction": initial_obs.instruction,
-                "mode": self.mode,
-                "model": self.llm.config.model,
-                "record_sys1": recorder.record_sys1,
-                "tools": toolkit.openai_tools(),
-            }
-        )
+
         init_msg = self._frames_message(toolset, toolset.obs, recorder, "Initial observation.")
         latest_frames = self._extract_frame_paths(init_msg)
+        system_content = toolset.system_prompt()
+        goal_result: Optional[GoalSpecResult] = None
+        if self.goal_spec is not None:
+            init_img_list = [
+                part for part in init_msg["content"]
+                if isinstance(part, dict) and part.get("type") == "image"
+            ]
+            init_image_parts = dict(zip(toolset.obs.cameras.keys(), init_img_list))
+            task_instruction = toolset.obs.detailed_instruction or toolset.obs.instruction
+            goal_result = self.goal_spec.generate(task_instruction, toolset.obs, image_parts=init_image_parts)
+            recorder.goal_spec(goal_result.to_dict())
+            if goal_result.status == "ok":
+                section = self.goal_spec.format_section(goal_result, is_hier=(self.mode == "hier"))
+                if section:
+                    system_content = f"{system_content}\n\n{section}"
+        meta_payload: Dict[str, Any] = {
+            "suite": spec.suite,
+            "task": spec.task,
+            "init_idx": spec.init_idx,
+            "step_limit": initial_obs.step_limit,
+            "instruction": initial_obs.instruction,
+            "mode": self.mode,
+            "model": self.llm.config.model,
+            "goal_spec_enabled": self.goal_spec is not None,
+            "record_sys1": recorder.record_sys1,
+            "tools": toolkit.openai_tools(),
+        }
+        if goal_result is not None:
+            meta_payload["goal_spec"] = goal_result.meta_summary()
+        recorder.meta(meta_payload)
+        if goal_result is not None and goal_result.status == "error":
+            recorder.close()
+            obs = toolset.obs
+            score = obs.score if is_bimanual or obs.score > 0.0 else None
+            total_prompt = goal_result.prompt_tokens
+            total_cached = goal_result.cached_tokens
+            return EpisodeResult(
+                spec=spec,
+                success=False,
+                end_reason="llm_error",
+                steps=obs.steps,
+                llm_turns=0,
+                prompt_tokens=total_prompt,
+                completion_tokens=goal_result.completion_tokens,
+                seconds=time.time() - started,
+                error=f"goal_spec: {goal_result.error}",
+                score=score,
+                extra={
+                    "mode": self.mode,
+                    "model": self.llm.config.model,
+                    "tool_calls": toolkit.calls,
+                    "summary": toolset.finished,
+                    "max_score": round(float(obs.score), 6),
+                    "max_score_turn": -1,
+                    "cached_tokens": total_cached,
+                    "cache_hit_rate": round(total_cached / total_prompt, 4) if total_prompt > 0 else 0.0,
+                    "main_cache_hit_rate": 0.0,
+                    "goal_spec_status": goal_result.status,
+                    "goal_spec_model": goal_result.model,
+                    "goal_spec_seconds": round(goal_result.seconds, 3),
+                    "goal_spec_prompt_tokens": goal_result.prompt_tokens,
+                    "goal_spec_completion_tokens": goal_result.completion_tokens,
+                    "goal_spec_cached_tokens": goal_result.cached_tokens,
+                },
+            )
         messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": toolset.system_prompt()},
+            {"role": "system", "content": system_content},
             init_msg,
         ]
         for message in messages:
@@ -311,31 +367,46 @@ class ToolCallPlanner:
 
         obs = toolset.obs
         score = obs.score if is_bimanual or obs.score > 0.0 else None
+        main_prompt = int(getattr(self.llm.usage, "prompt_tokens", 0))
+        main_completion = int(getattr(self.llm.usage, "completion_tokens", 0))
+        main_cached = int(getattr(self.llm.usage, "cached_tokens", 0))
+        total_prompt = main_prompt + (goal_result.prompt_tokens if goal_result is not None else 0)
+        total_completion = main_completion + (goal_result.completion_tokens if goal_result is not None else 0)
+        total_cached = main_cached + (goal_result.cached_tokens if goal_result is not None else 0)
+        extra: Dict[str, Any] = {
+            "mode": self.mode,
+            "model": self.llm.config.model,
+            "tool_calls": toolkit.calls,
+            "summary": toolset.finished,
+            "max_score": round(max_score, 6),
+            "max_score_turn": max_score_turn,
+            "cached_tokens": total_cached,
+            "cache_hit_rate": round(total_cached / total_prompt, 4) if total_prompt > 0 else 0.0,
+        }
+        if goal_result is not None:
+            extra.update(
+                {
+                    "main_cache_hit_rate": round(main_cached / main_prompt, 4) if main_prompt > 0 else 0.0,
+                    "goal_spec_status": goal_result.status,
+                    "goal_spec_model": goal_result.model,
+                    "goal_spec_seconds": round(goal_result.seconds, 3),
+                    "goal_spec_prompt_tokens": goal_result.prompt_tokens,
+                    "goal_spec_completion_tokens": goal_result.completion_tokens,
+                    "goal_spec_cached_tokens": goal_result.cached_tokens,
+                }
+            )
         return EpisodeResult(
             spec=spec,
             success=obs.success,
             end_reason=end_reason,
             steps=obs.steps,
             llm_turns=total_turns,
-            prompt_tokens=self.llm.usage.prompt_tokens,
-            completion_tokens=self.llm.usage.completion_tokens,
+            prompt_tokens=total_prompt,
+            completion_tokens=total_completion,
             seconds=time.time() - started,
             error=error,
             score=score,
-            extra={
-                "mode": self.mode,
-                "model": self.llm.config.model,
-                "tool_calls": toolkit.calls,
-                "summary": toolset.finished,
-                "max_score": round(max_score, 6),
-                "max_score_turn": max_score_turn,
-                "cached_tokens": int(getattr(self.llm.usage, "cached_tokens", 0)),
-                "cache_hit_rate": round(
-                    int(getattr(self.llm.usage, "cached_tokens", 0)) / self.llm.usage.prompt_tokens, 4
-                )
-                if self.llm.usage.prompt_tokens > 0
-                else 0.0,
-            },
+            extra=extra,
         )
 
     @staticmethod
