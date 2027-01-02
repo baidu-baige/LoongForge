@@ -5,7 +5,7 @@
 
 Targets sm_80 by default and honours TORCH_CUDA_ARCH_LIST, following the
 convention of cuda_source/gr00t_n1_7_op/setup.py rather than the hard-coded
-`-gencode` used by the SM100-only attention ops in this repository.
+`-gencode` used by the FP8 attention ops in this repository.
 
 Unlike gr00t_n1_7_op the arch list is *filtered*: the kernel uses
 `mma.sync.aligned.m16n8k16...bf16`, which ptxas rejects below sm_80.  Many images

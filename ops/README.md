@@ -28,7 +28,7 @@ requirements, and build options:
   when the CUDA extension is unavailable.
 - [`sparse_mla_sm80`](cuda_source/sparse_mla_sm80/README.md) — SM80 (Ampere) sparse
   MLA forward/backward for the fused-DSA path (package `flash_mla_sm80`). BF16
-  `mma.sync` rewrite of the SM100 FlashMLA kernels; used by the `sm80` kernel backend.
+  `mma.sync` rewrite of the FlashMLA kernels; used by the `sm80` kernel backend.
 - [`lightning_indexer_sm80`](cuda_source/lightning_indexer_sm80/README.md) — SM80
   (Ampere) BF16 lightning-indexer forward/backward, replacing
   `deep_gemm.fp8_mqa_logits` on hardware without FP8 tensor cores.
@@ -39,8 +39,8 @@ repo root by the `sm80` DSA kernel backend after being built in place
 
 ## Requirements
 
-- DSA kernels: SM90 / SM100, CUDA 12.8 and above (CUDA 12.9+ is required for
-  SM100 kernels), See `requirements.txt` for dependencies.
+- DSA kernels: FP8-capable GPUs, CUDA 12.8 and above (CUDA 12.9+ is required for
+  FP8 kernels), See `requirements.txt` for dependencies.
 - Operator packages: SM80 / SM120 by default, overridable via
   `TORCH_CUDA_ARCH_LIST`
 - PyTorch 2.0 and above

@@ -35,7 +35,7 @@ DeepSeek-V3 模型采用 **Blockwise FP8** 训练：
 | `FP8_QUANT_FWD_INP_AMAX_EPS` | **前向激活** amax 的 epsilon 钳位（避免除零 → NaN）。**默认 0，建议 1e-12** |
 | `FP8_QUANT_FWD_WEIGHT_AMAX_EPS` | **前向权重** amax 的 epsilon 钳位，作用同上。 |
 | `FP8_QUANT_BWD_GRAD_AMAX_EPS` | **反向梯度** amax 的 epsilon 钳位。如果反向传播中出现 NaN，首先检查此项。 |
-| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | 设为 `1` 时以 **FP32** 而非 E8M0 存储缩放因子。**不要**在 Blackwell 上启用。 |
+| `NVTE_FP8_BLOCK_SCALING_FP32_SCALES` | 设为 `1` 时使用 **FP32** 缩放因子。如果算子要求使用 E8M0 缩放因子，请保留默认值 `0` 或不设置此变量。 |
 | `NVTE_FP8_BLOCK_SCALING_FWD_INP_POWER2` | 设为 `1` 时强制前向激活使用 **E8M0** 缩放。 |
 | `NVTE_FP8_BLOCK_SCALING_FWD_WEIGHT_POWER2` | 设为 `1` 时强制前向权重使用 **E8M0** 缩放。 |
 | `NVTE_FP8_BLOCK_SCALING_BWD_GRAD_POWER2` | 设为 `1` 时强制反向梯度使用 **E8M0** 缩放。 |

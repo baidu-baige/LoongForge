@@ -19,7 +19,7 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import _get_thd_token_idx
 
 # The five DSA kernels (indexer fwd/bwd, top-k, sparse MLA fwd/bwd) are resolved
 # lazily by dsa_kernel_backend so that importing this module does not require the
-# SM90/SM100 wheels.  Binding them at import time made `import dsa_fused` -- and
+# FP8 wheels.  Binding them at import time made `import dsa_fused` -- and
 # therefore MLASelfAttentionFused, via the package __init__ -- fail outright on the
 # COMPILE_ENV=ampere image, which deliberately skips FlashMLA.
 from .dsa_kernel_backend import get_dsa_backend
@@ -2281,7 +2281,7 @@ class DSAIndexerKernelFunction(torch.autograd.Function):
 
     The forward pass:
     1. Prepares query/key for the active kernel backend (FP8 blockwise quantisation
-       on SM90/SM100, plain BF16 on SM80 which has no FP8 tensor cores)
+       on FP8-capable GPUs, plain BF16 on SM80 which has no FP8 tensor cores)
     2. Computes the weighted-relu MQA logits
     3. Computes top-k indices from the resulting score matrix
     4. Handles sequence packing and causal masking

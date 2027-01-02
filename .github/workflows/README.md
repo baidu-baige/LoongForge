@@ -188,11 +188,11 @@ secrets for APT, PyPI, and pinned source mirrors. Candidate images are tagged
 locally with the PR number, head SHA, tree SHA, target, and candidate revision;
 this workflow never pushes or promotes them.
 
-The trusted wrapper normally passes `auto`. Before building, the selected
-self-hosted runner is queried with `nvidia-smi`: compute capability 8.x maps to
-the A-card/Ampere image and 10.x, 11.x, or 12.x maps to the P-card/Blackwell
-image. Unknown or mixed GPU architectures fail closed, and an explicit `a` or
-`p` target is rejected when it does not match the runner.
+The trusted wrapper normally passes `auto`. Before building, it queries the
+self-hosted runner with `nvidia-smi`. Compute capability 8.x selects target
+`a`, while 10.x, 11.x, and 12.x select target `p`. The build stops if any GPU
+is unsupported, the GPUs map to different targets, or an explicit target
+does not match the runner.
 
 Repository Variables are configured in GitHub Settings. The workflow expects
 `CI_RUNNER_A`, `CI_RUNNER_P`, `CI_REVIEW_RUNNER`, `CI_RELEASE_RUNNER`, and
