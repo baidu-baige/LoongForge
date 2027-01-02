@@ -17,6 +17,7 @@ is one tool; see its own README for usage.
 | [`vlm_data_preprocess/`](./vlm_data_preprocess) | Convert VLM annotations + media to WebDataset, plus offline sequence packing |
 | [`dreamzero_data_preprocess/`](./dreamzero_data_preprocess) | Prepare DreamZero datasets and precompute/validate feature caches |
 | [`ego2gripper/`](./ego2gripper) | Convert first-person human manipulation video into LeRobot v3.0 training data across 16 dual-arm gripper morphologies |
+| [`flora/`](./flora) | Plan and run NVIDIA FLORA TempSeg/Captioner annotation and Outcome/Dense Rewarder scoring on robot and human video manifests |
 
 ## Scripts
 
