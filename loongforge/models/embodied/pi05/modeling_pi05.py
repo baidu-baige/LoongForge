@@ -455,6 +455,8 @@ class PaliGemmaWithExpertModel(nn.Module):
 
         self.paligemma = PaliGemmaForConditionalGenerationWithPiGemma(config=vlm_config_hf)
         self.gemma_expert = PiGemmaForCausalLM(config=action_expert_config_hf)
+        self.paligemma.lm_head = None
+        self.gemma_expert.lm_head = None
         self.gemma_expert.model.embed_tokens = None
         self._text_hidden_size = vlm_config_hf.text_config.hidden_size
         self._num_hidden_layers = vlm_config_hf.text_config.num_hidden_layers
@@ -926,7 +928,6 @@ class PI05Pytorch(nn.Module):
         """Load pretrained weights from safetensors checkpoint."""
         from pathlib import Path
         from safetensors.torch import load_file
-        from loongforge.engines.torch.distributed.checkpoint import canonical_state_dict
 
         path = Path(pretrained_path)
         safetensors_file = path / "model.safetensors" if path.is_dir() else path
@@ -936,9 +937,6 @@ class PI05Pytorch(nn.Module):
         _PREFIXES = ("model.architecture.pi05_model.", "architecture.pi05_model.", "model.")
         fixed = {}
         for key, value in original_state_dict.items():
-            # Older policy checkpoints contain both model.* and its pi05.* alias.
-            if key.startswith("pi05.") and "model." + key[len("pi05."):] in original_state_dict:
-                continue
             new_key = key
             for prefix in _PREFIXES:
                 if new_key.startswith(prefix):
@@ -949,13 +947,15 @@ class PI05Pytorch(nn.Module):
             ).replace("action_time_mlp_out.", "time_mlp_out.")
             if new_key.startswith("state_proj."):
                 continue
-            if new_key in ("model.paligemma_with_expert.paligemma.lm_head.weight",
-                           "paligemma_with_expert.paligemma.lm_head.weight"):
-                fixed["paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"] = value.clone()
             fixed[new_key] = value
 
-        with canonical_state_dict(self):
-            missing, unexpected = self.load_state_dict(fixed, strict=strict)
+        # OpenPI/LeRobot may save the tied token embedding under the PaliGemma head.
+        head = fixed.pop("paligemma_with_expert.paligemma.lm_head.weight", None)
+        fixed.pop("paligemma_with_expert.gemma_expert.lm_head.weight", None)
+        if head is not None:
+            fixed.setdefault("paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight", head)
+
+        missing, unexpected = self.load_state_dict(fixed, strict=strict)
         assert not missing, f"Missing keys: {missing[:5]}"
         assert not unexpected, f"Unexpected keys: {unexpected[:5]}"
         return self
@@ -999,8 +999,6 @@ class PI05Policy(nn.Module):
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        # Backward-compatible alias for existing LoongForge checkpoint/load code.
-        self.pi05 = self.model
         self._image_size = DEFAULT_IMAGE_SIZE
         self._tokenizer = None
         self._tokenizer_path = ""
