@@ -1,0 +1,17 @@
+{
+  "repositories": {
+    "lerobot": {
+      "path": "../../../lerobot",
+      "revision": "aa2cdaeffedf0919f8a9e3ca26fa21d5fdbb3cea",
+      "version": "0.7.1",
+      "initial_worktree_clean": true
+    },
+    "loongforge": {
+      "path": "../..",
+      "revision": "a0c7b2039b8498a111853e3c48cb03aea78c072e",
+      "version": "0.2.3",
+      "initial_worktree_clean": true,
+      "allowed_changes_prefix": "tools/soarm101/"
+    }
+  }
+}

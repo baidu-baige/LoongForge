@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lerobot_policy_loongforge"
+version = "0.0.1"
+description = "Thin LeRobot policy bridge to the existing LoongForge inference service"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "LoongForge==0.2.3",
+    "numpy>=2.0,<2.3",
+    "msgpack>=1.1,<2",
+    "websockets>=15,<16",
+]
+
+[project.optional-dependencies]
+# Keep hardware/dataset dependencies out of the transport-only environment.
+control = ["lerobot[core_scripts,feetech]==0.7.1"]
+
+[tool.uv.sources]
+# The existing local checkout is read-only to this tool; check_environment.py
+# verifies its full revision. Do not select the gpu/xpu extras on the client.
+LoongForge = { path = "../..", editable = true }
+# Build LeRobot in uv's isolated Git cache, never in the reference working tree.
+lerobot = { git = "https://github.com/huggingface/lerobot.git", rev = "aa2cdaeffedf0919f8a9e3ca26fa21d5fdbb3cea" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lerobot_policy_loongforge"]
